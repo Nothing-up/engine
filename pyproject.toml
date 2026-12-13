@@ -18,6 +18,7 @@ dependencies = [
     "sentencepiece",
     "tokenizers>=0.23",
     "safetensors>=0.4",
+    "sqlalchemy>=2.0",
     "huggingface-hub>=0.26",
 ]
 
