@@ -1,0 +1,826 @@
+"""Chartered `RLSpec` ("Path B") voyage runner with step-level preemption-safe checkpoints.
+
+Enables `RunSpec`s with an `rl:` block (`rft`, `grpo`, `simpo`, `rft_then_grpo`) to sail under
+`thorp charter sail` with full S1-S5 ledger accounting, step-level preemption checkpoints
+(`model.safetensors`, FP32 `optimizer.safetensors`, prompt-buffer cursor, RNG state), and
+clean Vast spot preemption auto-rehire recovery.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+
+@dataclass
+class RLCheckpointState:
+    step: int
+    prompt_cursor: int
+    policy_version: int
+    rl_mode: str
+    rng_state: dict[str, Any]
+    metrics: dict[str, float]
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    py_ver, py_inner, py_gauss = random.getstate()
+    np_name, np_keys, np_pos, np_has_gauss, np_cached = np.random.get_state()
+    pt_blob = base64.b64encode(torch.get_rng_state().numpy().tobytes()).decode("ascii")
+    return {
+        "py": [py_ver, list(py_inner), py_gauss],
+        "np": [str(np_name), np_keys.tolist(), int(np_pos), int(np_has_gauss), float(np_cached)],
+        "torch_cpu": pt_blob,
+    }
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    if not state:
+        return
+    if "py" in state:
+        py_ver, py_inner, py_gauss = state["py"]
+        random.setstate((int(py_ver), tuple(int(x) for x in py_inner), py_gauss))
+    if "np" in state:
+        np_name, np_keys, np_pos, np_has_gauss, np_cached = state["np"]
+        np.random.set_state((str(np_name), np.array(np_keys, dtype=np.uint32), int(np_pos), int(np_has_gauss), float(np_cached)))
+    if "torch_cpu" in state:
+        raw = base64.b64decode(state["torch_cpu"])
+        arr = np.frombuffer(raw, dtype=np.uint8).copy()
+        torch.set_rng_state(torch.from_numpy(arr))
+
+
+def save_rl_checkpoint(
+    ckpt_dir: Path,
+    *,
+    step: int,
+    prompt_cursor: int,
+    policy_version: int,
+    rl_mode: str,
+    model_weights: dict[str, torch.Tensor],
+    optimizer_state: dict[str, torch.Tensor] | None = None,
+    metrics: dict[str, float] | None = None,
+    tokeniser_id: str = "",
+) -> Path:
+    """Atomically write a preemption-safe RL step checkpoint (`model`, FP32 `optimizer`, `state.json`)."""
+    from safetensors.torch import save_file
+
+    ckpt_dir = Path(ckpt_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    save_file(
+        {k: v.detach().cpu().contiguous() for k, v in model_weights.items()},
+        str(ckpt_dir / "model.safetensors"),
+    )
+    if optimizer_state:
+        save_file(
+            {
+                k: (
+                    v.detach().float().cpu().contiguous()
+                    if v.dtype == torch.float64
+                    else v.detach().cpu().contiguous()
+                )
+                for k, v in optimizer_state.items()
+            },
+            str(ckpt_dir / "optimizer.safetensors"),
+        )
+    meta = {
+        "step": int(step),
+        "prompt_cursor": int(prompt_cursor),
+        "policy_version": int(policy_version),
+        "rl_mode": str(rl_mode),
+        "rng_state": _capture_rng_state(),
+        "metrics": dict(metrics or {}),
+        **({"tokeniser_id": tokeniser_id} if tokeniser_id else {}),
+    }
+    tmp = ckpt_dir / ".state.json.tmp"
+    tmp.write_text(json.dumps(meta, indent=1, sort_keys=True), encoding="utf-8")
+    tmp.replace(ckpt_dir / "state.json")
+    return ckpt_dir
+
+
+def load_rl_checkpoint(ckpt_dir: Path) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], RLCheckpointState]:
+    """Load an RL preemption checkpoint and restore exact RNG state + prompt cursor."""
+    from safetensors.torch import load_file
+
+    ckpt_dir = Path(ckpt_dir)
+    model_w = load_file(str(ckpt_dir / "model.safetensors"))
+    opt_path = ckpt_dir / "optimizer.safetensors"
+    opt_w = load_file(str(opt_path)) if opt_path.exists() else {}
+    raw = json.loads((ckpt_dir / "state.json").read_text(encoding="utf-8"))
+    state = RLCheckpointState(
+        step=int(raw["step"]),
+        prompt_cursor=int(raw.get("prompt_cursor", 0)),
+        policy_version=int(raw.get("policy_version", raw["step"])),
+        rl_mode=str(raw.get("rl_mode", "grpo")),
+        rng_state=dict(raw.get("rng_state") or {}),
+        metrics={k: float(v) for k, v in (raw.get("metrics") or {}).items()},
+    )
+    _restore_rng_state(state.rng_state)
+    return model_w, opt_w, state
+
+
+def latest_rl_checkpoint(run_ckpt_root: Path) -> Path | None:
+    """Return the highest `step-*` RL checkpoint directory containing `state.json`, or None."""
+    if not run_ckpt_root.exists():
+        return None
+    best_step = -1
+    best_dir: Path | None = None
+    for d in run_ckpt_root.iterdir():
+        if not d.is_dir() or not d.name.startswith("step-"):
+            continue
+        if not (d / "state.json").exists() or not (d / "model.safetensors").exists():
+            continue
+        try:
+            s = int(d.name.split("-", 1)[1])
+        except ValueError:
+            continue
+        if s > best_step:
+            best_step = s
+            best_dir = d
+    return best_dir
+
+
+def is_rl_spec(spec: dict[str, Any]) -> bool:
+    """True when a `RunSpec` declares a chartered `rl` block (Path B)."""
+    return spec.get("rl") is not None
+
+
+@dataclass(frozen=True)
+class RLProcessGroups:
+    """Isolated NCCL process groups for disaggregated RLVR (`Rank 0` sampler, `Ranks 1..W-1` learners).
+
+    Prevents `ZeRO-1`/DDP learner collectives from deadlocking `WORLD` while `Rank 0` is inside
+    `batched_generate_torch`, reserving `world_pg` strictly for `sync_weights_every` broadcasts.
+    """
+
+    placement: str  # "colocated" | "disaggregated"
+    rank: int
+    world_size: int
+    is_sampler: bool
+    is_learner: bool
+    learner_ranks: tuple[int, ...]
+    learner_pg: Any = None
+    world_pg: Any = None
+
+
+def resolve_rl_placement(spec: dict[str, Any], world_size: int) -> str:
+    """Resolve `rl.placement` ('auto' -> 'colocated' for world_size <= 2, 'disaggregated' for >= 4)."""
+    rl: Any = spec.get("rl") or {}
+    if hasattr(rl, "to_raw_dict"):
+        rl = rl.to_raw_dict()
+    raw = str(rl.get("placement") or "auto").lower()
+    if raw == "disaggregated":
+        return "disaggregated" if world_size >= 2 else "colocated"
+    if raw == "colocated":
+        return "colocated"
+    return "disaggregated" if world_size >= 4 else "colocated"
+
+
+def build_rl_process_groups(
+    spec: dict[str, Any],
+    *,
+    rank: int = 0,
+    world_size: int = 1,
+    init_nccl_subgroups: bool = False,
+) -> RLProcessGroups:
+    """Construct isolated sampler/learner topology and optional `torch.distributed` learner sub-group."""
+    import torch.distributed as dist
+
+    placement = resolve_rl_placement(spec, world_size)
+    if placement == "colocated" or world_size < 2:
+        all_ranks = tuple(range(max(1, world_size)))
+        w_pg = dist.group.WORLD if (init_nccl_subgroups and dist.is_initialized()) else None
+        return RLProcessGroups(
+            placement="colocated",
+            rank=rank,
+            world_size=max(1, world_size),
+            is_sampler=True,
+            is_learner=True,
+            learner_ranks=all_ranks,
+            learner_pg=w_pg,
+            world_pg=w_pg,
+        )
+
+    learner_ranks = tuple(range(1, world_size))
+    l_pg = None
+    w_pg = None
+    if init_nccl_subgroups and dist.is_initialized():
+        w_pg = dist.group.WORLD
+        # Every rank in WORLD must enter `dist.new_group` in identical order; only ranks in `learner_ranks` use `l_pg`.
+        l_pg = dist.new_group(ranks=list(learner_ranks))
+    return RLProcessGroups(
+        placement="disaggregated",
+        rank=rank,
+        world_size=world_size,
+        is_sampler=(rank == 0),
+        is_learner=(rank in learner_ranks),
+        learner_ranks=learner_ranks,
+        learner_pg=l_pg if rank in learner_ranks else None,
+        world_pg=w_pg,
+    )
+
+
+class RLVoyageRunner:
+    """Preemption-safe driver for chartered RL voyages (`rl:` block in `RunSpec`)."""
+
+    def __init__(
+        self,
+        *,
+        spec: dict[str, Any],
+        ckpt_root: Path,
+        step_fn,
+        get_weights_fn,
+        set_weights_fn,
+        get_opt_state_fn=None,
+        set_opt_state_fn=None,
+        ckpt_every: int = 25,
+        tokeniser_id: str = "",
+        on_checkpoint_fn=None,
+    ):
+        rl: Any = spec.get("rl") or {}
+        if hasattr(rl, "to_raw_dict"):
+            rl = rl.to_raw_dict()
+        self.spec = spec
+        self.rl = rl
+        self.ckpt_root = Path(ckpt_root)
+        self.step_fn = step_fn
+        self.get_weights_fn = get_weights_fn
+        self.set_weights_fn = set_weights_fn
+        self.get_opt_state_fn = get_opt_state_fn
+        self.set_opt_state_fn = set_opt_state_fn
+        self.total_steps = int(rl.get("steps", 600))
+        self.mode = str(rl.get("mode", "grpo"))
+        self.ckpt_every = max(1, int(ckpt_every))
+        self.tokeniser_id = str(tokeniser_id)
+        self.on_checkpoint_fn = on_checkpoint_fn
+
+    def run(self, *, stop_after: int | None = None, should_stop=None) -> dict[str, Any]:
+        step = 0
+        prompt_cursor = 0
+        policy_version = 0
+        last_metrics: dict[str, float] = {}
+
+        prev = latest_rl_checkpoint(self.ckpt_root)
+        if prev is not None:
+            w, opt_w, st = load_rl_checkpoint(prev)
+            self.set_weights_fn(w)
+            if opt_w and self.set_opt_state_fn is not None:
+                self.set_opt_state_fn(opt_w)
+            step = st.step
+            prompt_cursor = st.prompt_cursor
+            policy_version = st.policy_version
+            last_metrics = st.metrics
+
+        limit = min(self.total_steps, step + stop_after) if stop_after is not None else self.total_steps
+        stopped_by_sig = False
+        while step < limit:
+            if should_stop is not None and should_stop():
+                stopped_by_sig = True
+                break
+            res = self.step_fn(step, prompt_cursor, policy_version)
+            step += 1
+            prompt_cursor = int(res.get("prompt_cursor", prompt_cursor + 1))
+            policy_version = int(res.get("policy_version", policy_version + 1))
+            last_metrics = {k: float(v) for k, v in (res.get("metrics") or {}).items()}
+            if step % self.ckpt_every == 0 or step == limit:
+                saved = save_rl_checkpoint(
+                    self.ckpt_root / f"step-{step}",
+                    step=step,
+                    prompt_cursor=prompt_cursor,
+                    policy_version=policy_version,
+                    rl_mode=self.mode,
+                    model_weights=self.get_weights_fn(),
+                    optimizer_state=self.get_opt_state_fn() if self.get_opt_state_fn is not None else None,
+                    metrics=last_metrics,
+                    tokeniser_id=self.tokeniser_id,
+                )
+                if self.on_checkpoint_fn is not None:
+                    self.on_checkpoint_fn(step, saved)
+
+        if stopped_by_sig and step > 0 and step % self.ckpt_every != 0:
+            saved = save_rl_checkpoint(
+                self.ckpt_root / f"step-{step}",
+                step=step,
+                prompt_cursor=prompt_cursor,
+                policy_version=policy_version,
+                rl_mode=self.mode,
+                model_weights=self.get_weights_fn(),
+                optimizer_state=self.get_opt_state_fn() if self.get_opt_state_fn is not None else None,
+                metrics=last_metrics,
+                tokeniser_id=self.tokeniser_id,
+            )
+            if self.on_checkpoint_fn is not None:
+                self.on_checkpoint_fn(step, saved)
+
+        return {
+            "status": "finished" if (step >= self.total_steps and not stopped_by_sig) else "stopped",
+            "step": step,
+            "prompt_cursor": prompt_cursor,
+            "policy_version": policy_version,
+            "metrics": last_metrics,
+        }
+
+
+class BoundedStalenessBuffer:
+    """Bounded-staleness rollout queue for disaggregated async RLVR (`staleness_max` policy lag cap)."""
+
+    def __init__(self, staleness_max: int = 4) -> None:
+        self.staleness_max = max(0, int(staleness_max))
+        self._queue: list[tuple[int, dict[str, Any]]] = []
+        self.accepted_count: int = 0
+        self.dropped_stale_count: int = 0
+
+    def put(self, policy_version: int, rollout_batch: dict[str, Any]) -> None:
+        self._queue.append((int(policy_version), rollout_batch))
+
+    def pop_fresh(self, learner_policy_version: int) -> tuple[dict[str, Any] | None, int]:
+        """Return `(rollout_batch, staleness)` with `staleness <= staleness_max`, discarding older items."""
+        while self._queue:
+            ver, batch = self._queue.pop(0)
+            staleness = max(0, int(learner_policy_version) - ver)
+            if staleness <= self.staleness_max:
+                self.accepted_count += 1
+                return batch, staleness
+            self.dropped_stale_count += 1
+        return None, 0
+
+
+def sync_policy_weights_nccl(
+    model: torch.nn.Module,
+    pg: RLProcessGroups,
+    *,
+    src_rank: int = 1,
+) -> None:
+    """Broadcast updated learner weights (`src_rank`) to sampler (`Rank 0`) across `world_pg`."""
+    import torch.distributed as dist
+
+    if pg.placement != "disaggregated" or pg.world_pg is None or not dist.is_initialized():
+        return
+    with torch.no_grad():
+        for p in model.parameters():
+            dist.broadcast(p.data, src=int(src_rank), group=pg.world_pg)
+
+
+def _extract_rl_prompt_items(spec: dict[str, Any], prep, tok) -> list[dict[str, Any]]:
+    """Load RL prompt items from `rl.prompts_path` if specified; refuse silent fallback on chartered voyages."""
+    from nothingup.kernel import paths
+
+    rl: Any = spec.get("rl") or {}
+    if hasattr(rl, "to_raw_dict"):
+        rl = rl.to_raw_dict()
+    p_ref = rl.get("prompts_path") or rl.get("prompt_source")
+    if p_ref:
+        p = paths.resolve(str(p_ref))
+        if p.exists():
+            rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if rows:
+                return rows
+        if spec.get("chartered"):
+            raise FileNotFoundError(f"chartered RL voyage rl.prompts_path not found or empty: {p_ref!r} -> {p}")
+    elif spec.get("chartered"):
+        raise ValueError(
+            "chartered RL voyage requires an explicit rl.prompts_path (or rl.prompt_source); "
+            "refusing silent book-slice fallback"
+        )
+
+    # Fallback for unchartered unit-test / smoke specs without an external prompt JSONL
+    items: list[dict[str, Any]] = []
+    from nothingup.kernel.protocols import get_hook
+
+    shards_fn = get_hook("shards_mod")
+    recipe_ids = list(getattr(prep, "recipe", None) or [])
+    if shards_fn is not None and recipe_ids:
+        shards_mod = shards_fn()
+        for bid in recipe_ids[:8]:
+            try:
+                arr = np.asarray(shards_mod.load(tok.id, bid, tok), dtype=np.int64)
+                step_w = 32
+                for off in range(0, min(len(arr) - 8, 256), step_w):
+                    p_ids = [int(x) for x in arr[off : off + 16].tolist()]
+                    items.append({"id": f"{bid}:{off}", "prompt_ids": p_ids, "task": "format"})
+            except Exception:  # noqa: BLE001
+                continue
+    if not items:
+        eos = int(getattr(tok, "eos_id", 0))
+        v = max(4, int(getattr(tok, "vocab_size", 64)))
+        for i in range(8):
+            items.append({"id": f"synth_{i}", "prompt_ids": [eos, (i + 1) % v, (i + 2) % v], "task": "format"})
+    return items
+
+
+def run_chartered_rl_voyage(
+    spec: dict[str, Any],
+    prep,
+    rec: Any,
+    buf,
+    stop_after: int | None,
+    log,
+    dist_ctx,
+) -> dict[str, Any]:
+    """Execute a full chartered `rl:` voyage (`rft`, `grpo`, `simpo`, `rft_then_grpo`) inside `train_torch`."""
+    import time
+
+    from nothingup.kernel import execution as execution_mod
+    from nothingup.kernel import grpo_torch, paths, protocols, simpo_torch, train_common
+    from nothingup.kernel import train_mlx as T
+    from nothingup.kernel.step_torch import (
+        _maybe_pull_cloud_checkpoint,
+        build_model,
+        compute_dtype,
+        hardware,
+        load_flat,
+        set_weights,
+        weights_with_state,
+    )
+
+    rid = T.run_id(spec)
+    log = log or (T.Log(paths.runs_dir() / f"{rid}.log") if dist_ctx.is_main else (lambda *_a: None))
+    buf.log = log
+    o = spec["optim"]
+    m = spec["model"]
+    rl: Any = spec["rl"]
+    if hasattr(rl, "to_raw_dict"):
+        rl = rl.to_raw_dict()
+
+    tok = prep.tokeniser
+    ctx = int(m.get("context") or 2048)
+    precision = str(o.get("precision") or "bf16")
+    from nothingup.kernel import distributed
+
+    dev = distributed.device_for(dist_ctx)
+    raw_model = build_model(spec, tok.vocab_size, dev)
+    counts = raw_model.parameter_counts()
+    exec_profile = execution_mod.resolve_execution_profile(
+        spec,
+        world_size=dist_ctx.world_size,
+        total_params=int(counts.get("total") or 0),
+    )
+
+    # Seed weights from `seeded_from` checkpoint when branching (e.g. Gate A1 from 70m@c29 soup)
+    seeded = spec.get("seeded_from")
+    if isinstance(seeded, dict) and seeded.get("run"):
+        src_rid = str(seeded["run"])
+        src_step = seeded.get("step")
+        src_ckpt = (
+            (T.checkpoint_root(src_rid) / f"step-{int(src_step)}")
+            if src_step is not None
+            else T.latest_checkpoint(src_rid)
+        )
+        if src_ckpt is not None and (src_ckpt / "model.safetensors").exists():
+            flat_seed = {
+                k: torch.from_numpy(v.astype(np.float32)).to(dev)
+                for k, v in load_flat(src_ckpt / "model.safetensors").items()
+            }
+            set_weights(raw_model, flat_seed)
+            log(f"chartered RL seeded from {src_rid[:12]} ({src_ckpt.name})")
+
+    raw_model.to(compute_dtype(precision))
+    ckpt_root = T.checkpoint_root(rid)
+    from nothingup.kernel import object_store
+
+    cloud_store = object_store.open_store() if dist_ctx.is_main else None
+    if T.latest_checkpoint(rid) is None and cloud_store is not None:
+        _maybe_pull_cloud_checkpoint(rid, cloud_store, log)
+
+    from nothingup.kernel import pocket_rl
+
+    total_params = int(counts.get("total") or 0)
+    pocket_cfg = pocket_rl.resolve_pocket_rl_config(
+        spec,
+        total_params=total_params,
+        seed=int(spec.get("seed") or 42),
+    )
+    raw_lr = o.get("lr")
+    lr = (
+        float(raw_lr)
+        if raw_lr is not None
+        else (pocket_rl.DEFAULT_POCKET_LR if pocket_cfg.optim_mode == "pocket" else 1e-5)
+    )
+    betas_raw = o.get("betas") or [0.9, 0.95]
+    betas = (float(betas_raw[0]), float(betas_raw[1]))
+    wd = float(o.get("weight_decay") if o.get("weight_decay") is not None else 0.01)
+    post_opt = grpo_torch.build_post_train_optimizer(
+        raw_model,
+        spec,
+        lr=lr,
+        betas=betas,
+        weight_decay=wd,
+        total_params=total_params,
+        seed=int(spec.get("seed") or 42),
+    )
+    if pocket_cfg.optim_mode == "pocket":
+        mem_b = post_opt.memory_breakdown_bytes()  # type: ignore[attr-defined]
+        log(
+            f"chartered RL optimizer: PocketRL (actgra_rank={pocket_cfg.actgra_rank}, "
+            f"refit_every={pocket_cfg.actgra_refit_every}, remainder={pocket_cfg.remainder_bits}-bit, "
+            f"persistent={mem_b['persistent_bytes'] / (1024**3):.2f} GiB)"
+        )
+
+    kl_beta = float(rl.get("kl_beta", 0.01))
+    ref_wrapper = grpo_torch.CpuStreamedRef(raw_model) if kl_beta > 0.0 else None
+    pg = build_rl_process_groups(
+        spec,
+        rank=dist_ctx.rank,
+        world_size=dist_ctx.world_size,
+        init_nccl_subgroups=dist_ctx.is_distributed,
+    )
+
+    verifier_bundle: dict[str, Any] = {}
+    vf_fn = protocols.get_hook("rl_verifier_factory")
+    if vf_fn is not None:
+        verifier_bundle = vf_fn()
+    sandbox = verifier_bundle.get("sandbox")
+    verifier_reg = verifier_bundle.get("registry")
+    tool_exec = verifier_reg.execute_one if verifier_reg is not None else None
+
+    items = _extract_rl_prompt_items(spec, prep, tok)
+    prompt_ids_all: list[list[int]] = []
+    for it in items:
+        if "prompt_ids" in it and isinstance(it["prompt_ids"], list):
+            prompt_ids_all.append([int(x) for x in it["prompt_ids"]])
+        else:
+            txt = str(it.get("prompt") or it.get("ask") or it.get("question") or "")
+            enc = list(tok.encode(txt))
+            prompt_ids_all.append(enc if enc else [int(getattr(tok, "eos_id", 0))])
+
+    diff_queue = grpo_torch.DifficultyPromptQueue(items, seed=int(spec.get("seed") or 42))
+    end_ids = set(tok.encode("<end>")) if hasattr(tok, "encode") else set()
+    pad_id = int(getattr(tok, "eos_id", 0))
+    raw_max_comp = rl.get("max_completion_tokens")
+    max_new = (
+        min(max(8, ctx // 2), int(raw_max_comp))
+        if raw_max_comp is not None
+        else min(256, max(8, ctx // 4))
+    )
+    group_size = int(rl.get("group_size", 16))
+    max_turns = int(rl.get("max_turns", 3))
+    sync_weights_every = max(1, int(rl.get("sync_weights_every", 2)))
+    staleness_buf = BoundedStalenessBuffer(staleness_max=int(rl.get("staleness_max", 4)))
+    sampler_policy_ver = 0
+    cfg = grpo_torch.GRPOConfig(
+        group_size=group_size,
+        temperature=float(rl.get("temperature") or 0.8),
+        max_new=max_new,
+        clip_eps=float(rl.get("clip_eps", 0.2)),
+        clip_eps_high=float(rl.get("clip_eps_high", 0.28)),
+        kl_beta=kl_beta,
+        ppo_epochs=int(rl.get("ppo_epochs") or 1),
+        lr=lr,
+        grad_clip=float(o.get("grad_clip") or 1.0),
+        dr_grpo=bool(rl.get("dr_grpo", True)),
+        filter_zero_var=bool(rl.get("filter_zero_var", True)),
+        tis_cap=float(rl.get("tis_cap", 4.0)),
+        include_stop_token=True,
+    )
+
+    def _reward_for_item(item: dict[str, Any], comp_ids: list[int], stopped: bool) -> float:
+        clean_ids = [t_id for t_id in comp_ids if t_id not in end_ids]
+        text = tok.decode(clean_ids) if hasattr(tok, "decode") else ""
+        if item.get("task") == "format" and not (item.get("answer") or item.get("gold") or item.get("expected_tool")):
+            # Deterministic varied verifiable reward on completion diversity & clean stop
+            return (0.6 if stopped else 0.1) + 0.4 * min(1.0, len(set(clean_ids)) / 4.0)
+        return grpo_torch.composite_reward(
+            item,
+            text,
+            stopped,
+            task=str(item.get("task") or "auto"),
+            sandbox=sandbox,
+        )
+
+    prev_ckpt = latest_rl_checkpoint(ckpt_root)
+    start_step = 0
+    if prev_ckpt is not None:
+        raw_st = json.loads((prev_ckpt / "state.json").read_text(encoding="utf-8"))
+        start_step = int(raw_st.get("step", 0))
+
+    if dist_ctx.is_main:
+        rec.run(
+            {
+                "run_id": rid,
+                "name": spec.get("name", rid[:12]),
+                "status": "running",
+                "started": T.now(),
+                "hardware": hardware(dev),
+                "total_params": counts.get("total", 0),
+                "commit": T.git_commit(),
+            }
+        )
+        machine_payload = {
+            **exec_profile.to_machine_artifact(),
+            "rl_optim": {
+                "optim_mode": pocket_cfg.optim_mode,
+                "actgra_rank": pocket_cfg.actgra_rank if pocket_cfg.optim_mode == "pocket" else 0,
+                "actgra_refit_every": pocket_cfg.actgra_refit_every if pocket_cfg.optim_mode == "pocket" else 0,
+                "remainder_bits": pocket_cfg.remainder_bits if pocket_cfg.optim_mode == "pocket" else 0,
+            },
+        }
+        rec.artifact(rid, start_step, "machine", "", "", json.dumps(machine_payload))
+
+    mode = str(rl.get("mode", "grpo"))
+    batch_groups = max(1, min(len(items), int(o.get("batch_tokens") or 1024) // max(1, ctx)))
+    tokens_seen = 0
+    t_voyage0 = time.time()
+    stop_flag = T.stop_flag()
+
+    # Optional cold-start RFT pass before Dr.GRPO when `mode in ("rft", "rft_then_grpo")` at step 0
+    if mode in ("rft", "rft_then_grpo") and start_step == 0:
+        rft_n = min(4, len(prompt_ids_all))
+        rft_prompts = prompt_ids_all[:rft_n]
+        accepted = grpo_torch.rft_sample_and_filter(
+            raw_model,
+            tok,
+            rft_prompts,
+            lambda pi, c_ids, done: _reward_for_item(items[pi], c_ids, done),
+            context=ctx,
+            n_samples=max(2, min(8, group_size)),
+            max_new=max_new,
+            stop_ids=end_ids,
+            min_reward=0.5,
+            pad_id=pad_id,
+        )
+        if accepted:
+            raw_model.train()
+            post_opt.zero_grad()
+            lp_rft, mask_rft = grpo_torch.batched_completion_logps(
+                raw_model,
+                [a["prompt_ids"] for a in accepted],
+                [a["completion_ids"] for a in accepted],
+                ctx,
+                pad_id=pad_id,
+                no_grad=False,
+            )
+            rft_loss = -(lp_rft * mask_rft).sum() / torch.clamp(mask_rft.sum(), min=1.0)
+            rft_loss.backward()
+            post_opt.clip_grad_norm_(cfg.grad_clip)
+            post_opt.step()
+            log(f"chartered RFT warm-start: {len(accepted)} trajectories accepted, loss={float(rft_loss.item()):.4f}")
+
+    ckpt_every = int((spec.get("checkpoint") or {}).get("every_steps") or 25)
+
+    def _step_fn(step_idx: int, prompt_cursor: int, policy_version: int) -> dict[str, Any]:
+        nonlocal tokens_seen, sampler_policy_ver
+        t0 = time.time()
+        if mode == "simpo":
+            pairs = []
+            for k in range(batch_groups):
+                it = items[(prompt_cursor + k) % len(items)]
+                q_txt = str(it.get("prompt") or it.get("ask") or f"Q{k}")
+                chosen = str(it.get("chosen") or it.get("answer") or "Valid concise response.")
+                rejected = str(it.get("rejected") or "Verbose unverified filler response " * 4)
+                pairs.append({"prompt": q_txt, "chosen": chosen, "rejected": rejected})
+            s_cfg = simpo_torch.SimPOConfig(lr=lr, max_length=min(512, ctx), batch_size=len(pairs))
+            enc_pairs = simpo_torch.encode_pairs(pairs, tok, max_length=min(512, ctx))
+            if enc_pairs:
+                raw_model.train()
+                post_opt.zero_grad()
+                c_lp = simpo_torch.length_normalized_logp(
+                    raw_model, [p for p, _, _ in enc_pairs], [c for _, c, _ in enc_pairs], ctx, pad_id=pad_id
+                )
+                r_lp = simpo_torch.length_normalized_logp(
+                    raw_model, [p for p, _, _ in enc_pairs], [r for _, _, r in enc_pairs], ctx, pad_id=pad_id
+                )
+                loss_t, st = simpo_torch.simpo_loss(c_lp, r_lp, s_cfg)
+                loss_t.backward()
+                gn = float(post_opt.clip_grad_norm_(cfg.grad_clip).item())
+                post_opt.step()
+                tok_used = sum(len(c) + len(r) for _, c, r in enc_pairs)
+                metrics = {
+                    "loss": float(st["loss"]),
+                    "lr": lr,
+                    "grad_norm": gn,
+                    "rl/reward_mean": float(st["reward_acc"]),
+                    "rl/kl": 0.0,
+                    "rl/zero_advantage_frac": 0.0,
+                    "rl/sampler_learner_kl": 0.0,
+                    "rl/sampler_learner_max_abs_diff": 0.0,
+                    "rl/mean_completion_tokens": float(tok_used / max(1, 2 * len(enc_pairs))),
+                }
+            else:
+                tok_used = 1
+                metrics = {"loss": 0.0, "lr": lr, "rl/reward_mean": 0.0, "rl/kl": 0.0}
+        else:
+            sampled_indices = diff_queue.sample_indices(batch_groups)
+            if pg.placement == "disaggregated":
+                staleness_buf.put(sampler_policy_ver, {"indices": sampled_indices})
+                popped, staleness = staleness_buf.pop_fresh(policy_version)
+                b_indices = list(popped["indices"]) if popped is not None else sampled_indices
+            else:
+                b_indices = sampled_indices
+                staleness = 0
+            b_prompts = [prompt_ids_all[idx] for idx in b_indices]
+            group_rewards: dict[int, list[float]] = {i: [] for i in range(len(b_indices))}
+
+            def _batch_reward(local_pi: int, c_ids: list[int], done: bool) -> float:
+                r_val = _reward_for_item(items[b_indices[local_pi]], c_ids, done)
+                group_rewards[local_pi].append(r_val)
+                return r_val
+
+            st = grpo_torch.grpo_step_torch(
+                raw_model,
+                ref_wrapper,
+                cast_opt(post_opt),
+                b_prompts,
+                _batch_reward,
+                cfg,
+                context=ctx,
+                stop_ids=end_ids,
+                seed=int(spec.get("seed") or 42) + step_idx * 997,
+                pad_id=pad_id,
+                tok=tok,
+                tool_executor=tool_exec if max_turns > 1 and any(items[i].get("expected_tool") for i in b_indices) else None,
+                max_turns=max_turns,
+                staleness=staleness,
+            )
+            for local_pi, g_idx in enumerate(b_indices):
+                if group_rewards[local_pi]:
+                    diff_queue.record(g_idx, group_rewards[local_pi])
+            tok_used = max(1, int(st.get("tokens") or (len(b_prompts) * group_size)))
+            metrics = {
+                "loss": float(st["loss"]),
+                "lr": lr,
+                "rl/kl": float(st["kl"]),
+                "rl/clip_frac": float(st["clip_frac"]),
+                "rl/reward_mean": float(st["reward_mean"]),
+                "rl/reward_std": float(st["reward_std"]),
+                "rl/zero_advantage_frac": float(st["zero_advantage_frac"]),
+                "rl/sampler_learner_max_abs_diff": float(st["sampler_learner_max_abs_diff"]),
+                "rl/sampler_learner_kl": float(st["sampler_learner_kl"]),
+                "rl/mean_completion_tokens": float(st["mean_len"]),
+                "rl/staleness": float(staleness),
+            }
+
+        if (step_idx + 1) % sync_weights_every == 0:
+            sync_policy_weights_nccl(raw_model, pg)
+            sampler_policy_ver = policy_version + 1
+
+        tokens_seen += tok_used
+        dt = max(1e-6, time.time() - t0)
+        step_row = {
+            **train_common.step_vals(metrics["loss"], lr, dt, tok_used, tokens_seen),
+            **metrics,
+        }
+        if dist_ctx.is_main:
+            buf.add(rid, step_idx + 1, step_row)
+        return {
+            "prompt_cursor": (prompt_cursor + batch_groups) % max(1, len(items)),
+            "policy_version": policy_version + 1,
+            "metrics": metrics,
+        }
+
+    def cast_opt(o_in: Any) -> torch.optim.Optimizer:
+        return o_in
+
+    def _on_ckpt(step_saved: int, saved_path: Path) -> None:
+        if dist_ctx.is_main:
+            buf.flush(strict=True)
+            rec.artifact(rid, step_saved, "checkpoint", str(saved_path), "", "")
+
+    try:
+        with execution_mod.activate_profile(exec_profile):
+            runner = RLVoyageRunner(
+                spec=spec,
+                ckpt_root=ckpt_root,
+                step_fn=_step_fn,
+                # the weights and the state that is not a weight (an expert routing bias): set_weights reads both back
+                get_weights_fn=lambda: weights_with_state(raw_model),
+                set_weights_fn=lambda w: set_weights(raw_model, {k: v.to(dev) for k, v in w.items()}),
+                get_opt_state_fn=post_opt.master_tensors,
+                set_opt_state_fn=post_opt.load_master_tensors,
+                ckpt_every=ckpt_every,
+                tokeniser_id=tok.id,
+                on_checkpoint_fn=_on_ckpt,
+            )
+            outcome = runner.run(
+                stop_after=stop_after,
+                should_stop=lambda: getattr(stop_flag, "signal", None) is not None,
+            )
+        if dist_ctx.is_main:
+            buf.flush(strict=True)
+        wall = time.time() - t_voyage0
+        if outcome["status"] == "finished":
+            done = train_common.end_finished(
+                rid, rec, log, step=int(outcome["step"]), tokens_seen=tokens_seen, wall=wall, main=dist_ctx.is_main
+            )
+            return {**done, "rl_mode": mode}
+        if stop_after is not None and int(outcome["step"]) < int(rl.get("steps", 600)):
+            return {"run_id": rid, "step": int(outcome["step"]), "status": "running", "rl_metrics": outcome["metrics"]}
+        return train_common.end_stopped(
+            rid,
+            rec,
+            log,
+            step=int(outcome["step"]),
+            signal=getattr(stop_flag, "signal", "stopped"),
+            tokens_seen=tokens_seen,
+            wall=wall,
+            checkpoint=f"step-{outcome['step']}",
+            main=dist_ctx.is_main,
+        )
+    finally:
+        post_opt.close()
+        if verifier_reg is not None:
+            verifier_reg.close()

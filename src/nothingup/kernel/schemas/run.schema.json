@@ -1,0 +1,7576 @@
+{
+  "$defs": {
+    "AlignAdaptSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "alpha": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Alpha",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "back": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Back",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "every": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Every",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "keep": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keep",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "lower": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lower",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "lr": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lr",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "max_weight": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Weight",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Method",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "metric": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "ratio": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ratio",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "rise": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rise",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "tolerance": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tolerance",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "windows": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Windows",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "AlignAdaptSpec",
+      "type": "object"
+    },
+    "AlignAdaptiveSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "every": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Every",
+          "x-backends": [
+            "mlx"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "heads": {
+          "default": null,
+          "title": "Heads",
+          "x-backends": [
+            "mlx"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "pool": {
+          "default": null,
+          "title": "Pool",
+          "x-backends": [
+            "mlx"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "AlignAdaptiveSpec",
+      "type": "object"
+    },
+    "AlignPairSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "head": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Head",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "layer": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Layer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "teacher": {
+          "default": null,
+          "title": "Teacher",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "AlignPairSpec",
+      "type": "object"
+    },
+    "AlignSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "adapt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlignAdaptSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "adaptive": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlignAdaptiveSpec"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Adaptive",
+          "x-backends": [
+            "mlx"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "fade": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fade",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "floor": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Floor",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "hold": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hold",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "maps": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Maps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "pairs": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/AlignPairSpec"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pairs",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "release": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Release",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "weight": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Weight",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "windows": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Windows",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "AlignSpec",
+      "type": "object"
+    },
+    "CharteredRef": {
+      "additionalProperties": false,
+      "description": "Charter attribution: Model (ship class) -> Base (A/B) -> Arm / Hull Experiment on the current charter version.",
+      "properties": {
+        "arm": {
+          "minLength": 1,
+          "title": "Arm",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "base": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Foundation base target (e.g. 'base-a', 'base-b').",
+          "title": "Base",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "base",
+                "hull_experiment",
+                "fitout",
+                "experiment",
+                "rigged"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Arm role: 'hull_experiment' races challenger hulls on the current charter without bumping version.",
+          "title": "Kind",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "enum": [
+                "ned-kelly",
+                "edith-cowan",
+                "fred-emery"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical ship class / model name (e.g. 'ned-kelly', 'edith-cowan', 'fred-emery').",
+          "title": "Model",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "seed": {
+          "title": "Seed",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "size": {
+          "minLength": 1,
+          "title": "Size",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Version",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "required": [
+        "size",
+        "version",
+        "arm",
+        "seed"
+      ],
+      "title": "CharteredRef",
+      "type": "object"
+    },
+    "CheckpointSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "every_steps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Every Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "keep_every": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keep Every",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "keep_last": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Keep Last",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "save_plateau": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Save Plateau",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "CheckpointSpec",
+      "type": "object"
+    },
+    "CopyWeightSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "alpha": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Alpha",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kind",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "CopyWeightSpec",
+      "type": "object"
+    },
+    "CorpusSpec": {
+      "additionalProperties": true,
+      "properties": {
+        "grouping": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grouping",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "makeup": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Makeup",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "nation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Nation",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "CorpusSpec",
+      "type": "object"
+    },
+    "DataSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "clean": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Clean",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "document_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Explicit library.documents IDs included in this run (tagged directly on fleet.run_documents).",
+          "title": "Document Ids",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "first": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "first_repeats": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First Repeats",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "licence": {
+          "anyOf": [
+            {
+              "enum": [
+                "commercial",
+                "research"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Licence",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "beginner"
+        },
+        "megashards": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Megashards",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "megashards_prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Megashards Prefix",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mix": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mix",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "opt_in": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "deprecated": true,
+          "title": "Opt In",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "order": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Order",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "other_vertical": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional custom domain note when 'other' is selected on the Bench.",
+          "title": "Other Vertical",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "beginner"
+        },
+        "passes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Passes",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "recipe": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "deprecated": true,
+          "description": "Deprecated legacy CSV list path; runs now tag library.documents directly in fleet.run_documents.",
+          "title": "Recipe",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "refuse": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Refuse",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "shares": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Shares",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "beginner"
+        },
+        "stages": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/StageSpec"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stages",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "train_on": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Train On",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "turns": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Turns",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "user_packs": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "User-created or shared content pipeline pack IDs included in this run.",
+          "title": "User Packs",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "beginner"
+        },
+        "verticals": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "robotics",
+                  "agriculture",
+                  "mining",
+                  "health",
+                  "other"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Industry vertical focus packs selected on the Bench.",
+          "title": "Verticals",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "beginner"
+        }
+      },
+      "title": "DataSpec",
+      "type": "object"
+    },
+    "DecisionLossSpec": {
+      "additionalProperties": false,
+      "description": "Generalized StructuredDecisionLoss plugin configuration (`optim.decision_loss`).",
+      "properties": {
+        "slots": {
+          "items": {
+            "$ref": "#/$defs/DecisionSlotSpec"
+          },
+          "minItems": 1,
+          "title": "Slots",
+          "type": "array",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "weight": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 1.0,
+          "ge": 0.0,
+          "title": "Weight",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "required": [
+        "slots"
+      ],
+      "title": "DecisionLossSpec",
+      "type": "object"
+    },
+    "DecisionSlotSpec": {
+      "additionalProperties": false,
+      "description": "Ordinal/categorical structured decision slot (e.g. `<rate>` -> `<G>..<RC>` with EMD loss).",
+      "properties": {
+        "class_weights": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Class Weights",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "classes": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "title": "Classes",
+          "type": "array",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "emd_weight": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 0.25,
+          "ge": 0.0,
+          "title": "Emd Weight",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "label_smoothing": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 0.02,
+          "ge": 0.0,
+          "lt": 1.0,
+          "title": "Label Smoothing",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "ordered": {
+          "default": true,
+          "title": "Ordered",
+          "type": "boolean",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "trigger_token": {
+          "minLength": 1,
+          "title": "Trigger Token",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "required": [
+        "trigger_token",
+        "classes"
+      ],
+      "title": "DecisionSlotSpec",
+      "type": "object"
+    },
+    "DeltaNetSpec": {
+      "additionalProperties": true,
+      "properties": {
+        "allow_neg_eigval": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Allow Neg Eigval",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "chunk": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chunk",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "d_conv": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "D Conv",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "head_dim": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Head Dim",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "heads": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Heads",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "DeltaNetSpec",
+      "type": "object"
+    },
+    "DistillTopKSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "alpha": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Alpha",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Path",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "temperature": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "DistillTopKSpec",
+      "type": "object"
+    },
+    "EMASpec": {
+      "additionalProperties": false,
+      "properties": {
+        "decay": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decay",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "device": {
+          "anyOf": [
+            {
+              "enum": [
+                "gpu",
+                "cpu"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Device",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "every_steps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Every Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "start_frac": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start Frac",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "EMASpec",
+      "type": "object"
+    },
+    "EvalSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "evaluators": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evaluators",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "every_steps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Every Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "light": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LightEvalSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "offline": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Offline",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Options",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "sets": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sets",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "targets": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Targets",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "EvalSpec",
+      "type": "object"
+    },
+    "ExecutionSpec": {
+      "additionalProperties": false,
+      "description": "Non-hashed hardware & kernel execution policy (auto-tuned without altering `run_id`).",
+      "properties": {
+        "defer_generative_evals": {
+          "default": true,
+          "description": "Defer slow generative evaluations off-box while keeping fast tensor-loss readings on-box.",
+          "title": "Defer Generative Evals",
+          "type": "boolean",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        },
+        "dist_strategy": {
+          "default": "auto",
+          "description": "Distributed training strategy ('auto' selects zero1 when world_size > 1).",
+          "enum": [
+            "auto",
+            "ddp",
+            "zero1"
+          ],
+          "title": "Dist Strategy",
+          "type": "string",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        },
+        "ema_device": {
+          "default": "auto",
+          "description": "Device for EMA shadow weights ('auto' offloads to pinned CPU when params >= 30M).",
+          "enum": [
+            "auto",
+            "cpu",
+            "gpu"
+          ],
+          "title": "Ema Device",
+          "type": "string",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        },
+        "grad_comm_dtype": {
+          "default": "bf16",
+          "description": "Wire dtype for gradient all-reduce between GPUs.",
+          "enum": [
+            "bf16",
+            "fp32"
+          ],
+          "title": "Grad Comm Dtype",
+          "type": "string",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        },
+        "kernels": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "strict_eager"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "default": "auto",
+          "description": "Kernel selection policy: 'auto' negotiates fastest verified kernels, 'strict_eager' uses pure PyTorch, or explicit list.",
+          "title": "Kernels",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        },
+        "sync_every": {
+          "default": 16,
+          "description": "Read scalar metrics from GPU every N steps to avoid host sync stalls.",
+          "minimum": 1,
+          "title": "Sync Every",
+          "type": "integer",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        },
+        "tensor_core_align": {
+          "anyOf": [
+            {
+              "enum": [
+                16,
+                64,
+                128
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional Tensor Core width alignment multiple (16, 64, or 128) enforced at render/quote time.",
+          "title": "Tensor Core Align",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ExecutionSpec",
+      "type": "object"
+    },
+    "FitoutRef": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "minLength": 1,
+          "title": "Key",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "variation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Variation",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "title": "FitoutRef",
+      "type": "object"
+    },
+    "LedgerSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "flush_every": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Flush Every",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "LedgerSpec",
+      "type": "object"
+    },
+    "LightEvalSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "evaluators": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evaluators",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "every_steps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Every Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Options",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "LightEvalSpec",
+      "type": "object"
+    },
+    "MambaSpec": {
+      "additionalProperties": true,
+      "properties": {
+        "chunk": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chunk",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "d_conv": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "D Conv",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "d_state": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "D State",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "expand": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expand",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "heads": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Heads",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "MambaSpec",
+      "type": "object"
+    },
+    "MilestoneSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "At",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "at_least": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "At Least",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "at_most": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "At Most",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "if_missed": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "If Missed",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "metric": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "why": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Why",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "MilestoneSpec",
+      "type": "object"
+    },
+    "ModelSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attn_gate": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attn Gate",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "attn_res": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "block attention residuals: {block: layers in a block}",
+          "title": "Attn Res",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "attn_sink": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "a learned attention sink a query head: true (from 0) or a start value",
+          "title": "Attn Sink",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "backend": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Backend",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "cache_gb": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Gb",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "core": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Core",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "core_settings": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Core Settings",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "deltanet": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeltaNetSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "doc_mask": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Doc Mask",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "embed_dim": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Embed Dim",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "embeddings": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Embeddings",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Family",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "feed_forward": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Feed Forward",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "ffn_layout": {
+          "default": null,
+          "title": "Ffn Layout",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "ffn_ratio": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ffn Ratio",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "head_dim": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Head Dim",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "heads": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Heads",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "kv_heads": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kv Heads",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "layers": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Layers",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "layout": {
+          "anyOf": [
+            {
+              "items": {},
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Layout",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "loop": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Loop",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mamba": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MambaSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mixer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mixer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mla": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "multi-head latent attention's sizes: {kv_rank?, q_rank?, rope_dim?}",
+          "title": "Mla",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "moe": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Moe",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mtp": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mtp",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mup": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mup",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mup_base_width": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mup Base Width",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "norm": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Norm",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "norm_place": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Norm Place",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "pattern": {
+          "default": null,
+          "title": "Pattern",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "positions": {
+          "anyOf": [
+            {
+              "enum": [
+                "learned",
+                "rope",
+                "nope",
+                "alibi"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Positions",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "preset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preset",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "qk_norm": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Qk Norm",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "rope_base": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rope Base",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "share": {
+          "default": null,
+          "title": "Share",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "sparse_attn": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "sparse attention: {top_k, kind?: token|block, index_heads?, index_dim?, block?, kl_weight?}",
+          "title": "Sparse Attn",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "stretch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StretchSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "unet_skips": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unet Skips",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "value_residual": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value Residual",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "width": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Width",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Window",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ModelSpec",
+      "type": "object"
+    },
+    "MuonSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "decoupled_wd": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decoupled Wd",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "lr": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lr",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "momentum": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Momentum",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "rms_match": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rms Match",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "weight_decay": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Weight Decay",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "MuonSpec",
+      "type": "object"
+    },
+    "OptimSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "align": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlignSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "batch_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Batch Tokens",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "betas": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Betas",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "cooldown": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cooldown",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "copy_weight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopyWeightSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "decision_loss": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionLossSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "distill_topk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DistillTopKSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "ema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EMASpec"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ema",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "fp8": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "auto",
+                "rowwise",
+                "tensorwise",
+                "rowwise_with_gw_hp",
+                "mxfp8"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fp8",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "grad_checkpoint": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grad Checkpoint",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "grad_clip": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grad Clip",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "loss_mask": {
+          "anyOf": [
+            {
+              "const": "assistant",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Loss Mask",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "lr": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lr",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "micro_batch": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Micro Batch",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "min_lr_ratio": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Lr Ratio",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mtp_weight": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mtp Weight",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "muon": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MuonSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "enum": [
+                "adamw",
+                "adamw+muon",
+                "muon"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "precision": {
+          "anyOf": [
+            {
+              "enum": [
+                "bf16",
+                "fp32"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Precision",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "qat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QATSpec"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Qat",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "scaffold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScaffoldSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "schedule": {
+          "anyOf": [
+            {
+              "enum": [
+                "cosine",
+                "wsd",
+                "wsd-slope",
+                "constant",
+                "linear"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Schedule",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "teacher": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TeacherSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "warmup_steps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Warmup Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "weight_decay": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Weight Decay",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "z_loss": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Z Loss",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "zero1": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Zero1",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "OptimSpec",
+      "type": "object"
+    },
+    "PhaseSpec": {
+      "additionalProperties": false,
+      "description": "Composable training curriculum phase (Pretrain -> Mid-Train -> Long-Context / DroPE).",
+      "properties": {
+        "atomic_pack": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Atomic Pack",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "batch_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Batch Tokens",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "fp8": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                "auto",
+                "rowwise",
+                "tensorwise",
+                "rowwise_with_gw_hp",
+                "mxfp8"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fp8",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "loss_mask": {
+          "anyOf": [
+            {
+              "enum": [
+                "assistant",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Loss Mask",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "lr_scale": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lr Scale",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "max_span_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Span Tokens",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "micro_batch": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Micro Batch",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "min_span_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Span Tokens",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mix_weights": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mix Weights",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mtp_weight": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "ge": 0.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mtp Weight",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "positions": {
+          "anyOf": [
+            {
+              "enum": [
+                "learned",
+                "rope",
+                "nope",
+                "alibi"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Positions",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "qat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QATSpec"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Qat",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "rope_base": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rope Base",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "save_checkpoint": {
+          "default": true,
+          "title": "Save Checkpoint",
+          "type": "boolean",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "schedule": {
+          "anyOf": [
+            {
+              "enum": [
+                "cosine",
+                "wsd",
+                "wsd-slope",
+                "constant",
+                "linear"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Schedule",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "short_replay_frac": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "ge": 0.0,
+              "le": 1.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Short Replay Frac",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "sparse": {
+          "anyOf": [
+            {
+              "enum": [
+                "off",
+                "warm",
+                "on"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sparse",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "until_frac": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "gt": 0.0,
+              "le": 1.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Until Frac",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "until_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Until Tokens",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "yarn_factor": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Yarn Factor",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "PhaseSpec",
+      "type": "object"
+    },
+    "ProfileSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "After",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "steps": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "trace": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Trace",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ProfileSpec",
+      "type": "object"
+    },
+    "QATSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "bits": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bits",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "embeddings": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Embeddings",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "group_size": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Group Size",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "scheme": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scheme",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "start_frac": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start Frac",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "QATSpec",
+      "type": "object"
+    },
+    "RLSpec": {
+      "additionalProperties": false,
+      "description": "Chartered Rocket-grade RLVR voyage specification (Path B).",
+      "properties": {
+        "actgra_rank": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "ActGRA input-activation QR projection rank r (default 128 in pocket mode; 0 disables ActGRA).",
+          "title": "Actgra Rank",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "actgra_refit_every": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Refit ActGRA basis Q via randomized range finder every T optimizer steps (default 8).",
+          "title": "Actgra Refit Every",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "clip_eps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 0.2,
+          "gt": 0.0,
+          "title": "Clip Eps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "clip_eps_high": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 0.28,
+          "gt": 0.0,
+          "title": "Clip Eps High",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "dr_grpo": {
+          "default": true,
+          "title": "Dr Grpo",
+          "type": "boolean",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "filter_zero_var": {
+          "default": true,
+          "title": "Filter Zero Var",
+          "type": "boolean",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "group_size": {
+          "default": 16,
+          "minimum": 1,
+          "title": "Group Size",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "kl_beta": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 0.01,
+          "ge": 0.0,
+          "title": "Kl Beta",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "max_completion_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Completion Tokens",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "max_turns": {
+          "default": 3,
+          "minimum": 1,
+          "title": "Max Turns",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mode": {
+          "default": "grpo",
+          "enum": [
+            "rft",
+            "grpo",
+            "simpo",
+            "rft_then_grpo"
+          ],
+          "title": "Mode",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "optim_mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "dense",
+                "pocket"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Post-training optimizer mode: 'dense' keeps FP32 master weights + uncompressed AdamW; 'pocket' enables PocketRL (arXiv:2611.37942) ActGRA + quantized BF16 rounding remainder; 'auto' selects 'dense' below 1B params and 'pocket' at >= 1B.",
+          "title": "Optim Mode",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "placement": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "colocated",
+            "disaggregated"
+          ],
+          "title": "Placement",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": false,
+          "x-tier": "advanced"
+        },
+        "ppo_epochs": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ppo Epochs",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "prompt_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt Source",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "prompts_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompts Path",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "prompts_per_step": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompts Per Step",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "remainder_bits": {
+          "anyOf": [
+            {
+              "enum": [
+                4,
+                8
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Sub-ULP BF16 rounding remainder width in pocket mode (default: 8-bit at < 3B, 4-bit at >= 3B).",
+          "title": "Remainder Bits",
+          "x-backends": [
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "rft_warmup_steps": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rft Warmup Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "simpo_beta": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "gt": 0.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Simpo Beta",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "simpo_gamma": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "ge": 0.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Simpo Gamma",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "staleness_max": {
+          "default": 4,
+          "minimum": 0,
+          "title": "Staleness Max",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "steps": {
+          "default": 600,
+          "minimum": 1,
+          "title": "Steps",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "sync_weights_every": {
+          "default": 2,
+          "minimum": 1,
+          "title": "Sync Weights Every",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "temperature": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "gt": 0.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "tis_cap": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "default": 4.0,
+          "gt": 0.0,
+          "title": "Tis Cap",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "verifiers": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Verifiers",
+          "type": "array",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "RLSpec",
+      "type": "object"
+    },
+    "ScaffoldHeadSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "card": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Card",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "fade": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fade",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "floor": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Floor",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "from": {
+          "default": null,
+          "title": "From",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "head": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Head",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "hold": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hold",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "layer": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Layer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "release": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Release",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "teacher_head": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Teacher Head",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "teacher_layer": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Teacher Layer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ScaffoldHeadSpec",
+      "type": "object"
+    },
+    "ScaffoldProbeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "At",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "steps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Steps",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "to": {
+          "default": null,
+          "title": "To",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ScaffoldProbeSpec",
+      "type": "object"
+    },
+    "ScaffoldRiddleItemSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "default": null,
+          "title": "From",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "head": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Head",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "items": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Items",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "kinds": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kinds",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "layer": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Layer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "pool": {
+          "default": null,
+          "title": "Pool",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seed",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "weight": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Weight",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ScaffoldRiddleItemSpec",
+      "type": "object"
+    },
+    "ScaffoldRiddlesSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "bridge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScaffoldRiddleItemSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "comparator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScaffoldRiddleItemSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ScaffoldRiddlesSpec",
+      "type": "object"
+    },
+    "ScaffoldSampleSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "length": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Length",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "windows": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Windows",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ScaffoldSampleSpec",
+      "type": "object"
+    },
+    "ScaffoldSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "fade": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fade",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "floor": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Floor",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "heads": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScaffoldHeadSpec"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Heads",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "hold": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hold",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "probes": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScaffoldProbeSpec"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Probes",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "release": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Release",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "riddles": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScaffoldRiddlesSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "sample": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScaffoldSampleSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "weight": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Weight",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ScaffoldSpec",
+      "type": "object"
+    },
+    "SeededFromSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "lr_scale": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lr Scale",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mode",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "SeededFromSpec",
+      "type": "object"
+    },
+    "StageSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "include_unknown_for": {
+          "default": null,
+          "title": "Include Unknown For",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "megashards": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Megashards",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "megashards_prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Megashards Prefix",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "mix": {
+          "default": null,
+          "title": "Mix",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "passes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Passes",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "recipe": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recipe",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Selection",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "StageSpec",
+      "type": "object"
+    },
+    "StretchSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "At",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "rope_base": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rope Base",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "to": {
+          "minimum": 1,
+          "title": "To",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "yarn_factor": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Yarn Factor",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "required": [
+        "to",
+        "at"
+      ],
+      "title": "StretchSpec",
+      "type": "object"
+    },
+    "TeachSpec": {
+      "additionalProperties": false,
+      "description": "Taught text for this voyage: one open model writes lessons from the founder's seeds, code checks them, a second\nmodel from another lab grades what code cannot (3 December 2026, the Factory teaching plan).\n\nThe catalogue of teachers and graders is `fleet.teaching_models`; the band, the licence gate and the quote are\n`nothingup.viable.teaching`. Intermediate picks among vetted options; the yard's fields tune the writing itself.",
+      "properties": {
+        "abstain_twin_share": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "ge": 0.0,
+              "le": 1.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Abstain Twin Share",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "allow_out_of_band": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Allow Out Of Band",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "benign_twin_share": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "ge": 0.0,
+              "le": 1.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Benign Twin Share",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "custom_system_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Custom System Prompt",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "deterministic_graders": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "json_schema_ast",
+                  "python_exec",
+                  "v8_sandbox",
+                  "if_constraints",
+                  "epistemic_restraint",
+                  "heldout_leak"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Code checks run on CPU before any model grades; unset takes the recipe's defaults.",
+          "title": "Deterministic Graders",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "licence_posture": {
+          "description": "The loosest licence the founder will accept; any ingredient stricter than this refuses the spec.",
+          "enum": [
+            "commercial_clean",
+            "commercial_attributed",
+            "non_commercial"
+          ],
+          "title": "Licence Posture",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "logit_bridge_teacher": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Logit Bridge Teacher",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "max_completion_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Completion Tokens",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "min_grader_score": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "ge": 0.0,
+              "le": 1.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Grader Score",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "model_grader": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "fleet.teaching_models id from a different family than the teacher; unset when code checks suffice.",
+          "title": "Model Grader",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "vast",
+                "au-dc",
+                "azure-au",
+                "nci-gadi",
+                "pawsey-setonix"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "recipe": {
+          "description": "What kind of lesson the teacher writes.",
+          "enum": [
+            "domain_qa_abstain",
+            "tool_calling",
+            "classification_triage",
+            "concise_reasoning",
+            "code_synthesis"
+          ],
+          "title": "Recipe",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "residency": {
+          "default": "any",
+          "description": "'au-only' keeps seeds and lessons on Australian hosts.",
+          "enum": [
+            "any",
+            "au-only"
+          ],
+          "title": "Residency",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "seed_refs": {
+          "description": "Library list paths (lists/...) or uploaded seed packs (seed:<owner>/<pack_id>) the lessons stand on.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Seed Refs",
+          "type": "array",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "target_tokens": {
+          "description": "Accepted tokens wanted; intermediate takes one of the vetted steps (teaching.TOKEN_STEPS).",
+          "minimum": 1,
+          "title": "Target Tokens",
+          "type": "integer",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "teacher": {
+          "description": "fleet.teaching_models id.",
+          "minLength": 1,
+          "title": "Teacher",
+          "type": "string",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "temperature": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "gt": 0.0,
+              "le": 2.0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "required": [
+        "recipe",
+        "licence_posture",
+        "seed_refs",
+        "teacher",
+        "target_tokens"
+      ],
+      "title": "TeachSpec",
+      "type": "object"
+    },
+    "TeacherSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "alpha": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Alpha",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "temperature": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "TeacherSpec",
+      "type": "object"
+    },
+    "ThinkingSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "close": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Close",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "open": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Open",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "share": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Share",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ThinkingSpec",
+      "type": "object"
+    },
+    "TokeniserSpec": {
+      "additionalProperties": true,
+      "properties": {
+        "byte_fallback": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Byte Fallback",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Id",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kind",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "official": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Official",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "split_digits": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split Digits",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        },
+        "symbols": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Symbols",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "train_on": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Train On",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "vocab": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Vocab",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "intermediate"
+        }
+      },
+      "title": "TokeniserSpec",
+      "type": "object"
+    },
+    "ToolsSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "about": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "About",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "set": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Set",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "ToolsSpec",
+      "type": "object"
+    },
+    "TransplantSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "below": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Below",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "from_run": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "From Run",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "ln": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ln",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "pos": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pos",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "star": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Star",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        },
+        "tok": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tok",
+          "x-backends": [
+            "mlx",
+            "torch"
+          ],
+          "x-hashed": true,
+          "x-tier": "advanced"
+        }
+      },
+      "title": "TransplantSpec",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "cards": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cards",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "intermediate"
+    },
+    "charter": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Charter",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "chartered": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CharteredRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "checkpoint": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CheckpointSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "corpus": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CorpusSpec"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Corpus",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "data": {
+      "$ref": "#/$defs/DataSpec",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "beginner"
+    },
+    "departures": {
+      "anyOf": [
+        {
+          "items": {},
+          "type": "array"
+        },
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Departures",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "eval": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EvalSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "intermediate"
+    },
+    "execution": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ExecutionSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "expedition": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Expedition",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "experiment": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Experiment",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "beginner"
+    },
+    "fitout": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/FitoutRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Fitout",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "intermediate"
+    },
+    "goal": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Goal",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "gpu": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Gpu",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "intermediate"
+    },
+    "hf_base": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Hf Base",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "beginner"
+    },
+    "ledger": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LedgerSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "milestones": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/MilestoneSpec"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Milestones",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "model": {
+      "$ref": "#/$defs/ModelSpec",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "name": {
+      "minLength": 1,
+      "title": "Name",
+      "type": "string",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "beginner"
+    },
+    "optim": {
+      "$ref": "#/$defs/OptimSpec",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "params": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Params",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "phases": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/PhaseSpec"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Phases",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "intermediate"
+    },
+    "post": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Post",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "intermediate"
+    },
+    "profile": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/ProfileSpec"
+        },
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Profile",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "provider": {
+      "anyOf": [
+        {
+          "enum": [
+            "auto",
+            "vast",
+            "au-dc",
+            "azure-au",
+            "nci-gadi",
+            "pawsey-setonix"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Compute provider pool ('auto', 'vast', 'au-dc', 'azure-au', 'nci-gadi', or 'pawsey-setonix').",
+      "title": "Provider",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "intermediate"
+    },
+    "question": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Question",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "beginner"
+    },
+    "repair": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Repair",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "beginner"
+    },
+    "residency": {
+      "anyOf": [
+        {
+          "enum": [
+            "any",
+            "au-only"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "'au-only' keeps training and data on Australian sovereign hosts.",
+      "title": "Residency",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "beginner"
+    },
+    "rl": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RLSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "intermediate"
+    },
+    "schema_version": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Schema Version",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "score_aboard": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Score Aboard",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "score_aboard_every": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Score Aboard Every",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "advanced"
+    },
+    "scratch": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Scratch",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "beginner"
+    },
+    "seed": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Seed",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "intermediate"
+    },
+    "seeded_from": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SeededFromSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "ship": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ship",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": false,
+      "x-tier": "beginner"
+    },
+    "sop": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sop",
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "teach": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TeachSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "intermediate"
+    },
+    "thinking": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ThinkingSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    },
+    "tokeniser": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TokeniserSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "intermediate"
+    },
+    "tools": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ToolsSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "beginner"
+    },
+    "transplant": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TransplantSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "x-backends": [
+        "mlx",
+        "torch"
+      ],
+      "x-hashed": true,
+      "x-tier": "advanced"
+    }
+  },
+  "required": [
+    "name",
+    "data",
+    "model",
+    "optim"
+  ],
+  "title": "RunSpec",
+  "type": "object"
+}

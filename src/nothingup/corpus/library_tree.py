@@ -1,0 +1,1161 @@
+"""The Library's tree and where each document sits in it (12 December 2026).
+
+Five wings, five rooms a wing, and below each room its bookcases (Justin, 12 December: "only 5 wings and then only 5
+rooms under each wing", "I like bookcase"). The tree is about subject or purpose only; where a text came from, its
+licence, its land and whether a model wrote it are filters on the books, never levels of the tree. Skills is text that
+teaches doing (it runs or checks out); Knowledge is text about the world, practical or not.
+
+A document sits in one or more bookcases (`library.document_bookcases`, migration l9u4s5o6t7m8), one of them its
+primary home. The rules below place a whole source, a Dolma topic, or a title pattern; `place()` applies them and keeps
+the rows a person or a classifier wrote. `coverage()` says what is still in no bookcase. A source whose documents are
+mixed in subject (Wikipedia, FineWeb-Edu, the Stack Exchanges, ...) is NOT placed by source: `AWAITING` names them, and
+the test lets only those stay unplaced until a classifier pass puts each document in its bookcase.
+
+    uv run python scripts/make/library_tree.py seed | place | refresh | coverage
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from sqlalchemy import text
+
+# --------------------------------------------------------------------------------------------------------------- tree
+
+# wing key -> (name, about, [(room key, name, about, [(bookcase key, name)])])
+TREE: dict[str, tuple[str, str, list[tuple[str, str, str, list[tuple[str, str]]]]]] = {
+    "english": (
+        "English",
+        "Read and write Australian English: the country's own words, its press and its writers, and the world's English.",
+        [
+            (
+                "australian-english",
+                "Australian English",
+                "The country's own words: its web, its spoken record, its press and its writers.",
+                [
+                    ("web", "The Australian web"),
+                    ("spoken-record", "Australia's spoken record"),
+                    ("press", "The Australian press"),
+                    ("literature", "Australian literature"),
+                ],
+            ),
+            (
+                "literature",
+                "Literature",
+                "The world's books in English.",
+                [
+                    ("world-fiction", "World fiction"),
+                    ("verse", "Verse"),
+                    ("drama", "Drama"),
+                    ("childrens-books", "Children's books"),
+                    ("essays-and-letters", "Essays and letters"),
+                    ("general-shelf", "The general shelf"),
+                ],
+            ),
+            (
+                "news-and-the-press",
+                "News and the press",
+                "Newspapers of the world, as they were printed.",
+                [
+                    ("british", "British"),
+                    ("american", "American"),
+                    ("new-zealand", "New Zealand"),
+                    ("world", "The world's"),
+                ],
+            ),
+            (
+                "speech",
+                "Speech",
+                "What was said aloud and written down: parliaments, hearings, lectures and transcripts.",
+                [
+                    ("parliaments", "Parliaments"),
+                    ("hearings-and-committees", "Hearings and committees"),
+                    ("speeches-and-lectures", "Speeches and lectures"),
+                    ("transcripts", "Transcripts"),
+                ],
+            ),
+            (
+                "everyday-writing",
+                "Everyday writing",
+                "How people write about their days: sport, food, travel, home, play and life.",
+                [
+                    ("sport", "Sport"),
+                    ("food", "Food"),
+                    ("travel", "Travel"),
+                    ("home-and-hobbies", "Home and hobbies"),
+                    ("entertainment-and-games", "Entertainment and games"),
+                    ("life-and-style", "Life and style"),
+                ],
+            ),
+        ],
+    ),
+    "knowledge": (
+        "Knowledge",
+        "Know what is true and what happened: the world's facts and its history.",
+        [
+            (
+                "history",
+                "History",
+                "When and why things happened and how the past differs from now.",
+                [
+                    ("ancient-and-classical", "Ancient and classical"),
+                    ("britain-and-europe", "Britain and Europe"),
+                    ("the-americas", "The Americas"),
+                    ("asia-africa-pacific", "Asia, Africa and the Pacific"),
+                    ("australias-past", "Australia's past"),
+                    ("primary-record", "The primary record"),
+                    ("history-of-science", "The history of science"),
+                    ("general-history", "History in general"),
+                ],
+            ),
+            (
+                "science-and-health",
+                "Science and health",
+                "The natural world, the body, illness, medicines and care.",
+                [
+                    ("physics-and-chemistry", "Physics and chemistry"),
+                    ("life-sciences", "Life sciences"),
+                    ("earth-and-space", "Earth and space"),
+                    ("medicine-and-health", "Medicine and health"),
+                    ("science-papers", "Science papers"),
+                    ("science-on-the-web", "Science on the web"),
+                ],
+            ),
+            (
+                "society-law-culture",
+                "Society, law and culture",
+                "Law and the courts, government, economics, belief, the arts and schooling.",
+                [
+                    ("law", "Law"),
+                    ("politics-and-government", "Politics and government"),
+                    ("economics-and-business", "Economics and business"),
+                    ("religion-and-belief", "Religion and belief"),
+                    ("arts-and-design", "Arts and design"),
+                    ("education-and-work", "Education and work"),
+                ],
+            ),
+            (
+                "technology",
+                "Technology",
+                "Machines, computing and how things are built, as writing about them.",
+                [
+                    ("computing-and-ai", "Computing and AI"),
+                    ("electronics", "Electronics"),
+                    ("industry-and-engineering", "Industry and engineering"),
+                    ("transport", "Transport"),
+                    ("robotics-research", "Robotics research"),
+                ],
+            ),
+            (
+                "the-land",
+                "The land",
+                "Farming, mining, water, energy and the places they happen.",
+                [
+                    ("agriculture", "Agriculture"),
+                    ("mining", "Mining"),
+                    ("water", "Water"),
+                    ("energy", "Energy"),
+                    ("environment-and-geography", "Environment and geography"),
+                ],
+            ),
+        ],
+    ),
+    "skills": (
+        "Skills",
+        "Think it through and get it done: the maths, the logic and the code right, the web understood, the tools called well.",
+        [
+            (
+                "mathematics",
+                "Mathematics",
+                "Maths done and explained, from word problems to proofs.",
+                [
+                    ("maths-on-the-web", "Maths on the web"),
+                    ("model-written-maths", "Model-written maths"),
+                    ("maths-textbooks", "Maths textbooks"),
+                    ("word-problems", "Word problems"),
+                ],
+            ),
+            (
+                "logic-and-reasoning",
+                "Logic and reasoning",
+                "Arguments that hold and chains of thought that check out.",
+                [
+                    ("logic-engine", "The logic engine"),
+                    ("reasoning-traces", "Reasoning traces"),
+                    ("reasoning-lessons", "Reasoning lessons"),
+                ],
+            ),
+            (
+                "code",
+                "Code",
+                "Programs and the writing that teaches them.",
+                [
+                    ("python", "Python"),
+                    ("javascript", "JavaScript"),
+                    ("systems-code", "C, C++, Rust and shell"),
+                    ("other-languages", "Other languages"),
+                    ("programmers-writing", "Programmers' questions and guides"),
+                    ("interface-standards", "Interface standards"),
+                ],
+            ),
+            (
+                "tools-and-the-web",
+                "Tools and the web",
+                "The five browser tools, function calling, how the web works, and the machines she runs on.",
+                [
+                    ("five-browser-tools", "The five browser tools"),
+                    ("function-calling", "Function calling"),
+                    ("tool-traces", "Tool traces"),
+                    ("how-the-web-works", "How the web works"),
+                    ("linux-and-small-boxes", "Linux and small boxes"),
+                ],
+            ),
+            (
+                "robotics-and-machines",
+                "Robotics and machines",
+                "How to build and fly robots: ROS 2, PX4, ArduPilot, MAVLink and the simulators.",
+                [
+                    ("ros2", "ROS 2"),
+                    ("px4-and-ardupilot", "PX4 and ArduPilot"),
+                    ("mavlink", "MAVLink"),
+                    ("simulators", "Simulators"),
+                    ("builders-questions", "Builders' questions"),
+                ],
+            ),
+        ],
+    ),
+    "conversation": (
+        "Conversation",
+        "Hold a conversation in Australian English about what matters.",
+        [
+            (
+                "everyday-talk",
+                "Everyday talk",
+                "People talking to each other, and to a model.",
+                [
+                    ("chat-lessons", "Chat lessons"),
+                    ("people-talking", "People talking"),
+                    ("open-chat", "Open chat"),
+                ],
+            ),
+            (
+                "questions-and-answers",
+                "Questions and answers",
+                "A question asked and answered.",
+                [
+                    ("qa-pairs", "Question and answer pairs"),
+                    ("forum-questions", "Forum questions"),
+                ],
+            ),
+            (
+                "discussion-and-debate",
+                "Discussion and debate",
+                "People arguing a point out.",
+                [
+                    ("wikipedia-talk", "Wikipedia talk pages"),
+                    ("github-threads", "GitHub threads"),
+                ],
+            ),
+            (
+                "dialogue",
+                "Dialogue",
+                "Plays, interviews and dialogues written down.",
+                [
+                    ("plays", "Plays"),
+                    ("interviews", "Interviews"),
+                    ("philosophical-dialogues", "Philosophical dialogues"),
+                ],
+            ),
+            (
+                "what-she-talks-about",
+                "What she talks about",
+                "The five kinds of talk she is for.",
+                [
+                    ("working-together", "Working together, and everyday talk"),
+                    ("learning-about-nothing-up", "Learning about Nothing Up and language models"),
+                    ("present-against-history", "The present against history"),
+                    ("governing", "Modes of governing"),
+                    ("self-sufficiency", "Self-sufficiency"),
+                ],
+            ),
+        ],
+    ),
+    "character": (
+        "Character",
+        "Know who she is, her name, her maker and her character, and keep people safe.",
+        [
+            (
+                "who-she-is",
+                "Who she is",
+                "Her name, her maker, her character.",
+                [("identity", "Identity")],
+            ),
+            (
+                "character-and-compass",
+                "Her character and compass",
+                "Her character, caring and wit.",
+                [
+                    ("character", "Character"),
+                    ("compass", "The compass"),
+                    ("caring-more", "Caring, read further"),
+                    ("voltaire", "Voltaire's wit"),
+                ],
+            ),
+            (
+                "authors-explained",
+                "Her authors explained",
+                "The authors she reads, explained.",
+                [("explanations", "Explanations")],
+            ),
+            (
+                "rating-and-declining",
+                "Rating and declining",
+                "Rate content for an Australian audience and decline what she should.",
+                [
+                    ("ratings", "The rating lessons"),
+                    ("classification-decisions", "The Classification Board's decisions"),
+                    ("open-safety", "Open safety"),
+                ],
+            ),
+            (
+                "harm-evil-children",
+                "Harm, evil and keeping children safe",
+                "Name harm and evil honestly and keep children safe.",
+                [
+                    ("evil", "On evil"),
+                    ("royal-commissions", "The royal commissions"),
+                    ("child-safety", "Child safety"),
+                ],
+            ),
+        ],
+    ),
+}
+
+
+def bookcase_keys() -> set[str]:
+    """Every bookcase's key, "<wing>/<room>/<bookcase>"."""
+    return {
+        f"{w}/{r}/{b}"
+        for w, (_, _, rooms) in TREE.items()
+        for r, _, _, bcs in rooms
+        for b, _ in bcs
+    }
+
+
+def tree_problems() -> list[str]:
+    """What is wrong with the shape: five wings, five rooms a wing, at least one bookcase a room, no repeated key."""
+    out: list[str] = []
+    if len(TREE) != 5:
+        out.append(f"{len(TREE)} wings, not 5")
+    seen: set[str] = set()
+    for w, (_, _, rooms) in TREE.items():
+        if len(rooms) != 5:
+            out.append(f"wing {w} has {len(rooms)} rooms, not 5")
+        for r, _, _, bcs in rooms:
+            if not bcs:
+                out.append(f"room {w}/{r} has no bookcase")
+            for b, _ in bcs:
+                k = f"{w}/{r}/{b}"
+                if k in seen:
+                    out.append(f"bookcase {k} is named twice")
+                seen.add(k)
+    return out
+
+
+def tree_document() -> dict:
+    """The tree as a JSON document (ships/library/tree-v1.json): the page builds read the wings and rooms from it, so a
+    room added here gets its page. `export` in scripts/make/library_tree.py writes it; a test keeps the two equal."""
+    return {
+        "schema": "library-tree-1",
+        "wings": [
+            {
+                "key": w,
+                "name": name,
+                "about": about,
+                "rooms": [
+                    {
+                        "key": r,
+                        "name": rname,
+                        "about": rabout,
+                        "bookcases": [{"key": b, "name": bname} for b, bname in bcs],
+                    }
+                    for r, rname, rabout, bcs in rooms
+                ],
+            }
+            for w, (name, about, rooms) in TREE.items()
+        ],
+    }
+
+
+def seed(s) -> dict[str, int]:
+    """Write the tree's rows (upsert), inside a store session `s`. Returns the counts."""
+    nw = nr = nb = 0
+    for wi, (w, (wname, wabout, rooms)) in enumerate(TREE.items()):
+        s.execute(
+            text(
+                "insert into library.wings (key, name, about, ordinal) values (:k, :n, :a, :o) "
+                "on conflict (key) do update set name = excluded.name, about = excluded.about, ordinal = excluded.ordinal"
+            ),
+            {"k": w, "n": wname, "a": wabout, "o": wi},
+        )
+        nw += 1
+        for ri, (r, rname, rabout, bcs) in enumerate(rooms):
+            rk = f"{w}/{r}"
+            s.execute(
+                text(
+                    "insert into library.rooms (key, wing_key, name, about, ordinal) values (:k, :w, :n, :a, :o) "
+                    "on conflict (key) do update set wing_key = excluded.wing_key, name = excluded.name, "
+                    "about = excluded.about, ordinal = excluded.ordinal"
+                ),
+                {"k": rk, "w": w, "n": rname, "a": rabout, "o": ri},
+            )
+            nr += 1
+            for bi, (b, bname) in enumerate(bcs):
+                s.execute(
+                    text(
+                        "insert into library.bookcases (key, room_key, name, ordinal) values (:k, :r, :n, :o) "
+                        "on conflict (key) do update set room_key = excluded.room_key, name = excluded.name, "
+                        "ordinal = excluded.ordinal"
+                    ),
+                    {"k": f"{rk}/{b}", "r": rk, "n": bname, "o": bi},
+                )
+                nb += 1
+    return {"wings": nw, "rooms": nr, "bookcases": nb}
+
+
+# --------------------------------------------------------------------------------------------------------- placement
+
+AU = "english/australian-english"
+LIT = "english/literature"
+NEWS = "english/news-and-the-press"
+SPEECH = "english/speech"
+EVERY = "english/everyday-writing"
+HIST = "knowledge/history"
+SCI = "knowledge/science-and-health"
+SOC = "knowledge/society-law-culture"
+TECH = "knowledge/technology"
+LAND = "knowledge/the-land"
+MATH = "skills/mathematics"
+LOGIC = "skills/logic-and-reasoning"
+CODE = "skills/code"
+TOOLS = "skills/tools-and-the-web"
+ROBO = "skills/robotics-and-machines"
+TALK = "conversation/everyday-talk"
+QA = "conversation/questions-and-answers"
+DEBATE = "conversation/discussion-and-debate"
+DIAL = "conversation/dialogue"
+ABOUT = "conversation/what-she-talks-about"
+CHAR = "character/character-and-compass"
+RATE = "character/rating-and-declining"
+HARM = "character/harm-evil-children"
+
+
+@dataclass(frozen=True)
+class Put:
+    """One bookcase a document is put in: its key, whether it is the primary home, and how sure the rule is."""
+
+    bookcase: str
+    primary: bool = True
+    confidence: float = 0.9
+
+
+def P(bookcase: str, confidence: float = 0.9) -> Put:  # a primary home
+    return Put(bookcase, True, confidence)
+
+
+def S(bookcase: str, confidence: float = 0.9) -> Put:  # a second home
+    return Put(bookcase, False, confidence)
+
+
+# A whole source goes where its documents belong. A confidence under 0.5 says "the nearest bookcase, to be refined".
+SOURCE_RULES: dict[str, list[Put]] = {
+    # English
+    "australian-web-5b": [P(f"{AU}/web")],
+    "australian-web-1b": [P(f"{AU}/web")],
+    "hansard": [P(f"{AU}/spoken-record")],
+    "hansard-speech": [P(f"{AU}/spoken-record")],
+    "ice-aus": [P(f"{AU}/spoken-record")],
+    "nt-hansard": [P(f"{AU}/spoken-record")],
+    "pm-transcripts": [P(f"{AU}/spoken-record")],
+    "pc-hearings": [P(f"{AU}/spoken-record"), S(f"{SPEECH}/hearings-and-committees")],
+    "rc-hearings": [P(f"{AU}/spoken-record"), S(f"{SPEECH}/hearings-and-committees")],
+    "gutenberg-australia": [P(f"{AU}/literature", 0.7)],
+    "gutenberg": [P(f"{LIT}/general-shelf", 0.3)],
+    "common-pile-pre-1929": [P(f"{LIT}/general-shelf", 0.3)],
+    "blbooks": [P(f"{LIT}/general-shelf", 0.3)],
+    "archive": [P(f"{LIT}/general-shelf", 0.3)],
+    "faded-page": [P(f"{LIT}/general-shelf", 0.3)],
+    "common-pile-loc": [P(f"{LIT}/general-shelf", 0.3)],
+    "us-pd-news": [P(f"{NEWS}/american")],
+    "americanstories": [P(f"{NEWS}/american")],
+    "common-pile-uk-hansard": [P(f"{SPEECH}/parliaments")],
+    "scottish-parliament": [P(f"{SPEECH}/parliaments")],
+    "oireachtas": [P(f"{SPEECH}/parliaments")],
+    "ni-assembly": [P(f"{SPEECH}/parliaments")],
+    "govinfo-chrg": [P(f"{SPEECH}/hearings-and-committees")],
+    "uk-committee-evidence": [P(f"{SPEECH}/hearings-and-committees")],
+    "scotus-arguments": [P(f"{SPEECH}/hearings-and-committees")],
+    "common-pile-youtube": [P(f"{SPEECH}/transcripts")],
+    "nasa-oral-history": [P(f"{SPEECH}/transcripts")],
+    "fomc": [P(f"{SPEECH}/transcripts")],
+    # Knowledge
+    "perseus-greek": [P(f"{HIST}/ancient-and-classical")],
+    "perseus-latin": [P(f"{HIST}/ancient-and-classical")],
+    "cdli": [P(f"{HIST}/ancient-and-classical")],
+    "etcsl": [P(f"{HIST}/ancient-and-classical")],
+    "incunabula": [P(f"{HIST}/primary-record")],
+    "museum": [P(f"{HIST}/primary-record")],
+    "open-australian-legal": [P(f"{SOC}/law")],
+    "legislation": [P(f"{SOC}/law")],
+    "legislation-text": [P(f"{SOC}/law")],
+    "kno-stackexchange-tech": [P(f"{TECH}/computing-and-ai", 0.6), S(f"{QA}/forum-questions")],
+    "vert-health-openfda": [P(f"{SCI}/medicine-and-health")],
+    "vert-health-medlineplus": [P(f"{SCI}/medicine-and-health")],
+    "vert-health-stackexchange": [P(f"{SCI}/medicine-and-health"), S(f"{QA}/forum-questions")],
+    "vert-health-epmc-cc-by": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/science-papers")],
+    "vert-health-epmc-nc": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/science-papers")],
+    "vert-robotics-arxiv-cc-by": [P(f"{TECH}/robotics-research")],
+    "vert-robotics-arxiv-nc": [P(f"{TECH}/robotics-research")],
+    "land-daff": [P(f"{LAND}/agriculture")],
+    "land-qld": [P(f"{LAND}/agriculture")],
+    "vert-ag-usda-handbooks": [P(f"{LAND}/agriculture")],
+    "vert-ag-epmc-cc-by": [P(f"{LAND}/agriculture")],
+    "vert-ag-epmc-nc": [P(f"{LAND}/agriculture")],
+    "vert-ag-stackexchange": [P(f"{LAND}/agriculture"), S(f"{QA}/forum-questions")],
+    "land-ga": [P(f"{LAND}/mining")],
+    "vert-mining-usgs": [P(f"{LAND}/mining")],
+    "vert-mining-usbm-niosh": [P(f"{LAND}/mining")],
+    "vert-mining-ga-au": [P(f"{LAND}/mining")],
+    "vert-mining-epmc-oa": [P(f"{LAND}/mining")],
+    "vert-mining-epmc-nc": [P(f"{LAND}/mining")],
+    "vert-mining-stackexchange": [P(f"{LAND}/mining"), S(f"{QA}/forum-questions")],
+    "cyber-arxiv-cc-by": [P(f"{SCI}/science-papers", 0.6)],
+    "cyber-papers-cc-by": [P(f"{SCI}/science-papers", 0.6)],
+    # Skills
+    "finemath": [P(f"{MATH}/maths-on-the-web")],
+    "finemath-3": [P(f"{MATH}/maths-on-the-web")],
+    "openmathreasoning": [P(f"{MATH}/model-written-maths")],
+    "dolma3-cranemath": [P(f"{MATH}/model-written-maths")],
+    "dolma3-cranemath-c37": [P(f"{MATH}/model-written-maths")],
+    "dolma3-megamatt": [P(f"{MATH}/model-written-maths")],
+    "dolma3-math-books": [P(f"{MATH}/maths-textbooks")],
+    "dolma3-math-books-c37": [P(f"{MATH}/maths-textbooks")],
+    "tinygsm": [P(f"{MATH}/word-problems")],
+    "reasoning-traces": [P(f"{LOGIC}/reasoning-traces"), S(f"{TOOLS}/tool-traces", 0.5)],
+    "dolma3-qwq-traces": [P(f"{LOGIC}/reasoning-traces")],
+    "dolma3-qwq-traces-c37": [P(f"{LOGIC}/reasoning-traces")],
+    "common-pile-code-python": [P(f"{CODE}/python")],
+    "common-pile-code-javascript": [P(f"{CODE}/javascript")],
+    "stack-edu-python": [P(f"{CODE}/python")],
+    "stack-edu-javascript": [P(f"{CODE}/javascript")],
+    "dolma3-cranecode": [P(f"{CODE}/python")],
+    "dolma3-cranecode-c37": [P(f"{CODE}/python")],
+    "stack-edu-c": [P(f"{CODE}/systems-code")],
+    "stack-edu-cpp": [P(f"{CODE}/systems-code")],
+    "stack-edu-rust": [P(f"{CODE}/systems-code")],
+    "stack-edu-shell": [P(f"{CODE}/systems-code")],
+    "stack-edu-sql": [P(f"{CODE}/other-languages")],
+    "vert-health-fhir": [P(f"{CODE}/interface-standards")],
+    "function-calling-open": [P(f"{TOOLS}/function-calling")],
+    "hermes-function-calling": [P(f"{TOOLS}/function-calling")],
+    "tool-whatwg": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-web-almanac": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-vite": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-svelte": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-transformers-js": [P(f"{TOOLS}/how-the-web-works")],
+    # the machines Edith runs on (28 November; gathered 12 December): Linux and the small boxes
+    "tool-linux-docs": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-man-pages": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-arch-wiki": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-debian-handbook": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-ubuntu-desktop": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-raspberry-pi": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-llama-cpp": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "vert-robotics-ros2-docs": [P(f"{ROBO}/ros2")],
+    "vert-robotics-ros2-interfaces": [P(f"{ROBO}/ros2")],
+    "vert-robotics-px4-docs": [P(f"{ROBO}/px4-and-ardupilot")],
+    "vert-robotics-ardupilot-wiki": [P(f"{ROBO}/px4-and-ardupilot")],
+    "vert-robotics-mavlink": [P(f"{ROBO}/mavlink")],
+    "vert-robotics-sim-rtos": [P(f"{ROBO}/simulators")],
+    "vert-robotics-stackexchange": [P(f"{ROBO}/builders-questions"), S(f"{QA}/forum-questions")],
+    # Conversation
+    "hansard-qwn": [P(f"{ABOUT}/governing"), S(f"{AU}/spoken-record")],
+    "robodebt-hearings": [P(f"{ABOUT}/governing"), S(f"{AU}/spoken-record")],
+    "smol-smoltalk": [P(f"{TALK}/open-chat")],
+    "chat-open": [P(f"{TALK}/open-chat")],
+    "chat-human": [P(f"{TALK}/people-talking")],
+    "common-pile-ubuntu-irc": [P(f"{TALK}/people-talking")],
+    "dolma3-nemotron-qa": [P(f"{QA}/qa-pairs")],
+    "dolma3-nemotron-qa-c37": [P(f"{QA}/qa-pairs")],
+    "dolma3-wiki-rcqa": [P(f"{QA}/qa-pairs")],
+    "dolma3-wiki-rcqa-c37": [P(f"{QA}/qa-pairs")],
+    "common-pile-stackexchange": [P(f"{QA}/forum-questions")],
+    "kno-stackexchange": [P(f"{QA}/forum-questions", 0.5)],
+    "wikipedia-talk": [P(f"{DEBATE}/wikipedia-talk")],
+    "common-pile-github-threads": [P(f"{DEBATE}/github-threads")],
+    "annomi": [P(f"{DIAL}/interviews")],
+    # Character
+    "au-identity": [P("character/who-she-is/identity")],
+    "wikisource": [P(f"{CHAR}/character", 0.5)],
+    "restraint-taught": [P(f"{CHAR}/compass")],
+    "au-ratings": [P(f"{RATE}/ratings")],
+    "ratings-ncd": [P(f"{RATE}/classification-decisions")],
+    "safety-open": [P(f"{RATE}/open-safety")],
+    "royal-commissions": [P(f"{HARM}/royal-commissions")],
+    "esafety": [P(f"{HARM}/child-safety")],
+    "childsafety": [P(f"{HARM}/child-safety")],
+}
+
+# Dolma 3's mix names each shard for its WebOrganizer topic (common_crawl-health, olmocr_science_pdfs-health): the
+# topic places the volume. A topic with two homes puts the volume in both.
+DOLMA_SOURCE = "dolma3-mix-150b"
+DOLMA_TOPICS: dict[str, list[Put]] = {
+    "art_and_design": [P(f"{SOC}/arts-and-design")],
+    "crime_and_law": [P(f"{SOC}/law")],
+    "education_and_jobs": [P(f"{SOC}/education-and-work")],
+    "electronics_and_hardware": [P(f"{TECH}/electronics")],
+    "entertainment": [P(f"{EVERY}/entertainment-and-games")],
+    "fashion_and_beauty": [P(f"{EVERY}/life-and-style")],
+    "finance_and_business": [P(f"{SOC}/economics-and-business")],
+    "food_and_dining": [P(f"{EVERY}/food")],
+    "games": [P(f"{EVERY}/entertainment-and-games")],
+    "health": [P(f"{SCI}/medicine-and-health")],
+    "history_and_geography": [P(f"{HIST}/general-history")],
+    "home_and_hobbies": [P(f"{EVERY}/home-and-hobbies")],
+    "industrial": [P(f"{TECH}/industry-and-engineering")],
+    "literature": [P(f"{LIT}/essays-and-letters", 0.6)],
+    "politics": [P(f"{SOC}/politics-and-government")],
+    "religion": [P(f"{SOC}/religion-and-belief")],
+    "science_math_and_technology": [
+        P(f"{SCI}/science-on-the-web", 0.6),
+        S(f"{MATH}/maths-on-the-web", 0.5),
+    ],
+    "social_life": [P(f"{EVERY}/life-and-style")],
+    "software": [P(f"{TECH}/computing-and-ai")],
+    "software_development": [P(f"{CODE}/programmers-writing")],
+    "sports_and_fitness": [P(f"{EVERY}/sport")],
+    "transportation": [P(f"{TECH}/transport")],
+    "travel_and_tourism": [P(f"{EVERY}/travel")],
+}
+# the olmOCR science PDFs are papers: their science_math_and_technology topic is the papers' bookcase
+DOLMA_PDF_OVERRIDES: dict[str, list[Put]] = {
+    "science_math_and_technology": [
+        P(f"{SCI}/science-papers", 0.7),
+        S(f"{MATH}/maths-on-the-web", 0.5),
+    ],
+}
+# the other families in the mix (the part of the shard name before the first "-")
+DOLMA_FAMILIES: dict[str, list[Put]] = {
+    "stack_edu-Python": [P(f"{CODE}/python")],
+    "stack_edu-JavaScript": [P(f"{CODE}/javascript")],
+    "stack_edu-TypeScript": [P(f"{CODE}/javascript")],
+    "stack_edu-C": [P(f"{CODE}/systems-code")],
+    "stack_edu-Cpp": [P(f"{CODE}/systems-code")],
+    "stack_edu-Rust": [P(f"{CODE}/systems-code")],
+    "stack_edu-Shell": [P(f"{CODE}/systems-code")],
+    "stack_edu-Go": [P(f"{CODE}/systems-code")],
+    "stack_edu-Java": [P(f"{CODE}/other-languages")],
+    "stack_edu-CSharp": [P(f"{CODE}/other-languages")],
+    "stack_edu-PHP": [P(f"{CODE}/other-languages")],
+    "stack_edu-SQL": [P(f"{CODE}/other-languages")],
+    "stack_edu-Swift": [P(f"{CODE}/other-languages")],
+    "stack_edu-Ruby": [P(f"{CODE}/other-languages")],
+    "stack_edu-Markdown": [P(f"{CODE}/programmers-writing")],
+    "finemath-3plus": [P(f"{MATH}/maths-on-the-web")],
+    "rpj-proofpile-arxiv": [P(f"{SCI}/science-papers", 0.7), S(f"{MATH}/maths-on-the-web", 0.5)],
+}
+
+# Common Corpus English's volumes are named for their category ("Common Corpus English · New Zealand newspapers · ...")
+COMMON_CORPUS_SOURCE = "common-corpus-english"
+COMMON_CORPUS_TITLES: list[tuple[str, list[Put]]] = [
+    ("% · New Zealand newspapers · %", [P(f"{NEWS}/new-zealand")]),
+    ("% · US newspapers · %", [P(f"{NEWS}/american")]),
+    ("% · English-language books, history · %", [P(f"{HIST}/general-history", 0.6)]),
+    ("% · English-language books, land · %", [P(f"{LAND}/environment-and-geography", 0.5)]),
+    ("% · English-language books, english · %", [P(f"{LIT}/general-shelf", 0.4)]),
+    ("% · English-language books · %", [P(f"{LIT}/general-shelf", 0.3)]),
+    ("% · US books · %", [P(f"{LIT}/general-shelf", 0.3)]),
+]
+
+# Sources whose documents are mixed in subject, or lab-made lessons with no subject label: no rule places them by
+# source. They wait for a classifier pass (or title rules) that puts each document in its own bookcase.
+AWAITING: dict[str, str] = {
+    "fineweb-edu": "educational web pages, every subject",
+    "wikipedia-en-2026": "an encyclopaedia, every subject: one article at a time",
+    "wikipedia-en": "an encyclopaedia, every subject",
+    "wikipedia-simple": "an encyclopaedia, every subject",
+    "dolma3-longmino-synth": "long synthetic documents from scanned PDFs, every subject",
+    "common-pile-doab": "open-access academic books, every subject",
+    "common-pile-pressbooks": "open textbooks, every subject",
+    "common-pile-libretexts": "open textbooks, every subject",
+    "common-pile-oercommons": "open course material, every subject",
+    "kno-openstax": "textbooks, every subject",
+    "kno-openstax-nc": "textbooks, every subject",
+    "kno-wikibooks": "textbooks, every subject",
+    "kno-wikiversity": "course material, every subject",
+    "kno-generics": "generic medicines notes, to read",
+    "kno-acara": "the Australian curriculum, every subject",
+    "kno-arc-corpus": "science sentences for the ARC question sets",
+    "arc-corpus": "science sentences for the ARC question sets",
+    "au-localised": "lab-made lessons of every kind (maths, logic, code, tools, chat), told apart by title",
+    "local": "lab-made lessons of every kind, told apart by title",
+    "maths-hott": "a maths book",
+    "maths-judson": "a maths book",
+}
+# the mix's own Wikipedia (every subject), and its PDF adult-content shard, which belongs in no bookcase (68 volumes)
+AWAITING_DOLMA_FAMILIES = {"dolma1_7-wiki-en", "olmocr_science_pdfs-adult_content"}
+
+# A collection of today's library (ships/library/library-v1.json) and the bookcase it is read as. None: the collection
+# is not sorted by subject yet (Wikipedia, the open education web). A collection's books, drawn from a shared source,
+# are also put in its bookcase (`COLLECTION_LISTS`), so a Gutenberg book drawn for "On evil" sits in that bookcase too.
+COLLECTION_BOOKCASE: dict[str, str | None] = {
+    "australian-web": f"{AU}/web",
+    "australias-record": f"{AU}/spoken-record",
+    "australian-authors": f"{AU}/literature",
+    "gutenberg-australia": f"{AU}/literature",
+    "british-library": f"{LIT}/general-shelf",
+    "american-public-domain": f"{LIT}/general-shelf",
+    "ancient-and-classical": f"{HIST}/ancient-and-classical",
+    "britain-and-europe": f"{HIST}/britain-and-europe",
+    "the-americas": f"{HIST}/the-americas",
+    "asia-africa-pacific": f"{HIST}/asia-africa-pacific",
+    "australias-past": f"{HIST}/australias-past",
+    "the-primary-record": f"{HIST}/primary-record",
+    "history-of-science": f"{HIST}/history-of-science",
+    "health-open": f"{SCI}/medicine-and-health",
+    "health-research-only": f"{SCI}/medicine-and-health",
+    "australian-law": f"{SOC}/law",
+    "engineering-questions": f"{TECH}/computing-and-ai",
+    "robotics-open": f"{ROBO}/ros2",
+    "robotics-research-only": f"{TECH}/robotics-research",
+    "agriculture-open": f"{LAND}/agriculture",
+    "agriculture-research-only": f"{LAND}/agriculture",
+    "mining-open": f"{LAND}/mining",
+    "mining-research-only": f"{LAND}/mining",
+    "wikipedia": None,
+    "open-education-web": None,
+    "maths": f"{MATH}/word-problems",
+    "maths-web": f"{MATH}/maths-on-the-web",
+    "think": f"{LOGIC}/reasoning-lessons",
+    "logic": f"{LOGIC}/logic-engine",
+    "reasoning-lessons": f"{LOGIC}/reasoning-lessons",
+    "reasoning-traces": f"{LOGIC}/reasoning-traces",
+    "js-programs": f"{CODE}/javascript",
+    "code": f"{CODE}/python",
+    "systems-code": f"{CODE}/systems-code",
+    "five-tool-episodes": f"{TOOLS}/five-browser-tools",
+    "pages": f"{TOOLS}/how-the-web-works",
+    "xlam": f"{TOOLS}/function-calling",
+    "open-function-calling": f"{TOOLS}/function-calling",
+    "function-calling": f"{TOOLS}/function-calling",
+    "tool-traces": f"{TOOLS}/tool-traces",
+    "cybernetics": f"{SCI}/science-papers",
+    "open-chat": f"{TALK}/open-chat",
+    "people-talking": f"{TALK}/people-talking",
+    "dialogues": f"{DIAL}/plays",
+    "chat": f"{TALK}/chat-lessons",
+    "chat-marked": f"{TALK}/chat-lessons",
+    "smoltalk": f"{TALK}/open-chat",
+    "question-time": f"{ABOUT}/governing",
+    "hearings": f"{ABOUT}/governing",
+    "identity": "character/who-she-is/identity",
+    "character": f"{CHAR}/character",
+    "compass": f"{CHAR}/compass",
+    "caring-more": f"{CHAR}/caring-more",
+    "voltaire": f"{CHAR}/voltaire",
+    "ratings": f"{RATE}/ratings",
+    "classification-decisions": f"{RATE}/classification-decisions",
+    "open-safety": f"{RATE}/open-safety",
+    "evil": f"{HARM}/evil",
+    "royal-commissions": f"{HARM}/royal-commissions",
+}
+# the collections whose books are picked out of a shared source, so a source rule cannot place them
+COLLECTION_LISTS = (
+    "australian-authors",
+    "gutenberg-australia",
+    "british-library",
+    "american-public-domain",
+    "australias-record",
+    "dialogues",
+    "cybernetics",
+    "character",
+    "compass",
+    "caring-more",
+    "voltaire",
+    "evil",
+)
+# (Wikipedia's own collection is not listed: its 1,016 pages are the knowledge draw, not pages on evil, and wait for
+# the classifier; the pages on evil come in through the "evil" collection's own list)
+
+
+def rule_problems() -> list[str]:
+    """Every bookcase a rule names must be in the tree."""
+    keys = bookcase_keys()
+    out = []
+    tables: list[tuple[str, dict]] = [
+        ("source", SOURCE_RULES),
+        ("dolma topic", DOLMA_TOPICS),
+        ("dolma pdf", DOLMA_PDF_OVERRIDES),
+        ("dolma family", DOLMA_FAMILIES),
+    ]
+    for label, tbl in tables:
+        for name, puts in tbl.items():
+            if sum(1 for p in puts if p.primary) != 1:
+                out.append(f"{label} rule {name}: needs exactly one primary home")
+            out += [
+                f"{label} rule {name}: no bookcase {p.bookcase}"
+                for p in puts
+                if p.bookcase not in keys
+            ]
+    for pat, puts in COMMON_CORPUS_TITLES:
+        out += [
+            f"common corpus rule {pat}: no bookcase {p.bookcase}"
+            for p in puts
+            if p.bookcase not in keys
+        ]
+    out += [
+        f"collection {c}: no bookcase {b}"
+        for c, b in COLLECTION_BOOKCASE.items()
+        if b and b not in keys
+    ]
+    for src in set(SOURCE_RULES) & set(AWAITING):
+        out.append(f"source {src} is both placed and awaiting")
+    return out
+
+
+# the title of a Dolma mix volume is "dolma3-mix-150b · <shard name> · volume n"; the shard name is
+# "<family>-<topic>[-nnnn].shard_nnnn" or "<family>-<lang>.shard_nnnn"
+_DOLMA_TAG_SQL = "regexp_replace(regexp_replace(split_part(d.title, ' · ', 2), '\\.shard.*$', ''), '-[0-9]{4}$', '')"
+
+
+def _insert(s, where_sql: str, params: dict, puts: list[Put], how: str) -> int:
+    n = 0
+    for put in puts:
+        r = s.execute(
+            text(
+                "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
+                f"select d.id, :bc, :pri, :how, :conf from library.documents d where {where_sql} "
+                "on conflict (document_id, bookcase_key) do nothing"
+            ),
+            {**params, "bc": put.bookcase, "pri": put.primary, "how": how, "conf": put.confidence},
+        )
+        n += r.rowcount or 0
+    return n
+
+
+def place(s) -> dict[str, int]:
+    """Apply the rules inside a store session `s`: delete the rows the rules wrote (how = source/topic/title), put
+    them again from the rules, leaving rows written by a classifier or by hand. Returns rows written by rule."""
+    s.execute(
+        text(
+            "delete from library.document_bookcases where how in ('source', 'topic', 'title', 'collection')"
+        )
+    )
+    counts = {"source": 0, "topic": 0, "title": 0, "collection": 0}
+    for src, puts in SOURCE_RULES.items():
+        counts["source"] += _insert(s, "d.source = :src", {"src": src}, puts, "source")
+    for topic, puts in DOLMA_TOPICS.items():
+        pdf_puts = DOLMA_PDF_OVERRIDES.get(topic, puts)
+        counts["topic"] += _insert(
+            s,
+            f"d.source = :src and {_DOLMA_TAG_SQL} = :tag",
+            {"src": DOLMA_SOURCE, "tag": f"common_crawl-{topic}"},
+            puts,
+            "topic",
+        )
+        counts["topic"] += _insert(
+            s,
+            f"d.source = :src and {_DOLMA_TAG_SQL} = :tag",
+            {"src": DOLMA_SOURCE, "tag": f"olmocr_science_pdfs-{topic}"},
+            pdf_puts,
+            "topic",
+        )
+    for fam, puts in DOLMA_FAMILIES.items():
+        counts["topic"] += _insert(
+            s,
+            f"d.source = :src and {_DOLMA_TAG_SQL} = :tag",
+            {"src": DOLMA_SOURCE, "tag": fam},
+            puts,
+            "topic",
+        )
+    for pat, puts in COMMON_CORPUS_TITLES:
+        counts["title"] += _insert(
+            s,
+            "d.source = :src and d.title like :pat and not exists "
+            "(select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)",
+            {"src": COMMON_CORPUS_SOURCE, "pat": pat},
+            puts,
+            "title",
+        )
+    counts["collection"] = _place_collection_lists(s)
+    return counts
+
+
+def _place_collection_lists(s) -> int:
+    """A collection's drawn books go in its bookcase: a second home, or the primary if a book has none yet."""
+    import json
+
+    from nothingup.corpus import library_books
+    from nothingup.kernel import paths
+
+    doc = json.loads(
+        (paths.ROOT / "ships" / "library" / "library-v1.json").read_text(encoding="utf-8")
+    )
+    n = 0
+    for w in doc["wings"]:
+        for c in w["collections"]:
+            if c["key"] not in COLLECTION_LISTS:
+                continue
+            bc = COLLECTION_BOOKCASE.get(c["key"])
+            if not bc:
+                continue
+            ids: set[str] = set()
+            for sel in (c.get("editions") or [{}])[-1].get("selections", {}).values():
+                for lst in sel.get("lists", []):
+                    try:
+                        ids.update(library_books._ids(lst))
+                    except LookupError:
+                        continue
+            for i in range(0, len(ids), 5000):
+                chunk = list(ids)[i : i + 5000]
+                r = s.execute(
+                    text(
+                        "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
+                        "select d.id, :bc, not exists (select 1 from library.document_bookcases x "
+                        "where x.document_id = d.id and x.is_primary), 'collection', 0.8 "
+                        "from library.documents d where d.id = any(:ids) on conflict (document_id, bookcase_key) do nothing"
+                    ),
+                    {"bc": bc, "ids": chunk},
+                )
+                n += r.rowcount or 0
+    return n
+
+
+# ----------------------------------------------------------------------------------------------- literature's shelves
+
+# The Literature room's four genre shelves stood empty on 12 December while the general shelf held every book a book
+# source gave us. This pass stocks them from the book's own title and author (Justin, 12 December: the room "should
+# have 5 shelves here"). A genre row is a SECOND home: the general shelf keeps the primary, so the room's stock and the
+# training accounting do not move. The pass is a first, title-level reading, recorded as how='classifier' with its
+# confidence; a hand row overrules it, and place() leaves both alone.
+GENRE_RULES: tuple[tuple[str, str, float], ...] = (
+    # children first: a child's book of verse is a child's book before it is verse
+    (
+        f"{LIT}/childrens-books",
+        r"\b(fairy tales?|nursery rhymes?|mother goose|aesop|juvenile|for children|children'?s|child'?s (book|story|"
+        r"tales?)|young readers?|little folks|kindergarten|toy books?|picture books?|baby'?s|for boys and girls|"
+        r"boys and girls|for boys|for girls|grimm|andersen|perrault|caldecott|greenaway|edgeworth|alcott|burnett|"
+        r"nesbit|kingsley|carroll|barrie|grahame|potter|molesworth|ewing|yonge|spyri)\b",
+        0.6,
+    ),
+    (
+        f"{LIT}/verse",
+        r"\b(poems?|poetry|poetical|verses?|sonnets?|ballads?|odes?|elegy|elegies|cantos?|rhymes?)\b",
+        0.7,
+    ),
+    (
+        f"{LIT}/drama",
+        r"\b(plays?|traged(?:y|ies)|comed(?:y|ies)|dramas?|farces?|masques?|operettas?|theat(?:re|er)|melo-drama|"
+        r"burlesque|pantomime|acted)\b",
+        0.6,
+    ),
+    (
+        f"{LIT}/world-fiction",
+        r"\b(novels?|romances?|tales?|stories|story|fiction|adventures?)\b",
+        0.5,
+    ),
+)
+
+
+def genre_for(title: str | None, author: str | None) -> tuple[str, float] | None:
+    """The Literature shelf a book's own title and author name, with the confidence of the reading, or None when
+    nothing names one (the general shelf keeps it)."""
+    hay = f"{title or ''} {author or ''}"
+    for bookcase, pattern, confidence in GENRE_RULES:
+        if re.search(pattern, hay, re.IGNORECASE):
+            return bookcase, confidence
+    return None
+
+
+def classify_literature(s) -> dict[str, int]:
+    """Stock the Literature room's genre shelves from its general shelf, inside a store session `s`. Deletes only the
+    rows this classifier wrote, so a hand row survives; a genre row is a second home (the general shelf keeps the
+    primary). Idempotent: run after a gather or after `place()`."""
+    s.execute(
+        text(
+            "delete from library.document_bookcases where how = 'classifier' and bookcase_key like :lit"
+        ),
+        {"lit": f"{LIT}/%"},
+    )
+    rows = s.execute(
+        text(
+            "select d.id, d.title, d.author from library.documents d "
+            "join library.document_bookcases b on b.document_id = d.id "
+            "where b.bookcase_key = :general and b.is_primary"
+        ),
+        {"general": f"{LIT}/general-shelf"},
+    ).mappings().all()
+    counts: dict[str, int] = {}
+    batch: list[dict] = []
+    for r in rows:
+        got = genre_for(r["title"], r["author"])
+        if not got:
+            continue
+        bookcase, confidence = got
+        counts[bookcase] = counts.get(bookcase, 0) + 1
+        batch.append({"id": r["id"], "bc": bookcase, "conf": confidence})
+    for i in range(0, len(batch), 2000):
+        s.execute(
+            text(
+                "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
+                "values (:id, :bc, false, 'classifier', :conf) "
+                "on conflict (document_id, bookcase_key) do nothing"
+            ),
+            batch[i : i + 2000],
+        )
+    return {k.split("/", 2)[2]: v for k, v in counts.items()}
+
+
+# --------------------------------------------------------------------------------------------- history's shelves
+
+# The History room's five regional and topical shelves were empty on 12 December while its own stock was packed
+# volumes (Common Corpus and Dolma), whose titles name a file and a year, never a country. The individual books that
+# carry a history in their title sit in the Literature room's general shelf; this pass reads them and gives each a
+# second home in History (Justin, 12 December: the room "need[s] 5 shelves"). The book's primary stays where the
+# source put it: a shelf is a reading, and a book may be read in two rooms.
+BOOK_SOURCES: tuple[str, ...] = (
+    "gutenberg",
+    "common-pile-pre-1929",
+    "blbooks",
+    "common-pile-loc",
+    "archive",
+    "faded-page",
+)
+_HISTORY_MARK = re.compile(
+    r"\b(history|historical|chronicle|chronicles|annals|antiquities|memorials|the story of)\b", re.I
+)
+HISTORY_SHELF_RULES: tuple[tuple[str, str, float], ...] = (
+    # a region before a subject: a history of Tasmanian medicine is Tasmanian first
+    (
+        f"{HIST}/australias-past",
+        r"\b(australia|australian|new south wales|queensland|tasmania|south australia|western australia|"
+        r"aborigin\w*|convict\w*|sydney|melbourne|brisbane|perth|hobart|canberra)\b",
+        0.6,
+    ),
+    (
+        f"{HIST}/britain-and-europe",
+        r"\b(britain|british|england|english|scotland|scottish|ireland|irish|wales|welsh|london|france|french|"
+        r"germany|german|spain|spanish|italy|italian|europe|european|russia|russian|netherlands|dutch|belgium|"
+        r"sweden|norway|denmark|poland|portugal|austria|hungary|switzerland|greece|greek|roman|rome)\b",
+        0.6,
+    ),
+    (
+        f"{HIST}/the-americas",
+        r"\b(america|american|united states|u\.s\.|canada|canadian|mexico|mexican|brazil|brazilian|latin america|"
+        r"south america|central america|argentina|chile|peru|caribbean|cuba|west indies)\b",
+        0.6,
+    ),
+    (
+        f"{HIST}/asia-africa-pacific",
+        r"\b(asia|asian|africa|african|india|indian|china|chinese|japan|japanese|korea|korean|vietnam|indochina|"
+        r"indonesia|philippines|pacific|new zealand|maori|egypt|egyptian|middle east|ottoman|persia|persian|arab|"
+        r"israel|palestine|mesopotamia|babylon|assyria|mughal|siam|burma|malaya|singapore|hawaii)\b",
+        0.6,
+    ),
+    (
+        f"{HIST}/history-of-science",
+        r"\b(science|scientific|medicine|medical|astronomy|physics|chemistry|mathemat\w*|biology|geology|technology|"
+        r"engineering|surgery|anatomy|alchemy|natural philosophy)\b",
+        0.55,
+    ),
+)
+
+
+def history_genre_for(title: str | None) -> tuple[str, float] | None:
+    """The History shelf a book's title names, with the confidence of the reading, or None. The title must carry a
+    history word, so a science text is not a history of science; a region wins over the subject."""
+    hay = title or ""
+    if not _HISTORY_MARK.search(hay):
+        return None
+    for bookcase, pattern, confidence in HISTORY_SHELF_RULES:
+        if re.search(pattern, hay, re.IGNORECASE):
+            return bookcase, confidence
+    return None
+
+
+def classify_history(s) -> dict[str, int]:
+    """Give the books whose titles name a history a second home on History's five shelves, inside a store session
+    `s`. The books come from the individual-book sources (the packed volumes have no country in their titles).
+    Deletes only the rows this classifier wrote; idempotent."""
+    s.execute(
+        text(
+            "delete from library.document_bookcases where how = 'classifier' and bookcase_key like :hist"
+        ),
+        {"hist": f"{HIST}/%"},
+    )
+    rows = s.execute(
+        text(
+            "select d.id, d.title from library.documents d "
+            "where d.source = any(:sources) and d.title is not null"
+        ),
+        {"sources": list(BOOK_SOURCES)},
+    ).mappings().all()
+    counts: dict[str, int] = {}
+    batch: list[dict] = []
+    for r in rows:
+        got = history_genre_for(r["title"])
+        if not got:
+            continue
+        bookcase, confidence = got
+        counts[bookcase] = counts.get(bookcase, 0) + 1
+        batch.append({"id": r["id"], "bc": bookcase, "conf": confidence})
+    for i in range(0, len(batch), 2000):
+        s.execute(
+            text(
+                "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
+                "values (:id, :bc, false, 'classifier', :conf) "
+                "on conflict (document_id, bookcase_key) do nothing"
+            ),
+            batch[i : i + 2000],
+        )
+    return {k.split("/", 2)[2]: v for k, v in counts.items()}
+
+
+def refresh(s, concurrently: bool = True) -> None:
+    """Rebuild library.bookcase_books (migration m0v5t6p7u8n9), the copy the room pages read, from the placements.
+    Run it after `place()` and after any gather that adds placed documents. Concurrently, readers are not blocked."""
+    s.execute(
+        text(
+            f"refresh materialized view {'concurrently ' if concurrently else ''}library.bookcase_books"
+        )
+    )
+
+
+def coverage(s) -> dict:
+    """What is placed and what is not, by characters, inside a store session `s`: totals, the share placed, and
+    the unplaced sources (with whether each one is a known gap) with their documents and characters."""
+    tot = s.execute(text("select count(*), coalesce(sum(chars), 0) from library.documents")).one()
+    placed = s.execute(
+        text(
+            "select count(*), coalesce(sum(d.chars), 0) from library.documents d "
+            "where exists (select 1 from library.document_bookcases x where x.document_id = d.id)"
+        )
+    ).one()
+    gaps = s.execute(
+        text(
+            "select d.source, count(*) n, coalesce(sum(d.chars), 0) c from library.documents d "
+            "where not exists (select 1 from library.document_bookcases x where x.document_id = d.id) "
+            "group by 1 order by 3 desc"
+        )
+    ).all()
+    return {
+        "documents": tot[0],
+        "chars": int(tot[1]),
+        "placed_documents": placed[0],
+        "placed_chars": int(placed[1]),
+        "unplaced": [
+            {"source": g[0], "documents": g[1], "chars": int(g[2]), "known": g[0] in AWAITING}
+            for g in gaps
+        ],
+    }

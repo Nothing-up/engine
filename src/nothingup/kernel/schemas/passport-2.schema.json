@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nothingup.invalid/passport-2.schema.json",
+  "title": "A Thorp passport, schema 2 (19 November 2026)",
+  "description": "Schema 1 and the training block. Justin, 19 November: \"let's enhance the passport to include all this stuff\" (the tokens policy: every voyage reports its tokens per parameter, and the shelves it read and how often). `created` is the day the passport was written, not a constant. A field that cannot be known is null and says why in a `why_blank` beside it, never omitted or invented.",
+  "type": "object",
+  "required": ["schema", "created", "run", "lineage", "corpus", "weights", "training"],
+  "properties": {
+    "schema": { "type": "integer", "enum": [2] },
+    "created": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T" },
+    "run": {
+      "type": "object",
+      "required": ["run_id", "name"],
+      "properties": {
+        "run_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "ship": { "type": ["string", "null"] },
+        "status": { "type": ["string", "null"] },
+        "finished": { "type": ["string", "null"] },
+        "spec_sha": { "type": ["string", "null"] },
+        "commit": { "type": ["string", "null"] }
+      }
+    },
+    "lineage": {
+      "type": "object",
+      "description": "Where the weights came from. Justin, 19 November: \"passport has to have derived from model if it's like littlelamb or a fine tuned version\". scratch: from random weights. seeded: trained on from one of our runs (a leg, a fine-tune), bound to that run's passport. derived: made from someone else's weights (a cut of Qwen3-0.6B). `chain` names every ancestor, the root first.",
+      "required": ["kind", "parent", "chain"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["scratch", "seeded", "derived"] },
+        "parent": {
+          "type": ["object", "null"],
+          "required": ["kind"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["run", "external"] },
+            "run": { "type": ["string", "null"] },
+            "run_id": { "type": ["string", "null"] },
+            "name": { "type": ["string", "null"] },
+            "step": { "type": ["integer", "null"] },
+            "weights_sha256": { "type": ["string", "null"] },
+            "passport_sha256": { "type": ["string", "null"] },
+            "passport_schema": { "type": ["integer", "null"] },
+            "repo": { "type": ["string", "null"] },
+            "revision": { "type": ["string", "null"] }
+          }
+        },
+        "method": { "type": ["object", "null"] },
+        "heal": { "type": ["object", "null"] },
+        "chain": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": { "kind": { "type": "string", "enum": ["run", "external"] } }
+          }
+        },
+        "why_blank": { "type": "object" }
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "required": ["version", "digest"],
+      "properties": {
+        "version": { "type": ["string", "null"] },
+        "digest": { "type": ["string", "null"] },
+        "rows": { "type": ["integer", "null"] },
+        "holes": { "type": ["integer", "null"] },
+        "recorded_at": { "type": ["string", "null"] },
+        "why_blank": { "type": "string" }
+      }
+    },
+    "weights": {
+      "type": "object",
+      "required": ["sha256"],
+      "properties": {
+        "path": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "step": { "type": ["integer", "null"] }
+      }
+    },
+    "training": {
+      "type": "object",
+      "description": "What the weights were trained on and how much: the figures the tokens policy asks every voyage to report.",
+      "required": ["params", "tokens_seen", "tokens_per_param", "stages", "rights", "policy"],
+      "properties": {
+        "params": {
+          "type": ["object", "null"],
+          "required": ["total"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 1 },
+            "embedding": { "type": ["integer", "null"], "minimum": 0 },
+            "non_embedding": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        "tokens_seen": { "type": ["integer", "null"], "minimum": 0 },
+        "tokens_per_param": { "type": ["number", "null"], "minimum": 0 },
+        "tokens_cumulative": { "type": "integer", "minimum": 0, "description": "A seeded run's tokens with every ancestor's." },
+        "tokens_per_param_cumulative": { "type": "number", "minimum": 0 },
+        "heal_tokens": { "type": ["integer", "null"], "minimum": 0, "description": "A derived model's healing tokens: the only ones that are ours." },
+        "plan": {
+          "type": ["object", "null"],
+          "properties": {
+            "steps": { "type": ["integer", "null"] },
+            "tokens_total": { "type": ["integer", "null"] },
+            "unique_tokens": { "type": ["integer", "null"] },
+            "passes": { "type": ["number", "null"] },
+            "batch_tokens": { "type": ["integer", "null"] }
+          }
+        },
+        "seeded_from": { "type": ["object", "null"] },
+        "stages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "recipe", "passes", "books"],
+            "properties": {
+              "name": { "type": "string" },
+              "recipe": { "type": "string" },
+              "recipe_sha1": { "type": ["string", "null"] },
+              "passes": { "type": "number", "minimum": 0 },
+              "books": { "type": "integer", "minimum": 0 },
+              "chars": { "type": ["integer", "null"], "minimum": 0 },
+              "sources": { "type": "object" },
+              "nations": { "type": "object", "description": "Books read, by the nation their register row names (20 November: the corpus's nation field). A title with no nation is 'unprovenanced'." },
+              "rights": { "type": "object" },
+              "purpose": { "type": ["string", "null"], "description": "What the stage is read for (26 November, policy `passes`, thorp/purposes.py): english, safety, tools, reasoning, chat, identity or mixed." },
+              "cap": { "type": ["number", "null"], "minimum": 0, "description": "The most passes its purpose allows: 4, or an above-4x purpose's own ceiling." },
+              "over_max_passes": { "type": "boolean", "description": "Read more times than its purpose's cap." }
+            }
+          }
+        },
+        "purposes": {
+          "type": "array",
+          "description": "Each purpose's share of the reading (26 November, policy `passes`); chars read is chars x passes.",
+          "items": {
+            "type": "object",
+            "required": ["purpose", "name", "cap", "stages"],
+            "properties": {
+              "purpose": { "type": "string" },
+              "name": { "type": "string" },
+              "cap": { "type": "number", "minimum": 0 },
+              "stages": { "type": "array", "items": { "type": "string" } },
+              "books": { "type": "integer", "minimum": 0 },
+              "chars": { "type": "integer", "minimum": 0 },
+              "chars_read": { "type": "integer", "minimum": 0 },
+              "max_passes": { "type": "number", "minimum": 0 },
+              "over_cap": { "type": "boolean" },
+              "share": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+            }
+          }
+        },
+        "nations": { "type": "object", "description": "Books read, by nation, across every stage: the claim an Australian-only passport is checked against." },
+        "rights": { "type": "object", "description": "Books read, by licence, across every stage." },
+        "policy": {
+          "type": "object",
+          "required": ["key"],
+          "properties": {
+            "key": { "type": "string", "enum": ["tokens"] },
+            "trial_tokens_per_param": { "type": ["integer", "null"] },
+            "max_passes": { "type": ["integer", "null"] },
+            "rule": { "type": ["string", "null"] }
+          }
+        },
+        "why_blank": { "type": "object", "description": "For each field left null, why." }
+      }
+    },
+    "persona": { "type": ["object", "null"] },
+    "reading": { "type": ["object", "null"] }
+  }
+}

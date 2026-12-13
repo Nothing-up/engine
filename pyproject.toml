@@ -1,0 +1,90 @@
+[project]
+name = "nothingup"
+version = "0.3.0"
+description = "Open MLX & PyTorch training, evaluation, and Factory API engine for Nothing Up."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "Nothing Up", email = "hello@nothingup.org" }]
+urls = { Homepage = "https://nothingup.org", Repository = "https://github.com/Nothing-up/engine" }
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "httpx>=0.27",
+    "numpy",
+    "pydantic>=2.10",
+    "pyyaml",
+    "requests",
+    "sentencepiece",
+    "tokenizers>=0.23",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.26",
+]
+
+[dependency-groups]
+mac = [
+    "mlx; sys_platform == 'darwin'",
+    "mlx-lm>=0.24; sys_platform == 'darwin'",
+]
+cuda = [
+    "torch>=2.5",
+    "torchao>=0.18.0; sys_platform == 'linux'",
+    "liger-kernel; sys_platform == 'linux'",
+    "fla-core>=0.6.0; sys_platform == 'linux'",
+]
+torch = [
+    "torch>=2.5",
+    "safetensors>=0.4",
+]
+hf = [
+    "peft>=0.15",
+    "transformers>=4.50",
+]
+store = [
+    "psycopg[binary]>=3.2",
+    "sqlalchemy>=2.0",
+    "alembic>=1.13",
+]
+cloud = [
+    "azure-storage-blob",
+    "boto3",
+]
+corpus = [
+    "pyarrow>=18.0",
+    "absl-py",
+    "langdetect",
+    "immutabledict",
+    "nltk",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-xdist>=3.6",
+    "ruff>=0.11",
+    "pyright>=1.1",
+]
+
+[project.scripts]
+nothingup = "nothingup.cli:main"
+nup = "nothingup.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nothingup"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501", "E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "network: requires internet access",
+    "mlx: requires Apple Silicon MLX",
+]

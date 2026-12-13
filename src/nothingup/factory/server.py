@@ -1,0 +1,363 @@
+"""Unified FastAPI server for Nothing Up Factory (shared by Web, Mac/PC Tauri Desktop, and TUI).
+
+Every `/api/factory/*` route works identically in:
+  - **Local / Standalone mode** (`local_mode=True` or `NOTHINGUP_LOCAL=1`): backed by local SQLite
+    (`factory.sqlite`), zero Postgres required, auto-authenticated local operator session.
+  - **Cloud / Server mode** (`local_mode=False`): backed by Postgres (`NOTHINGUP_PG`), full multi-user RBAC.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from nothingup import __version__
+from nothingup.app.dash.routes import _router
+from nothingup.app.dash.routes import factory as factory_routes
+from nothingup.factory.capabilities import EXPERIMENT_AXES, get_capabilities
+from nothingup.factory.hardware import probe_hardware
+from nothingup.factory.smoke import run_local_smoke
+from nothingup.kernel import finetune_hf, run_schema
+from nothingup.viable import content_pipelines, hf_preflight, local_desktop, pipeline_yaml
+
+
+def _load_run_schema() -> dict[str, Any]:
+    schema_path = Path(__file__).resolve().parents[1] / "kernel" / "schemas" / "run.schema.json"
+    if schema_path.is_file():
+        return json.loads(schema_path.read_text(encoding="utf-8"))
+    return run_schema.export_schema() if hasattr(run_schema, "export_schema") else {}
+
+
+def _is_pg_configured() -> bool:
+    return bool(os.environ.get("NOTHINGUP_PG", "").strip())
+
+
+def build_experiment_plan(
+    *,
+    axis: str = "hull",
+    ship: str = "edith-70m",
+    tokens: str = "2B",
+    cap_usd: float = 5.0,
+    seed: int = 42,
+    arms: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build a canonical multi-arm controlled experiment plan and CLI command."""
+    axis_meta = EXPERIMENT_AXES.get(axis, EXPERIMENT_AXES["hull"])
+    chosen_arms = list(arms) if arms else list(axis_meta["arms"])
+    cmd = (
+        f"nothingup experiment --axis {axis} --ship {ship} "
+        f"--tokens {tokens} --seed {seed} --cap-usd {cap_usd:g} --arms {','.join(chosen_arms)}"
+    )
+    return {
+        "axis": axis,
+        "axis_label": axis_meta["label"],
+        "ship": ship,
+        "tokens": tokens,
+        "cap_usd": cap_usd,
+        "seed": seed,
+        "arms": chosen_arms,
+        "command": cmd,
+    }
+
+
+def _configure_dash_router(*, local_mode: bool) -> None:
+    """Wire `_router._RUNTIME` so `factory_routes.router` executes cleanly without the legacy server wrapper."""
+
+    async def answered(fn, *, post: bool = False, rid: str = ""):  # noqa: ARG001
+        try:
+            result = await asyncio.to_thread(fn)
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # When running in local/SQLite mode, gracefully downgrade missing-Postgres failures
+            # into clear local responses rather than crashing with a 500 stacktrace.
+            msg = str(exc)
+            if local_mode and any(tok in msg.lower() for tok in ("postgres", "psycopg", "connection refused", "nothingup_pg", "store")):
+                return _router.FiniteJSONResponse(
+                    content={"ok": True, "local_fallback": True, "items": [], "jobs": [], "pipelines": [], "note": msg},
+                    status_code=200,
+                )
+            return _router.FiniteJSONResponse(content={"ok": False, "error": msg}, status_code=400)
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], int):
+            return _router.FiniteJSONResponse(content=result[1], status_code=result[0])
+        return _router.FiniteJSONResponse(content=result, status_code=200)
+
+    async def read_body(request: Request, limit: int) -> bytes:
+        raw = await request.body()
+        if len(raw) > limit:
+            raise HTTPException(status_code=413, detail="Request body too large.")
+        return raw
+
+    def q_fn(request: Request) -> dict[str, str]:
+        return dict(request.query_params)
+
+    def caller_fn(_request: Request) -> str | None:
+        return "local" if local_mode else None
+
+    _router.configure(
+        answered=answered,
+        read_body=read_body,
+        q_fn=q_fn,
+        body_limit=16 * 1024 * 1024,
+        caller_fn=caller_fn,
+    )
+
+
+def create_app(*, local_mode: bool | None = None, api_token: str | None = None) -> FastAPI:
+    """Create the unified Nothing Up Factory FastAPI application."""
+    if local_mode is None:
+        env_local = os.environ.get("NOTHINGUP_LOCAL", "").strip().lower()
+        local_mode = env_local in ("1", "true", "yes") or not _is_pg_configured()
+
+    token = api_token if api_token is not None else os.environ.get("NOTHINGUP_API_TOKEN", "").strip()
+    _configure_dash_router(local_mode=local_mode)
+
+    app = FastAPI(
+        title="Nothing Up Factory API",
+        version=__version__,
+        description="Unified Factory API serving Web, macOS/Windows/Linux Desktop (Tauri), and Textual TUI.",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:4321",
+            "http://localhost:5173",
+            "http://localhost:1420",
+            "http://127.0.0.1:4321",
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1:1420",
+        ],
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.middleware("http")
+    async def request_context_and_auth(request: Request, call_next):
+        request.state.rid = uuid.uuid4().hex[:12]
+        if token and request.url.path.startswith("/api/") and request.url.path != "/api/health":
+            hdr = request.headers.get("x-nothingup-token", "")
+            auth = request.headers.get("authorization", "")
+            bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if hdr != token and bearer != token:
+                return JSONResponse(status_code=401, content={"error": "Missing or invalid Nothing Up API token."})
+        return await call_next(request)
+
+    # --- Core status & local auth ---
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "nothingup-engine",
+            "version": __version__,
+            "local_mode": local_mode,
+        }
+
+    @app.get("/api/login")
+    def api_login() -> dict[str, Any]:
+        if local_mode:
+            return {
+                "logged_in": True,
+                "username": "local",
+                "configured": True,
+                "has_passkey": False,
+                "role": "owner",
+                "role_label": "Local Operator",
+                "monthly_credit_usd": 0,
+                "local_mode": True,
+            }
+        return {
+            "logged_in": False,
+            "username": None,
+            "configured": True,
+            "has_passkey": False,
+            "monthly_credit_usd": 0,
+        }
+
+    # --- Unified Factory meta, hardware, schema, and local SQLite endpoints ---
+
+    @app.get("/api/factory/capabilities")
+    def api_factory_capabilities() -> dict[str, Any]:
+        return get_capabilities(local_mode=local_mode)
+
+    @app.get("/api/factory/hardware")
+    def api_factory_hardware() -> dict[str, Any]:
+        return probe_hardware()
+
+    @app.get("/api/factory/schema")
+    def api_factory_schema() -> dict[str, Any]:
+        schema = _load_run_schema()
+        templates_payload = factory_routes.api_factory_templates()
+        templates = templates_payload.get("templates", []) if isinstance(templates_payload, dict) else []
+        return {
+            "ok": True,
+            "schema_version": getattr(run_schema, "SCHEMA_VERSION", 1),
+            "schema": schema,
+            "templates": templates,
+        }
+
+    @app.post("/api/factory/smoke")
+    async def api_factory_smoke(request: Request) -> dict[str, Any]:
+        body = await request.json() if await request.body() else {}
+        steps = int(body.get("steps", 20))
+        return await asyncio.to_thread(run_local_smoke, steps)
+
+    @app.post("/api/factory/experiment/plan")
+    async def api_factory_experiment_plan(request: Request) -> dict[str, Any]:
+        body = await request.json() if await request.body() else {}
+        plan = build_experiment_plan(
+            axis=str(body.get("axis") or "hull"),
+            ship=str(body.get("ship") or "edith-70m"),
+            tokens=str(body.get("tokens") or "2B"),
+            cap_usd=float(body.get("cap_usd", 5.0)),
+            seed=int(body.get("seed", 42)),
+            arms=body.get("arms"),
+        )
+        if body.get("save"):
+            saved = local_desktop.save_local_job(
+                run_name=f"exp-{plan['ship']}-{plan['axis']}-{int(time.time())}",
+                kind="experiment-plan",
+                spec=plan,
+                status="planned",
+            )
+            return {"ok": True, "plan": plan, "job": saved}
+        return {"ok": True, "plan": plan}
+
+    @app.get("/api/factory/local/runs")
+    def api_factory_local_runs() -> dict[str, Any]:
+        return {"ok": True, "runs": local_desktop.list_local_jobs()}
+
+    @app.get("/api/factory/local/pipelines")
+    def api_factory_local_pipelines() -> dict[str, Any]:
+        return {"ok": True, "pipelines": local_desktop.list_local_pipelines()}
+
+    @app.post("/api/factory/local/pipelines")
+    async def api_factory_local_pipelines_save(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        yaml_text = str(body.get("yaml") or body.get("yaml_text") or "")
+        try:
+            parsed = pipeline_yaml.parse_pipeline_yaml(yaml_text)
+        except pipeline_yaml.PipelineYamlError as exc:
+            return {"ok": False, "error": str(exc), "field": exc.field}
+
+        slug = re.sub(r"[^a-z0-9-]+", "-", parsed["name"].lower()).strip("-") or "local-pack"
+        out_dir = local_desktop.default_desktop_db_path().parent / "datasets" / slug
+        docs = [f"Source `{s['label']}` ({s['kind']}, rights={s['rights']})" for s in parsed["sources"]]
+        canon = content_pipelines.write_canonical_jsonl(
+            out_dir,
+            docs,
+            licence_id=parsed["licence_id"],
+            posture=parsed["licence_posture"],
+            vertical=parsed["vertical"],
+            region=parsed["region"],
+        )
+        canonical_yaml = pipeline_yaml.pipeline_to_yaml(parsed)
+        saved = local_desktop.save_local_pipeline(
+            name=parsed["name"],
+            yaml_text=canonical_yaml,
+            canonical_sha256=canon["sha256"],
+        )
+        return {"ok": True, "pipeline": saved, "canonical": canon, "yaml": canonical_yaml}
+
+    @app.post("/api/factory/local/hf-finetune")
+    async def api_factory_local_hf_finetune(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        repo_id = str(body.get("repo_id") or "").strip()
+        license_tag = str(body.get("license_tag") or "unknown").strip()
+        posture = str(body.get("posture") or "commercial").strip()
+        method = str(body.get("method") or "lora").strip()
+        corpus_text = str(body.get("corpus_text") or "Sample local fine-tune document.")
+        execute = bool(body.get("execute", False))
+
+        if not repo_id:
+            return {"ok": False, "error": "repo_id is required."}
+
+        slug = re.sub(r"[^a-z0-9-]+", "-", f"{repo_id.split('/')[-1]}-{method}-{int(time.time())}".lower())
+        root = local_desktop.default_desktop_db_path().parent / "runs" / slug
+        docs = [p.strip() for p in corpus_text.split("\n\n") if p.strip()] or [corpus_text.strip() or "Sample text."]
+        content_pipelines.write_canonical_jsonl(
+            root / "canon",
+            docs,
+            licence_id="own",
+            posture="commercial_clean" if posture == "commercial" else "research",
+            vertical="other",
+            region="LOCAL",
+        )
+        spec = {
+            "name": slug,
+            "licence": posture,
+            "hf_base": {
+                "repo_id": repo_id,
+                "license": license_tag,
+                "method": method,
+                "lora": {"rank": int(body.get("rank", 16)), "alpha": int(body.get("alpha", 32))},
+                "iters": int(body.get("iters", 60)),
+            },
+        }
+        backend = "mlx" if sys.platform == "darwin" else "torch"
+        try:
+            plan = finetune_hf.build_hf_finetune_plan(
+                spec,
+                canonical_jsonl=root / "canon" / "canonical.jsonl",
+                work_dir=root,
+                backend=backend,
+            )
+        except finetune_hf.HfFineTuneError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        res = await asyncio.to_thread(finetune_hf.execute_hf_finetune, plan, dry_run=not execute)
+        saved = local_desktop.save_local_job(
+            run_name=slug,
+            kind="hf-finetune",
+            spec=spec,
+            status="prepared" if not execute else ("completed" if res.get("ok") else "failed"),
+            passport=plan.passport,
+        )
+        return {
+            "ok": bool(res.get("ok")),
+            "job": saved,
+            "command": plan.command,
+            "passport": plan.passport,
+            "result": res,
+        }
+
+    # In local mode, override `/api/factory/jobs` and `/api/factory/pipelines` to merge/serve SQLite cleanly
+    if local_mode:
+        @app.get("/api/factory/jobs")
+        def api_factory_jobs_local() -> dict[str, Any]:
+            runs = local_desktop.list_local_jobs()
+            return {"ok": True, "local_mode": True, "jobs": runs}
+
+        @app.get("/api/factory/pipelines")
+        def api_factory_pipelines_local() -> dict[str, Any]:
+            pipes = local_desktop.list_local_pipelines()
+            return {"ok": True, "local_mode": True, "pipelines": pipes}
+
+        @app.get("/api/factory/hf/preflight")
+        def api_factory_hf_preflight_local(repo: str = "", repo_id: str = "") -> dict[str, Any]:
+            target = (repo or repo_id).strip()
+            if not target:
+                return {"ok": False, "error": "Provide ?repo=org/model"}
+            return hf_preflight.preflight_hf_repo(target)
+
+    # Mount the complete `/api/factory/*` router (templates, ship-classes, modes, inspect, compose, register,
+    # hull-screen, teaching, repairs, pipelines/catalogue, hpc, etc.)
+    app.include_router(factory_routes.router)
+    return app

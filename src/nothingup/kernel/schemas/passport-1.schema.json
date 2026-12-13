@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nothingup.invalid/passport-1.schema.json",
+  "title": "A Thorp passport, schema 1 (18 November 2026)",
+  "description": "The first shape: the run, the corpus version and digest it read, the weights' hash, the persona vector and the reading. Kept so every passport issued before 19 November still reads; a new passport is written in schema 2.",
+  "type": "object",
+  "required": ["schema", "created", "run", "corpus", "weights"],
+  "properties": {
+    "schema": { "type": "integer", "enum": [1] },
+    "created": { "type": "string", "minLength": 10 },
+    "run": {
+      "type": "object",
+      "required": ["run_id", "name"],
+      "properties": {
+        "run_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "ship": { "type": ["string", "null"] },
+        "status": { "type": ["string", "null"] },
+        "finished": { "type": ["string", "null"] },
+        "spec_sha": { "type": ["string", "null"] },
+        "commit": { "type": ["string", "null"] }
+      }
+    },
+    "lineage": { "type": ["object", "null"] },
+    "corpus": {
+      "type": "object",
+      "required": ["version", "digest"],
+      "properties": {
+        "version": { "type": ["string", "null"] },
+        "digest": { "type": ["string", "null"] },
+        "rows": { "type": ["integer", "null"] },
+        "holes": { "type": ["integer", "null"] },
+        "recorded_at": { "type": ["string", "null"] },
+        "why_blank": { "type": "string" }
+      }
+    },
+    "weights": {
+      "type": "object",
+      "required": ["sha256"],
+      "properties": {
+        "path": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "step": { "type": ["integer", "null"] }
+      }
+    },
+    "persona": { "type": ["object", "null"] },
+    "reading": { "type": ["object", "null"] }
+  }
+}

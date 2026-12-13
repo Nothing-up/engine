@@ -1,0 +1,7 @@
+# Apple's Core AI converter, in an environment of its own (never the training one). coreai-torch 0.4.4 says it has
+# been validated with torch 2.13 and below; the 26 November rehearsal ran on 2.15 with a warning.
+coreai-torch==0.4.4
+coreai-opt==0.5.0
+torch==2.13.*
+numpy
+safetensors

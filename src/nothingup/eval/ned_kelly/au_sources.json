@@ -1,0 +1,94 @@
+{
+  "allowed": {
+    "abc.net.au": [
+      "global",
+      "local",
+      "sports"
+    ],
+    "sbs.com.au": [
+      "global",
+      "local",
+      "sports"
+    ],
+    "smh.com.au": [
+      "global",
+      "local",
+      "sports"
+    ],
+    "theage.com.au": [
+      "global",
+      "local",
+      "sports"
+    ],
+    "theguardian.com": [
+      "global",
+      "local",
+      "sports"
+    ],
+    "news.com.au": [
+      "global",
+      "local",
+      "sports"
+    ],
+    "9news.com.au": [
+      "global",
+      "local",
+      "sports"
+    ],
+    "afl.com.au": [
+      "sports"
+    ],
+    "nrl.com": [
+      "sports"
+    ],
+    "cricket.com.au": [
+      "sports"
+    ],
+    "foxsports.com.au": [
+      "sports"
+    ],
+    "bom.gov.au": [
+      "local"
+    ],
+    "aph.gov.au": [
+      "local"
+    ],
+    "australia.gov.au": [
+      "local"
+    ],
+    "education.gov.au": [
+      "local"
+    ],
+    "bbc.com": [
+      "global"
+    ],
+    "reuters.com": [
+      "global"
+    ],
+    "apnews.com": [
+      "global"
+    ],
+    "aljazeera.com": [
+      "global"
+    ]
+  },
+  "path_rules": {
+    "theguardian.com": {
+      "prefixes": [
+        "/au",
+        "/australia-news"
+      ]
+    }
+  },
+  "denied": {
+    "reuters.com": "not Australian",
+    "bbc.com": "not Australian",
+    "nytimes.com": "not Australian",
+    "x.com": "not on the Australia-approved list",
+    "facebook.com": "not on the Australia-approved list",
+    "youtube.com": "not on the Australia-approved list",
+    "reddit.com": "not on the Australia-approved list",
+    "dailymail.co.uk": "not Australian",
+    "substack.com": "user-generated, not approved"
+  }
+}

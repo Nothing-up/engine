@@ -1,0 +1,544 @@
+"""Self-negotiating `ExecutionProfile` and unified `KernelRegistry` (Layer 0: `nothingup.kernel`).
+
+Supersedes ad-hoc `NOTHINGUP_*` environment flags with a declarative, non-hashed `ExecutionSpec`
+resolution layer and a pluggable `KernelRegistry` covering:
+  - `attention_doc_mask`: `flash_varlen` -> `flex_compiled` -> `sdpa_dense`
+  - `fused_lm_ce`:        `liger_flce`   -> `chunked_torch`
+  - `ssm_scan`:           `fla_simple_gla` -> `ssd_torch`
+  - `delta_rule`:         `fla_gated_delta_rule` -> `delta_rule_torch`
+  - `causal_conv`:        `fused_eos_conv1d` -> `eager_conv1d`
+  - `linear_quant`:       `mxfp8` -> `fp8_rowwise` -> `bf16`
+
+Every resolved `ExecutionProfile` exports a serializable `to_machine_artifact()` dictionary
+recorded in the run's `"machine"` ledger artifact without ever mutating `run_id`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import os
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol, runtime_checkable
+
+BF16_RTOL_FLOOR: float = 3.5e-3
+FP32_RTOL_FLOOR: float = 1e-5
+EMA_AUTO_CPU_PARAMS: int = 30_000_000
+
+KERNEL_SLOTS: tuple[str, ...] = (
+    "attention_doc_mask",
+    "fused_lm_ce",
+    "ssm_scan",
+    "delta_rule",
+    "causal_conv",
+    "linear_quant",
+)
+
+
+@runtime_checkable
+class KernelCandidate(Protocol):
+    """Protocol for a pluggable kernel implementation registered under a slot."""
+
+    name: str
+    slot: str
+    reference_fn: Callable[..., Any] | None
+    candidate_fn: Callable[..., Any] | None
+
+    def is_available(self) -> bool: ...
+
+    def rtol_for_dtype(self, dtype: str) -> float: ...
+
+
+@dataclass(frozen=True)
+class RegisteredKernel:
+    """Concrete `KernelCandidate` implementation for `KernelRegistry`."""
+
+    name: str
+    slot: str
+    available_fn: Callable[[], bool]
+    reference_fn: Callable[..., Any] | None = None
+    candidate_fn: Callable[..., Any] | None = None
+    bf16_rtol: float = BF16_RTOL_FLOOR
+    fp32_rtol: float = FP32_RTOL_FLOOR
+    is_eager_fallback: bool = False
+
+    def is_available(self) -> bool:
+        try:
+            return bool(self.available_fn())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def rtol_for_dtype(self, dtype: str) -> float:
+        d = str(dtype).lower()
+        if "bf16" in d or "bfloat16" in d or "fp16" in d or "float16" in d:
+            return self.bf16_rtol
+        return self.fp32_rtol
+
+
+class KernelRegistry:
+    """Ordered priority registry of kernel candidates per slot."""
+
+    def __init__(self) -> None:
+        self._slots: dict[str, list[RegisteredKernel]] = {slot: [] for slot in KERNEL_SLOTS}
+
+    def register(self, candidate: RegisteredKernel) -> None:
+        bucket = self._slots.setdefault(candidate.slot, [])
+        bucket[:] = [c for c in bucket if c.name != candidate.name]
+        bucket.append(candidate)
+
+    def candidates(self, slot: str) -> tuple[RegisteredKernel, ...]:
+        return tuple(self._slots.get(slot, ()))
+
+    def slots(self) -> tuple[str, ...]:
+        return tuple(self._slots.keys())
+
+    def select(
+        self,
+        slot: str,
+        *,
+        policy: Literal["auto", "strict_eager"] | list[str] = "auto",
+    ) -> RegisteredKernel:
+        cands = self._slots.get(slot)
+        if not cands:
+            raise KeyError(f"Unknown kernel slot: {slot!r}")
+        if policy == "strict_eager":
+            for c in reversed(cands):
+                if c.is_eager_fallback:
+                    return c
+            return cands[-1]
+        if isinstance(policy, list):
+            wanted = {str(x).strip() for x in policy}
+            for c in cands:
+                if c.name in wanted and c.is_available():
+                    return c
+            for c in reversed(cands):
+                if c.is_eager_fallback:
+                    return c
+            return cands[-1]
+        for c in cands:
+            if c.is_available():
+                return c
+        return cands[-1]
+
+    def resolve_all(
+        self,
+        *,
+        policy: Literal["auto", "strict_eager"] | list[str] = "auto",
+    ) -> dict[str, str]:
+        return {slot: self.select(slot, policy=policy).name for slot in self._slots}
+
+
+def _has_cuda() -> bool:
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_rocm() -> bool:
+    """True when PyTorch is backed by AMD ROCm / HIP (e.g. Pawsey Setonix MI250X)."""
+    try:
+        import torch
+
+        return bool(getattr(getattr(torch, "version", None), "hip", None))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _rocm_triton_opted_in() -> bool:
+    return os.environ.get("NOTHINGUP_ROCM_TRITON", "").strip() == "1"
+
+
+def _has_flash_varlen() -> bool:
+    if not _has_cuda():
+        return False
+    try:
+        import flash_attn  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_flex_compiled() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        import torch.nn.attention.flex_attention as _fa  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_liger_flce() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
+            LigerFusedLinearCrossEntropyLoss,  # noqa: F401
+        )
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_simple_gla() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.simple_gla import chunk_simple_gla  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_delta_rule() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_mxfp8() -> bool:
+    try:
+        from nothingup.kernel import quant_train
+
+        return quant_train.fp8_unready("mxfp8") is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fp8_rowwise() -> bool:
+    try:
+        from nothingup.kernel import quant_train
+
+        return quant_train.fp8_unready("rowwise") is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def build_default_registry() -> KernelRegistry:
+    """Create the default Thorp `KernelRegistry` with priority-ordered candidates per slot."""
+    reg = KernelRegistry()
+
+    # attention_doc_mask: flash_varlen -> flex_compiled -> sdpa_dense
+    reg.register(RegisteredKernel("flash_varlen", "attention_doc_mask", _has_flash_varlen))
+    reg.register(RegisteredKernel("flex_compiled", "attention_doc_mask", _has_flex_compiled))
+    reg.register(
+        RegisteredKernel("sdpa_dense", "attention_doc_mask", lambda: True, is_eager_fallback=True)
+    )
+
+    # fused_lm_ce: liger_flce -> chunked_torch
+    reg.register(RegisteredKernel("liger_flce", "fused_lm_ce", _has_liger_flce))
+    reg.register(
+        RegisteredKernel("chunked_torch", "fused_lm_ce", lambda: True, is_eager_fallback=True)
+    )
+
+    # ssm_scan: fla_simple_gla -> ssd_torch
+    reg.register(RegisteredKernel("fla_simple_gla", "ssm_scan", _has_fla_simple_gla))
+    reg.register(RegisteredKernel("ssd_torch", "ssm_scan", lambda: True, is_eager_fallback=True))
+
+    # delta_rule: fla_gated_delta_rule -> delta_rule_torch
+    reg.register(RegisteredKernel("fla_gated_delta_rule", "delta_rule", _has_fla_delta_rule))
+    reg.register(
+        RegisteredKernel("delta_rule_torch", "delta_rule", lambda: True, is_eager_fallback=True)
+    )
+
+    # causal_conv: fused_eos_conv1d -> eager_conv1d
+    reg.register(RegisteredKernel("fused_eos_conv1d", "causal_conv", lambda: True))
+    reg.register(
+        RegisteredKernel("eager_conv1d", "causal_conv", lambda: True, is_eager_fallback=True)
+    )
+
+    # linear_quant: mxfp8 -> fp8_rowwise -> bf16
+    reg.register(RegisteredKernel("mxfp8", "linear_quant", _has_mxfp8))
+    reg.register(RegisteredKernel("fp8_rowwise", "linear_quant", _has_fp8_rowwise))
+    reg.register(RegisteredKernel("bf16", "linear_quant", lambda: True, is_eager_fallback=True))
+
+    return reg
+
+
+DEFAULT_REGISTRY: KernelRegistry = build_default_registry()
+
+
+@dataclass(frozen=True)
+class ExecutionProfile:
+    """Resolved, concrete execution profile for a run on the current machine."""
+
+    kernels_policy: Literal["auto", "strict_eager"] | list[str]
+    dist_strategy: Literal["ddp", "zero1"]
+    grad_comm_dtype: Literal["bf16", "fp32"]
+    sync_every: int
+    ema_device: Literal["cpu", "gpu"]
+    defer_generative_evals: bool
+    tensor_core_align: int | None
+    selected_kernels: dict[str, str] = field(default_factory=dict)
+
+    def to_machine_artifact(self) -> dict[str, Any]:
+        return {
+            "dist_strategy": self.dist_strategy,
+            "grad_comm_dtype": self.grad_comm_dtype,
+            "sync_every": self.sync_every,
+            "ema_device": self.ema_device,
+            "defer_generative_evals": self.defer_generative_evals,
+            **({"tensor_core_align": self.tensor_core_align} if self.tensor_core_align is not None else {}),
+            "kernels": dict(self.selected_kernels),
+        }
+
+
+def resolve_execution_profile(
+    spec: dict[str, Any],
+    *,
+    world_size: int = 1,
+    total_params: int = 0,
+    registry: KernelRegistry | None = None,
+) -> ExecutionProfile:
+    """Resolve `spec["execution"]` (plus legacy `optim` and `NOTHINGUP_*` env overrides) into an `ExecutionProfile`."""
+    ex: Any = spec.get("execution") or {}
+    if hasattr(ex, "to_raw_dict"):
+        ex = ex.to_raw_dict()
+    o: Any = spec.get("optim") or {}
+    if hasattr(o, "to_raw_dict"):
+        o = o.to_raw_dict()
+
+    # 1. Kernels policy (default to `"auto"` so cloned/legacy specs on CUDA never silently drop to `strict_eager`)
+    has_exec = "execution" in spec and spec["execution"] is not None
+    on_cuda = _has_cuda()
+    env_kernels = (os.environ.get("NOTHINGUP_KERNELS") or "").strip()
+    k_pol: Any = ex.get("kernels", "strict_eager" if env_kernels == "strict_eager" else "auto")
+    if isinstance(k_pol, list):
+        kernels_policy: Literal["auto", "strict_eager"] | list[str] = [str(x) for x in k_pol]
+    elif k_pol == "strict_eager":
+        kernels_policy = "strict_eager"
+    else:
+        kernels_policy = "auto"
+
+    # 2. Distributed strategy (env override > explicit execution > legacy optim.zero1 > auto on CUDA)
+    env_dist = (os.environ.get("NOTHINGUP_DIST_STRATEGY") or "").strip().lower()
+    raw_dist = ex.get("dist_strategy", "auto" if (has_exec or on_cuda) else None)
+    if env_dist in ("ddp", "zero1"):
+        dist_strategy: Literal["ddp", "zero1"] = env_dist  # type: ignore[assignment]
+    elif raw_dist in ("ddp", "zero1"):
+        dist_strategy = raw_dist  # type: ignore[assignment]
+    elif raw_dist == "auto":
+        dist_strategy = "zero1" if world_size > 1 else "ddp"
+    elif o.get("zero1"):
+        dist_strategy = "zero1"
+    else:
+        dist_strategy = "ddp"
+
+    # 3. Gradient communication dtype
+    env_gdtype = (os.environ.get("NOTHINGUP_GRAD_DTYPE") or "").strip().lower()
+    raw_gdtype = ex.get("grad_comm_dtype")
+    if env_gdtype in ("bf16", "bfloat16"):
+        grad_comm_dtype: Literal["bf16", "fp32"] = "bf16"
+    elif env_gdtype in ("fp32", "float32"):
+        grad_comm_dtype = "fp32"
+    elif raw_gdtype in ("bf16", "fp32"):
+        grad_comm_dtype = raw_gdtype  # type: ignore[assignment]
+    else:
+        grad_comm_dtype = "bf16" if (has_exec or on_cuda) else "fp32"
+
+    # 4. Sync every N steps
+    env_sync = (os.environ.get("NOTHINGUP_SYNC_EVERY") or "").strip()
+    if env_sync:
+        try:
+            sync_every = max(1, int(env_sync))
+        except ValueError:
+            from nothingup.kernel.spec import UnsupportedSpec
+
+            raise UnsupportedSpec(f"NOTHINGUP_SYNC_EVERY={env_sync!r}: a whole number of steps") from None
+    elif "sync_every" in ex and ex["sync_every"] is not None:
+        sync_every = max(1, int(ex["sync_every"]))
+    else:
+        sync_every = 16 if (has_exec or on_cuda) else 1
+
+    # 5. EMA device
+    env_ema_cpu = (os.environ.get("NOTHINGUP_EMA_CPU") or "").strip()
+    raw_ema_dev = ex.get("ema_device", "auto")
+    ema_cfg = o.get("ema")
+    ema_cfg_dev = ema_cfg.get("device") if isinstance(ema_cfg, dict) else None
+    if env_ema_cpu == "1":
+        ema_device: Literal["cpu", "gpu"] = "cpu"
+    elif env_ema_cpu == "0":
+        ema_device = "gpu"
+    elif raw_ema_dev in ("cpu", "gpu"):
+        ema_device = raw_ema_dev  # type: ignore[assignment]
+    elif ema_cfg_dev is not None:
+        ema_device = "cpu" if str(ema_cfg_dev).lower() == "cpu" else "gpu"
+    else:
+        ema_device = "cpu" if total_params >= EMA_AUTO_CPU_PARAMS else "gpu"
+
+    # 6. Defer generative evals
+    defer_generative_evals = bool(ex.get("defer_generative_evals", True)) if "execution" in spec else False
+
+    # 7. Tensor Core alignment
+    align_raw = ex.get("tensor_core_align")
+    tensor_core_align = int(align_raw) if align_raw is not None else None
+
+    reg = registry or DEFAULT_REGISTRY
+    selected = reg.resolve_all(policy=kernels_policy)
+
+    return ExecutionProfile(
+        kernels_policy=kernels_policy,
+        dist_strategy=dist_strategy,
+        grad_comm_dtype=grad_comm_dtype,
+        sync_every=sync_every,
+        ema_device=ema_device,
+        defer_generative_evals=defer_generative_evals,
+        tensor_core_align=tensor_core_align,
+        selected_kernels=selected,
+    )
+
+
+_ACTIVE_PROFILE: contextvars.ContextVar[ExecutionProfile | None] = contextvars.ContextVar(
+    "thorp_active_execution_profile",
+    default=None,
+)
+
+
+def get_active_profile() -> ExecutionProfile | None:
+    """Return the currently bound `ExecutionProfile` for this thread/context, if any."""
+    return _ACTIVE_PROFILE.get()
+
+
+@contextlib.contextmanager
+def activate_profile(profile: ExecutionProfile | None) -> Iterator[ExecutionProfile | None]:
+    """Bind `profile` as the active runtime `ExecutionProfile` so `distributed`, `liger`,
+    `packing`, and `gpt_torch_ext` honor `execution:` settings without requiring `NOTHINGUP_*` env flags.
+    """
+    token = _ACTIVE_PROFILE.set(profile)
+    try:
+        yield profile
+    finally:
+        _ACTIVE_PROFILE.reset(token)
+
+
+def check_tensor_core_alignment(model: Any, align: int | None) -> list[str]:
+    """Return a list of unaligned GEMM-dominant `nn.Linear` layers inside `layers.*` if `align` is set.
+
+    Fails fast before GPU hire when e.g. a SwiGLU intermediate dim like `1707` is not a
+    multiple of `align` (16, 64, or 128), while exempting small per-head/expert scalar gate/router
+    readouts (`b_proj`, `a_proj`, `router`) and `Mamba2.in_proj`'s fused `(2*d_inner + 2*d_state + H)`
+    projection (`Mamba2.out_proj.in_features` still verifies `d_inner % align == 0`).
+    """
+    if align is None or align <= 1:
+        return []
+    import torch.nn as nn
+
+    bad: list[str] = []
+    for name, mod in model.named_modules():
+        if not name.startswith("layers.") or not isinstance(mod, nn.Linear):
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        if mod.in_features % align != 0:
+            bad.append(f"{name} ({mod.in_features}x{mod.out_features}, in_features not multiple of {align})")
+            continue
+        if (leaf in ("b_proj", "a_proj", "router") and mod.out_features < align) or mod.out_features <= 32:
+            continue
+        if name.endswith(".ssm.in_proj"):
+            continue
+        if mod.out_features % align != 0:
+            bad.append(f"{name} ({mod.in_features}x{mod.out_features}, out_features not multiple of {align})")
+    return bad
+
+
+class AsyncCpuEma:
+    """Race-free pinned-CPU EMA updater using pre-allocated staging buffers and CUDA events.
+
+    Eliminates two classic bugs in naive `to("cpu", non_blocking=True) -> lerp_` loops:
+      1. Allocates `pin_memory()` staging buffers once (enabling true async DMA without pageable fallback).
+      2. Defers host-side `torch._foreach_lerp_` until `_copy_event.synchronize()` on the next EMA trigger
+         (or `flush()` before checkpointing), while `wait_copy_done()` guards `master` in-place updates.
+    """
+
+    def __init__(self, device: Any, initial_weights: dict[str, Any] | None = None) -> None:
+        import torch
+
+        self._dev = torch.device(device)
+        self._is_cuda = self._dev.type == "cuda" and torch.cuda.is_available()
+        self._stream = torch.cuda.Stream(self._dev) if self._is_cuda else None
+        self._copy_event = torch.cuda.Event() if self._is_cuda else None
+        self._staging: dict[str, torch.Tensor] = {}
+        self._pending_decay: float | None = None
+        self.weights: dict[str, torch.Tensor] | None = dict(initial_weights) if initial_weights is not None else None
+
+    def wait_copy_done(self) -> None:
+        """Ensure any in-flight D2H DMA from `master` finishes before `master` is mutated in-place."""
+        if self._is_cuda and self._pending_decay is not None and self._copy_event is not None:
+            import torch
+
+            torch.cuda.current_stream(self._dev).wait_event(self._copy_event)
+
+    def flush(self) -> dict[str, Any] | None:
+        """Synchronize any in-flight staged copy and apply its deferred CPU `_foreach_lerp_`."""
+        if self._pending_decay is None or self.weights is None:
+            return self.weights
+        import torch
+
+        if self._copy_event is not None:
+            self._copy_event.synchronize()
+        ek = list(self.weights)
+        alpha = 1.0 - float(self._pending_decay)
+        if len(ek) > 1:
+            torch._foreach_lerp_([self.weights[k] for k in ek], [self._staging[k] for k in ek], alpha)
+        else:
+            for k in ek:
+                self.weights[k].lerp_(self._staging[k], alpha)
+        self._pending_decay = None
+        return self.weights
+
+    def step(self, master: dict[str, Any], decay: float) -> dict[str, Any]:
+        """Initialize or schedule a race-free EMA update from `master`."""
+        import torch
+
+        with torch.no_grad():
+            if self.weights is None:
+                self.weights = {
+                    k: (
+                        v.detach().float().to("cpu").pin_memory()
+                        if self._is_cuda
+                        else v.detach().float().cpu().clone()
+                    )
+                    for k, v in master.items()
+                }
+                return self.weights
+
+            # Apply any prior step's completed async DMA before reusing `_staging`
+            self.flush()
+            ek = list(self.weights)
+            if self._is_cuda and self._stream is not None and self._copy_event is not None:
+                if not self._staging:
+                    self._staging = {
+                        k: torch.empty_like(self.weights[k], device="cpu", pin_memory=True)
+                        for k in ek
+                    }
+                self._stream.wait_stream(torch.cuda.current_stream(self._dev))
+                with torch.cuda.stream(self._stream):
+                    for k in ek:
+                        src = master[k].detach()
+                        if src.dtype != torch.float32:
+                            src = src.float()
+                        src.record_stream(self._stream)
+                        self._staging[k].copy_(src, non_blocking=True)
+                    self._copy_event.record(self._stream)
+                self._pending_decay = float(decay)
+            else:
+                srcs = [master[k].detach().float().cpu() for k in ek]
+                alpha = 1.0 - float(decay)
+                if len(ek) > 1:
+                    torch._foreach_lerp_([self.weights[k] for k in ek], srcs, alpha)
+                else:
+                    for k, s in zip(ek, srcs, strict=True):
+                        self.weights[k].lerp_(s, alpha)
+            return self.weights

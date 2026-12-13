@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nothingup.invalid/library-1.schema.json",
+  "title": "The Library, schema 1 (26 November 2026)",
+  "description": "The Library as wings, collections and editions, and which books each ship size reads from each. Justin, 26 November: \"that list needs to be a json schema of the library and the wings and collections and in the collections the books will change based on ship size\". A wing is what a shelf is read FOR (English, General knowledge, History, Safety, Tool calling, Reasoning, Chat, Who she is); it sets the default cap of 4 passes. A collection is a coherent body of text within a wing, with its own language and land of origin; only a collection named above_4x may be read more than 4 times. An edition is a dated version of a collection; a ship pins an edition, so a new edition never changes what an old ship read. Each edition has a selection per ship size: the books that size reads (as lists) and how many times. Policy `passes` (s5.policies) enforces the cap at the S3 gate; the passport shows each stage's wing and collection.",
+  "type": "object",
+  "required": ["schema", "as_of", "said", "sizes", "origins", "languages", "wings"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": 1 },
+    "as_of": { "type": "string", "format": "date", "description": "The day this document was drawn." },
+    "said": { "type": "string", "minLength": 3, "description": "Justin's words behind this edition of the Library." },
+    "sizes": {
+      "type": "object",
+      "description": "The ship sizes a selection may be drawn for, by the name the ladder shows; `key` is the size's key in run ids and charters (21 and 26 November: the 9m is shown as the 7m, the 50m as the 70m).",
+      "propertyNames": { "$ref": "#/$defs/size" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["key"],
+        "additionalProperties": false,
+        "properties": {
+          "key": { "type": "string" },
+          "params": { "type": ["integer", "null"], "minimum": 1 },
+          "note": { "type": "string" },
+          "charter": {
+            "type": "object",
+            "description": "The size's latest charter version, which the page's figures read through (28 November: \"make sure that the makeup of the figures ... reflect their latest charters\"). Set by thorp/library_refresh.py.",
+            "required": ["version", "name"],
+            "additionalProperties": false,
+            "properties": {
+              "version": { "type": "integer", "minimum": 1 },
+              "name": { "type": "string" },
+              "status": { "type": "string" },
+              "tokens_read": { "type": "integer", "minimum": 0 },
+              "unheld_books": { "type": "integer", "minimum": 0, "description": "Books the charter reads that no collection holds." }
+            }
+          }
+        }
+      }
+    },
+    "origins": {
+      "type": "object",
+      "description": "Each land of origin and what it means. A land, not a country: much of the Library predates the nations it would be filed under (an 1880s Melbourne novel predates Australia; 'United Kingdom' is wrong for most of the British Library). Three values are not lands: written by code, written by a teacher model, unknown.",
+      "propertyNames": { "$ref": "#/$defs/origin" },
+      "additionalProperties": { "type": "string" }
+    },
+    "languages": {
+      "type": "object",
+      "description": "Each language variety a collection may be written in, and what it means.",
+      "propertyNames": { "$ref": "#/$defs/language" },
+      "additionalProperties": { "type": "string" }
+    },
+    "wings_said": { "type": "string", "description": "Justin's words behind the wings as they stand (28 November: the five wings with rooms, decision 577)." },
+    "targets": {
+      "type": "object",
+      "description": "The share of a ship size's reading (tokens x passes) each wing is aimed at, where Justin has set one. A target is an aim, not a selection: the page shows each wing's share beside it, and how much new text the wing owes to reach it at its cap. The shares name every wing and sum to 1.",
+      "propertyNames": { "$ref": "#/$defs/size" },
+      "additionalProperties": {
+        "type": "object",
+        "required": ["said", "shares"],
+        "additionalProperties": false,
+        "properties": {
+          "said": { "type": "string", "minLength": 3, "description": "Justin's words behind the target." },
+          "shares": {
+            "type": "object",
+            "description": "wing key -> share of the size's reading, 0 to 1.",
+            "additionalProperties": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "room_shares": { "type": "object", "additionalProperties": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0, "maximum": 1 } }, "description": "A wing's rooms aimed within it, by share of the wing's reading (28 November, decision 579: Knowledge by room for the 300m)." },
+          "was_shares": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0, "maximum": 1 }, "description": "The aims as they were written by the eight wings before the five (28 November)." },
+          "english_fills": { "type": "boolean", "description": "The size keeps its band: a wing short of text stays short (its new text owed), and English takes the tokens it leaves." },
+          "passes": { "type": "number", "exclusiveMinimum": 0, "description": "How many times the size reads its selections, where not the wing's cap: what is owed is counted at it." }
+        }
+      }
+    },
+    "wings": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/wing" } }
+  },
+  "$defs": {
+    "size": { "enum": ["400k", "7m", "70m", "0.5B"] },
+    "origin": {
+      "enum": ["australia", "britain-ireland", "north-america", "commonwealth-other", "elsewhere", "mixed",
+               "code-written", "teacher-written", "unknown"]
+    },
+    "language": { "enum": ["en-AU", "en-GB", "en-US", "en", "code", "xh"] },
+    "list": { "type": "string", "pattern": "^lists/[A-Za-z0-9._@+-]+\\.csv$" },
+    "wing": {
+      "type": "object",
+      "required": ["key", "name", "aim", "language", "cap", "collections"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "description": "The purpose key policy `passes` files a list under (thorp/purposes.py)." },
+        "name": { "type": "string", "description": "e.g. 'English', 'Who she is'." },
+        "aim": { "type": "string", "description": "What the wing optimises a ship towards, in a sentence." },
+        "language": { "$ref": "#/$defs/language", "description": "The language the wing aims at (its target), not what every collection in it is written in." },
+        "cap": { "type": "integer", "minimum": 1, "maximum": 4, "description": "The most passes any of its collections may be read, unless a collection is named above_4x. Never more than 4." },
+        "was_wing": { "type": "string", "description": "The library wing (thorp/wings.py) this wing grew from, if any." },
+        "rooms": {
+          "type": "array",
+          "description": "The rooms of the wing (28 November, decision 577: five wings with rooms beneath them): a room says what part of the wing's reading a collection is. Every collection names one. The Conversation wing's rooms are its six kinds of talk (thorp/library_doc.CHAT_CATEGORIES).",
+          "items": {
+            "type": "object", "required": ["key", "name", "about"], "additionalProperties": false,
+            "properties": {
+              "key": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+              "name": { "type": "string", "minLength": 3 },
+              "about": { "type": "string", "minLength": 3 }
+            }
+          }
+        },
+        "categories": {
+          "type": "object",
+          "description": "What the wing's talk is about, by key (28 November; the Chat wing's are thorp/library_doc.CHAT_CATEGORIES). Where a wing has them, every collection in it names at least one.",
+          "additionalProperties": {
+            "type": "object", "required": ["name", "about"], "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "minLength": 3 },
+              "about": { "type": "string", "minLength": 3 },
+              "target": { "type": "boolean", "description": "False for a category that is a floor, not an aim: new text is not gathered for it." }
+            }
+          }
+        },
+        "collections": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/collection" } }
+      }
+    },
+    "collection": {
+      "type": "object",
+      "required": ["key", "name", "about", "origin", "language", "editions"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "name": { "type": "string" },
+        "about": { "type": "string", "description": "What it holds and why it is read, in plain words." },
+        "origin": { "$ref": "#/$defs/origin" },
+        "language": { "$ref": "#/$defs/language", "description": "The variety it is written in (the British Library is en-GB however Australian the wing's aim)." },
+        "sources": { "type": "object", "additionalProperties": { "type": "number", "minimum": 0, "maximum": 1 }, "description": "Where its text comes from: the register's source of every book any ship size reads of it, as a share of their characters (26 November: always, one source or many). thorp/library_sources.py names each source's publisher, licence and address." },
+        "chars": { "type": "integer", "minimum": 0, "description": "The characters of every book any ship size reads of it: what `sources` divides." },
+        "was_wing": { "type": "string", "description": "The library wing (thorp/wings.py) this collection was, before wings became purposes (26 November)." },
+        "room": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "description": "The room of its wing it sits in (decision 577)." },
+        "packing": { "enum": ["atomic", "chunkable"], "description": "Whether spans are structured episodes that must fit whole in context (`atomic`) or continuous prose/code that can be windowed (`chunkable`)." },
+        "categories": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" }, "description": "Which of its wing's categories its talk is about: at least one where the wing has categories." },
+        "note": { "type": "string", "description": "What is still owed: a split to make, a share to check." },
+        "above_4x": {
+          "type": "object",
+          "required": ["max_passes", "why", "said"],
+          "additionalProperties": false,
+          "description": "Present only on a collection Justin has named above 4x; its own ceiling and the words behind it.",
+          "properties": {
+            "max_passes": { "type": "integer", "minimum": 5, "maximum": 16 },
+            "why": { "type": "string" },
+            "said": { "type": "string" }
+          }
+        },
+        "editions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/edition" } }
+      },
+      "if": { "not": { "required": ["above_4x"] } },
+      "then": {
+        "properties": {
+          "editions": {
+            "items": {
+              "properties": {
+                "selections": { "additionalProperties": { "properties": { "passes": { "maximum": 4 } } } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "edition": {
+      "type": "object",
+      "required": ["edition", "made", "selections"],
+      "additionalProperties": false,
+      "properties": {
+        "edition": { "type": "integer", "minimum": 1 },
+        "made": { "type": "string", "format": "date" },
+        "note": { "type": "string" },
+        "selections": {
+          "type": "object",
+          "description": "What each ship size reads of this edition. A size that reads none of it is absent.",
+          "propertyNames": { "$ref": "#/$defs/size" },
+          "additionalProperties": { "$ref": "#/$defs/selection" }
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "required": ["lists", "passes", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "lists": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/list" }, "description": "The lists (ships/lists) holding the books this size reads." },
+        "passes": { "type": "number", "exclusiveMinimum": 0, "description": "How many times this size reads them: at most 4, or the collection's above_4x ceiling." },
+        "status": { "enum": ["drawn", "sailed", "planned"], "description": "drawn: proposed, not yet sailed; sailed: a voyage read it; planned: the books are not all in the register yet." },
+        "books": { "type": ["integer", "null"], "minimum": 0 },
+        "tokens": { "type": ["integer", "null"], "minimum": 0, "description": "Unique tokens, counted by its tokeniser's shards." },
+        "tokeniser": { "type": ["string", "null"] },
+        "sailed_passes": { "type": ["number", "null"], "minimum": 0, "description": "What a voyage read before this selection was capped, for the record (the 70m read some shelves 12 to 16 times)." },
+        "filled_books": { "type": "integer", "minimum": 0, "description": "Books added to this selection beyond what the size's charter read, to meet policy tokens' band once (26 November: the 7m filled to 1,000 tokens a parameter)." },
+        "given_back": { "type": "integer", "minimum": 0, "description": "Books the size's charter read that this selection gives back, its wing being over its share (26 November: the 400k and 7m drawn to the 70m's shares)." },
+        "tokens_estimated": { "type": "boolean", "description": "Some of `tokens` is estimated from characters, where the size's tokeniser has not yet made a book's shard; the voyage counts them exactly when it shards them." },
+        "voyage": { "type": ["string", "null"], "description": "The voyage this selection was drawn from, if any." },
+        "charter_books": { "type": "integer", "minimum": 0, "description": "How many of its books the size's latest charter reads (sizes.<size>.charter), matched book by book." },
+        "charter_tokens": { "type": "integer", "minimum": 0, "description": "The unique tokens of those books." },
+        "charter_read": { "type": "integer", "minimum": 0, "description": "Tokens x the passes the charter reads each book at: what the page counts for this size." },
+        "by_context": { "$ref": "#/$defs/context_bins", "description": "Contiguous <eos>-delimited span distribution across the 6 canonical power-of-two context bins." },
+        "spans_estimated": { "type": "boolean", "description": "True when some or all span lengths were estimated from character counts rather than exact tokeniser shards." }
+      }
+    },
+    "context_bin": {
+      "type": "object",
+      "required": ["spans", "tokens"],
+      "additionalProperties": false,
+      "properties": {
+        "spans": { "type": "integer", "minimum": 0 },
+        "tokens": { "type": "integer", "minimum": 0 },
+        "charter_read": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "context_bins": {
+      "type": "object",
+      "propertyNames": { "enum": ["lt_1k", "1k_2k", "2k_4k", "4k_8k", "8k_16k", "ge_16k"] },
+      "additionalProperties": { "$ref": "#/$defs/context_bin" }
+    }
+  }
+}

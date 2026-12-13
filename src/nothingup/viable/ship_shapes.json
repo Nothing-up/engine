@@ -1,0 +1,141 @@
+{
+  "edith-cowan": {
+    "shipSlug": "edith-cowan",
+    "shipSize": "70m",
+    "stageCtx": [
+      2048,
+      4096,
+      8192
+    ],
+    "evalEvery": {
+      "pretrain": 5000,
+      "decay-soup": 1000,
+      "rocket-rlvr": 100
+    },
+    "evalPreset": {
+      "pretrain": 1,
+      "decay-soup": 1,
+      "rocket-rlvr": 2
+    },
+    "gpu": "RTX 5090",
+    "cards": {
+      "pretrain": 2,
+      "decay-soup": 2,
+      "rocket-rlvr": 1
+    },
+    "lr": {
+      "pretrain": 0.0006,
+      "decay-soup": 0.0003,
+      "rocket-rlvr": 0.00001
+    },
+    "batchTokens": {
+      "pretrain": 65536,
+      "decay-soup": 65536,
+      "rocket-rlvr": 16384
+    },
+    "microBatchExtras": true,
+    "execution": {
+      "distStrategy": "auto",
+      "emaDevice": "auto",
+      "deferGenerativeEvals": true,
+      "align": 64
+    },
+    "rl": {
+      "steps": 600,
+      "groupSize": 16
+    },
+    "tokeniserTrainOn": "lists/50m-tokeniser-v1.csv"
+  },
+  "ned-kelly": {
+    "shipSlug": "ned-kelly",
+    "shipSize": "7m",
+    "stageCtx": [
+      1024,
+      2048,
+      4096
+    ],
+    "evalEvery": {
+      "pretrain": 500,
+      "decay-soup": 500,
+      "rocket-rlvr": 50
+    },
+    "evalPreset": {
+      "pretrain": 3,
+      "decay-soup": 3,
+      "rocket-rlvr": 3
+    },
+    "gpu": "RTX 5090",
+    "cards": {
+      "pretrain": 1,
+      "decay-soup": 1,
+      "rocket-rlvr": 1
+    },
+    "lr": {
+      "pretrain": 0.002,
+      "decay-soup": 0.0003,
+      "rocket-rlvr": 0.00001
+    },
+    "batchTokens": {
+      "pretrain": 16384,
+      "decay-soup": 16384,
+      "rocket-rlvr": 4096
+    },
+    "microBatchExtras": false,
+    "execution": {
+      "distStrategy": "ddp",
+      "emaDevice": "gpu",
+      "deferGenerativeEvals": false,
+      "align": 16
+    },
+    "rl": {
+      "steps": 200,
+      "groupSize": 8
+    }
+  },
+  "fred-emery": {
+    "shipSlug": "fred-emery",
+    "shipSize": "500m",
+    "stageCtx": [
+      4096,
+      8192,
+      16384
+    ],
+    "evalEvery": {
+      "pretrain": 10000,
+      "decay-soup": 2000,
+      "rocket-rlvr": 100
+    },
+    "evalPreset": {
+      "pretrain": 1,
+      "decay-soup": 1,
+      "rocket-rlvr": 2
+    },
+    "gpu": "RTX 5090",
+    "cards": {
+      "pretrain": 4,
+      "decay-soup": 2,
+      "rocket-rlvr": 1
+    },
+    "lr": {
+      "pretrain": 0.0006,
+      "decay-soup": 0.0003,
+      "rocket-rlvr": 0.00001
+    },
+    "batchTokens": {
+      "pretrain": 262144,
+      "decay-soup": 131072,
+      "rocket-rlvr": 16384
+    },
+    "microBatchExtras": true,
+    "execution": {
+      "distStrategy": "auto",
+      "emaDevice": "auto",
+      "deferGenerativeEvals": true,
+      "align": 128
+    },
+    "rl": {
+      "steps": 600,
+      "groupSize": 16
+    }
+  }
+}

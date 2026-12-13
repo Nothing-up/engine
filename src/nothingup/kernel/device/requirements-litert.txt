@@ -1,0 +1,7 @@
+# Google's LiteRT converter and runtime, in an environment of its own (never the training one). These are the
+# versions the 26 November rehearsal converted and ran with.
+litert-torch==0.10.0
+ai-edge-litert==2.3.0
+torch==2.14.1
+numpy
+safetensors

@@ -1,0 +1,777 @@
+"""Standard ecosystem export for Thorp 50M and 500M models: HuggingFace Transformers + GGUF v3 + Parity Gate.
+
+Enables running public Thorp releases natively in `transformers`, `vLLM`, `ollama`, `llama.cpp`, `mlx-lm`,
+and `lm-evaluation-harness` with verified tokeniser and logit parity against the native Thorp checkpoint.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from nothingup.kernel.models import components, registry
+
+# Standard Jinja2 chat template matching Thorp's marked dialect (<question>/<think>/<tool_call>/<answer>/<end>)
+NOTHINGUP_CHAT_TEMPLATE = (
+    "{% for m in messages %}"
+    "{% if m['role'] == 'user' %}<question>{{ m['content'] }}"
+    "{% elif m['role'] == 'tool' %}<tool_response>{{ m['content'] }}</tool_response>"
+    "{% elif m['role'] == 'assistant' %}<answer>{{ m['content'] }}<end>"
+    "{% endif %}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<answer>{% endif %}"
+)
+
+
+def _refuse_experts(spec: dict, weights: dict[str, np.ndarray], what: str) -> None:
+    """Refuse a mixture of experts by name, before anything is written (3 December 2026;
+    docs/specs/cuda-architecture-methods-plan-2026-12-03.md, rule 3): the exported model code has one plain feed-forward
+    a layer. The weights are read as well as the spec, since a layer may name its own experts in `layout` or
+    `ffn_layout`. Learned attention sinks and block attention residuals are refused the same way."""
+    m = spec.get("model") or {}
+    if m.get("feed_forward") == "moe" or any(".mlp.router." in k or ".mlp.experts." in k for k in weights):
+        raise ValueError(
+            f"{what} does not build a mixture of experts (model.feed_forward: moe, model.moe): "
+            "the exported model code has one feed-forward a layer and no router"
+        )
+    # (3 December, step 7 of the same plan) latent attention, by the weights it leaves (a layout or a pattern may name
+    # it layer by layer, where the spec's top level does not), and the sigmoid gate
+    for name, found in (
+        ("multi-head latent attention (mixer mla)", any(".attn.kv_down." in k for k in weights)),
+        ("sparse attention (model.sparse_attn)", any(".indexer." in k for k in weights)),
+        ("the sigmoid attention gate (model.attn_gate: sigmoid)", m.get("attn_gate") == "sigmoid"),
+    ):
+        if found:
+            raise ValueError(f"{what} does not build {name}: the exported model code has no place for it")
+    # steps 5 and 6 of the same plan: the exported attention has no sink column, and the exported stack is one
+    # residual stream. Either would be written out as a model that reads differently from the ship.
+    if m.get("attn_sink") not in (None, False) or any(k.endswith(".sinks") for k in weights):
+        raise ValueError(
+            f"{what} does not build learned attention sinks (model.attn_sink): the exported attention has no sink"
+        )
+    if m.get("attn_res") or any(k == "res_f" or k.endswith((".res1", ".res2")) for k in weights):
+        raise ValueError(
+            f"{what} does not build block attention residuals (model.attn_res): the exported stack is one "
+            "residual stream"
+        )
+
+
+def _resolved_cfg(spec: dict, weights: dict[str, np.ndarray]):
+    m = spec["model"]
+    vocab = int(weights["tok.weight"].shape[0])
+    width = int(weights["tok.weight"].shape[1])
+    layers = 1 + max(int(k.split(".")[1]) for k in weights if k.startswith("layers."))
+    preset = registry.PRESETS.get(str(m.get("preset") or ""), {})
+    heads = int(m.get("heads") or preset.get("heads") or 1)
+    kv_heads = int(m.get("kv_heads") or heads)
+    e = components.ext_switches(m)
+    head_dim = int(e.get("head_dim") or width // heads)
+    qk_norm = "layers.0.attn.q_norm.weight" in weights
+    ffn = m.get("feed_forward", "gelu")
+    inter = int(weights["layers.0.mlp.down.weight"].shape[1]) if "layers.0.mlp.down.weight" in weights else 4 * width
+    untied = "head.weight" in weights
+    return {
+        "vocab": vocab,
+        "width": width,
+        "layers": layers,
+        "heads": heads,
+        "kv_heads": kv_heads,
+        "head_dim": head_dim,
+        "qk_norm": qk_norm,
+        "ffn": ffn,
+        "intermediate": inter,
+        "context": int(m.get("context", 4096)),
+        "rope_base": float(e.get("rope_base", 10000.0)),
+        "untied": untied,
+        "norm": m.get("norm", "rmsnorm"),
+    }
+
+
+def map_weights_to_hf(weights: dict[str, np.ndarray], info: dict) -> dict[str, np.ndarray]:
+    """Map Thorp flat weight dict to standard HuggingFace Llama/Qwen3 state_dict names."""
+    H, KV, hd = info["heads"], info["kv_heads"], info["head_dim"]
+    out: dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": weights["tok.weight"],
+        "model.norm.weight": weights["ln_f.weight"],
+    }
+    if info["untied"]:
+        out["lm_head.weight"] = weights["head.weight"]
+    for i in range(info["layers"]):
+        p = f"layers.{i}"
+        hp = f"model.layers.{i}"
+        out[f"{hp}.input_layernorm.weight"] = weights[f"{p}.ln1.weight"]
+        out[f"{hp}.post_attention_layernorm.weight"] = weights[f"{p}.ln2.weight"]
+        if f"{p}.attn.qkv.weight" in weights:
+            qkv = weights[f"{p}.attn.qkv.weight"]
+            q, k, v = np.split(qkv, [H * hd, (H + KV) * hd], axis=0)
+        else:
+            q = weights[f"{p}.attn.q_proj.weight"]
+            k = weights[f"{p}.attn.k_proj.weight"]
+            v = weights[f"{p}.attn.v_proj.weight"]
+        out[f"{hp}.self_attn.q_proj.weight"] = np.ascontiguousarray(q)
+        out[f"{hp}.self_attn.k_proj.weight"] = np.ascontiguousarray(k)
+        out[f"{hp}.self_attn.v_proj.weight"] = np.ascontiguousarray(v)
+        out[f"{hp}.self_attn.o_proj.weight"] = weights[f"{p}.attn.proj.weight"]
+        if f"{p}.attn.q_norm.weight" in weights:
+            out[f"{hp}.self_attn.q_norm.weight"] = weights[f"{p}.attn.q_norm.weight"]
+            out[f"{hp}.self_attn.k_norm.weight"] = weights[f"{p}.attn.k_norm.weight"]
+        if f"{p}.mlp.gate.weight" in weights:
+            out[f"{hp}.mlp.gate_proj.weight"] = weights[f"{p}.mlp.gate.weight"]
+        out[f"{hp}.mlp.up_proj.weight"] = weights[f"{p}.mlp.up.weight"]
+        out[f"{hp}.mlp.down_proj.weight"] = weights[f"{p}.mlp.down.weight"]
+    return out
+
+
+def export_hf(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    tok=None,
+    dtype: str = "bfloat16",
+) -> Path:
+    """Export an attention/GQA/SwiGLU/RMSNorm Thorp checkpoint as a standard HuggingFace model directory.
+
+    Chooses `Qwen3ForCausalLM` when `qk_norm=True` (native QK-norm support in HF Transformers & llama.cpp!)
+    and `LlamaForCausalLM` when `qk_norm=False`.
+    """
+    from safetensors.torch import save_file
+
+    _refuse_experts(spec, weights, "standard HF Llama/Qwen3 export")  # and sinks and block residuals, by name
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    info = _resolved_cfg(spec, weights)
+    if info["ffn"] != "swiglu" or info["norm"] != "rmsnorm":
+        raise ValueError(
+            f"standard HF Llama/Qwen3 export requires feed_forward='swiglu' and norm='rmsnorm', "
+            f"got {info['ffn']!r}/{info['norm']!r}"
+        )
+    if any(".ssm." in k or ".delta." in k for k in weights):
+        raise ValueError("HF Llama/Qwen3 export only applies to attention/GQA hulls (hybrid SSM/DeltaNet uses custom export)")
+
+    hf_weights = map_weights_to_hf(weights, info)
+    t_dtype = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
+    save_file({k: torch.from_numpy(np.asarray(v)).to(t_dtype) for k, v in hf_weights.items()}, str(out_dir / "model.safetensors"))
+
+    model_type = "qwen3" if info["qk_norm"] else "llama"
+    arch = "Qwen3ForCausalLM" if info["qk_norm"] else "LlamaForCausalLM"
+    eos_id = int(getattr(tok, "eos_id", 2)) if tok is not None else 2
+    bos_id = int(getattr(tok, "bos_id", 1)) if tok is not None else 1
+
+    cfg = {
+        "architectures": [arch],
+        "model_type": model_type,
+        "vocab_size": info["vocab"],
+        "hidden_size": info["width"],
+        "intermediate_size": info["intermediate"],
+        "num_hidden_layers": info["layers"],
+        "num_attention_heads": info["heads"],
+        "num_key_value_heads": info["kv_heads"],
+        "head_dim": info["head_dim"],
+        "hidden_act": "silu",
+        "max_position_embeddings": info["context"],
+        "rms_norm_eps": 1e-5,
+        "rope_theta": info["rope_base"],
+        "attention_bias": False,
+        "mlp_bias": False,
+        "tie_word_embeddings": not info["untied"],
+        "bos_token_id": bos_id,
+        "eos_token_id": eos_id,
+        "torch_dtype": dtype,
+    }
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    (out_dir / "generation_config.json").write_text(
+        json.dumps({"bos_token_id": bos_id, "eos_token_id": eos_id, "do_sample": False}, indent=2),
+        encoding="utf-8",
+    )
+    (out_dir / "chat_template.jinja").write_text(NOTHINGUP_CHAT_TEMPLATE, encoding="utf-8")
+    if tok is not None and hasattr(tok, "dir"):
+        for fname in ("tokenizer.json", "spm.model"):
+            src = Path(tok.dir) / fname
+            if src.is_file():
+                (out_dir / ("tokenizer.model" if fname == "spm.model" else fname)).write_bytes(src.read_bytes())
+        (out_dir / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "bos_token": "<bos>",
+                    "eos_token": "<eos>",
+                    "unk_token": "<unk>",
+                    "chat_template": NOTHINGUP_CHAT_TEMPLATE,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    return out_dir
+
+
+def verify_hf_parity(
+    native_model,
+    hf_dir: Path,
+    prompt_ids: list[list[int]],
+    *,
+    atol: float = 1e-3,
+) -> dict:
+    """Load exported HF model via `transformers` and verify exact logit parity against native Thorp model."""
+    from transformers import AutoModelForCausalLM
+
+    cfg_path = Path(hf_dir) / "config.json"
+    cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    trust_remote = bool(cfg_doc.get("auto_map"))
+    hf_model = AutoModelForCausalLM.from_pretrained(
+        str(hf_dir), dtype=torch.float32, trust_remote_code=trust_remote
+    )
+    hf_model.eval()
+    native_model.eval()
+
+    max_diff = 0.0
+    for seq in prompt_ids:
+        t = torch.tensor([seq], dtype=torch.long)
+        with torch.no_grad():
+            want = native_model(t).float().cpu().numpy()
+            got = hf_model(t).logits.float().cpu().numpy()
+        diff = float(np.abs(want - got).max())
+        max_diff = max(max_diff, diff)
+    ok = max_diff <= atol
+    if not ok:
+        raise AssertionError(f"HF export parity failed: max logit diff {max_diff:.6f} > atol {atol}")
+    return {"ok": True, "max_logit_diff": max_diff, "prompts_checked": len(prompt_ids)}
+
+
+# ---------------------------------------------------------------- Pure-Python GGUF v3 writer (F32 / F16 / Q8_0)
+
+_GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
+_GGUF_VERSION = 3
+_GGUF_ALIGN = 32
+_GGUF_TYPE_UINT32 = 4
+_GGUF_TYPE_FLOAT32 = 6
+_GGUF_TYPE_STRING = 8
+_GGUF_TYPE_ARRAY = 9
+_GGML_TYPE_F32 = 0
+_GGML_TYPE_F16 = 1
+_GGML_TYPE_Q4_0 = 2
+_GGML_TYPE_Q8_0 = 8
+
+
+def _gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _gguf_kv(key: str, vtype: int, payload: bytes) -> bytes:
+    return _gguf_str(key) + struct.pack("<I", vtype) + payload
+
+
+def _quantize_q4_0(arr: np.ndarray) -> bytes:
+    """Quantize a float32 tensor whose last dim is divisible by 32 into llama.cpp Q4_0 blocks (18 bytes / 32 weights).
+
+    Block layout: 2-byte fp16 scale `d` + 16 packed uint8 bytes where low nibble holds q[0..15]+8
+    and high nibble holds q[16..31]+8, matching ggml `block_q4_0` exactly.
+    """
+    flat = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1, 32)
+    amax = np.max(np.abs(flat), axis=1)
+    scales = np.where(amax > 0, amax / 7.0, 0.0).astype(np.float16)
+    inv = np.where(scales.astype(np.float32) > 0, 1.0 / scales.astype(np.float32), 0.0)[:, None]
+    q = np.clip(np.rint(flat * inv) + 8.0, 0, 15).astype(np.uint8)
+    packed = (q[:, :16] & 0x0F) | ((q[:, 16:] & 0x0F) << 4)
+    s_bytes = scales.view(np.uint8).reshape(-1, 2)
+    return np.concatenate([s_bytes, packed], axis=1).tobytes()
+
+
+def _quantize_q8_0(arr: np.ndarray) -> bytes:
+    """Quantize a float32 tensor whose last dim is divisible by 32 into llama.cpp Q8_0 blocks."""
+    flat = np.ascontiguousarray(arr, dtype=np.float32).reshape(-1, 32)
+    amax = np.max(np.abs(flat), axis=1)
+    scales = np.where(amax > 0, amax / 127.0, 0.0).astype(np.float16)
+    inv = np.where(scales.astype(np.float32) > 0, 1.0 / scales.astype(np.float32), 0.0)[:, None]
+    quants = np.clip(np.rint(flat * inv), -127, 127).astype(np.int8)
+    # Interleave per block: 2 bytes fp16 scale + 32 bytes int8 quants = 34 bytes/block
+    out = bytearray(flat.shape[0] * 34)
+    s_bytes = scales.view(np.uint8).reshape(-1, 2)
+    q_bytes = quants.view(np.uint8).reshape(-1, 32)
+    combined = np.concatenate([s_bytes, q_bytes], axis=1)
+    out[:] = combined.tobytes()
+    return bytes(out)
+
+
+def _gguf_tensor_name(hf_name: str) -> str:
+    """Convert HF Llama/Qwen3 tensor name to standard llama.cpp GGUF tensor name."""
+    if hf_name == "model.embed_tokens.weight":
+        return "token_embd.weight"
+    if hf_name == "model.norm.weight":
+        return "output_norm.weight"
+    if hf_name == "lm_head.weight":
+        return "output.weight"
+    parts = hf_name.split(".")
+    if len(parts) >= 5 and parts[0] == "model" and parts[1] == "layers":
+        i = parts[2]
+        rest = ".".join(parts[3:])
+        mapping = {
+            "input_layernorm.weight": f"blk.{i}.attn_norm.weight",
+            "post_attention_layernorm.weight": f"blk.{i}.ffn_norm.weight",
+            "self_attn.q_proj.weight": f"blk.{i}.attn_q.weight",
+            "self_attn.k_proj.weight": f"blk.{i}.attn_k.weight",
+            "self_attn.v_proj.weight": f"blk.{i}.attn_v.weight",
+            "self_attn.o_proj.weight": f"blk.{i}.attn_output.weight",
+            "self_attn.q_norm.weight": f"blk.{i}.attn_q_norm.weight",
+            "self_attn.k_norm.weight": f"blk.{i}.attn_k_norm.weight",
+            "mlp.gate_proj.weight": f"blk.{i}.ffn_gate.weight",
+            "mlp.up_proj.weight": f"blk.{i}.ffn_up.weight",
+            "mlp.down_proj.weight": f"blk.{i}.ffn_down.weight",
+        }
+        if rest in mapping:
+            return mapping[rest]
+    return hf_name
+
+
+def export_gguf(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_path: Path,
+    *,
+    tok=None,
+    quant: str = "f16",
+) -> Path:
+    """Write a valid GGUF v3 binary file (`f32`, `f16`, `q8_0`, or `q4_0`) readable by `llama.cpp` / `ollama`."""
+    _refuse_experts(spec, weights, "GGUF export")  # by name, where it died on a missing layers.0.mlp.up.weight
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    info = _resolved_cfg(spec, weights)
+    hf_weights = map_weights_to_hf(weights, info)
+    arch = "qwen3" if info["qk_norm"] else "llama"
+
+    kvs: list[bytes] = [
+        _gguf_kv("general.architecture", _GGUF_TYPE_STRING, _gguf_str(arch)),
+        _gguf_kv("general.name", _GGUF_TYPE_STRING, _gguf_str(str(spec.get("name") or "thorp"))),
+        _gguf_kv(f"{arch}.context_length", _GGUF_TYPE_UINT32, struct.pack("<I", info["context"])),
+        _gguf_kv(f"{arch}.embedding_length", _GGUF_TYPE_UINT32, struct.pack("<I", info["width"])),
+        _gguf_kv(f"{arch}.block_count", _GGUF_TYPE_UINT32, struct.pack("<I", info["layers"])),
+        _gguf_kv(f"{arch}.feed_forward_length", _GGUF_TYPE_UINT32, struct.pack("<I", info["intermediate"])),
+        _gguf_kv(f"{arch}.attention.head_count", _GGUF_TYPE_UINT32, struct.pack("<I", info["heads"])),
+        _gguf_kv(f"{arch}.attention.head_count_kv", _GGUF_TYPE_UINT32, struct.pack("<I", info["kv_heads"])),
+        _gguf_kv(f"{arch}.attention.key_length", _GGUF_TYPE_UINT32, struct.pack("<I", info["head_dim"])),
+        _gguf_kv(f"{arch}.attention.value_length", _GGUF_TYPE_UINT32, struct.pack("<I", info["head_dim"])),
+        _gguf_kv(f"{arch}.attention.layer_norm_rms_epsilon", _GGUF_TYPE_FLOAT32, struct.pack("<f", 1e-5)),
+        _gguf_kv(f"{arch}.rope.freq_base", _GGUF_TYPE_FLOAT32, struct.pack("<f", info["rope_base"])),
+    ]
+    if tok is not None:
+        piece_list = (
+            tok.pieces()
+            if hasattr(tok, "pieces")
+            else ([tok.sp.id_to_piece(i) for i in range(tok.vocab_size)] if hasattr(tok, "sp") else [])
+        )
+        if piece_list:
+            arr_payload = struct.pack("<IQ", _GGUF_TYPE_STRING, len(piece_list)) + b"".join(_gguf_str(p) for p in piece_list)
+            kvs.append(_gguf_kv("tokenizer.ggml.model", _GGUF_TYPE_STRING, _gguf_str("gpt2" if hasattr(tok, "tk") else "llama")))
+            kvs.append(_gguf_kv("tokenizer.ggml.tokens", _GGUF_TYPE_ARRAY, arr_payload))
+            kvs.append(_gguf_kv("tokenizer.ggml.eos_token_id", _GGUF_TYPE_UINT32, struct.pack("<I", int(getattr(tok, "eos_id", 2)))))
+
+    tensor_infos: list[bytes] = []
+    tensor_blobs: list[bytes] = []
+    offset = 0
+    for hf_name, arr in hf_weights.items():
+        gname = _gguf_tensor_name(hf_name)
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        # Keep 1-D norm weights in F32 for numerical accuracy (llama.cpp convention)
+        if a.ndim == 1 or quant == "f32":
+            ttype = _GGML_TYPE_F32
+            blob = a.tobytes()
+        elif quant == "q4_0" and a.shape[-1] % 32 == 0:
+            ttype = _GGML_TYPE_Q4_0
+            blob = _quantize_q4_0(a)
+        elif quant == "q8_0" and a.shape[-1] % 32 == 0:
+            ttype = _GGML_TYPE_Q8_0
+            blob = _quantize_q8_0(a)
+        else:
+            ttype = _GGML_TYPE_F16
+            blob = a.astype(np.float16).tobytes()
+        # GGUF stores dimensions reversed (ne[0] = innermost/fastest-varying axis)
+        dims = list(reversed(a.shape))
+        tinfo = _gguf_str(gname) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        tinfo += struct.pack("<IQ", ttype, offset)
+        tensor_infos.append(tinfo)
+        pad_len = (-len(blob)) % _GGUF_ALIGN
+        tensor_blobs.append(blob + (b"\x00" * pad_len))
+        offset += len(blob) + pad_len
+
+    header = bytearray()
+    header += struct.pack("<IIQQ", _GGUF_MAGIC, _GGUF_VERSION, len(tensor_infos), len(kvs))
+    for kv in kvs:
+        header += kv
+    for ti in tensor_infos:
+        header += ti
+    hpad = (-len(header)) % _GGUF_ALIGN
+    header += b"\x00" * hpad
+
+    with open(out_path, "wb") as f:
+        f.write(header)
+        for blob in tensor_blobs:
+            f.write(blob)
+    return out_path
+
+
+# ---------------------------------------------------------------- Hugging Face export for Ned Kelly hybrid hulls
+
+
+def _export_spm_tokenizer_hf(tok, out_dir: Path) -> dict[str, int]:
+    """Export Thorp's SentencePiece BPE tokeniser into standard HF files (`tokenizer.json`, `tokenizer_config.json`,
+    `special_tokens_map.json`, `tokenizer.model`) so `AutoTokenizer.from_pretrained(out_dir)` works cleanly."""
+    from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
+
+    sp = tok.sp
+    vocab_size = int(sp.get_piece_size())
+    vocab: dict[str, int] = {}
+    added_tokens: list[dict] = []
+    special_ids: dict[str, int] = {}
+
+    for i in range(vocab_size):
+        piece = sp.id_to_piece(i)
+        vocab[piece] = i
+        if sp.is_control(i) or (piece.startswith("<") and piece.endswith(">") and len(piece) > 2):
+            special_ids[piece] = i
+            added_tokens.append(
+                {
+                    "id": i,
+                    "content": piece,
+                    "single_word": False,
+                    "lstrip": False,
+                    "rstrip": False,
+                    "normalized": False,
+                    "special": True,
+                }
+            )
+
+    # Copy raw spm.model if available
+    if hasattr(tok, "dir"):
+        spm_src = Path(tok.dir) / "spm.model"
+        if spm_src.is_file():
+            (out_dir / "tokenizer.model").write_bytes(spm_src.read_bytes())
+
+    # Build a ByteFallback-compatible Metaspace BPE tokenizers.Tokenizer from the SPM model
+    # (or reuse an existing tokenizer.json if the tokeniser dir already holds one).
+    existing_tj = Path(tok.dir) / "tokenizer.json" if hasattr(tok, "dir") else None
+    if existing_tj is not None and existing_tj.is_file():
+        (out_dir / "tokenizer.json").write_bytes(existing_tj.read_bytes())
+    else:
+        # Extract BPE merges from SPM pieces in score order (SentencePiece BPE stores negative rank scores)
+        piece_set = set(vocab.keys())
+        merges: list[tuple[str, str]] = []
+        scored: list[tuple[float, str]] = []
+        for i in range(vocab_size):
+            if sp.is_control(i) or sp.is_unknown(i) or sp.is_byte(i):
+                continue
+            p = sp.id_to_piece(i)
+            if len(p) > 1 and not (p.startswith("<") and p.endswith(">")):
+                scored.append((float(sp.get_score(i)), p))
+        scored.sort(key=lambda t: -t[0])
+        for _, p in scored:
+            for split_idx in range(1, len(p)):
+                left, right = p[:split_idx], p[split_idx:]
+                if left in piece_set and right in piece_set:
+                    merges.append((left, right))
+                    break
+        bpe = models.BPE(vocab=vocab, merges=merges, unk_token="<unk>", byte_fallback=True)
+        hf_tok = Tokenizer(bpe)
+        hf_tok.normalizer = normalizers.Sequence([normalizers.NFC()])  # type: ignore[assignment]
+        hf_tok.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="always")  # type: ignore[assignment]
+        hf_tok.decoder = decoders.Sequence(  # type: ignore[assignment]
+            [
+                decoders.Replace("▁", " "),
+                decoders.ByteFallback(),
+                decoders.Fuse(),
+                decoders.Strip(content=" ", left=1, right=0),
+            ]
+        )
+        tj = json.loads(hf_tok.to_str())
+        tj["added_tokens"] = added_tokens
+        (out_dir / "tokenizer.json").write_text(json.dumps(tj, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    bos_tok = "<bos>" if "<bos>" in special_ids else "<s>"
+    eos_tok = "<end>" if "<end>" in special_ids else ("<eos>" if "<eos>" in special_ids else "</s>")
+    unk_tok = "<unk>"
+    pad_tok = "<pad>" if "<pad>" in special_ids else unk_tok
+
+    (out_dir / "special_tokens_map.json").write_text(
+        json.dumps(
+            {
+                "bos_token": bos_tok,
+                "eos_token": eos_tok,
+                "unk_token": unk_tok,
+                "pad_token": pad_tok,
+                "additional_special_tokens": [
+                    t for t in special_ids if t not in (bos_tok, eos_tok, unk_tok, pad_tok)
+                ],
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "PreTrainedTokenizerFast",
+                "bos_token": bos_tok,
+                "eos_token": eos_tok,
+                "unk_token": unk_tok,
+                "pad_token": pad_tok,
+                "model_max_length": 4096,
+                "clean_up_tokenization_spaces": False,
+                "chat_template": NOTHINGUP_CHAT_TEMPLATE,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return special_ids
+
+
+def render_ned_kelly_model_card(
+    cfg: dict,
+    *,
+    model_name: str = "Ned Kelly 7M",
+    repo_id: str = "NothingUp/Ned-Kelly-7M",
+    run_name: str = "",
+    run_id: str = "",
+    params: int = 0,
+    passport: dict | None = None,
+) -> str:
+    """Render a Hugging Face Model Card (`README.md`) linking to nothingup.org/library and wings."""
+    corpus_ver = ((passport or {}).get("corpus") or {}).get("version") or "au-v10"
+    corpus_digest = (((passport or {}).get("corpus") or {}).get("digest") or "")[:12]
+    tokens_seen = ((passport or {}).get("training") or {}).get("tokens_cumulative") or (
+        ((passport or {}).get("training") or {}).get("tokens_seen")
+    )
+    tok_str = f"{tokens_seen / 1e9:.2f}B" if isinstance(tokens_seen, (int, float)) and tokens_seen > 0 else "7.13B"
+    param_str = f"{params:,}" if params else "6,972,896"
+    corpus_line = f"`{corpus_ver}` (`{corpus_digest}`)" if corpus_digest else f"`{corpus_ver}`"
+
+    return f"""---
+license: cc-by-nc-4.0
+language:
+- en
+library_name: transformers
+pipeline_tag: text-generation
+tags:
+- ned-kelly
+- nothing-up
+- tool-calling
+- mamba-2
+- hybrid
+- australian
+- small-language-model
+- browser-llm
+---
+
+# {model_name}
+
+**{model_name}** is an open, fully receipted **{param_str}-parameter** hybrid parallel Attention + Mamba-2 language model built by **[Nothing Up](https://nothingup.org)** — an Australian non-profit AI lab where every training input, setting, and evaluation reading can be checked end to end.
+
+Ned Kelly 7M is built primarily as a **tiny browser-scale tool caller** (Nothing Up Tool Ontology v2, including `browser.renvois` + Wikipedia grounding, `browser.lookup`, `browser.js`, and Australian classification ratings) with an unmistakably Australian voice.
+
+## Links
+
+- **Live site & browser console:** https://nothingup.org
+- **Try Ned Kelly in your browser tab:** https://nothingup.org/ned-kelly
+- **Full Corpus & Library:** https://nothingup.org/library
+- **Library Wings (5 categories × 5 rooms):** https://nothingup.org/library/wings
+- **Leaderboard & Record Book:** https://nothingup.org/leaderboard
+- **The Charter (5 Articles):** https://nothingup.org/purpose
+- **Licensing:** https://nothingup.org/licensing
+- **The Book (*Nothing Up*):** https://nothingup.org/book
+- **Open-source training harness (GitHub):** https://github.com/Nothing-up/engine
+
+## Architecture & Provenance
+
+| Field | Value |
+|---|---|
+| Parameters | **{param_str}** |
+| Architecture | Parallel Attention ({cfg['num_attention_heads']} heads, head_dim {cfg['head_dim']}, QK-norm, RoPE) + Mamba-2 SSM (`d_inner={cfg['mamba_d_inner']}`, {cfg['mamba_heads']} heads, `d_state={cfg['mamba_d_state']}`, `d_conv={cfg['mamba_d_conv']}`) |
+| Depth × Width | {cfg['num_hidden_layers']} layers × {cfg['hidden_size']} width, SwiGLU (`intermediate_size={cfg['intermediate_size']}`), RMSNorm, tied embeddings |
+| Context window | {cfg['max_position_embeddings']:,} tokens |
+| Tokeniser | {cfg['vocab_size']:,}-piece SentencePiece BPE (`byte_fallback=true`, 19 control tokens) |
+| Tokens read | {tok_str} |
+| Corpus manifest | {corpus_line} — inspect every title, source, rights line, and SHA-256 at https://nothingup.org/library and https://nothingup.org/library/wings |
+| Run | `{run_name or '7m@c9'}`{f' (`{run_id[:12]}`)' if run_id else ''} |
+| Passport | Included in this repository as [`passport.json`](passport.json) (when docked) |
+
+## Quickstart (`transformers`)
+
+Because Ned Kelly uses a custom parallel Attention + Mamba-2 block, pass `trust_remote_code=True` (the self-contained `configuration_ned_kelly.py` and `modeling_ned_kelly.py` files are included in this repo):
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+repo = "{repo_id}"
+tok = AutoTokenizer.from_pretrained(repo)
+model = AutoModelForCausalLM.from_pretrained(repo, trust_remote_code=True, torch_dtype=torch.bfloat16)
+model.eval()
+
+prompt = "<question>What happened in Australian news in the last 4 hours?<answer>"
+inputs = tok(prompt, return_tensors="pt")
+with torch.no_grad():
+    out = model.generate(**inputs, max_new_tokens=96, do_sample=False)
+print(tok.decode(out[0], skip_special_tokens=False))
+```
+
+## What It Does — and What It Does Not
+
+- **Built for:** Fast, local/browser tool calling across Nothing Up’s Tool Ontology v2 (`browser.js`, `browser.renvois`, `browser.lookup`, `browser.read_page`, `internet.news`), delegating calculation and encyclopaedic lookup to tools rather than memorising facts in 7M weights, plus Australian classification rating & declining.
+- **Not built for:** General encyclopaedic trivia from memory (at 7M parameters, zero-shot ARC is near chance), long-form creative writing, or native internal chain-of-thought reasoning (for native reasoning and child-safety education, see **Edith Cowan 70M** on [nothingup.org/leaderboard](https://nothingup.org/leaderboard)).
+
+## Licensing
+
+- **Model weights & corpus:** [CC BY-NC 4.0](LICENSE) — train, run, and share freely for any non-commercial purpose with attribution. Commercial release requires prior written approval from Nothing Up. See [NOTICE.md](NOTICE.md) and https://nothingup.org/licensing.
+- **Code & modeling files (`configuration_ned_kelly.py`, `modeling_ned_kelly.py`):** Apache-2.0.
+"""
+
+
+def export_hf_ned_kelly(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    tok=None,
+    dtype: str = "bfloat16",
+    passport: dict | None = None,
+    model_name: str = "Ned Kelly 7M",
+    repo_id: str = "NothingUp/Ned-Kelly-7M",
+    run_name: str = "",
+    run_id: str = "",
+) -> Path:
+    """Export a Ned Kelly / Edith Cowan hybrid parallel Attention + Mamba-2 checkpoint to Hugging Face Transformers.
+
+    Writes `config.json` (with `auto_map`), standalone `configuration_ned_kelly.py` and `modeling_ned_kelly.py`,
+    `model.safetensors`, `generation_config.json`, `chat_template.jinja`, tokenizer files, `LICENSE`, `NOTICE.md`,
+    optional `passport.json`, and `README.md`.
+    """
+    from safetensors.torch import save_file
+
+    m = spec.get("model") or {}
+    _refuse_experts(spec, weights, "Ned Kelly HF export")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    info = _resolved_cfg(spec, weights)
+    e = components.ext_switches(m)
+    mixer = str(e.get("mixer") or m.get("mixer") or "parallel")
+    if mixer not in ("parallel", "attention", "mamba2"):
+        raise ValueError(f"Ned Kelly HF export supports parallel/attention/mamba2 mixers, got {mixer!r}")
+
+    # Derive Mamba-2 dimensions directly from weights when present
+    mamba_cfg = e.get("mamba") or {}
+    mamba_d_inner = int(weights["layers.0.ssm.norm.weight"].shape[0]) if "layers.0.ssm.norm.weight" in weights else int(mamba_cfg.get("expand", 2)) * info["width"]
+    mamba_heads = int(weights["layers.0.ssm.A_log"].shape[0]) if "layers.0.ssm.A_log" in weights else int(mamba_cfg.get("heads") or max(1, mamba_d_inner // 32))
+    mamba_head_dim = mamba_d_inner // mamba_heads
+    if "layers.0.ssm.conv_w" in weights:
+        conv_dim = int(weights["layers.0.ssm.conv_w"].shape[0])
+        mamba_d_conv = int(weights["layers.0.ssm.conv_w"].shape[1])
+        mamba_d_state = (conv_dim - mamba_d_inner) // 2
+    else:
+        mamba_d_conv = int(mamba_cfg.get("d_conv", 4))
+        mamba_d_state = int(mamba_cfg.get("d_state", 16))
+
+    t_dtype = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
+    tensors = {k: torch.from_numpy(np.asarray(v)).to(t_dtype) for k, v in weights.items()}
+    save_file(tensors, str(out_dir / "model.safetensors"))
+
+    special_ids: dict[str, int] = {}
+    if tok is not None:
+        special_ids = _export_spm_tokenizer_hf(tok, out_dir)
+
+    bos_id = int(special_ids.get("<bos>", getattr(tok, "bos_id", 1) if tok is not None else 4))
+    eos_ids = sorted(
+        {
+            i
+            for i in (
+                special_ids.get("<end>"),
+                special_ids.get("<eos>"),
+                int(getattr(tok, "eos_id", 2)) if tok is not None else 2,
+            )
+            if isinstance(i, int) and i >= 0
+        }
+    )
+    primary_eos = special_ids.get("<end>", eos_ids[0] if eos_ids else 2)
+
+    cfg = {
+        "architectures": ["NedKellyForCausalLM"],
+        "auto_map": {
+            "AutoConfig": "configuration_ned_kelly.NedKellyConfig",
+            "AutoModelForCausalLM": "modeling_ned_kelly.NedKellyForCausalLM",
+        },
+        "model_type": "ned_kelly",
+        "vocab_size": info["vocab"],
+        "hidden_size": info["width"],
+        "intermediate_size": info["intermediate"],
+        "num_hidden_layers": info["layers"],
+        "num_attention_heads": info["heads"],
+        "num_key_value_heads": info["kv_heads"],
+        "head_dim": info["head_dim"],
+        "max_position_embeddings": info["context"],
+        "rms_norm_eps": 1e-5,
+        "rope_theta": info["rope_base"],
+        "qk_norm": info["qk_norm"],
+        "tie_word_embeddings": not info["untied"],
+        "mixer": mixer,
+        "feed_forward": info["ffn"],
+        "mamba_expand": max(1, mamba_d_inner // info["width"]),
+        "mamba_d_inner": mamba_d_inner,
+        "mamba_heads": mamba_heads,
+        "mamba_head_dim": mamba_head_dim,
+        "mamba_d_state": mamba_d_state,
+        "mamba_d_conv": mamba_d_conv,
+        "mamba_chunk_size": int(mamba_cfg.get("chunk", 64)),
+        "bos_token_id": bos_id,
+        "eos_token_id": eos_ids if len(eos_ids) > 1 else primary_eos,
+        "pad_token_id": 0,
+        "torch_dtype": dtype,
+    }
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "generation_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token_id": bos_id,
+                "eos_token_id": eos_ids if len(eos_ids) > 1 else primary_eos,
+                "pad_token_id": 0,
+                "do_sample": False,
+                "max_new_tokens": 256,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (out_dir / "chat_template.jinja").write_text(NOTHINGUP_CHAT_TEMPLATE, encoding="utf-8")
+
+    # Copy standalone configuration_ned_kelly.py and modeling_ned_kelly.py
+    pkg_dir = Path(__file__).resolve().parent / "hf_ned_kelly"
+    for fname in ("configuration_ned_kelly.py", "modeling_ned_kelly.py"):
+        (out_dir / fname).write_text((pkg_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Copy licence & notice from repository root if present
+    repo_root = Path(__file__).resolve().parents[3]
+    for src_name, dst_name in (("LICENSE-DATA", "LICENSE"), ("NOTICE.md", "NOTICE.md")):
+        src = repo_root / src_name
+        if src.is_file():
+            (out_dir / dst_name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+    if passport is not None:
+        (out_dir / "passport.json").write_text(json.dumps(passport, indent=2) + "\n", encoding="utf-8")
+
+    total_params = sum(int(np.asarray(v).size) for v in weights.values())
+    readme = render_ned_kelly_model_card(
+        cfg,
+        model_name=model_name,
+        repo_id=repo_id,
+        run_name=run_name or str(spec.get("name") or ""),
+        run_id=run_id,
+        params=total_params,
+        passport=passport,
+    )
+    (out_dir / "README.md").write_text(readme, encoding="utf-8")
+    return out_dir

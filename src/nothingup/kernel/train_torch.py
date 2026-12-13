@@ -1,0 +1,1658 @@
+"""The training loop of train.py on PyTorch, for NVIDIA GPUs (CUDA), with the CPU for the tests.
+
+Chosen per voyage by `model.backend: torch` in the spec (part of the run id) or NOTHINGUP_BACKEND=torch in the
+environment (not part of it): thorp/models/backend.py. train.train hands such a voyage here; everything
+that is not arithmetic (the spec, preparation, the data stream, the ledger, the evaluators, the scaffold's
+schedule and checks) is train.py's own, imported, so the two loops cannot drift apart on those.
+
+What is the same as the MLX loop, by construction:
+- the model (thorp/models/gpt_torch.py: the same architecture, parameter names and shapes);
+- fp32 master weights, the model computing in the spec's precision (bf16 unless fp32), gradients taken
+  through the compute weights and cast to fp32;
+- the optimiser: MLX's AdamW exactly (decoupled decay applied first, no bias correction), and MLX's
+  clip_grad_norm (scale by max_norm / (norm + 1e-6) when above);
+- every loss term: cross-entropy, distillation from a teacher, the copy-weighted tack (induction,
+  duplicate, conclusion), the metre scaffold with its phases and starts, each head's own schedule, a teacher's
+  heads as targets and the probe phase, the comparator and bridge riddles;
+- checkpoints: the same files (model.safetensors, optimizer.safetensors, state.json) with the same names
+  (MLX's optimizer layout: "<param>.m", "<param>.v", "step", "learning_rate"), so a checkpoint written by
+  either backend resumes or is scored by the other;
+- the ledger rows: the same metric names every step and every METRICS_EVERY steps (the sieves).
+
+What this loop has not been taught it refuses (refuse_unsupported, below): a spec is read against the keys the loop
+honours before any work is done, so a key train.py learns and this file does not is an error here, never a voyage
+that quietly trains something else.
+
+What is not: the random initialisation (torch's generator, not MLX's, so a torch voyage starts from other
+weights unless it is seeded from a checkpoint) and the floating-point order of the kernels.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from nothingup.kernel.distributed import Zero1ShardedOptimizer
+
+from nothingup.kernel import align_adapt, paths, protocols
+from nothingup.kernel import train_common as T
+from nothingup.kernel.spec import UnsupportedSpec
+from nothingup.kernel.step_torch import (  # noqa: F401
+    HONOURED,
+    OPAQUE,
+    UNSUPPORTED,
+    AdamW,
+    Muon,
+    _flat_np,
+    _maybe_pull_cloud_checkpoint,
+    _strip_none,
+    _tril,
+    align_head_losses,
+    align_loss_torch,
+    backward_accumulated,
+    backward_split,
+    build_model,
+    ce_chunked,
+    clip_grad_norm,
+    compute_dtype,
+    copy_mask,
+    copy_weighted,
+    device,
+    drain_grads,
+    drain_pending_steps,
+    fused_linear_ce_zloss,
+    hardware,
+    init_model,
+    is_sync_step,
+    load_flat,
+    load_master,
+    load_model,
+    load_teacher,
+    make_muon,
+    metre_flags,
+    metre_target,
+    peak_memory_gb,
+    refuse_unsupported,
+    riddle_batch_torch,
+    riddle_losses,
+    save_checkpoint,
+    save_checkpoint_flat,
+    save_flat,
+    scaffold_head_losses,
+    scaffold_loss,
+    seeded_master,
+    set_state,
+    set_weights,
+    sieves_keep_cpu,
+    split_state,
+    start_qat,
+    state_np,
+    structured_decision_loss,
+    teacher_targets,
+    topk_batch_slice,
+    transplant_heads,
+)
+
+tokmod = protocols.hook_proxy("tokeniser_mod")
+_ledger = protocols.hook_proxy("ledger_mod")
+
+
+def Ledger(*a, **k):
+    return _ledger.Ledger(*a, **k)
+
+
+def reader(*a, **k):
+    return _ledger.reader(*a, **k)
+
+
+def recorder(*a, **k):
+    return _ledger.recorder(*a, **k)
+
+
+def train(
+    spec: dict, prep, rec: Any = None, stop_after: int | None = None, log=None
+) -> dict:
+    """train.train on PyTorch: train (or resume) the run this spec describes."""
+    refuse_unsupported(spec)  # before any work: a key this loop would pass over is a refusal, never a silent drift
+    MetricBuffer, flush_every = _ledger.MetricBuffer, _ledger.flush_every
+
+    rec = rec or recorder()
+    buf = MetricBuffer(rec, every=flush_every(spec))  # the per-step metrics, as train.train writes them (item 4)
+    with T.stoppable():  # SIGTERM/SIGHUP: checkpoint the step under way and stop, as train.train (item 10)
+        try:
+            return _train(spec, prep, rec, buf, stop_after, log)
+        except BaseException:
+            buf.flush_quietly()
+            raise
+
+
+def _train(spec: dict, prep, rec: Any, buf, stop_after: int | None, log) -> dict:
+    """train's loop; `buf` holds the per-step metrics until they are flushed (train._train's rules)."""
+    from nothingup.kernel import distributed, megashards, object_store, rl_runner, train_common
+    from nothingup.kernel.models import packing
+
+    dist_ctx = distributed.init_distributed()
+    try:
+        if rl_runner.is_rl_spec(spec):
+            return rl_runner.run_chartered_rl_voyage(spec, prep, rec, buf, stop_after, log, dist_ctx)
+        return _train_body(
+            spec, prep, rec, buf, stop_after, log, dist_ctx, distributed, megashards, object_store, train_common, packing
+        )
+    finally:
+        distributed.cleanup_distributed(dist_ctx)
+
+
+def _train_body(
+    spec: dict,
+    prep,
+    rec: Any,
+    buf,
+    stop_after: int | None,
+    log,
+    dist_ctx,
+    distributed,
+    megashards,
+    object_store,
+    train_common,
+    packing,
+) -> dict:
+    from nothingup.kernel import distributed
+
+    rid = T.run_id(spec)
+    log = log or (T.Log(paths.runs_dir() / f"{rid}.log") if dist_ctx.is_main else (lambda *_a: None))
+    buf.log = log
+    o, m = spec["optim"], spec["model"]
+    precision = o.get("precision", "bf16")
+    tok = prep.tokeniser
+    ms_dir = spec["data"].get("megashards")
+    stream = train_common.build_stream(
+        spec,
+        prep,
+        cards=(dist_ctx.rank, dist_ctx.world_size),
+        barrier_fn=lambda: distributed.barrier(dist_ctx),
+    )
+    total = stream.total_steps
+
+    dev = distributed.device_for(dist_ctx)
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    raw_model = build_model(spec, tok.vocab_size, dev)
+    raw_model.grad_checkpoint = bool(o.get("grad_checkpoint", False))
+    counts = raw_model.parameter_counts()
+    from nothingup.kernel import execution as execution_mod
+
+    exec_profile = execution_mod.resolve_execution_profile(
+        spec,
+        world_size=dist_ctx.world_size,
+        total_params=int(counts.get("total") or 0),
+    )
+    _exec_prof_token = execution_mod._ACTIVE_PROFILE.set(exec_profile)
+    unaligned = execution_mod.check_tensor_core_alignment(raw_model, exec_profile.tensor_core_align)
+    if unaligned:
+        execution_mod._ACTIVE_PROFILE.reset(_exec_prof_token)
+        raise UnsupportedSpec(
+            f"execution.tensor_core_align={exec_profile.tensor_core_align}: "
+            f"{len(unaligned)} unaligned linear(s): {', '.join(unaligned[:4])}"
+        )
+    master = {k: p.detach().float().clone() for k, p in raw_model.named_parameters()}
+    # (3 December) training state that is not a weight (GPTExt.state_tensors, a routing bias) and loss terms a block adds
+    # itself (GPTExt.has_aux, a mixture of experts' balancing loss): both False for every model before that date
+    has_state = bool(raw_model.state_tensors()) if hasattr(raw_model, "state_tensors") else False
+    has_aux = bool(raw_model.has_aux()) if hasattr(raw_model, "has_aux") else False
+    raw_model.to(compute_dtype(precision))
+    mup_scales = raw_model.mup_lr_scales() if hasattr(raw_model, "mup_lr_scales") else {}
+    opt = AdamW(
+        o["lr"],
+        o["betas"],
+        o["weight_decay"],
+        fused=(dev.type == "cuda" and os.environ.get("NOTHINGUP_TORCH_FUSED", "1") != "0"),
+    )
+    muon, muon_keys = make_muon(o, master, log)
+    if muon is not None and muon.rms_match and mup_scales:
+        log(
+            "Muon rms_match already scales 2-D updates by width: skipping model.mup 1/width_mult "
+            "lr_scales on Muon parameters to avoid double-scaling LR and weight decay"
+        )
+
+    # Open cloud object store (Azure Blob / R2 / S3) on main rank for auto-resume + async checkpoint uploads
+    cloud_store = object_store.open_store() if dist_ctx.is_main else None
+
+    start, tokens_seen, wall_before = 0, 0, 0.0
+    ckpt = T.latest_checkpoint(rid)
+    if ckpt is None and cloud_store is not None:
+        _maybe_pull_cloud_checkpoint(rid, cloud_store, log)
+    if ckpt is None and dist_ctx.is_distributed:
+        distributed.barrier(dist_ctx)
+    if ckpt is None:
+        ckpt = T.latest_checkpoint(rid)
+    resumed_state: dict = {}
+    seed = spec.get("seeded_from")
+    inherit = None
+    if seed:
+        grown, inherit = seeded_master(spec, seed, master, tok.vocab_size, log, tokeniser_id=tok.id)
+        if ckpt is None:
+            master = grown
+    handed = None
+    if spec.get("transplant") and ckpt is None:
+        master, handed = transplant_heads(spec, master, log)
+    dist_strategy = exec_profile.dist_strategy
+    if dist_strategy not in ("ddp", "zero1"):
+        raise UnsupportedSpec(f"NOTHINGUP_DIST_STRATEGY={dist_strategy}: the torch loop supports ddp or zero1")
+    use_zero1 = dist_strategy == "zero1"
+    flat_ckpt: dict[str, np.ndarray] | None = None
+    if ckpt is not None:
+        st = train_common.checkpoint_state(ckpt, tok.id)  # refused when its tokeniser is not this sailing's
+        resumed_state = st
+        start, tokens_seen, wall_before = st["step"], st["tokens_seen"], st["wall_seconds"]
+        # state that is not a weight (a routing bias) rides in model.safetensors but stays out of the master weights
+        master, ckpt_state = split_state(raw_model, load_master(ckpt, dev))
+        set_state(raw_model, ckpt_state)
+        flat_ckpt = load_flat(ckpt / "optimizer.safetensors")
+        if not use_zero1:
+            opt.load_flat(flat_ckpt, dev)
+            if muon is not None:
+                muon.load_flat(flat_ckpt, dev)
+        if dist_ctx.is_main:
+            rec.truncate_after(rid, start)
+        log(f"resuming {rid[:12]} from {ckpt.name}")
+    distributed.broadcast_from_main(master, dist_ctx)  # every card from the main card's weights (a no-op on one card)
+    set_weights(raw_model, master)
+    sieves_init_master = (
+        {k: v.detach().float().cpu().clone() for k, v in master.items()}
+        if (use_zero1 or exec_profile.ema_device == "cpu")
+        else None
+    )
+    zero1_opt: Zero1ShardedOptimizer | None = None
+    if use_zero1:
+        z1: Zero1ShardedOptimizer = distributed.Zero1ShardedOptimizer(
+            dict(raw_model.named_parameters()),
+            dist_ctx,
+            initial_master=master,
+            lr=float(o["lr"]),
+            betas=tuple(o["betas"]),
+            weight_decay=float(o["weight_decay"]),
+            grad_clip=float(o["grad_clip"]),
+            muon_keys=muon_keys,
+            muon_lr=float(muon.learning_rate) if muon is not None else 0.02,
+            muon_momentum=float(muon.momentum) if muon is not None else 0.95,
+            muon_weight_decay=float(muon.weight_decay) if muon is not None else 0.01,
+            muon_nesterov=bool(muon.nesterov) if muon is not None else True,
+            muon_ns_steps=int(muon.ns_steps) if muon is not None else 5,
+            muon_rms_match=bool(muon.rms_match) if muon is not None else False,
+            muon_decoupled_wd=bool(muon.decoupled_wd) if muon is not None else False,
+        )
+        if flat_ckpt is not None:
+            z1.load_flat_np(flat_ckpt, dev)
+        master = z1.master  # free unowned FP32 master weights on every rank
+        log(
+            f"ZeRO-1 sharded optimizer enabled: rank {dist_ctx.rank}/{dist_ctx.world_size} owns "
+            f"{len(z1.owned_keys)}/{len(z1.all_keys)} tensors"
+        )
+        zero1_opt = z1
+    raw_model.train()
+    if o.get("fp8"):
+        from nothingup.kernel import quant_train
+
+        try:
+            fp8_name = quant_train.select_fp8_recipe(requested=o["fp8"], width=int(m["width"]), log=log)
+            n_fp8, n_lin, share = quant_train.enable_fp8(raw_model, recipe=fp8_name)
+        except (RuntimeError, ValueError) as e:
+            raise UnsupportedSpec(str(e)) from e
+        log(f"FP8 linear training ({fp8_name}): {n_fp8} of {n_lin} linears inside the layers, {share:.0%} of their "
+            "weights (the rest stay bf16: a side not a multiple of 16)")  # fmt: skip
+        if share < 0.99:
+            log(
+                f"WARNING: FP8 coverage on {m.get('preset')} is {share:.1%} (< 99%); ensure width and SwiGLU "
+                f"intermediate dim (ffn_ratio, e.g. 2.7 or 2.75) are multiples of 16/64/128 for Tensor Core saturation"
+            )
+    qat_cfg = o.get("qat")
+    qat_enabled = False
+    qat_start_step = (
+        int(total * float(qat_cfg.get("start_frac", 0.9)))
+        if isinstance(qat_cfg, dict)
+        else (int(total * 0.9) if qat_cfg else total + 1)
+    )
+    model = raw_model
+
+    ckpt_uploader = object_store.AsyncCheckpointUploader(cloud_store, rid, log=log) if cloud_store else None
+
+    run_state = cast(Any, protocols.get_hook("run_state_mod"))()
+
+    if dist_ctx.is_main:
+        train_common.record_start(
+            spec,
+            rid,
+            prep,
+            stream,
+            counts,
+            rec,
+            log,
+            start=start,
+            handed=handed,
+            # the megashard ARTIFACT is for a stream that IS a megashard reader (it carries `.manifest`); `data.mix`
+            # ("rows"/true) is the classic mixed reader, whose stream has none (1 Dec: every torch box died on it)
+            megashards=bool(ms_dir or hasattr(stream, "manifest")),
+            hardware=hardware(dev) + (f" x{dist_ctx.world_size}" if dist_ctx.is_distributed else ""),
+        )
+
+    log(
+        f"run {rid} ({spec.get('name')}): {m['preset']} {counts}, {total} steps x "
+        f"{stream.tokens_per_step} tokens, {stream.unique_tokens} unique tokens/pass; "
+        f"torch on {dev} (world={dist_ctx.world_size})"
+    )
+    # the tokens one pass reads on this box (26 November): NOTHINGUP_MICRO_BATCH, set by the charter's pass trial on the box,
+    # in place of `optim.micro_batch`. A machine setting, not the voyage's: the batch, the steps and the schedule are
+    # the spec's, and with the micro-steps summed in float32 (drain_grads) the gradient is the same whatever the passes.
+    o_pass = o
+    if os.environ.get("NOTHINGUP_MICRO_BATCH"):
+        o_pass = {**o, "micro_batch": int(os.environ["NOTHINGUP_MICRO_BATCH"])}
+    rows_here = max(1, stream.tokens_per_step // int(m["context"])) // dist_ctx.world_size
+    if dist_ctx.is_distributed and (stream.tokens_per_step // int(m["context"])) % dist_ctx.world_size:
+        raise UnsupportedSpec(f"{stream.tokens_per_step // int(m['context'])} windows a step do not share evenly over "
+                              f"{dist_ctx.world_size} cards")  # fmt: skip
+    T.micro_rows(o_pass, int(m["context"]), rows_here)  # refused here, before a step, if the passes do not divide the card's windows
+    if (m.get("stretch") or {}).get("to"):
+        # the long windows too (27 November): each card's share of them, and this box's pass size, checked before the
+        # first step rather than found out at the stretch, most of the way through the voyage
+        to = int(m["stretch"]["to"])
+        rows_to = max(1, stream.tokens_per_step // to)
+        if rows_to % dist_ctx.world_size:
+            raise UnsupportedSpec(f"the stretch's {rows_to} windows of {to} a step do not share evenly over {dist_ctx.world_size} cards")
+        try:
+            T.micro_rows(o_pass, to, rows_to // dist_ctx.world_size)
+        except ValueError as e:
+            raise UnsupportedSpec(f"model.stretch to {to}: {e}") from e
+    for ph_raw in spec.get("phases") or ():
+        ph_d = ph_raw.to_raw_dict() if hasattr(ph_raw, "to_raw_dict") else dict(ph_raw)
+        ph_ctx = int(ph_d.get("context") or m["context"])
+        ph_bt = int(ph_d.get("batch_tokens") or stream.tokens_per_step)
+        rows_ph = max(1, ph_bt // ph_ctx)
+        if dist_ctx.is_distributed and rows_ph % dist_ctx.world_size:
+            raise UnsupportedSpec(
+                f"phase {ph_d.get('name')!r}: {rows_ph} windows of {ph_ctx} a step do not share evenly over {dist_ctx.world_size} cards"
+            )
+        ph_o = {**o_pass, "micro_batch": int(ph_d["micro_batch"])} if ph_d.get("micro_batch") else o_pass
+        # Cap micro_batch to per-card batch tokens when context stretches so 1 pass = full local batch cleanly
+        card_bt = (rows_ph // dist_ctx.world_size) * ph_ctx
+        if ph_o.get("micro_batch") and int(ph_o["micro_batch"]) > card_bt:
+            ph_o = {**ph_o, "micro_batch": card_bt}
+        try:
+            T.micro_rows(ph_o, ph_ctx, rows_ph // dist_ctx.world_size)
+        except ValueError as e:
+            raise UnsupportedSpec(f"phase {ph_d.get('name')!r} (context {ph_ctx}): {e}") from e
+    if o_pass.get("micro_batch"):
+        log(
+            f"gradient accumulation: {int(o_pass['micro_batch'])} tokens a micro-step"
+            + (f" (NOTHINGUP_MICRO_BATCH; the spec says {o.get('micro_batch')})" if o_pass is not o else "")
+            + f", summed in float32; the effective batch stays {stream.tokens_per_step} tokens"
+        )
+    wire_bf16 = dist_ctx.is_distributed and (
+        distributed.grad_comm_dtype() != torch.float32 or exec_profile.grad_comm_dtype == "bf16"
+    )
+    muon_shared = muon is not None and distributed.muon_shard_wanted(dist_ctx) and not use_zero1
+    if dist_ctx.is_distributed:
+        log(f"{dist_ctx.world_size} cards, {rows_here} windows each a step; gradients averaged in float32"
+            + ("; ZeRO-1 sharded master & optimizer" if use_zero1 else "")
+            + ("; sent between the cards in bf16 (NOTHINGUP_GRAD_DTYPE): no longer the one-card gradient to the last bit" if wire_bf16 else "")
+            + ("; Muon's Newton-Schulz passes shared over the cards (NOTHINGUP_MUON_SHARD)" if muon_shared else ""))  # fmt: skip
+    if dist_ctx.is_main and (o_pass is not o or dist_ctx.is_distributed or use_zero1 or "execution" in spec):
+        rec.artifact(rid, start, "machine", "", "", json.dumps({
+            "cards": dist_ctx.world_size, "micro_batch": o_pass.get("micro_batch"), "spec_micro_batch": o.get("micro_batch"),
+            **exec_profile.to_machine_artifact(),
+            **({"grad_overlap": True} if dist_ctx.is_distributed and distributed.overlap_wanted() and not use_zero1 else {}),
+            **({"grad_dtype": "bf16"} if wire_bf16 else {}), **({"muon_shard": True} if muon_shared else {})}))  # fmt: skip
+
+    cw = o.get("copy_weight")
+    markers = (
+        torch.as_tensor(T.conclusion_ids(tok), dtype=torch.long, device=dev)
+        if cw and cw.get("kind") == "conclusion"
+        else None
+    )
+    if markers is not None:
+        log(f"conclusion-weighted tack: {markers.numel()} marker pieces, alpha {cw['alpha']}")
+    teach = o.get("teacher")
+    teacher = load_teacher(teach, spec, tok.vocab_size, log) if teach else None
+    dtk_cfg = o.get("distill_topk")
+    dtk_reader = None
+    dtk_alpha, dtk_temp = 0.5, 1.0
+    dtk_last: dict[str, float] = {}
+    if dtk_cfg:
+        from nothingup.kernel import distill
+
+        dtk_reader = distill.TopKLogitReader(paths.resolve(dtk_cfg["path"]))
+        dtk_alpha = float(dtk_cfg.get("alpha", 0.5))
+        dtk_temp = float(dtk_cfg.get("temperature", 1.0))
+        log(
+            f"offline top-K logit distillation: {dtk_cfg['path']} (teacher={dtk_reader.meta.get('teacher')}, "
+            f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp})"
+        )
+
+    loss_mask_mode = o.get("loss_mask")
+    has_phases = bool(spec.get("phases"))
+    from nothingup.kernel import curriculum as curriculum_mod
+
+    curriculum_ctrl = (
+        curriculum_mod.CurriculumController.from_spec(spec, total_steps=total, tokens_per_step=stream.tokens_per_step)
+        if has_phases
+        else None
+    )
+    # A phase's `until_tokens` bounds the voyage, not only its schedule window (1 December: the hull screen's
+    # 2.5B cap was declared in the spec, the phase was compiled, and the loop still trained the whole 11.38B diet).
+    # Resolved BEFORE `ema_start_step`, `qat_start_step`, and `plateau_step` so start fractions use the bounded total!
+    if curriculum_ctrl is not None and curriculum_ctrl.phases:
+        last_end = int(curriculum_ctrl.phases[-1].end_step)
+        if 0 < last_end < total:
+            total = last_end
+            qat_start_step = (
+                int(total * float(qat_cfg.get("start_frac", 0.9)))
+                if isinstance(qat_cfg, dict)
+                else (int(total * 0.9) if qat_cfg else total + 1)
+            )
+    boundary_steps = curriculum_ctrl.boundary_steps() if curriculum_ctrl is not None else frozenset()
+    any_phase_assistant_mask = bool(
+        loss_mask_mode == "assistant"
+        or (curriculum_ctrl is not None and any(p.loss_mask == "assistant" for p in curriculum_ctrl.phases))
+    )
+    span_ids = packing.assistant_span_ids(tok) if loss_mask_mode == "assistant" else None
+    phase_span_ids = packing.assistant_span_ids(tok) if any_phase_assistant_mask else None
+    active_phase_loss_mask: list[str | None] = [loss_mask_mode]
+
+    ema_cfg = o.get("ema")
+    ema_weights: dict[str, torch.Tensor] | None = None
+    ema_decay = 0.999
+    ema_start_step = total + 1
+    ema_every = 1
+    ema_updates = 0
+    _total_params_est = int(counts.get("total") or 0)
+    ema_on_cpu = exec_profile.ema_device == "cpu"
+    ema_cpu_runner: execution_mod.AsyncCpuEma | None = None
+    if ema_cfg:
+        if isinstance(ema_cfg, (int, float)):
+            ema_decay = float(ema_cfg)
+            ema_start_step = 0
+            if _total_params_est > 50_000_000:
+                ema_every = 10
+        else:
+            ema_decay = float(ema_cfg.get("decay", 0.999))
+            ema_start_step = int(total * float(ema_cfg.get("start_frac", 0.8)))
+            if "every_steps" in ema_cfg and ema_cfg["every_steps"] is not None:
+                ema_every = max(1, int(ema_cfg["every_steps"]))
+            elif _total_params_est > 50_000_000:
+                ema_every = 10
+            if "device" in ema_cfg and ema_cfg["device"] is not None:
+                ema_on_cpu = str(ema_cfg["device"]).lower() == "cpu"
+        ema_dev = torch.device("cpu") if ema_on_cpu else dev
+        if ckpt is not None and (ckpt / "ema.safetensors").exists():
+            ema_weights = {
+                k: (
+                    torch.from_numpy(v.astype(np.float32)).pin_memory()
+                    if (ema_on_cpu and dev.type == "cuda")
+                    else torch.from_numpy(v.astype(np.float32)).to(ema_dev)
+                )
+                for k, v in load_flat(ckpt / "ema.safetensors").items()
+                if k in master
+            }
+            ema_updates = int(resumed_state.get("ema_updates", 0))
+            log(f"resumed EMA shadow weights ({ema_updates} updates, decay={ema_decay}, device={ema_dev.type})")
+        else:
+            log(
+                f"EMA weights enabled: decay={ema_decay}, start_step={ema_start_step}/{total}, "
+                f"every={ema_every}, device={ema_dev.type}"
+            )
+        if ema_on_cpu:
+            ema_cpu_runner = execution_mod.AsyncCpuEma(dev, initial_weights=ema_weights)
+
+    # Resolve optional StructuredDecisionLoss slots (`optim.decision_loss`, e.g. `<rate>` -> `<G>..<RC>`)
+    dl_cfg = o.get("decision_loss")
+    if hasattr(dl_cfg, "to_raw_dict"):
+        dl_cfg = dl_cfg.to_raw_dict()
+    dl_weight = float(dl_cfg.get("weight", 1.0)) if isinstance(dl_cfg, dict) else 0.0
+    decision_slots: list[dict[str, Any]] = []
+    decision_last: dict[str, torch.Tensor] = {}
+    if isinstance(dl_cfg, dict) and dl_weight > 0.0:
+        for slot in dl_cfg.get("slots") or []:
+            s_dict = slot.to_raw_dict() if hasattr(slot, "to_raw_dict") else dict(slot)
+            trig_ids = list(tok.encode(str(s_dict["trigger_token"])))
+            cls_ids = [list(tok.encode(str(c)))[-1] for c in (s_dict.get("classes") or []) if list(tok.encode(str(c)))]
+            if trig_ids and len(cls_ids) >= 2:
+                decision_slots.append(
+                    {
+                        "trigger_id": int(trig_ids[-1]),
+                        "class_ids": cls_ids,
+                        "ordered": bool(s_dict.get("ordered", True)),
+                        "emd_weight": float(s_dict.get("emd_weight", 0.25)),
+                        "label_smoothing": float(s_dict.get("label_smoothing", 0.02)),
+                        "class_weights": s_dict.get("class_weights"),
+                    }
+                )
+        if decision_slots:
+            log(f"StructuredDecisionLoss enabled: {len(decision_slots)} slot(s), weight={dl_weight}")
+
+    doc_eos_id = int(tok.eos_id) if getattr(raw_model, "doc_mask", False) else None
+    mtp_depth = int(getattr(raw_model, "mtp", 0) or 0)
+    mtp_weight = float(o.get("mtp_weight", 0.3)) if mtp_depth > 0 else 0.0
+    mtp_last: dict[str, torch.Tensor] = {}
+    if mtp_depth > 0 and mtp_weight > 0:
+        log(f"Multi-Token Prediction (MTP): depth={mtp_depth}, weight={mtp_weight} (zero inference params)")
+    plateau_step = (
+        train_common.wsd_plateau_step(total, o)
+        if spec.get("checkpoint", {}).get("save_plateau", o.get("schedule") in ("wsd", "wsd-slope"))
+        else None
+    )
+    stretch_cfg = train_common.stretch_schedule(spec, total)
+    stretch_applied = False
+
+    sc = o.get("scaffold")
+    if sc and not (sc.get("heads") or sc.get("riddles")):
+        log("scaffold skipped: the scaffold names no heads or riddles")
+        sc = None
+    al = o.get("align")
+    aligner = None
+    if al:
+        from nothingup.kernel import align as align_mod
+
+        aligner = align_mod.Aligner(al, raw_model.cfg.layers, raw_model.cfg.heads, seed=spec["seed"], log=log)
+        log(f"attention alignment to {aligner.maps.meta['teacher']} ({al['maps']}): "
+            + ", ".join(f"{li}.{hi}<-{k}" for (li, hi), k in zip(aligner.slots, aligner.keys, strict=True))
+            + f"; {aligner.windows} windows a step; weight {al.get('weight', 1.0)} to {al.get('hold', 0)}, "
+            f"faded by {al.get('fade')}")  # fmt: skip
+    # the pull adjusted as the voyage learns (21 November, thorp/align_adapt.py): `fixed` (no adapt block) is the
+    # schedule as written, the same arithmetic as before
+    adapt = None
+    if aligner is not None:
+        adapt = align_adapt.Adapt(al, aligner.slots, total, dev, T.scaffold_weight, log=log)
+        adapt.load(resumed_state.get("align_adapt"))
+        if adapt.method != "fixed":
+            log(f"the pull adapts: {adapt.method} ({al.get('adapt')})")
+    head_last: dict = {}  # the last step's per-head distances, for the log
+    # what the scaffold needs before the first step; `probing` is the probe phase: the pull pulsed down, each pinned
+    # head's distance logged every step
+    picks, flags, sample, riddle_cfg, pools, probing = train_common.scaffold_setup(
+        sc, tok, m["context"], model, log, lambda: metre_flags(tok, list(prep.recipe), dev)
+    )
+
+    staged = train_common.scaffold_staged(sc, riddle_cfg)
+    if dist_ctx.is_distributed:
+        # Plain CE, z-loss, data.megashards (deterministic per-rank slices), optim.distill_topk (rank-aligned
+        # slices), and optim.loss_mask (token-count-weighted gradient all-reduce) all match single-GPU exactly.
+        uneven = [n for n, on in (("a scaffold's pinned heads", picks), ("a teacher", teacher is not None),
+                                  ("riddles", riddle_cfg), ("an attention alignment", aligner is not None),
+                                  ("optim.copy_weight", cw and cw.get("alpha"))) if on]  # fmt: skip
+        if uneven:
+            raise UnsupportedSpec(f"{', '.join(uneven)} on several cards: not proven equal to one card; sail it on one")
+    zero = torch.zeros((), device=dev)
+    # NOTHINGUP_TORCH_COMPILE=1 compiles the plain forward pass (the scaffold's own passes stay eager).
+    # NOTHINGUP_TORCH_COMPILE_STEP=1 also compiles the loss, so the forward and the cross-entropy become one graph;
+    # NOTHINGUP_TORCH_COMPILE_MODE selects torch.compile's mode ("max-autotune" for a long CUDA run, "reduce-overhead"
+    # for the launch-bound 21m). Both are opt-in: a compiled graph is a different kernel order and must be checked
+    # against the eager loss before a voyage is trusted with it.
+    compile_env = os.environ.get("NOTHINGUP_TORCH_COMPILE")
+    want_compile = (compile_env == "1") if compile_env is not None else (dev.type == "cuda")
+    compile_mode = os.environ.get("NOTHINGUP_TORCH_COMPILE_MODE") or "default"
+    from nothingup.kernel import compile_cache
+
+    if want_compile:
+        compile_cache.load(log)  # the last box's compiled graphs for this class and shape (NOTHINGUP_COMPILE_CACHE, 26 November)
+    # NOTHINGUP_GRAD_OVERLAP=1 on several cards (26 November): the compiled forward is split into one graph a block, so
+    # GradOverlap can send a block's gradients while the block below is still in backward. Set before the first trace.
+    grad_overlap_on = dist_ctx.is_distributed and distributed.overlap_wanted() and not use_zero1
+    # NOTHINGUP_COMPILE_BLOCKS=0 (27 November) keeps the one whole graph: fusion across blocks, no overlap inside backward.
+    cut_blocks = grad_overlap_on and want_compile and distributed.compile_blocks_wanted()
+    if cut_blocks:
+        cast(Any, raw_model).break_between_blocks = True
+    fwd = torch.compile(model, mode=compile_mode) if want_compile else model
+    # Liger's fused linear-cross-entropy for the head and the MTP heads (NOTHINGUP_LIGER=1 on CUDA, thorp/liger.py, 27
+    # November): supports assistant-masked SFT natively via `ignore_index=-100`.
+    from nothingup.kernel import liger
+
+    liger_on = liger.flce(dev.type) is not None
+    if liger.wanted() and not liger_on:
+        log("NOTHINGUP_LIGER=1 but Liger's fused cross-entropy is not used here (not CUDA or not installed): "
+            "the chunked cross-entropy runs")  # fmt: skip
+    elif liger_on:
+        log("Liger fused linear-cross-entropy for the head (NOTHINGUP_LIGER): each window's loss is logged as the step's mean")
+    fused_head_fn = (
+        torch.compile(fused_linear_ce_zloss, mode=compile_mode)
+        if want_compile and not liger_on
+        else fused_linear_ce_zloss
+    )
+    mtp_fn = (
+        torch.compile(raw_model.mtp_loss, mode=compile_mode)
+        if (want_compile and not liger_on and mtp_depth > 0 and hasattr(raw_model, "mtp_loss"))
+        else (raw_model.mtp_loss if hasattr(raw_model, "mtp_loss") else None)
+    )
+    use_fused_head = (
+        not (picks or teacher is not None or dtk_reader is not None or (cw and cw.get("alpha")) or riddle_cfg or aligner is not None)
+        and hasattr(raw_model, "forward_hidden")
+        and hasattr(raw_model, "output_weight")
+    )
+
+    aux_last: list[torch.Tensor] = []  # each forward's extra loss terms since loss_fn began (has_aux)
+
+    def _call_fwd(x_in, *, return_hidden: bool = False, doc_meta=None):
+        kw: dict = {}
+        if return_hidden:
+            kw["return_hidden"] = True
+        if has_aux:
+            kw["return_aux"] = True
+        if doc_eos_id is not None:
+            kw["eos_id"] = doc_eos_id
+            if doc_meta is not None:
+                cu_s, max_s, d_ids, p_ids = doc_meta
+                if want_compile and cu_s is not None:
+                    torch._dynamo.mark_dynamic(cu_s, 0)
+                kw["position_ids"] = p_ids
+                kw["doc_ids"] = d_ids
+                kw["cu_seqlens"] = cu_s
+                kw["max_seqlen"] = max_s
+        out = fwd(x_in, **kw)
+        if has_aux:
+            out, a = out
+            aux_last.append(a)
+        return out
+
+    # Phase 6.4: Rank-0-first torch.compile warmup at exact production micro-batch shape & full loss graph
+    # (including doc_meta, fused_head_fn, and mtp_fn) before barrier so Ranks 1..7 hit a warm Inductor cache.
+    if dist_ctx.is_distributed and want_compile and dev.type == "cuda":
+        if dist_ctx.is_main:
+            log("compile warmup: Rank 0 populating inductor cache at full micro-batch shape before barrier")
+            w_ctx = int(m["context"])
+            mr_warmup = max(1, min(rows_here, T.micro_rows(o_pass, w_ctx, rows_here)))
+            dummy_x = torch.zeros((mr_warmup, w_ctx), dtype=torch.long, device=dev)
+            dummy_y = torch.zeros((mr_warmup, w_ctx), dtype=torch.long, device=dev)
+            w_doc_meta = None
+            if doc_eos_id is not None:
+                cu_s = torch.arange(0, (mr_warmup + 1) * w_ctx, w_ctx, dtype=torch.int32, device=dev)
+                d_ids = torch.zeros((mr_warmup, w_ctx), dtype=torch.int32, device=dev)
+                p_ids = torch.arange(w_ctx, dtype=torch.long, device=dev).unsqueeze(0).expand(mr_warmup, w_ctx).contiguous()
+                w_doc_meta = (cu_s, w_ctx, d_ids, p_ids)
+            w_z = float(o.get("z_loss") or 0.0)
+            w_scale = raw_model.logits_scale() if hasattr(raw_model, "logits_scale") else 1.0
+            with torch.enable_grad():
+                if use_fused_head:
+                    h_w = _call_fwd(dummy_x, return_hidden=True, doc_meta=w_doc_meta)
+                    w_loss, _ = fused_head_fn(h_w, raw_model.output_weight(), dummy_y, z_loss=w_z, scale=w_scale, need_per_window=False)
+                    if mtp_depth > 0 and mtp_weight > 0 and mtp_fn is not None:
+                        w_loss = w_loss + mtp_weight * mtp_fn(h_w, dummy_y)
+                else:
+                    logits_w = _call_fwd(dummy_x, return_hidden=False, doc_meta=w_doc_meta)
+                    w_loss = F.cross_entropy(logits_w.float().reshape(-1, logits_w.shape[-1]), dummy_y.reshape(-1))
+                w_loss.backward()
+            aux_last.clear()
+            for p in raw_model.parameters():
+                p.grad = None
+            torch.cuda.synchronize(dev)
+        distributed.barrier(dist_ctx)
+
+    def _loss_core(x, y, sw: float, hw, rb: dict, on, pull: bool = True, split: bool = False, lmask=None, tk=None, doc_meta=None):
+        dist = []
+        long = x.shape[1] > int(m["context"]) or not pull
+        z = float(spec["optim"].get("z_loss") or 0.0)
+        if tk is not None and hasattr(raw_model, "forward_hidden") and hasattr(raw_model, "output_weight"):
+            from nothingup.kernel import distill as _distill
+
+            h = _call_fwd(x, return_hidden=True, doc_meta=doc_meta)
+            scale = raw_model.logits_scale() if hasattr(raw_model, "logits_scale") else 1.0
+            base, ce_m, kl_m = _distill.chunked_topk_kl_ce_loss(
+                h,
+                raw_model.output_weight(),
+                y,
+                tk[0],
+                tk[1],
+                alpha=dtk_alpha,
+                temperature=dtk_temp,
+                scale=scale,
+                loss_mask=lmask,
+            )
+            dtk_last["ce"] = float(ce_m.item())
+            dtk_last["kl"] = float(kl_m.item())
+            if mtp_depth > 0 and mtp_weight > 0 and mtp_fn is not None:
+                ml = mtp_fn(h, y, loss_mask=lmask)
+                mtp_last["t"] = ml.detach()
+                base = base + mtp_weight * ml
+            per_window = ce_m.expand(x.shape[0])
+            parts = [zero, zero, zero]
+            return base, per_window, torch.stack([p.float() for p in parts])
+        if use_fused_head and (
+            os.environ.get("NOTHINGUP_FUSED_HEAD", "1") != "0"
+            or long
+            or (mtp_depth > 0 and mtp_weight > 0)
+            or bool(decision_slots)
+        ):
+            # Zero-materialization Linear-CE + z-loss (+ optional MTP & StructuredDecisionLoss!)
+            h = _call_fwd(x, return_hidden=True, doc_meta=doc_meta)
+            scale = raw_model.logits_scale() if hasattr(raw_model, "logits_scale") else 1.0
+            base, per_window = fused_head_fn(
+                h, raw_model.output_weight(), y, z_loss=z, scale=scale, loss_mask=lmask,
+                **({"need_per_window": False} if liger_on else {}),
+            )
+            if mtp_depth > 0 and mtp_weight > 0 and mtp_fn is not None:
+                ml = mtp_fn(h, y, loss_mask=lmask)
+                mtp_last["t"] = ml.detach()
+                base = base + mtp_weight * ml
+            if decision_slots:
+                dl_tot = zero
+                dl_ce_sum = zero
+                dl_emd_sum = zero
+                dl_trig_sum = zero
+                w_out_dl = raw_model.output_weight()
+                for dslot in decision_slots:
+                    sl_loss, sl_st = structured_decision_loss(
+                        h,
+                        w_out_dl,
+                        x,
+                        y,
+                        trigger_id=dslot["trigger_id"],
+                        class_ids=dslot["class_ids"],
+                        ordered=dslot["ordered"],
+                        emd_weight=dslot["emd_weight"],
+                        label_smoothing=dslot["label_smoothing"],
+                        class_weights=dslot["class_weights"],
+                        scale=scale,
+                        sync_stats=False,
+                    )
+                    dl_tot = dl_tot + sl_loss
+                    dl_ce_sum = dl_ce_sum + cast(torch.Tensor, sl_st["ce"])
+                    dl_emd_sum = dl_emd_sum + cast(torch.Tensor, sl_st["emd"])
+                    dl_trig_sum = dl_trig_sum + cast(torch.Tensor, sl_st["n_triggers"])
+                base = base + dl_weight * dl_tot
+                decision_last["ce"] = dl_ce_sum / len(decision_slots)
+                decision_last["emd"] = dl_emd_sum / len(decision_slots)
+                decision_last["n_triggers"] = dl_trig_sum
+            parts = [zero, zero, zero]
+            return base, per_window, torch.stack([p.float() for p in parts])
+        if picks and sc is not None and not sample and not long:
+            logits, pats = raw_model.forward_attending(x, picks)
+            dist = scaffold_head_losses(pats, x, sc, teacher_targets(teacher, x, sc), flags)
+            sl = scaffold_loss(pats, x, sc, on=on if staged else None, weights=hw, per_head=dist)
+        elif picks and sc is not None and not long:
+            logits = _call_fwd(x, doc_meta=doc_meta)
+            xs = x[: int(sample["windows"]), : int(sample["length"])]
+            _, pats = raw_model.forward_attending(xs, picks)
+            dist = scaffold_head_losses(pats, xs, sc, teacher_targets(teacher, xs, sc), flags)
+            sl = scaffold_loss(pats, xs, sc, on=on if staged else None, weights=hw, per_head=dist)
+        else:
+            logits = _call_fwd(x, doc_meta=doc_meta)
+            sl = zero
+        riddle = riddle_losses(raw_model, rb, riddle_cfg) if riddle_cfg and pull else [zero, zero]
+        if staged:
+            riddle = [riddle[0] * on[-2], riddle[1] * on[-1]]
+        parts = [sl] + riddle
+        aterm = None
+        if aligner is not None and adapt is not None and rb.get("align") is not None:
+            at, aidx, aw, awt = rb["align"]
+            _, apats = raw_model.forward_attending(at, aligner.picks)
+            hl = align_head_losses(apats, aligner.slots, aidx, aw)
+            aloss = hl.mean()
+            head_last["v"] = hl.detach()
+            aterm = aloss if split else adapt.term(hl, awt, rb["align_env"])
+            parts = parts + [aloss]
+        ce = ce_chunked(logits, y)
+        if lmask is not None:
+            lm = lmask.to(ce.dtype)
+            per_window = (ce * lm).sum(dim=1) / torch.clamp(lm.sum(dim=1), min=1.0)
+            ce_mean = (ce * lm).sum() / torch.clamp(lm.sum(), min=1.0)
+        else:
+            per_window = ce.mean(dim=1)
+            ce_mean = per_window.mean()
+        if teacher is not None and float(teach.get("alpha", 0.5)) > 0:
+            Tt, a = float(teach.get("temperature", 1.0)), float(teach.get("alpha", 0.5))
+            with torch.no_grad():
+                t_lp = torch.log_softmax(teacher(x).float() / Tt, dim=-1)
+            s_lp = torch.log_softmax(logits.float() / Tt, dim=-1)
+            kl = (t_lp.exp() * (t_lp - s_lp)).sum(dim=-1).mean()
+            base = (1 - a) * ce_mean + a * Tt * Tt * kl
+        elif not cw or not cw.get("alpha"):
+            base = ce_mean
+        else:
+            base = copy_weighted(ce, x, y, cw, markers)
+        pull_term = parts[0] + sw * (parts[1] + parts[2]) if riddle_cfg else parts[0]
+        if aterm is not None and not split:
+            pull_term = pull_term + aterm
+        if probing:
+            parts = parts + [d.detach() for d in dist]
+        if z > 0:
+            lse = torch.logsumexp(logits, dim=-1)
+            base = base + z * lse.float().pow(2).mean()
+        if split:
+            return base + pull_term, (aterm if aterm is not None else zero), per_window, torch.stack([p.float() for p in parts])
+        return base + pull_term, per_window, torch.stack([p.float() for p in parts])
+
+    def loss_fn(*a, **kw):
+        """`_loss_core`, with the loss terms the blocks add themselves (has_aux: a mixture of experts' balancing loss)
+        added to the step's loss, so the micro-batch weighting and the cards' averaging treat them as the rest of it."""
+        if not has_aux:
+            return _loss_core(*a, **kw)
+        aux_last.clear()
+        out = _loss_core(*a, **kw)
+        if aux_last:
+            extra = torch.stack([t.float() for t in aux_last]).sum()
+            aux_last.clear()
+            out = (out[0] + extra, *out[1:])
+        return out
+
+    if os.environ.get("NOTHINGUP_TORCH_COMPILE_STEP") == "1":
+        # The plain voyage's whole loss (forward + CE + z-loss) as one graph. A voyage with a scaffold, teacher or
+        # riddles keeps the eager loss: those are Python-side schedules, and torch.compile's recompiles would cost
+        # more than they save.
+        if not (picks or teacher is not None or dtk_reader is not None or mtp_depth > 0 or riddle_cfg or aligner is not None
+                or has_aux):
+            loss_fn = torch.compile(loss_fn, mode=compile_mode)
+
+    def riddle_batch(step: int) -> dict:
+        return riddle_batch_torch(riddle_cfg, pools, step, dev)
+
+    groups = raw_model.param_groups()
+    sieves = train_common.Sieves(
+        groups,
+        sieves_init_master if sieves_init_master is not None else master,
+        start,
+        lambda t: float(t.sum()),
+        keep=sieves_keep_cpu,
+    )
+    del sieves_init_master
+    books = train_common.BookLoss()  # the loss per book since the last record
+    offline = list(T.offline_evaluators(spec))
+    _GENERATIVE_EVALUATORS = frozenset(
+        {"browser_tools", "bfcl", "when2call", "ontology_v2", "niah", "ratings", "au_talk", "ifeval"}
+    )
+    deferred_gen_evals: list[str] = []
+    if exec_profile.defer_generative_evals:
+        ev_cfg = spec.get("eval") or {}
+        configured_evals = list(ev_cfg.get("evaluators") or [])
+        deferred_gen_evals = [e for e in configured_evals if e in _GENERATIVE_EVALUATORS]
+        if deferred_gen_evals:
+            offline = sorted(set(offline) | set(deferred_gen_evals))
+            log(f"execution.defer_generative_evals=True: deferring {deferred_gen_evals} to off-box AsyncCheckpointScorer")
+    async_scorer: Any = None
+    if deferred_gen_evals and dist_ctx.is_main:
+        _as_fn = protocols.get_hook("async_score_mod")
+        if _as_fn is not None:
+            async_scorer = _as_fn().AsyncCheckpointScorer()
+    stop = T.stop_flag()
+    cast(Any, stop).log = log
+    from nothingup.kernel import milestones as milestones_mod
+
+    ms = milestones_mod.declared(spec, total)
+    judged_milestones: set[int] = milestones_mod.judged_in(ms, rid, rec) if ms and start and dist_ctx.is_main else set()
+    params = dict(raw_model.named_parameters())
+    overlap = distributed.GradOverlap(cast(dict[str, torch.Tensor], params), dist_ctx) if grad_overlap_on else None
+    if overlap is not None:
+        log(f"gradients sent while backward runs: {len(overlap.buckets)} buckets of up to {distributed.BUCKET_MB:.0f} MB, "
+            f"{'bf16' if overlap.wire != torch.float32 else 'float32'} (NOTHINGUP_GRAD_OVERLAP)"
+            f"{'; one compiled graph a block' if cut_blocks else ''}")
+    from nothingup.kernel import step_profile
+
+    # where a step's time goes (spec `profile` or NOTHINGUP_PROFILE, 26 November): the main card only, a label
+    profiler = step_profile.StepProfile(spec, rid, start, dev, log) if dist_ctx.is_main else None
+    n_params = int(counts.get("total") or sum(p.numel() for p in params.values()))
+
+    def sq(t) -> float:
+        return float((t * t).sum())
+
+    empty_f32 = torch.empty(0, dtype=torch.float32, device=dev)
+    one_f32 = torch.ones(1, dtype=torch.float32, device=dev)
+    step = start
+
+    # NOTHINGUP_SYNC_EVERY=N (27 November): the step's scalars (the loss, the gradient's norm, each window's loss) are read
+    # from the GPU every N steps rather than every step. Each read is a `.cpu()`, which waits for the GPU to finish all
+    # it was given, so the CPU could not line up the next step behind the one running. The steps between are kept on
+    # the GPU and read together at the next sync; a step that logs, evaluates, checkpoints, ends the voyage or may stop
+    # it is always a sync step, so nothing is ever written from unread steps. What changes: a loss that is not finite
+    # is found at the next sync, up to N-1 steps after the weights took it (no checkpoint is written between, so the
+    # voyage resumes from a clean one), and on several cards a stop is heard at the next sync. Only the plain voyage
+    # takes it: a scaffold, an alignment, a teacher, distillation or a copy weight read the GPU each step for their own
+    # arithmetic (a loss mask no longer does: it is built on the CPU and given to the loss as ignore_index, 29 November).
+    try:
+        sync_asked = (
+            max(1, int(os.environ["NOTHINGUP_SYNC_EVERY"]))
+            if os.environ.get("NOTHINGUP_SYNC_EVERY")
+            else exec_profile.sync_every
+        )
+    except ValueError:
+        raise UnsupportedSpec(f"NOTHINGUP_SYNC_EVERY={os.environ.get('NOTHINGUP_SYNC_EVERY')!r}: a whole number of steps") from None
+    plain_step = not (sc or aligner is not None or (cw and cw.get("alpha")) or teacher is not None
+                      or dtk_reader is not None)  # fmt: skip
+    sync_every = sync_asked if plain_step else 1
+    if sync_asked > 1:
+        log(f"the step's scalars are read from the GPU every {sync_every} steps (NOTHINGUP_SYNC_EVERY)" if sync_every > 1 else
+            "NOTHINGUP_SYNC_EVERY is not taken: this voyage's loss reads the GPU every step")  # fmt: skip
+    every_eval, every_ckpt = int(spec["eval"]["every_steps"]), int(spec["checkpoint"]["every_steps"])
+    light_every = int((spec["eval"].get("light") or {}).get("every_steps") or 0)
+    pending: list[dict] = []  # the steps taken since the last sync, their scalars still on the GPU
+
+    def sync_step(n: int) -> bool:
+        if n in boundary_steps:
+            return True
+        return is_sync_step(
+            n, sync_every=sync_every, start=start, total=total, every_eval=every_eval,
+            every_ckpt=every_ckpt, light_every=light_every, plateau_step=plateau_step,
+            stop_after=stop_after, is_distributed=dist_ctx.is_distributed, has_signal=stop.signal is not None,
+        )
+
+    def drain_pending(current_t: torch.Tensor) -> tuple[list[dict], list[float]]:
+        return drain_pending_steps(pending, current_t, books, step, sync_every)
+
+    # NOTHINGUP_DEFER_ALL_EVALS=1 on several cards (27 November): the loop's readings before the last are left to
+    # `thorp score` (an `eval_offline` artifact on the step's checkpoint or snapshot, as `eval.offline` leaves them),
+    # so the other cards never wait at a collective while the main card evaluates. The last reading stays in the loop.
+    # Nothing is judged in the loop meanwhile: a milestone that would recall the voyage is only read at home.
+    defer_all_evals = dist_ctx.is_distributed and os.environ.get("NOTHINGUP_DEFER_ALL_EVALS", "0") == "1"
+    if defer_all_evals:
+        log("readings before the last are left to `thorp score` (NOTHINGUP_DEFER_ALL_EVALS): the cards never wait on one"
+            + ("; this voyage's milestones are not judged in the loop" if ms else ""))  # fmt: skip
+    pre_sharded = bool(
+        ms_dir
+        or getattr(stream, "pre_sharded", False)
+        or isinstance(
+            stream,
+            (
+                megashards.MegashardStream,
+                megashards.MixedMegashardStream,
+                megashards.RollingMegashardStream,
+                megashards.MixedRollingMegashardStream,
+            ),
+        )
+    )
+    _bg_loss_mask_fn = (
+        (lambda x_np, y_np: packing.assistant_loss_mask_vec(x_np, y_np, span_ids))
+        if span_ids is not None
+        else None
+    )
+    _bg_doc_eos = doc_eos_id if (doc_eos_id is not None and (not dist_ctx.is_distributed or pre_sharded)) else None
+    _bg_micro_rows = T.micro_rows(o_pass, int(m["context"]), rows_here)
+
+    fp8_active: list[bool] = [bool(o.get("fp8"))]
+    active_o_pass: list[dict] = [o_pass]
+
+    # (3 December, step 8 of the CUDA plan) a `sparse: warm` phase holds every weight but sparse attention's scorer
+    # still: the values at the phase's start, put back after each step (their gradients zeroed first)
+    sparse_hold: list[dict[str, torch.Tensor] | None] = [None]
+
+    def _apply_phase_setup(at_step: int) -> int:
+        """Apply curriculum phase transition (context, mix_weights, FP8/BF16 toggle, MTP weight, QAT) on the main
+        thread BEFORE launching a `PrefetchedLoader` segment, returning the segment's `micro_rows`."""
+        nonlocal mtp_weight, qat_enabled, fwd
+        cur_ctx = int(getattr(stream, "context", m["context"]))
+        if curriculum_ctrl is not None:
+            activated = curriculum_ctrl.apply_phase_transition(at_step, model=raw_model, stream=stream)
+            if activated is not None:
+                cur_ctx = int(activated.context)
+                active_phase_loss_mask[0] = activated.loss_mask
+                if activated.mtp_weight is not None and mtp_depth > 0:
+                    mtp_weight = float(activated.mtp_weight)
+                # Live per-phase FP8 <-> BF16 toggle (`fp8: "auto"/true` in Stage 1 -> `fp8: false` in cooldown)
+                want_fp8 = activated.fp8
+                if want_fp8 and not fp8_active[0]:
+                    from nothingup.kernel import quant_train
+
+                    req_recipe = None if want_fp8 == "auto" else quant_train.fp8_recipe(want_fp8)
+                    unready = quant_train.fp8_unready(req_recipe)
+                    if unready is None:
+                        fp8_name = quant_train.select_fp8_recipe(requested=want_fp8, width=int(m["width"]), log=log)
+                        n_fp8, n_lin, share = quant_train.enable_fp8(raw_model, recipe=fp8_name)
+                        fp8_active[0] = True
+                        if want_compile:
+                            fwd = torch.compile(raw_model, mode=compile_mode)
+                        log(f"phase[{activated.index}] enabled FP8 ({fp8_name}): {n_fp8}/{n_lin} linears ({share:.0%})")
+                    elif want_fp8 != "auto":
+                        raise UnsupportedSpec(f"phase {activated.name!r} fp8={want_fp8!r}: {unready}")
+                elif want_fp8 is False and fp8_active[0]:
+                    from nothingup.kernel import quant_train
+
+                    n_restored = quant_train.disable_fp8(raw_model)
+                    fp8_active[0] = False
+                    if want_compile and n_restored > 0:
+                        fwd = torch.compile(raw_model, mode=compile_mode)
+                    log(f"phase[{activated.index}] disabled FP8 -> clean BF16 cooldown ({n_restored} linears restored)")
+                log(
+                    f"curriculum phase[{activated.index}] '{activated.name}' at step {at_step}: "
+                    f"ctx={activated.context} pos={activated.positions} fp8={fp8_active[0]} "
+                    f"mtp_w={mtp_weight:.3g} sched={activated.schedule} loss_mask={activated.loss_mask}"
+                )
+                if activated.sparse is not None and hasattr(raw_model, "set_sparse_mode"):
+                    raw_model.set_sparse_mode(activated.sparse)
+                    if activated.sparse == "warm":
+                        if zero1_opt is not None:
+                            raise UnsupportedSpec(f"phase {activated.name!r} sparse: warm holds the weights still on "
+                                                  "one optimiser, not the sharded one (optim.zero1)")
+                        sparse_hold[0] = {k: v.detach().clone() for k, v in master.items() if ".indexer." not in k}
+                    else:
+                        sparse_hold[0] = None
+                    log(f"phase[{activated.index}] sparse attention {activated.sparse}"
+                        + (": only the scorer learns" if activated.sparse == "warm" else ""))
+                if activated.qat and not qat_enabled:
+                    q_dict = activated.qat if isinstance(activated.qat, dict) else {"scheme": "w4a16"}
+                    start_qat(raw_model, q_dict, at_step, log)
+                    qat_enabled = True
+                ph_o = {**o_pass, "micro_batch": int(activated.micro_batch)} if activated.micro_batch else dict(o_pass)
+                active_o_pass[0] = ph_o
+            else:
+                cur_ph = curriculum_ctrl.phase_for_step(at_step)
+                cur_ctx = int(cur_ph.context)
+        seg_rows_here = max(1, int(stream.tokens_per_step) // cur_ctx) // dist_ctx.world_size
+        cur_o = active_o_pass[0]
+        if cur_o.get("micro_batch") and int(cur_o["micro_batch"]) > seg_rows_here * cur_ctx:
+            cur_o = {**cur_o, "micro_batch": seg_rows_here * cur_ctx}
+            active_o_pass[0] = cur_o
+        return T.micro_rows(cur_o, cur_ctx, seg_rows_here)
+
+    def _cpu_segment(seg_start: int, seg_end: int):
+        for b in stream.iter_from(seg_start):
+            if b.step >= seg_end:
+                break
+            arr = np.asarray(b.tokens, dtype=np.int64)
+            if _bg_loss_mask_fn is not None:
+                x_np, y_np = arr[:, :-1], arr[:, 1:]
+                m_np = _bg_loss_mask_fn(x_np, y_np)
+                y_masked = np.where(m_np > 0, y_np, -100).astype(np.int64)
+                yield (
+                    b,
+                    torch.as_tensor(np.ascontiguousarray(x_np), dtype=torch.long, device=dev),
+                    torch.as_tensor(np.ascontiguousarray(y_masked), dtype=torch.long, device=dev),
+                    int((m_np > 0).sum()),
+                )
+            else:
+                yield b, torch.as_tensor(arr, dtype=torch.long, device=dev)
+
+    def _segmented_loader():
+        if curriculum_ctrl is not None and curriculum_ctrl.phases:
+            segments = [
+                (max(start, int(ph.start_step)), min(total, int(ph.end_step)))
+                for ph in curriculum_ctrl.phases
+                if int(ph.end_step) > start and int(ph.start_step) < total
+            ]
+        else:
+            segments = [(start, total)] if start < total else []
+        for seg_start, seg_end in segments:
+            if seg_end <= seg_start:
+                continue
+            seg_mr = _apply_phase_setup(seg_start)
+            if dev.type == "cuda":
+                yield from megashards.PrefetchedLoader(
+                    stream,
+                    seg_start,
+                    device=dev,
+                    prefetch=4,
+                    stop_step=seg_end,
+                    loss_mask_fn=_bg_loss_mask_fn,
+                    doc_eos_id=_bg_doc_eos,
+                    micro_rows=seg_mr,
+                )
+            else:
+                yield from _cpu_segment(seg_start, seg_end)
+
+    loader = _segmented_loader()
+    from nothingup.kernel.trainer import StepResult, TrainerEngine
+
+    last_xy: list = [None, None]
+
+    class TorchStepEngine:
+        def step_item(self, loader_item) -> StepResult:
+            nonlocal step, tokens_seen, stretch_applied, qat_enabled, ema_updates, ema_weights, mtp_weight, fwd
+            doc_meta = None
+            valid_count: float | None = None
+            if _bg_loss_mask_fn is not None:
+                if _bg_doc_eos is not None and dev.type == "cuda":
+                    batch, x_pre, y_pre, valid_count, doc_meta = loader_item
+                else:
+                    batch, x_pre, y_pre, valid_count = loader_item
+                tokens = None
+            else:
+                if _bg_doc_eos is not None and dev.type == "cuda":
+                    batch, tokens, doc_meta = loader_item
+                else:
+                    batch, tokens = loader_item
+                x_pre, y_pre = None, None
+            lmask = None
+            if profiler is not None:
+                profiler.before(step)
+            t0 = time.time()
+            if curriculum_ctrl is not None:
+                _apply_phase_setup(step)
+                warmup_s = int(o.get("warmup_steps") or 0)
+                w_mult = min(1.0, (step + 1) / max(1, warmup_s)) if (warmup_s > 0 and step < warmup_s) else 1.0
+                lr = float(o["lr"]) * w_mult * curriculum_ctrl.lr_multiplier(step)
+            else:
+                if stretch_cfg and not stretch_applied and step >= stretch_cfg["at_step"]:
+                    raw_model.set_stretch(rope_base=stretch_cfg["rope_base"], yarn_factor=stretch_cfg["yarn_factor"])
+                    stretch_applied = True
+                    log(f"context stretch at step {step}: rope_base={stretch_cfg['rope_base']} yarn_factor={stretch_cfg['yarn_factor']}")
+                if qat_cfg and not qat_enabled and step >= qat_start_step:
+                    start_qat(raw_model, qat_cfg, step, log)
+                    qat_enabled = True
+                lr = T.lr_at(step, total, o)
+            opt.learning_rate = lr
+            if muon is not None:
+                muon.learning_rate = lr * (float(o["muon"]["lr"]) / float(o["lr"]))
+            sw = T.scaffold_weight(step, total, sc) if sc else 0.0
+            hw_list = T.scaffold_weights(step, total, sc) if sc else []
+            hw = torch.as_tensor(hw_list, dtype=torch.float32, device=dev) if sc else empty_f32
+            on = (
+                torch.as_tensor(T.scaffold_on(step, total, sc), dtype=torch.float32, device=dev)
+                if staged and sc is not None
+                else one_f32
+            )
+            rb = riddle_batch(step) if riddle_cfg else {}
+            aw_now = 0.0
+            hw_align: list[float] = []
+            if aligner is not None and adapt is not None:
+                hw_align = adapt.head_weights(step)
+                aw_now = sum(hw_align) / len(hw_align)
+                if adapt.active(step):
+                    ta, ia, wa = aligner.maps.batch(aligner.rows(step), aligner.keys)
+                    rb = {
+                        **rb,
+                        "align": (
+                            torch.as_tensor(np.asarray(ta), dtype=torch.long, device=dev),
+                            torch.as_tensor(np.asarray(ia).astype(np.int64), device=dev),
+                            torch.as_tensor(np.asarray(wa), dtype=torch.float32, device=dev),
+                            torch.tensor(hw_align, dtype=torch.float32, device=dev),
+                        ),
+                        "align_env": adapt.envelope(step),
+                    }
+            if x_pre is not None and y_pre is not None:
+                x, y = x_pre, y_pre
+            else:
+                assert tokens is not None
+                x, y = tokens[:, :-1], tokens[:, 1:]
+                if active_phase_loss_mask[0] == "assistant" and phase_span_ids is not None:
+                    x_np_m = x.detach().cpu().numpy()
+                    y_np_m = y.detach().cpu().numpy()
+                    m_np_dyn = packing.assistant_loss_mask_vec(x_np_m, y_np_m, phase_span_ids)
+                    m_t_dyn = torch.as_tensor(m_np_dyn > 0, dtype=torch.bool, device=dev)
+                    y = torch.where(m_t_dyn, y, torch.full_like(y, -100))
+            if dist_ctx.is_distributed and not pre_sharded:
+                x, y = distributed.shard_batch(x, y, dist_ctx)
+                if _bg_loss_mask_fn is not None:
+                    valid_count = float((y != -100).sum().item())
+            tk_batch = (
+                topk_batch_slice(dtk_reader, batch, x.shape[0], x.shape[1], step, dist_ctx, pre_sharded, dev)
+                if dtk_reader is not None
+                else None
+            )
+            cur_o_step = active_o_pass[0]
+            if cur_o_step.get("micro_batch") and int(cur_o_step["micro_batch"]) > x.size(0) * x.size(1):
+                cur_o_step = {**cur_o_step, "micro_batch": x.size(0) * x.size(1)}
+            mr = T.micro_rows(cur_o_step, x.size(1), x.size(0))
+            for p in params.values():
+                p.grad = None
+            acc_grads: dict = {}  # the step's gradient, summed over its micro-steps in float32 (drain_grads)
+            idle = T.pull_idle(step, total, sc, probing=probing, aligned=aligner is not None)
+            if aligner is not None and adapt is not None and adapt.method == "meta" and rb.get("align") is not None and step % adapt.every == 0:
+                at_, ai_, aw_ = rb["align"][:3]
+                _al = aligner
+                adapt.meta_update(
+                    raw_model,
+                    params,
+                    (at_, ai_, aw_),
+                    lambda mdl, b: align_head_losses(mdl.forward_attending(b[0], _al.picks)[1], _al.slots, b[1], b[2]),
+                    x,
+                    y,
+                )
+            split = adapt is not None and adapt.method in align_adapt.SPLIT and rb.get("align") is not None
+            local_w = (
+                float(valid_count)
+                if (_bg_loss_mask_fn is not None and valid_count is not None and dist_ctx.is_distributed)
+                else None
+            )
+            use_zero1_overlap = (
+                zero1_opt is not None
+                and dist_ctx.is_distributed
+                and distributed.zero1_overlap_wanted()
+                and not split
+            )
+            g_pull: dict[str, torch.Tensor] = {}
+            if split:
+                dm_split = doc_meta[0] if isinstance(doc_meta, list) else (doc_meta if mr >= x.shape[0] else None)
+                loss_mean, per_window, sl, g_pull = backward_split(
+                    partial(
+                        loss_fn,
+                        sw=sw,
+                        hw=hw,
+                        rb=rb,
+                        on=on,
+                        pull=not idle,
+                        split=True,
+                        lmask=lmask,
+                        tk=tk_batch,
+                        doc_meta=dm_split,
+                    ),
+                    x,
+                    y,
+                    mr,
+                    params,
+                )
+            else:
+                if tk_batch is None and (doc_meta is None or (not isinstance(doc_meta, list) and mr >= x.shape[0])):
+                    _before_last = (
+                        partial(overlap.arm, acc_grads)
+                        if overlap is not None
+                        else (
+                            partial(zero1_opt.arm_backward_hooks, local_weight=local_w)
+                            if (use_zero1_overlap and zero1_opt is not None)
+                            else None
+                        )
+                    )
+                    loss_mean, per_window, sl = backward_accumulated(
+                        partial(loss_fn, sw=sw, hw=hw, rb=rb, on=on, pull=not idle, doc_meta=doc_meta),
+                        x,
+                        y,
+                        mr,
+                        params=None if use_zero1_overlap else params,
+                        into=None if use_zero1_overlap else acc_grads,
+                        before_last=_before_last,
+                    )
+                else:
+                    # Micro-batch slice (x, y), optional top-K teacher targets, and per-micro-batch pre-split doc_meta
+                    rows = x.shape[0]
+                    n_micro = max(1, rows // mr)
+                    tot_l, pws, sls = 0.0, [], []
+                    for j in range(n_micro):
+                        s = slice(j * mr, (j + 1) * mr) if n_micro > 1 else slice(None)
+                        tk_j = (tk_batch[0][s], tk_batch[1][s]) if tk_batch is not None else None
+                        if isinstance(doc_meta, list) and j < len(doc_meta):
+                            dm_j = doc_meta[j]
+                        elif doc_meta is not None and n_micro == 1:
+                            dm_j = doc_meta
+                        elif doc_meta is not None and not isinstance(doc_meta, list):
+                            dm_j = (None, None, doc_meta[2][s], doc_meta[3][s])
+                        else:
+                            dm_j = None
+                        if use_zero1_overlap and zero1_opt is not None and j == n_micro - 1:
+                            zero1_opt.arm_backward_hooks(local_weight=local_w)
+                        l_j, pw_j, sl_j = cast(
+                            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                            loss_fn(x[s], y[s], sw=sw, hw=hw, rb=rb, on=on, pull=not idle, tk=tk_j, doc_meta=dm_j),
+                        )
+                        (l_j / n_micro).backward()
+                        if not use_zero1_overlap:
+                            drain_grads(params, acc_grads)
+                        tot_l = tot_l + l_j.detach()
+                        pws.append(pw_j.detach())
+                        sls.append(sl_j.detach())
+                    loss_mean, per_window, sl = cast(torch.Tensor, tot_l / n_micro), torch.cat(pws), torch.stack(sls).mean(dim=0)
+            overlapped = overlap is not None and overlap.into is not None
+            if overlapped and overlap is not None:
+                overlap.finish()  # every bucket summed across the cards and divided, written back into acc_grads
+            owned_grads: dict[str, torch.Tensor] | None = None
+            if zero1_opt is not None:
+                if zero1_opt.has_overlap_handles():
+                    grads: dict[str, torch.Tensor] = {}
+                else:
+                    grads = {
+                        k: (
+                            acc_grads[k]
+                            if k in acc_grads
+                            else p.grad.float()
+                            if p.grad is not None
+                            else torch.zeros_like(p, dtype=torch.float32)
+                        )
+                        for k, p in params.items()
+                    }
+                owned_grads, gnorm = zero1_opt.reduce_and_clip(grads, local_weight=local_w)
+                del grads
+                grads = {}
+            else:
+                grads = {
+                    k: (
+                        acc_grads[k]
+                        if k in acc_grads
+                        else p.grad.float()
+                        if p.grad is not None
+                        else torch.zeros_like(p, dtype=torch.float32)
+                    )
+                    for k, p in params.items()
+                }
+                if not overlapped:
+                    if local_w is not None:
+                        distributed.all_reduce_weighted_grads(grads, local_w, dist_ctx)
+                    else:
+                        distributed.all_reduce_grads(grads, dist_ctx)  # the cards' mean, in float32 (a no-op on one card)
+                if adapt is not None:
+                    if split:
+                        parts_now = sl.detach().cpu().tolist()
+                        grads = adapt.combine(grads, g_pull, aw_now, (float(per_window.mean()), parts_now[-1]))
+                    adapt.after_backward()
+                    adapt.tick(step, float(head_last["v"].mean()) if rb.get("align") is not None and "v" in head_last else None)
+                gnorm = clip_grad_norm(grads, o["grad_clip"])
+            has_mtp_loss = mtp_depth > 0 and mtp_weight > 0
+            has_mtp_t = mtp_depth > 0 and "t" in mtp_last
+            # the cross-entropy read apart from the objective when something else is in it: MTP heads, or a block's own
+            # loss term (has_aux: a mixture of experts' balancing loss), so `loss` stays comparable with other runs
+            ce_apart = has_mtp_loss or has_aux
+            if local_w is not None:
+                loss_all = distributed.all_reduce_weighted_mean(loss_mean, local_w, dist_ctx)
+                ce_t = distributed.all_reduce_mean(per_window.mean(), dist_ctx) if ce_apart else loss_all
+                mtp_t = distributed.all_reduce_mean(mtp_last["t"], dist_ctx) if has_mtp_t else None
+            elif dist_ctx.is_distributed:
+                # Pack all per-step scalar reductions into ONE tiny all-reduce collective instead of 2-3 separate ones.
+                scalars = [loss_mean.detach().float().reshape(1)]
+                if ce_apart:
+                    scalars.append(per_window.mean().detach().float().reshape(1))
+                if has_mtp_t:
+                    scalars.append(mtp_last["t"].detach().float().reshape(1))
+                reduced = distributed.all_reduce_mean(torch.cat(scalars), dist_ctx)
+                idx_r = 0
+                loss_all = reduced[idx_r]
+                idx_r += 1
+                if ce_apart:
+                    ce_t = reduced[idx_r]
+                    idx_r += 1
+                else:
+                    ce_t = loss_all
+                mtp_t = reduced[idx_r] if has_mtp_t else None
+            else:
+                loss_all = loss_mean
+                ce_t = per_window.mean() if ce_apart else loss_all
+                mtp_t = mtp_last["t"] if has_mtp_t else None
+            # Single packed GPU->CPU transfer per sync: finite check, scalars, and per-window CE arrive together
+            # BEFORE optimizer/set_weights/EMA so those run asynchronously while CPU finishes bookkeeping.
+            pack = [gnorm.detach().float().reshape(1), loss_all.detach().float().reshape(1), ce_t.detach().float().reshape(1)]
+            if mtp_t is not None:
+                pack.append(mtp_t.detach().float().reshape(1))
+            pack.append(per_window.detach().float().reshape(-1))
+            packed_t = torch.cat(pack)
+            sync_now = sync_step(step + 1)
+            drained: list[dict] = []
+            mtp_v: float | None = None
+            gnorm_v = 0.0
+            loss_all_v = 0.0
+            ce_v = 0.0
+            pw: list[float] = []
+            if sync_now:
+                drained, packed = drain_pending(packed_t)  # pending steps + current step in one single transfer
+                gnorm_v, loss_all_v, ce_v = packed[0], packed[1], packed[2]
+                if mtp_t is not None:
+                    mtp_v = packed[3]
+                    pw = packed[4:]
+                else:
+                    pw = packed[3:]
+                if not (math.isfinite(gnorm_v) and math.isfinite(loss_all_v)):
+                    raise FloatingPointError(
+                        f"loss {loss_all_v} and gradient norm {gnorm_v} are not both finite at step {step + 1}: "
+                        f"the weights were not updated"
+                    )
+            if ema_cpu_runner is not None:
+                ema_cpu_runner.wait_copy_done()
+            muon_scales = None if (muon is None or muon.rms_match or not mup_scales) else mup_scales
+            if zero1_opt is not None:
+                assert owned_grads is not None
+                zero1_opt.apply_owned(
+                    owned_grads,
+                    lr=lr,
+                    muon_lr=muon.learning_rate if muon is not None else None,
+                    lr_scales=mup_scales or None,
+                    muon_scales=muon_scales,
+                    inherit=inherit,
+                    seed_mode=seed.get("mode") if seed else None,
+                    seed_lr_scale=float(seed.get("lr_scale", 0.1)) if seed else 0.1,
+                )
+            else:
+                if inherit and seed and seed.get("mode") == "slow":
+                    s = float(seed.get("lr_scale", 0.1))
+                    for k, mk in inherit["mask"].items():
+                        grads[k].mul_(mk * s + (1.0 - mk))
+                held = sparse_hold[0]
+                if held is not None:  # sparse attention's warm phase: only the scorer moves
+                    for k in held:
+                        if k in grads:
+                            grads[k].zero_()
+                if muon is not None:
+                    muon.apply({k: grads[k] for k in muon_keys if k in grads}, master, lr_scales=muon_scales, ctx=dist_ctx)
+                    opt.apply({k: g for k, g in grads.items() if k not in muon_keys}, master, lr_scales=mup_scales or None)
+                else:
+                    opt.apply(grads, master, lr_scales=mup_scales or None)
+                if inherit and seed and seed.get("mode") == "freeze":
+                    with torch.no_grad():
+                        for k, mk in inherit["mask"].items():
+                            master[k].copy_(master[k] * (1.0 - mk) + inherit["values"][k] * mk)
+                if held is not None:
+                    with torch.no_grad():
+                        for k, v in held.items():
+                            master[k].copy_(v)
+                set_weights(raw_model, master)
+            if has_state:
+                # a rule, not a gradient (a routing bias): after the weights move, the same on every card
+                raw_model.update_state(
+                    (lambda t, op="mean": distributed.all_reduce_op(t, dist_ctx, op)) if dist_ctx.is_distributed else None
+                )
+            step += 1
+            if ema_cfg and step >= ema_start_step and step % ema_every == 0:
+                with torch.no_grad():
+                    if ema_cpu_runner is not None:
+                        ema_weights = ema_cpu_runner.step(master, ema_decay)
+                    elif ema_weights is None:
+                        ema_weights = {k: v.detach().float().clone() for k, v in master.items()}
+                    else:
+                        ek = list(ema_weights)
+                        if len(ek) > 1:
+                            torch._foreach_lerp_([ema_weights[k] for k in ek], [master[k] for k in ek], 1.0 - ema_decay)
+                        else:
+                            for k in ek:
+                                ema_weights[k].lerp_(master[k], 1.0 - ema_decay)
+                    ema_updates += 1
+            used = int(x.numel()) * dist_ctx.world_size
+            tokens_seen += used
+            if not sync_now:  # an unread step (NOTHINGUP_SYNC_EVERY): its scalars wait on the GPU for the next sync
+                pending.append({"step": step, "t": packed_t, "n": int(packed_t.numel()), "has_mtp": mtp_t is not None,
+                                "books": batch.book_index, "lr": lr, "used": used, "tokens_seen": tokens_seen, "t0": t0})  # fmt: skip
+                if profiler is not None:
+                    profiler.after(step)
+                if want_compile and dist_ctx.is_main and step == start + compile_cache.SAVE_AFTER:
+                    compile_cache.save(rid, log)
+                if dist_ctx.is_main:
+                    run_state.beat(rid, rec)
+                return StepResult(loss=0.0, tokens=int(used), lr=float(lr), extras={"step": step, "tokens_seen": tokens_seen, "deferred_sync": 1.0})
+            books.add(batch.book_index.tolist()[: len(pw)], pw)
+            if (mtp_depth > 0 and mtp_weight > 0) or has_aux:
+                # Keep `loss` as pure next-token CE (apples-to-apples with non-MTP runs); log full objective as `loss/total`
+                loss_v = ce_v
+            else:
+                loss_v = (
+                    float(np.mean(pw)) if (cw and cw.get("alpha")) or teach or sc else loss_all_v
+                )
+            if dev.type == "cuda" and (step % T.METRICS_EVERY == 0 or step == 1):
+                torch.cuda.synchronize(dev)
+            dt = time.time() - t0
+            if drained:  # the steps since the last sync and this one share the time between the two syncs
+                dt = (time.time() - drained[0]["t0"]) / (len(drained) + 1)
+            if not math.isfinite(loss_v):
+                raise FloatingPointError(f"loss is {loss_v} at step {step}")
+            vals = train_common.step_vals(loss_v, lr, dt, used, tokens_seen)
+            if dtk_reader is not None and dtk_last:
+                vals["distill/ce"] = dtk_last["ce"]
+                vals["distill/kl"] = dtk_last["kl"]
+            if mtp_v is not None:
+                vals["mtp/loss"] = mtp_v
+            if mtp_v is not None or has_aux:
+                vals["loss/total"] = loss_all_v
+            if decision_slots and decision_last:
+                vals["decision/ce"] = float(decision_last["ce"].item())
+                vals["decision/emd"] = float(decision_last["emd"].item())
+                vals["decision/n_triggers"] = float(decision_last["n_triggers"].item())
+            if curriculum_ctrl is not None:
+                vals["phase/index"] = float(curriculum_ctrl.phase_for_step(max(0, step - 1)).index)
+            if aligner is not None and adapt is not None:  # the circuit's weight and its distance from the teacher (the last of the parts)
+                vals["align/weight"] = aw_now
+                if rb.get("align") is not None:
+                    vals["align/loss"] = sl.detach().cpu().tolist()[-1]
+                if step % align_adapt.LOG_HEADS == 0 or step == 1:  # each head's distance and weight (21 November)
+                    if rb.get("align") is not None and "v" in head_last:
+                        for (li, hi), v in zip(aligner.slots, head_last["v"].cpu().tolist(), strict=True):
+                            vals[f"align/head/{li}.{hi}"] = v
+                    for (li, hi), v in zip(aligner.slots, hw_align, strict=True):
+                        vals[f"align/w/{li}.{hi}"] = v
+                    for k, v in adapt.last.items():
+                        vals[f"align/{k}"] = v
+                    if adapt.method == "gate":
+                        vals["align/clock"] = adapt.clock
+            if sc:
+                train_common.scaffold_vals(vals, sc, step=step, total=total, sw=sw, hw_list=hw_list, staged=staged,
+                                           parts=sl.detach().cpu().tolist(), idle=idle, probing=probing, riddle_cfg=riddle_cfg)  # fmt: skip
+            if profiler is not None:
+                profiler.after(step)
+            if want_compile and dist_ctx.is_main and step == start + compile_cache.SAVE_AFTER:  # the step has compiled
+                compile_cache.save(rid, log)
+            if step % T.METRICS_EVERY == 0 or step == 1:
+                with torch.no_grad():
+                    vals["grad_norm"] = gnorm_v
+                    vals["mem_gb"] = peak_memory_gb(dev)
+                    if zero1_opt is not None:
+                        assert owned_grads is not None
+                        full_m_cpu, full_g_cpu = zero1_opt.gather_metrics_state(owned_grads)
+                        if dist_ctx.is_main:
+                            vals["param_norm"] = math.sqrt(sum(sq(p) for p in full_m_cpu.values()))
+                            sieves.read(vals, step, full_g_cpu, full_m_cpu)
+                        else:
+                            vals["param_norm"] = 0.0
+                        del full_m_cpu, full_g_cpu
+                    else:
+                        vals["param_norm"] = math.sqrt(sum(sq(p) for p in master.values()))
+                        sieves.read(vals, step, grads, master)  # the norms per group (train_common.Sieves)
+                train_common.data_vals(vals, stream, batch, books)  # the stage, the families, the loss per book
+                mtp_s = f" mtp {mtp_v:.4f}" if mtp_v is not None else ""
+                log(
+                    f"step {step}/{total} loss {loss_v:.4f}{mtp_s} lr {lr:.2e} "
+                    f"{vals['tokens_per_s']:.0f} tok/s mem {vals['mem_gb']:.1f} GB "
+                    f"{step_profile.tflops_6n(n_params, vals['tokens_per_s']):.1f} TFLOP/s (6N)"  # the log's only: a clock reading
+                )
+            owned_grads = None
+            if dist_ctx.is_main:
+                for p_ in drained:  # the unread steps' rows, in order, before this step's
+                    row = train_common.step_vals(p_["ce"] if (p_["mtp"] is not None or has_aux) else p_["loss_all"], p_["lr"],
+                                                 dt, p_["used"], p_["tokens_seen"])  # fmt: skip
+                    if p_["mtp"] is not None:
+                        row["mtp/loss"] = p_["mtp"]
+                    if p_["mtp"] is not None or has_aux:
+                        row["loss/total"] = p_["loss_all"]
+                    buf.add(rid, p_["step"], row)
+                buf.add(rid, step, vals)
+                run_state.beat(rid, rec)
+
+            last_xy[0], last_xy[1] = x, y
+            return StepResult(loss=float(loss_v), tokens=int(used), lr=float(lr), extras={"step": step, "tokens_seen": tokens_seen})
+
+        def run_eval(self, step_idx: int):
+            eval_due = step_idx % every_eval == 0 or step_idx == total or bool(light_every and step_idx % light_every == 0)
+            eval_master = (
+                zero1_opt.gather_master_cpu()
+                if (zero1_opt is not None and eval_due and (offline or defer_all_evals) and not train_common.checkpoint_due(spec, step_idx, total))
+                else master
+            )
+            latest = (
+                train_common.read_voyage(spec, rid, step_idx, total, raw_model, prep, rec, log, offline, eval_master, buf, defer_all=defer_all_evals)
+                if dist_ctx.is_main
+                else None
+            )
+            del eval_master
+            raw_model.train()
+            if adapt is not None and latest is not None and last_xy[0] is not None:
+                adapt.after_reading(step_idx, latest, raw_model, last_xy[0], last_xy[1])
+                raw_model.train()
+            return latest
+
+        def save_checkpoint(
+            self,
+            step_idx: int,
+            toks: int,
+            wall: float,
+            *,
+            is_plateau: bool = False,
+            is_phase_boundary: bool = False,
+        ):
+            nonlocal ema_weights
+            if ema_cpu_runner is not None:
+                ema_weights = ema_cpu_runner.flush()
+            z1_master_np = None
+            z1_opt_np = None
+            z1_ema_np = None
+            if zero1_opt is not None:
+                z1_master_np, z1_opt_np = zero1_opt.gather_flat_np()
+                if ema_weights is not None:
+                    z1_ema_np = zero1_opt.gather_dict_np(ema_weights)
+            if not dist_ctx.is_main:
+                return None
+            meta = train_common.checkpoint_metadata(
+                run_id=rid,
+                step=step_idx,
+                tokens_seen=toks,
+                wall_seconds=wall,
+                tokeniser_id=tok.id,
+                total_steps=total,
+                backend="torch",
+                extra={
+                    **({"plateau": True} if is_plateau else {}),
+                    **({"phase_boundary": True} if is_phase_boundary else {}),
+                    **({"align_adapt": adapt.state()} if adapt is not None and adapt.method != "fixed" else {}),
+                    **({"ema_updates": ema_updates, "ema_decay": ema_decay} if ema_weights is not None else {}),
+                },
+            )
+            if zero1_opt is not None:
+                assert z1_master_np is not None and z1_opt_np is not None
+                saved = save_checkpoint_flat(
+                    rid, step_idx, {**z1_master_np, **state_np(raw_model)}, z1_opt_np, meta, ema_np=z1_ema_np
+                )
+            else:
+                weights = {**master, **raw_model.state_tensors()} if has_state else master
+                saved = save_checkpoint(rid, step_idx, weights, opt, meta, muon, ema=ema_weights)
+            if saved is not None and async_scorer is not None and deferred_gen_evals:
+                async_scorer.enqueue(
+                    rid,
+                    step_idx,
+                    saved,
+                    deferred_gen_evals,
+                    dispatch=os.environ.get("NOTHINGUP_ASYNC_SCORE_DISPATCH", "0") == "1",
+                )
+            return saved
+
+    def _sync_stop_recall(stopping_in: bool, recall_in: str | None) -> tuple[bool, str | None]:
+        if not dist_ctx.is_distributed:
+            return stopping_in, recall_in
+        said_stop, said_recall = distributed.main_says([float(stopping_in), float(bool(recall_in))], dist_ctx, dev)
+        rec_out = recall_in if recall_in else ("recalled on the main card" if said_recall else None)
+        return bool(said_stop), rec_out
+
+    try:
+        res_out = cast(
+            dict[str, Any],
+            TrainerEngine(
+                run_id=rid,
+                spec=spec,
+                engine=cast(Any, TorchStepEngine()),
+                total_steps=total,
+                start_step=start,
+                tokens_seen=tokens_seen,
+                wall_before=wall_before,
+                metrics_sink=buf,
+                loader=loader,
+                rec=rec,
+                log=log,
+                stop_watcher=stop,
+                stop_after=stop_after,
+                plateau_step=plateau_step,
+                boundary_steps=boundary_steps,
+                milestones=ms,
+                judged_milestones=judged_milestones,
+                is_main=dist_ctx.is_main,
+                sync_stop_recall=_sync_stop_recall,
+                barrier_fn=lambda: distributed.barrier(dist_ctx),
+                ckpt_uploader=ckpt_uploader,
+                retain_fn=lambda: T.retain(spec, rid, log, rec),
+            ).run(),
+        )
+        if ema_cpu_runner is not None:
+            ema_cpu_runner.flush()
+        return res_out
+    finally:
+        execution_mod._ACTIVE_PROFILE.reset(_exec_prof_token)
