@@ -332,13 +332,11 @@ def test_partner_portal_rbac_api_keys_v1_and_governance_pg(pg_app, tmp_path: Pat
             assert len((await admin_c.get("/api/v1/memory")).json()["memories"]) == 1
             assert (await admin_c.post("/api/v1/memory/forget", json={"id": stored["id"]})).status_code == 200
 
-            # Governance ballot via cookie (admin ok, viewer 403) + legacy token fallback
-            b = await admin_c.post("/api/governance/ballot", json={"provider": slug})
-            assert b.status_code == 200 and b.json()["credits"] == 100
-            voted = await admin_c.post("/api/governance/vote", json={"provider": slug, "proposal": prop["id"], "votes": 4})
-            assert voted.status_code == 200 and voted.json()["spent"] == 16
-            assert (await viewer_c.post("/api/governance/ballot", json={"provider": slug})).status_code == 403
-            assert (await anon_c.post("/api/governance/ballot", json={"provider": slug, "token": legacy_ballot_key})).status_code == 200
+            # Retired Provider Chamber governance voting routes return 410 Gone
+            assert (await admin_c.get("/api/governance/chamber")).status_code == 410
+            assert (await admin_c.post("/api/governance/ballot", json={"provider": slug})).status_code == 410
+            assert (await admin_c.post("/api/governance/vote", json={"provider": slug, "proposal": prop["id"], "votes": 4})).status_code == 410
+            assert (await anon_c.post("/api/governance/ballot", json={"provider": slug, "token": legacy_ballot_key})).status_code == 410
 
     _run(scenario())
 

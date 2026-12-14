@@ -334,7 +334,7 @@ def send_compute_partner_inquiry(
     """Email a new `/partners/compute` inquiry to `PARTNER_NOTIFY_EMAIL` (default `justin@nothingup.org`)."""
     recipient = (to_email or partner_notify_email()).strip()
     base = (base_url or site_url()).rstrip("/")
-    triage_url = f"{base}/provider-chamber"
+    triage_url = f"{base}/partner"
     path_label = availability.strip() or "Compute Partnership"
     subject = f"[Compute Partner #{offer_id}] {name.strip()} — {path_label}"
 
@@ -359,7 +359,7 @@ def send_compute_partner_inquiry(
         *[f"{k}: {v}" for k, v in rows],
         "",
         f"Reply directly to this email to respond to {contact.strip()}.",
-        f"Triage dashboard: {triage_url}",
+        f"Partner portal: {triage_url}",
     ]
     text_body = "\n".join(text_lines)
 
@@ -378,7 +378,7 @@ def send_compute_partner_inquiry(
         f"<p style=\"margin:0 0 10px;color:#57534e;font-size:13px;line-height:1.5;\">"
         f"Hit <strong>Reply</strong> to email <strong>{html.escape(contact.strip())}</strong> directly.</p>"
         f"<p style=\"margin:0;font-size:13px;\"><a href=\"{html.escape(triage_url)}\" "
-        "style=\"color:#0c0a09;font-weight:600;\">Open Provider Chamber triage &rarr;</a></p>"
+        "style=\"color:#0c0a09;font-weight:600;\">Open Compute Partner Portal &rarr;</a></p>"
         "</div></body></html>"
     )
     reply_addr = contact.strip() if "@" in contact else None

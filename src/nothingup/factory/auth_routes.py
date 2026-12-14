@@ -31,7 +31,6 @@ from nothingup.app.dash.schemas import (
     TrainingQuotaReport,
 )
 from nothingup.viable import api_keys, identity, memory, orgs
-from nothingup.viable.s5_policy import provider_chamber
 
 VSM_SYSTEMS = [
     {
@@ -960,70 +959,12 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(drop)
 
-    # ---- Governance Provider Chamber & Session-Authenticated Ballots ----
+    # ---- Retired Governance Voting Routes (410 Gone) ----
 
-    @router.get("/api/governance/chamber")
-    async def api_governance_chamber():
-        return await asyncio.to_thread(lambda: _json(200, provider_chamber.chamber()))
+    _RETIRED_GOVERNANCE = {"error": "Provider Chamber quadratic voting has been retired."}
 
-    @router.get("/api/governance/voice")
-    async def api_governance_voice(provider: str = ""):
-        def read():
-            try:
-                return _json(200, provider_chamber.voice_ledger(provider))
-            except ValueError as exc:
-                return _json(400, {"error": str(exc)})
-
-        return await asyncio.to_thread(read)
-
-    @router.post("/api/governance/ballot")
-    async def api_governance_ballot(request: Request):
-        got, err = await _parse_json_obj(request, max_bytes=10_000)
-        if err is not None:
-            return err
-        assert got is not None
-        provider = str(got.get("provider") or "").strip()
-        token = str(got.get("token") or "").strip()
-
-        def run():
-            try:
-                if token:
-                    return _json(200, provider_chamber.ballot(provider, token))
-                who = auth.request_user(request.headers.get("cookie"))
-                if not who:
-                    return _json(400, {"error": "sign in with a linked Compute Partner account or provide a ballot key"})
-                if not orgs.can_vote_for_provider(who, provider, is_operator=auth.is_operator(who)):
-                    return _json(403, {"error": f"your account is not authorised to open ballots for provider {provider!r}"})
-                return _json(200, provider_chamber.ballot(provider, "", authorized=True))
-            except ValueError as exc:
-                return _json(400, {"error": str(exc)})
-
-        return await asyncio.to_thread(run)
-
-    @router.post("/api/governance/vote")
-    async def api_governance_vote(request: Request):
-        got, err = await _parse_json_obj(request, max_bytes=10_000)
-        if err is not None:
-            return err
-        assert got is not None
-        provider = str(got.get("provider") or "").strip()
-        token = str(got.get("token") or "").strip()
-        proposal = int(got.get("proposal") or 0)
-        votes = int(got.get("votes") or 0)
-
-        def run():
-            try:
-                if token:
-                    return _json(200, provider_chamber.cast_vote(provider, token, proposal, votes))
-                who = auth.request_user(request.headers.get("cookie"))
-                if not who:
-                    return _json(400, {"error": "sign in with a linked Compute Partner account or provide a ballot key"})
-                if not orgs.can_vote_for_provider(who, provider, is_operator=auth.is_operator(who)):
-                    return _json(403, {"error": f"your account is not authorised to vote for provider {provider!r}"})
-                return _json(200, provider_chamber.cast_vote(provider, "", proposal, votes, authorized=True))
-            except ValueError as exc:
-                return _json(400, {"error": str(exc)})
-
-        return await asyncio.to_thread(run)
+    @router.api_route("/api/governance/{path:path}", methods=["GET", "POST"])
+    async def api_governance_retired(path: str):
+        return _json(410, _RETIRED_GOVERNANCE)
 
     return router
