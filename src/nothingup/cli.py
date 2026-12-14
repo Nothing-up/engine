@@ -176,6 +176,7 @@ def _cmd_library(args: argparse.Namespace) -> int:
                 src,
                 classifier=clf,
                 limit=args.limit,
+                chunk_size=args.chunk_size,
                 dry_run=args.dry_run,
                 prune_unreferenced=args.prune_unreferenced,
                 local_dir=Path(args.local_dir) if args.local_dir else None,
@@ -572,6 +573,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_lib_repack.add_argument("--backend", choices=["auto", "weborganizer", "lexical"], default="auto")
     s_lib_repack.add_argument("--batch-size", type=int, default=32)
     s_lib_repack.add_argument("--limit", type=int, default=None, help="Max input volumes per source")
+    s_lib_repack.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Commit Parquet + Postgres + pruning every N input volumes (checkpointed & resumable)",
+    )
     s_lib_repack.add_argument("--local-dir", default="", help="Optional local texts dir instead of cloud Parquet")
     s_lib_repack.add_argument("--dry-run", action="store_true", help="Classify and report topic counts without writing")
     s_lib_repack.add_argument(

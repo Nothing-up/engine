@@ -157,149 +157,175 @@ class TopicClassifier(Protocol):
     def classify_batch(self, texts: list[str]) -> list[str]: ...
 
 
-_LEXICAL_PATTERNS: dict[str, re.Pattern[str]] = {
-    "health": re.compile(
-        r"\b(medicine|medical|clinical|hospital|patient|disease|symptom|diagnosis|treatment|therapy|surgery|"
-        r"anatomy|physiology|nursing|pharmacology|drug|vaccine|virus|bacteria|cancer|diabetes|heart|brain|"
-        r"immune|cell|protein|gene|dna|nutrition|mental health|doctor|physician|epidemiology|pathology)\b",
-        re.I,
+_LEXICAL_TERMS: dict[str, tuple[str, ...]] = {
+    "health": (
+        "medicine", "medical", "clinical", "hospital", "patient", "disease", "symptom", "diagnosis",
+        "treatment", "therapy", "surgery", "anatomy", "physiology", "nursing", "pharmacology", "drug",
+        "vaccine", "virus", "bacteria", "cancer", "diabetes", "heart", "brain", "immune", "cell",
+        "protein", "gene", "dna", "nutrition", "mental health", "doctor", "physician", "epidemiology",
+        "pathology",
     ),
-    "science_math_and_technology": re.compile(
-        r"\b(physics|chemistry|chemical|molecule|atom|quantum|thermodynamics|gravity|relativity|optics|"
-        r"biology|species|organism|evolution|ecosystem|botany|zoology|geology|planet|galaxy|astronomy|"
-        r"theorem|proof|equation|calculus|algebra|matrix|polynomial|derivative|integral|probability|"
-        r"statistics|geometry|trigonometry|prime number|experiment|hypothesis|laboratory|scientific)\b",
-        re.I,
+    "science_math_and_technology": (
+        "physics", "chemistry", "chemical", "molecule", "atom", "quantum", "thermodynamics", "gravity",
+        "relativity", "optics", "biology", "species", "organism", "evolution", "ecosystem", "botany",
+        "zoology", "geology", "planet", "galaxy", "astronomy", "theorem", "proof", "equation",
+        "calculus", "algebra", "matrix", "polynomial", "derivative", "integral", "probability",
+        "statistics", "geometry", "trigonometry", "prime number", "experiment", "hypothesis",
+        "laboratory", "scientific",
     ),
-    "software_development": re.compile(
-        r"\b(python|javascript|typescript|java|rust|golang|c\+\+|html|css|sql|api|github|git|compiler|"
-        r"algorithm|data structure|function|variable|class|module|library|framework|debug|refactoring|"
-        r"unit test|deployment|docker|kubernetes|linux|bash|regex|json|http|rest|graphql|sdk|repository)\b",
-        re.I,
+    "software_development": (
+        "python", "javascript", "typescript", "java", "rust", "golang", "c++", "html", "css", "sql",
+        "api", "github", "git", "compiler", "algorithm", "data structure", "function", "variable",
+        "class", "module", "library", "framework", "debug", "refactoring", "unit test", "deployment",
+        "docker", "kubernetes", "linux", "bash", "regex", "json", "http", "rest", "graphql", "sdk",
+        "repository",
     ),
-    "software": re.compile(
-        r"\b(software|operating system|windows|macos|android|ios|browser|spreadsheet|database|cybersecurity|"
-        r"encryption|cloud computing|artificial intelligence|machine learning|neural network|server|"
-        r"application|plugin|desktop|interface|download|install|license|open source|network protocol)\b",
-        re.I,
+    "software": (
+        "software", "operating system", "windows", "macos", "android", "ios", "browser", "spreadsheet",
+        "database", "cybersecurity", "encryption", "cloud computing", "artificial intelligence",
+        "machine learning", "neural network", "server", "application", "plugin", "desktop", "interface",
+        "download", "install", "license", "open source", "network protocol",
     ),
-    "electronics_and_hardware": re.compile(
-        r"\b(circuit|transistor|resistor|capacitor|voltage|current|semiconductor|microprocessor|cpu|gpu|"
-        r"motherboard|fpga|microcontroller|arduino|raspberry pi|sensor|oscilloscope|pcb|battery|antenna|"
-        r"amplifier|diode|signal processing|hardware|chipset|silicon|memory|ram|ssd)\b",
-        re.I,
+    "electronics_and_hardware": (
+        "circuit", "transistor", "resistor", "capacitor", "voltage", "current", "semiconductor",
+        "microprocessor", "cpu", "gpu", "motherboard", "fpga", "microcontroller", "arduino",
+        "raspberry pi", "sensor", "oscilloscope", "pcb", "battery", "antenna", "amplifier", "diode",
+        "signal processing", "hardware", "chipset", "silicon", "memory", "ram", "ssd",
     ),
-    "industrial": re.compile(
-        r"\b(manufacturing|factory|machinery|steel|concrete|mining|ore|refinery|pipeline|construction|"
-        r"structural|turbine|hydraulic|pneumatic|welding|metallurgy|aerospace|civil engineering|"
-        r"mechanical engineering|agriculture|farming|crop|irrigation|livestock|forestry|energy grid|solar|wind)\b",
-        re.I,
+    "industrial": (
+        "manufacturing", "factory", "machinery", "steel", "concrete", "mining", "ore", "refinery",
+        "pipeline", "construction", "structural", "turbine", "hydraulic", "pneumatic", "welding",
+        "metallurgy", "aerospace", "civil engineering", "mechanical engineering", "agriculture",
+        "farming", "crop", "irrigation", "livestock", "forestry", "energy grid", "solar", "wind",
     ),
-    "crime_and_law": re.compile(
-        r"\b(law|legal|court|judge|jury|statute|legislation|constitution|contract|tort|plaintiff|defendant|"
-        r"verdict|appeal|supreme court|attorney|lawyer|prosecution|criminal|felony|police|arrest|prison|"
-        r"sentence|copyright|patent|trademark|regulation|jurisdiction|treaty|justice|rights)\b",
-        re.I,
+    "crime_and_law": (
+        "law", "legal", "court", "judge", "jury", "statute", "legislation", "constitution", "contract",
+        "tort", "plaintiff", "defendant", "verdict", "appeal", "supreme court", "attorney", "lawyer",
+        "prosecution", "criminal", "felony", "police", "arrest", "prison", "sentence", "copyright",
+        "patent", "trademark", "regulation", "jurisdiction", "treaty", "justice", "rights",
     ),
-    "politics": re.compile(
-        r"\b(government|parliament|senate|congress|president|prime minister|election|voter|ballot|party|"
-        r"democracy|republic|policy|diplomacy|foreign policy|embassy|sanctions|united nations|nato|"
-        r"minister|governor|mayor|municipality|federal|referendum|ideology|cabinet|political)\b",
-        re.I,
+    "politics": (
+        "government", "parliament", "senate", "congress", "president", "prime minister", "election",
+        "voter", "ballot", "party", "democracy", "republic", "policy", "diplomacy", "foreign policy",
+        "embassy", "sanctions", "united nations", "nato", "minister", "governor", "mayor",
+        "municipality", "federal", "referendum", "ideology", "cabinet", "political",
     ),
-    "finance_and_business": re.compile(
-        r"\b(economics|economy|gdp|inflation|recession|central bank|interest rate|stock|bond|equity|market|"
-        r"investment|investor|revenue|profit|accounting|balance sheet|tax|tariff|trade|export|import|"
-        r"company|corporation|startup|entrepreneur|management|marketing|supply chain|finance|banking|budget)\b",
-        re.I,
+    "finance_and_business": (
+        "economics", "economy", "gdp", "inflation", "recession", "central bank", "interest rate",
+        "stock", "bond", "equity", "market", "investment", "investor", "revenue", "profit",
+        "accounting", "balance sheet", "tax", "tariff", "trade", "export", "import", "company",
+        "corporation", "startup", "entrepreneur", "management", "marketing", "supply chain", "finance",
+        "banking", "budget",
     ),
-    "history_and_geography": re.compile(
-        r"\b(century|ancient|medieval|empire|dynasty|kingdom|war|battle|revolution|colonial|independence|"
-        r"treaty|archaeology|historian|chronicle|civilization|monarch|pharaoh|roman|greek|ottoman|"
-        r"continent|peninsula|archipelago|river|mountain|plateau|glacier|desert|latitude|longitude|capital city)\b",
-        re.I,
+    "history_and_geography": (
+        "century", "ancient", "medieval", "empire", "dynasty", "kingdom", "war", "battle",
+        "revolution", "colonial", "independence", "treaty", "archaeology", "historian", "chronicle",
+        "civilization", "monarch", "pharaoh", "roman", "greek", "ottoman", "continent", "peninsula",
+        "archipelago", "river", "mountain", "plateau", "glacier", "desert", "latitude", "longitude",
+        "capital city",
     ),
-    "religion": re.compile(
-        r"\b(religion|religious|theology|church|cathedral|mosque|temple|synagogue|scripture|bible|quran|"
-        r"torah|buddhism|hinduism|christianity|islam|judaism|prayer|worship|priest|monk|bishop|pope|"
-        r"saint|prophet|doctrine|salvation|philosophy|ethics|metaphysics|epistemology|moral)\b",
-        re.I,
+    "religion": (
+        "religion", "religious", "theology", "church", "cathedral", "mosque", "temple", "synagogue",
+        "scripture", "bible", "quran", "torah", "buddhism", "hinduism", "christianity", "islam",
+        "judaism", "prayer", "worship", "priest", "monk", "bishop", "pope", "saint", "prophet",
+        "doctrine", "salvation", "philosophy", "ethics", "metaphysics", "epistemology", "moral",
     ),
-    "art_and_design": re.compile(
-        r"\b(painting|sculpture|architecture|museum|gallery|canvas|portrait|fresco|baroque|renaissance|"
-        r"impressionism|modernism|typography|graphic design|photography|ceramic|textile|symphony|opera|"
-        r"composer|orchestra|piano|violin|choir|melody|harmony|aesthetic|exhibition|artist|architect)\b",
-        re.I,
+    "art_and_design": (
+        "painting", "sculpture", "architecture", "museum", "gallery", "canvas", "portrait", "fresco",
+        "baroque", "renaissance", "impressionism", "modernism", "typography", "graphic design",
+        "photography", "ceramic", "textile", "symphony", "opera", "composer", "orchestra", "piano",
+        "violin", "choir", "melody", "harmony", "aesthetic", "exhibition", "artist", "architect",
     ),
-    "literature": re.compile(
-        r"\b(novel|poem|poetry|poet|author|writer|novelist|playwright|drama|tragedy|comedy|sonnet|stanza|"
-        r"narrative|protagonist|metaphor|allegory|essay|biography|memoir|manuscript|publishing|chapter|"
-        r"anthology|literary|fiction|satire|rhetoric|grammar|syntax|linguistics|translation)\b",
-        re.I,
+    "literature": (
+        "novel", "poem", "poetry", "poet", "author", "writer", "novelist", "playwright", "drama",
+        "tragedy", "comedy", "sonnet", "stanza", "narrative", "protagonist", "metaphor", "allegory",
+        "essay", "biography", "memoir", "manuscript", "publishing", "chapter", "anthology", "literary",
+        "fiction", "satire", "rhetoric", "grammar", "syntax", "linguistics", "translation",
     ),
-    "education_and_jobs": re.compile(
-        r"\b(university|college|school|student|teacher|professor|curriculum|syllabus|degree|diploma|exam|"
-        r"classroom|pedagogy|learning|scholarship|tuition|campus|lecture|textbook|homework|career|resume|"
-        r"interview|employment|workplace|training|internship|profession|psychology|sociology)\b",
-        re.I,
+    "education_and_jobs": (
+        "university", "college", "school", "student", "teacher", "professor", "curriculum", "syllabus",
+        "degree", "diploma", "exam", "classroom", "pedagogy", "learning", "scholarship", "tuition",
+        "campus", "lecture", "textbook", "homework", "career", "resume", "interview", "employment",
+        "workplace", "training", "internship", "profession", "psychology", "sociology",
     ),
-    "entertainment": re.compile(
-        r"\b(film|movie|cinema|director|actor|actress|screenplay|box office|television|episode|season|"
-        r"broadcast|streaming|album|singer|band|concert|tour|billboard|award|oscar|grammy|celebrity|"
-        r"comedy|documentary|animation|theatre|musical|soundtrack)\b",
-        re.I,
+    "entertainment": (
+        "film", "movie", "cinema", "director", "actor", "actress", "screenplay", "box office",
+        "television", "episode", "season", "broadcast", "streaming", "album", "singer", "band",
+        "concert", "tour", "billboard", "award", "oscar", "grammy", "celebrity", "comedy",
+        "documentary", "animation", "theatre", "musical", "soundtrack",
     ),
-    "games": re.compile(
-        r"\b(video game|gameplay|multiplayer|console|playstation|xbox|nintendo|esports|chess|checkmate|"
-        r"board game|card game|poker|role-playing|rpg|dungeon|quest|boss fight|level design|speedrun|"
-        r"puzzle|arcade|controller|fps|mmorpg|tabletop)\b",
-        re.I,
+    "games": (
+        "video game", "gameplay", "multiplayer", "console", "playstation", "xbox", "nintendo",
+        "esports", "chess", "checkmate", "board game", "card game", "poker", "role-playing", "rpg",
+        "dungeon", "quest", "boss fight", "level design", "speedrun", "puzzle", "arcade",
+        "controller", "fps", "mmorpg", "tabletop",
     ),
-    "sports_and_fitness": re.compile(
-        r"\b(football|soccer|cricket|rugby|basketball|baseball|tennis|golf|swimming|athletics|marathon|"
-        r"olympics|championship|tournament|league|stadium|coach|referee|goal|wicket|innings|playoffs|"
-        r"workout|cardio|strength training|fitness|yoga|gymnastics|boxing|cycling|rowing)\b",
-        re.I,
+    "sports_and_fitness": (
+        "football", "soccer", "cricket", "rugby", "basketball", "baseball", "tennis", "golf",
+        "swimming", "athletics", "marathon", "olympics", "championship", "tournament", "league",
+        "stadium", "coach", "referee", "goal", "wicket", "innings", "playoffs", "workout", "cardio",
+        "strength training", "fitness", "yoga", "gymnastics", "boxing", "cycling", "rowing",
     ),
-    "food_and_dining": re.compile(
-        r"\b(recipe|ingredient|cooking|baking|chef|restaurant|cuisine|dish|sauce|spice|oven|roast|simmer|"
-        r"boil|fry|dough|flour|cheese|wine|beer|coffee|tea|breakfast|dinner|dessert|pastry|vegetable|"
-        r"fruit|meat|seafood|menu|gastronomy|fermentation)\b",
-        re.I,
+    "food_and_dining": (
+        "recipe", "ingredient", "cooking", "baking", "chef", "restaurant", "cuisine", "dish", "sauce",
+        "spice", "oven", "roast", "simmer", "boil", "fry", "dough", "flour", "cheese", "wine", "beer",
+        "coffee", "tea", "breakfast", "dinner", "dessert", "pastry", "vegetable", "fruit", "meat",
+        "seafood", "menu", "gastronomy", "fermentation",
     ),
-    "travel_and_tourism": re.compile(
-        r"\b(travel|tourism|tourist|hotel|resort|itinerary|passport|visa|airport|flight|airline|cruise|"
-        r"backpack|hostel|sightseeing|landmark|national park|beach|island|hiking|camping|souvenir|"
-        r"destination|vacation|holiday|guidebook)\b",
-        re.I,
+    "travel_and_tourism": (
+        "travel", "tourism", "tourist", "hotel", "resort", "itinerary", "passport", "visa", "airport",
+        "flight", "airline", "cruise", "backpack", "hostel", "sightseeing", "landmark",
+        "national park", "beach", "island", "hiking", "camping", "souvenir", "destination",
+        "vacation", "holiday", "guidebook",
     ),
-    "transportation": re.compile(
-        r"\b(railway|train|locomotive|subway|tram|highway|freeway|bridge|tunnel|automobile|sedan|truck|"
-        r"engine|transmission|electric vehicle|aviation|aircraft|runway|helicopter|ship|vessel|cargo|"
-        r"port|harbour|freight|logistics|traffic|maritime|navigation)\b",
-        re.I,
+    "transportation": (
+        "railway", "train", "locomotive", "subway", "tram", "highway", "freeway", "bridge", "tunnel",
+        "automobile", "sedan", "truck", "engine", "transmission", "electric vehicle", "aviation",
+        "aircraft", "runway", "helicopter", "ship", "vessel", "cargo", "port", "harbour", "freight",
+        "logistics", "traffic", "maritime", "navigation",
     ),
-    "home_and_hobbies": re.compile(
-        r"\b(garden|gardening|lawn|woodworking|carpentry|plumbing|diy|furniture|interior|renovation|"
-        r"knitting|sewing|crochet|quilting|pottery|origami|beekeeping|aquarium|pet|dog|cat|birdwatching|"
-        r"stamp collecting|model train|home improvement|kitchen|backyard)\b",
-        re.I,
+    "home_and_hobbies": (
+        "garden", "gardening", "lawn", "woodworking", "carpentry", "plumbing", "diy", "furniture",
+        "interior", "renovation", "knitting", "sewing", "crochet", "quilting", "pottery", "origami",
+        "beekeeping", "aquarium", "pet", "dog", "cat", "birdwatching", "stamp collecting",
+        "model train", "home improvement", "kitchen", "backyard",
     ),
-    "fashion_and_beauty": re.compile(
-        r"\b(fashion|clothing|apparel|garment|dress|jacket|couture|runway|designer|wardrobe|fabric|silk|"
-        r"denim|jewelry|cosmetics|skincare|makeup|perfume|hairstyle|salon|boutique|accessory|footwear)\b",
-        re.I,
+    "fashion_and_beauty": (
+        "fashion", "clothing", "apparel", "garment", "dress", "jacket", "couture", "runway",
+        "designer", "wardrobe", "fabric", "silk", "denim", "jewelry", "cosmetics", "skincare",
+        "makeup", "perfume", "hairstyle", "salon", "boutique", "accessory", "footwear",
     ),
-    "social_life": re.compile(
-        r"\b(marriage|wedding|family|parenting|friendship|community|volunteer|charity|etiquette|festival|"
-        r"celebration|tradition|lifestyle|dating|relationship|neighbourhood|club|gathering|culture)\b",
-        re.I,
+    "social_life": (
+        "marriage", "wedding", "family", "parenting", "friendship", "community", "volunteer",
+        "charity", "etiquette", "festival", "celebration", "tradition", "lifestyle", "dating",
+        "relationship", "neighbourhood", "club", "gathering", "culture",
     ),
 }
 
+_TOPIC_LIST: tuple[str, ...] = tuple(_LEXICAL_TERMS.keys())
+_TOPIC_INDEX: dict[str, int] = {t: i for i, t in enumerate(_TOPIC_LIST)}
+_UNIGRAM_TOPICS: dict[str, tuple[int, ...]] = {}
+_BIGRAM_TOPICS: dict[tuple[str, str], tuple[int, ...]] = {}
+_BIGRAM_FIRST: set[str] = set()
+_HAS_CPP_INDEX: int = _TOPIC_INDEX["software_development"]
+
+for _topic, _terms in _LEXICAL_TERMS.items():
+    _ti = _TOPIC_INDEX[_topic]
+    for _term in _terms:
+        if _term == "c++":
+            continue
+        if " " in _term:
+            _a, _b = _term.split(" ", 1)
+            _BIGRAM_FIRST.add(_a)
+            _BIGRAM_TOPICS[(_a, _b)] = _BIGRAM_TOPICS.get((_a, _b), ()) + (_ti,)
+        else:
+            _UNIGRAM_TOPICS[_term] = _UNIGRAM_TOPICS.get(_term, ()) + (_ti,)
+
+_TOKEN_RE = re.compile(r"[a-z]+(?:-[a-z]+)?")
+
 
 class LexicalTopicClassifier:
-    """Fast zero-dependency keyword classifier producing the 23 canonical `DOLMA_TOPICS` keys."""
+    """Fast zero-dependency single-pass keyword classifier producing the 23 canonical `DOLMA_TOPICS` keys."""
 
     name = "lexical"
 
@@ -308,17 +334,38 @@ class LexicalTopicClassifier:
         self.default_topic = default_topic
 
     def classify_one(self, piece: str) -> str:
-        sample = piece[: self.max_chars]
-        best_topic = self.default_topic
-        best_score = 0
-        for topic, pattern in _LEXICAL_PATTERNS.items():
-            # Count distinct matches so a single repeated word doesn't overpower topical breadth
-            hits = {m.group(0).lower() for m in pattern.finditer(sample)}
-            score = len(hits)
-            if score > best_score:
-                best_score = score
-                best_topic = topic
-        return best_topic
+        sample = piece[: self.max_chars].lower()
+        tokens = _TOKEN_RE.findall(sample)
+        if not tokens:
+            return self.default_topic
+        counts = [0] * len(_TOPIC_LIST)
+        seen_uni = set(tokens)
+        unigram_get = _UNIGRAM_TOPICS.get
+        for w in seen_uni:
+            tids = unigram_get(w)
+            if tids is not None:
+                for ti in tids:
+                    counts[ti] += 1
+        if "c++" in sample:
+            counts[_HAS_CPP_INDEX] += 1
+        if not seen_uni.isdisjoint(_BIGRAM_FIRST):
+            bigram_get = _BIGRAM_TOPICS.get
+            seen_bi: set[tuple[str, str]] = set()
+            prev = tokens[0]
+            for cur in tokens[1:]:
+                if prev in _BIGRAM_FIRST:
+                    pair = (prev, cur)
+                    if pair not in seen_bi:
+                        tids = bigram_get(pair)
+                        if tids is not None:
+                            seen_bi.add(pair)
+                            for ti in tids:
+                                counts[ti] += 1
+                prev = cur
+        best_score = max(counts)
+        if best_score <= 0:
+            return self.default_topic
+        return _TOPIC_LIST[counts.index(best_score)]
 
     def classify_batch(self, texts: list[str]) -> list[str]:
         return [self.classify_one(t) for t in texts]
@@ -454,6 +501,7 @@ def _load_unplaced_volumes(s, source: str, *, limit: int | None = None) -> list[
                 "where d.source = :src "
                 "and d.title not like '% · topic:% · volume %' "
                 "and d.title not like '%olmocr_science_pdfs-adult_content%' "
+                "and coalesce(d.set, '') <> 'repacked-legacy' "
                 "and not exists (select 1 from library.document_bookcases x where x.document_id = d.id) "
                 f"order by d.id{lim_sql}"
             ),
@@ -540,11 +588,19 @@ def _prune_legacy_volumes(s, old_ids: list[str]) -> tuple[int, int]:
             continue
 
     deletable = [i for i in old_ids if i not in referenced]
+    kept = [i for i in old_ids if i in referenced]
     pruned = 0
     for i in range(0, len(deletable), 1000):
         chunk = deletable[i : i + 1000]
         r = s.execute(text("delete from library.documents where id = any(:ids)"), {"ids": chunk})
         pruned += r.rowcount or 0
+    if kept:
+        for i in range(0, len(kept), 1000):
+            chunk = kept[i : i + 1000]
+            s.execute(
+                text("update library.documents set set = 'repacked-legacy' where id = any(:ids)"),
+                {"ids": chunk},
+            )
     return pruned, len(old_ids) - pruned
 
 
@@ -628,17 +684,72 @@ def repack_source(
     backend: str = "auto",
     target_chars: int = TARGET_CHARS,
     limit: int | None = None,
+    chunk_size: int | None = None,
     dry_run: bool = False,
     prune_unreferenced: bool = False,
     local_dir: Path | None = None,
     refresh_view: bool = True,
     log=print,
 ) -> RepackResult:
-    """Topic-shard and re-pack one packed multi-subject source into topic-specific volumes in Postgres + Parquet."""
+    """Topic-shard and re-pack one packed multi-subject source into topic-specific volumes in Postgres + Parquet.
+
+    When `chunk_size` is set (and `limit` is None and `not dry_run`), commits Parquet parts, DB rows, and
+    legacy pruning every `chunk_size` input volumes so multi-thousand-volume corpora are fully checkpointed and
+    resumable.
+    """
     from nothingup.viable import store
 
     t0 = time.monotonic()
     clf = classifier or make_classifier(backend)
+
+    if chunk_size and chunk_size > 0 and not limit and not dry_run:
+        agg = RepackResult(source=source, backend=clf.name, dry_run=False)
+        t_pieces: Counter[str] = Counter()
+        t_chars: Counter[str] = Counter()
+        chunk_num = 0
+        while True:
+            chunk_num += 1
+            sub = repack_source(
+                source,
+                classifier=clf,
+                target_chars=target_chars,
+                limit=int(chunk_size),
+                chunk_size=None,
+                dry_run=False,
+                prune_unreferenced=prune_unreferenced,
+                local_dir=local_dir,
+                refresh_view=False,
+                log=log,
+            )
+            if sub.input_volumes == 0:
+                break
+            agg.input_volumes += sub.input_volumes
+            agg.input_pieces += sub.input_pieces
+            agg.input_chars += sub.input_chars
+            agg.excluded_pieces += sub.excluded_pieces
+            agg.output_volumes += sub.output_volumes
+            agg.output_chars += sub.output_chars
+            agg.pruned_volumes += sub.pruned_volumes
+            agg.kept_referenced_volumes += sub.kept_referenced_volumes
+            t_pieces.update(sub.topics)
+            t_chars.update(sub.topic_chars)
+            log(
+                f"[{source}] chunk #{chunk_num} committed: +{sub.input_volumes} vols -> +{sub.output_volumes} topic vols "
+                f"(cumulative {agg.input_volumes:,} -> {agg.output_volumes:,}, pruned={agg.pruned_volumes:,}, "
+                f"kept_ref={agg.kept_referenced_volumes:,}, {sub.seconds:.1f}s)"
+            )
+            if sub.input_volumes < int(chunk_size):
+                break
+            if not prune_unreferenced:
+                break
+        agg.topics = dict(t_pieces)
+        agg.topic_chars = dict(t_chars)
+        if refresh_view and agg.output_volumes > 0:
+            with store.session() as s:
+                library_tree.refresh(s, concurrently=True)
+        agg.seconds = time.monotonic() - t0
+        return agg
+
     res = RepackResult(source=source, backend=clf.name, dry_run=dry_run)
 
     with store.session() as s:
