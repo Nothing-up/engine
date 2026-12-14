@@ -12,14 +12,11 @@ why), on `localhost:5433`, database `thorp` (override with NOTHINGUP_PG). Starte
 
 from __future__ import annotations
 
-import contextlib
-import functools
-import os
-
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from nothingup.kernel import config, paths
+from nothingup.kernel import paths
+from nothingup.viable import store as _store
 from nothingup.viable.s3_control.models import (
     Composition,
     Fitout,
@@ -29,119 +26,11 @@ from nothingup.viable.s3_control.models import (
     PrecheckResult,
     Stage,
 )
-
-DEFAULT_URL = "postgresql://thorp@localhost:5433/thorp"
-
-
-def url() -> str:
-    """The store's address: NOTHINGUP_PG first, then the install's own choice (`data/config.json`).
-
-    No silent fallback to localhost:5433: if neither NOTHINGUP_PG nor data/config.json names a store,
-    fail loudly rather than accidentally writing to a local Postgres cluster.
-
-    NOTHINGUP_PG_USER / NOTHINGUP_PG_PASSWORD replace the URL's credentials without rewriting the URL."""
-    u = (
-        os.environ.get("NOTHINGUP_PG", "").strip()
-        or os.environ.get("THORP_PG", "").strip()
-        or config.store_url()
-    )
-    if not u:
-        raise RuntimeError(
-            "No Postgres store configured: set NOTHINGUP_PG or write store.url in data/config.json."
-        )
-    user = os.environ.get("NOTHINGUP_PG_USER", "").strip()
-    password = os.environ.get("NOTHINGUP_PG_PASSWORD", "")
-    if user or password or ".postgres.database.azure.com" in u.lower():
-        from sqlalchemy.engine import make_url
-
-        parsed = make_url(u)
-        if user:
-            parsed = parsed.set(username=user)
-        if password:
-            parsed = parsed.set(password=password)
-        if (
-            parsed.host
-            and ".postgres.database.azure.com" in parsed.host.lower()
-            and "sslmode" not in parsed.query
-        ):
-            sslmode = os.environ.get("NOTHINGUP_PG_SSLMODE", "require").strip() or "require"
-            ssl_params = {"sslmode": sslmode}
-            if sslmode in ("verify-full", "verify-ca") and "sslrootcert" not in parsed.query:
-                ssl_params["sslrootcert"] = os.environ.get("NOTHINGUP_PG_SSLROOTCERT", "system").strip() or "system"
-            parsed = parsed.update_query_dict(ssl_params)
-        u = parsed.render_as_string(hide_password=False)
-    return u
-
-
-def reset_engine() -> None:
-    """Forget the cached engine (the store was switched from the settings page or the first run).
-    A caller that still holds a session keeps it; new work opens the new store."""
-    old = engine.cache_info()
-    if old.currsize:
-        with contextlib.suppress(Exception):
-            engine().dispose()
-    engine.cache_clear()
-
-
-def _pool() -> tuple[int, int]:
-    """(pool_size, max_overflow) per process, from the environment. Sized conservatively (5 + 5) so
-    MacBook + Mac mini + coordinator + `dash --workers 2` stay comfortably within Azure Postgres B1ms/B2s
-    connection caps, with NOTHINGUP_PG_POOL_SIZE / NOTHINGUP_PG_MAX_OVERFLOW to raise it for one process."""
-    def whole(name: str, default: int) -> int:
-        try:
-            return max(int(os.environ.get(name, "")), 1)
-        except (TypeError, ValueError):
-            return default
-
-    return whole("NOTHINGUP_PG_POOL_SIZE", 5), whole("NOTHINGUP_PG_MAX_OVERFLOW", 5)
-
-
-def _pg_options() -> str:
-    """Connection-level Postgres GUCs set once per connection (no per-query round-trips).
-
-    Enforces `search_path=fleet,library,public`, `lock_timeout` (default 10s), and
-    `idle_in_transaction_session_timeout` (default 60s) so stalled WAN clients cannot hold
-    locks across Azure Postgres or block autovacuum / Alembic DDL.
-    """
-    opts = ["-c search_path=fleet,library,public"]
-    lock_to = os.environ.get("NOTHINGUP_PG_LOCK_TIMEOUT", "10s").strip()
-    idle_to = os.environ.get("NOTHINGUP_PG_IDLE_TX_TIMEOUT", "60s").strip()
-    stmt_to = os.environ.get("NOTHINGUP_PG_STATEMENT_TIMEOUT", "").strip()
-    if lock_to:
-        opts.append(f"-c lock_timeout={lock_to}")
-    if idle_to:
-        opts.append(f"-c idle_in_transaction_session_timeout={idle_to}")
-    if stmt_to:
-        opts.append(f"-c statement_timeout={stmt_to}")
-    return " ".join(opts)
-
-
-@functools.cache
-def engine():
-    u = url()
-    pool_size, max_overflow = _pool()
-    # search_path + defensive timeouts once per connection, not a SET before every query (audit item 5);
-    # PgLedger's unqualified SQLite-dialect reads resolve in s1. TCP keepalives + pool_pre_ping + pool_recycle
-    # survive WAN/NAT idle drops against Azure Database for PostgreSQL (`psql-nothingup-ause`).
-    return create_engine(
-        u.replace("postgresql://", "postgresql+psycopg://", 1),
-        pool_pre_ping=True,
-        pool_size=pool_size,
-        max_overflow=max_overflow,
-        pool_recycle=1800,
-        connect_args={
-            "application_name": os.environ.get("NOTHINGUP_PG_APP_NAME", "thorp"),
-            "options": _pg_options(),
-            "keepalives": 1,
-            "keepalives_idle": 30,
-            "keepalives_interval": 10,
-            "keepalives_count": 5,
-        },
-    )
+from nothingup.viable.store import DEFAULT_URL, engine, reset_engine, url  # noqa: F401
 
 
 def session() -> Session:
-    return Session(engine(), expire_on_commit=False)
+    return Session(_store.engine(), expire_on_commit=False)
 
 
 BASELINE_REVISION = "e5f6a7b8c9d0"  # the baseline SQL carries the 1 December bindings (run_stages, runs.charter_*, books.filetype)

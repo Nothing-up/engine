@@ -82,15 +82,32 @@ class VolumeDirSource:
     extra_fields: tuple[str, ...] = ()
     extra_static: dict[str, str] = field(default_factory=dict)
     bool_fields: tuple[str, ...] = ()
+    volumes_glob: str | None = None
+    sort_by_date: bool = False
+    title_fallback: str | None = None
+    title_template: str | None = None
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_) -> Iterator[BulkBook]:
         root = paths.data_dir() / (self.dir_name or self.key)
-        vols = json.loads((root / "volumes.json").read_text(encoding="utf-8"))
+        if self.volumes_glob:
+            by_id: dict[str, dict] = {}
+            for vp in sorted(root.glob(self.volumes_glob)):
+                for v in json.loads(vp.read_text(encoding="utf-8")):
+                    by_id[v["id"]] = v
+            vols = list(by_id.values())
+        else:
+            vols = json.loads((root / "volumes.json").read_text(encoding="utf-8"))
+        if self.sort_by_date:
+            vols = sorted(vols, key=lambda v: (v.get("date", ""), v["id"]))
         for i, v in enumerate(vols[offset:]):
             if limit is not None and i >= limit:
                 return
             text = (root / "text" / f"{v['id']}.txt").read_text(encoding="utf-8")
             author = (v.get(self.author_field) if self.author_field else None) or self.default_author
+            if self.title_template:
+                title = self.title_template.format(**v)
+            else:
+                title = v.get("title") or (self.title_fallback.format(id=v["id"]) if self.title_fallback else "")
             year = v.get("year")
             published = int(year) if year is not None else None
             extra: dict = {"source": self.key, "licence": self.licence, "url": v["url"], **self.extra_static}
@@ -100,7 +117,7 @@ class VolumeDirSource:
                 extra[k] = bool(v.get(k))
             yield BulkBook(
                 ident=safe_id(v["id"]),
-                title=v["title"],
+                title=title,
                 authors=author,
                 language=self.language,
                 published=published,

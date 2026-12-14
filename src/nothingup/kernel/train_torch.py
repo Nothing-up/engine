@@ -640,26 +640,19 @@ def _train_body(
     aux_last: list[torch.Tensor] = []  # each forward's extra loss terms since loss_fn began (has_aux)
 
     def _call_fwd(x_in, *, return_hidden: bool = False, doc_meta=None):
-        kw: dict = {}
-        if return_hidden:
-            kw["return_hidden"] = True
-        if has_aux:
-            kw["return_aux"] = True
-        if doc_eos_id is not None:
-            kw["eos_id"] = doc_eos_id
-            if doc_meta is not None:
-                cu_s, max_s, d_ids, p_ids = doc_meta
-                if want_compile and cu_s is not None:
-                    torch._dynamo.mark_dynamic(cu_s, 0)
-                kw["position_ids"] = p_ids
-                kw["doc_ids"] = d_ids
-                kw["cu_seqlens"] = cu_s
-                kw["max_seqlen"] = max_s
-        out = fwd(x_in, **kw)
-        if has_aux:
-            out, a = out
-            aux_last.append(a)
-        return out
+        from nothingup.kernel.train_helpers import call_model_forward
+
+        return call_model_forward(
+            fwd,
+            x_in,
+            has_aux=has_aux,
+            aux_sink=aux_last,
+            doc_eos_id=doc_eos_id,
+            want_compile=want_compile,
+            return_hidden=return_hidden,
+            doc_meta=doc_meta,
+            mark_dynamic_fn=torch._dynamo.mark_dynamic,
+        )
 
     # Phase 6.4: Rank-0-first torch.compile warmup at exact production micro-batch shape & full loss graph
     # (including doc_meta, fused_head_fn, and mtp_fn) before barrier so Ranks 1..7 hit a warm Inductor cache.
@@ -1066,15 +1059,9 @@ def _train_body(
                 yield b, torch.as_tensor(arr, dtype=torch.long, device=dev)
 
     def _segmented_loader():
-        if curriculum_ctrl is not None and curriculum_ctrl.phases:
-            segments = [
-                (max(start, int(ph.start_step)), min(total, int(ph.end_step)))
-                for ph in curriculum_ctrl.phases
-                if int(ph.end_step) > start and int(ph.start_step) < total
-            ]
-        else:
-            segments = [(start, total)] if start < total else []
-        for seg_start, seg_end in segments:
+        from nothingup.kernel.train_helpers import compute_curriculum_segments
+
+        for seg_start, seg_end in compute_curriculum_segments(start, total, curriculum_ctrl):
             if seg_end <= seg_start:
                 continue
             seg_mr = _apply_phase_setup(seg_start)

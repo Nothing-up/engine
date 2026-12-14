@@ -15,35 +15,128 @@ tables in thorp/viable/records.py and s3_control/models.py, made by Alembic).
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import os
 from datetime import datetime
 from pathlib import Path
 
+from nothingup.kernel import config
+
 log = logging.getLogger("nothingup.viable.store")
 
+DEFAULT_URL = "postgresql://thorp@localhost:5433/thorp"
+
 try:
+    from sqlalchemy import create_engine
     from sqlalchemy.exc import InterfaceError, OperationalError
     from sqlalchemy.orm import Session
 except ModuleNotFoundError:  # hired GPU box without Postgres/SQLAlchemy (store.papers() path only)
+    create_engine = None  # type: ignore[assignment]
     InterfaceError = OperationalError = RuntimeError  # type: ignore[misc, assignment]
     Session = None  # type: ignore[misc, assignment]
+
 
 class StoreDown(RuntimeError):
     """Postgres could not be reached; nothing is recorded or read elsewhere instead."""
 
 
 def url() -> str:
-    from nothingup.viable.s3_control import fitout_store
+    """The store's address: NOTHINGUP_PG (or THORP_PG fallback), then data/config.json.
 
-    return fitout_store.url()
+    NOTHINGUP_PG_USER / NOTHINGUP_PG_PASSWORD replace credentials without rewriting the URL.
+    """
+    u = (
+        os.environ.get("NOTHINGUP_PG", "").strip()
+        or os.environ.get("THORP_PG", "").strip()
+        or config.store_url()
+    )
+    if not u:
+        raise RuntimeError(
+            "No Postgres store configured: set NOTHINGUP_PG or write store.url in data/config.json."
+        )
+    user = os.environ.get("NOTHINGUP_PG_USER", "").strip()
+    password = os.environ.get("NOTHINGUP_PG_PASSWORD", "")
+    if user or password or ".postgres.database.azure.com" in u.lower():
+        from sqlalchemy.engine import make_url
+
+        parsed = make_url(u)
+        if user:
+            parsed = parsed.set(username=user)
+        if password:
+            parsed = parsed.set(password=password)
+        if (
+            parsed.host
+            and ".postgres.database.azure.com" in parsed.host.lower()
+            and "sslmode" not in parsed.query
+        ):
+            sslmode = os.environ.get("NOTHINGUP_PG_SSLMODE", "require").strip() or "require"
+            ssl_params = {"sslmode": sslmode}
+            if sslmode in ("verify-full", "verify-ca") and "sslrootcert" not in parsed.query:
+                ssl_params["sslrootcert"] = os.environ.get("NOTHINGUP_PG_SSLROOTCERT", "system").strip() or "system"
+            parsed = parsed.update_query_dict(ssl_params)
+        u = parsed.render_as_string(hide_password=False)
+    return u
 
 
+def reset_engine() -> None:
+    """Forget the cached SQLAlchemy engine after switching store configuration."""
+    old = engine.cache_info()
+    if old.currsize:
+        with contextlib.suppress(Exception):
+            engine().dispose()
+    engine.cache_clear()
+
+
+def _pool() -> tuple[int, int]:
+    """(pool_size, max_overflow) per process, defaulting conservatively to (5, 5)."""
+
+    def whole(name: str, default: int) -> int:
+        try:
+            return max(int(os.environ.get(name, "")), 1)
+        except (TypeError, ValueError):
+            return default
+
+    return whole("NOTHINGUP_PG_POOL_SIZE", 5), whole("NOTHINGUP_PG_MAX_OVERFLOW", 5)
+
+
+def _pg_options() -> str:
+    """Connection-level Postgres GUCs set once per connection."""
+    opts = ["-c search_path=fleet,library,public"]
+    lock_to = os.environ.get("NOTHINGUP_PG_LOCK_TIMEOUT", "10s").strip()
+    idle_to = os.environ.get("NOTHINGUP_PG_IDLE_TX_TIMEOUT", "60s").strip()
+    stmt_to = os.environ.get("NOTHINGUP_PG_STATEMENT_TIMEOUT", "").strip()
+    if lock_to:
+        opts.append(f"-c lock_timeout={lock_to}")
+    if idle_to:
+        opts.append(f"-c idle_in_transaction_session_timeout={idle_to}")
+    if stmt_to:
+        opts.append(f"-c statement_timeout={stmt_to}")
+    return " ".join(opts)
+
+
+@functools.cache
 def engine():
-    from nothingup.viable.s3_control import fitout_store
-
-    return fitout_store.engine()
+    if create_engine is None:
+        raise ModuleNotFoundError("sqlalchemy is required for Postgres access")
+    u = url()
+    pool_size, max_overflow = _pool()
+    return create_engine(
+        u.replace("postgresql://", "postgresql+psycopg://", 1),
+        pool_pre_ping=True,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        pool_recycle=1800,
+        connect_args={
+            "application_name": os.environ.get("NOTHINGUP_PG_APP_NAME", "thorp"),
+            "options": _pg_options(),
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        },
+    )
 
 
 @contextlib.contextmanager
