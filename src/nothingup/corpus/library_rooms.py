@@ -148,6 +148,10 @@ SOURCE_LAND: dict[str, str] = {
             "for-ml-w3c",
             "for-ml-python",
             "for-ml-lkml",
+            # arXiv open physics & astronomy (international authors)
+            "physics-arxiv-cc-by",
+            "physics-arxiv-cc-by-sa",
+            "physics-arxiv-cc0",
         )
     },  # fmt: skip
 }

@@ -548,9 +548,6 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "vert-mining-omf": [P(f"{LAND}/mining")],
     "vert-mining-stackexchange": [P(f"{LAND}/mining"), S(f"{QA}/forum-questions")],
     "taught-mining": [P(f"{LAND}/mining")],
-    "physics-arxiv-cc0": [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")],
-    "physics-arxiv-cc-by": [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")],
-    "physics-arxiv-cc-by-sa": [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")],
     "cyber-ashby-intro": [P(f"{SCI}/science-papers", 0.8)],
     "cyber-arxiv-cc0": [P(f"{SCI}/science-papers", 0.6)],
     "cyber-arxiv-cc-by": [P(f"{SCI}/science-papers", 0.6)],
@@ -764,6 +761,13 @@ COMMON_CORPUS_TITLES: list[tuple[str, list[Put]]] = [
     ("% · US books · %", [P(f"{LIT}/general-shelf", 0.3)]),
 ]
 
+# arXiv open physics volumes are named for their primary archive ("arXiv physics (CC BY) · astro-ph · volume 1 ...")
+PHYSICS_ARXIV_SOURCES = ("physics-arxiv-cc-by", "physics-arxiv-cc-by-sa", "physics-arxiv-cc0")
+PHYSICS_ARXIV_TITLES: list[tuple[str, list[Put]]] = [
+    ("% · astro-ph · %", [P(f"{SCI}/earth-and-space"), S(f"{SCI}/science-papers")]),
+    ("%", [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")]),
+]
+
 # Sources whose documents are mixed in subject, or lab-made lessons with no subject label: no rule places them by
 # source. Individual-document sources (CLASSIFIABLE_AWAITING) are placed by `classify_unplaced()`; packed multi-subject
 # volumes (Wikipedia, FineWeb-Edu, Longmino) remain unplaced until topic-sharded at ingest.
@@ -910,6 +914,14 @@ def rule_problems() -> list[str]:
             for p in puts
             if p.bookcase not in keys
         ]
+    for pat, puts in PHYSICS_ARXIV_TITLES:
+        if sum(1 for p in puts if p.primary) != 1:
+            out.append(f"physics arxiv rule {pat}: needs exactly one primary home")
+        out += [
+            f"physics arxiv rule {pat}: no bookcase {p.bookcase}"
+            for p in puts
+            if p.bookcase not in keys
+        ]
     out += [
         f"collection {c}: no bookcase {b}"
         for c, b in COLLECTION_BOOKCASE.items()
@@ -996,6 +1008,24 @@ def place(s) -> dict[str, int]:
             puts,
             "title",
         )
+    for pat, puts in PHYSICS_ARXIV_TITLES:
+        counts["title"] += _insert(
+            s,
+            "d.source = any(:srcs) and d.title like :pat and not exists "
+            "(select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)",
+            {"srcs": list(PHYSICS_ARXIV_SOURCES), "pat": pat},
+            [p for p in puts if p.primary],
+            "title",
+        )
+        secondary = [p for p in puts if not p.primary]
+        if secondary:
+            counts["title"] += _insert(
+                s,
+                "d.source = any(:srcs) and d.title like :pat",
+                {"srcs": list(PHYSICS_ARXIV_SOURCES), "pat": pat},
+                secondary,
+                "title",
+            )
     # Topic-sharded repacked volumes from any source (`<Source> · topic:<topic> · volume <n>`)
     for topic, puts in DOLMA_TOPICS.items():
         counts["topic"] += _insert(
@@ -1003,9 +1033,18 @@ def place(s) -> dict[str, int]:
             "d.title like :pat and not exists "
             "(select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)",
             {"pat": f"% · topic:{topic} · volume %"},
-            puts,
+            [p for p in puts if p.primary],
             "topic",
         )
+        secondary = [p for p in puts if not p.primary]
+        if secondary:
+            counts["topic"] += _insert(
+                s,
+                "d.title like :pat",
+                {"pat": f"% · topic:{topic} · volume %"},
+                secondary,
+                "topic",
+            )
     counts["collection"] = _place_collection_lists(s) if has_collections else 0
     return counts
 

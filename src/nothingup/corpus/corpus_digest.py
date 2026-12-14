@@ -129,6 +129,10 @@ RIGHTS_BY_SOURCE = {
     "maths-arxiv-cc-by-sa": "cc-by-sa",
     "maths-arxiv-cc0": "cc0-1.0",
     "maths-arxiv-cc-by-nc-sa": "cc-by-nc-sa",  # lab use only
+    # arXiv's open physics and astronomy (12 December, sources/arxiv_physics.py): each paper's own licence
+    "physics-arxiv-cc-by": "cc-by",
+    "physics-arxiv-cc-by-sa": "cc-by-sa",
+    "physics-arxiv-cc0": "cc0-1.0",
     # Beer, the VSM and the cybernetists (28 November, thorp/sources/cybernetics.py): each text's own licence, named in
     # its piece (the Ashby edition: the estate's non-profit notice, lab use only)
     "cyber-arxiv-cc-by": "cc-by",
