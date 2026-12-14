@@ -116,7 +116,71 @@ EXPERIMENT_AXES: dict[str, dict[str, Any]] = {
         "arms": ["lr-5e-4", "lr-1e-3", "lr-1.8e-3"],
         "description": "Sweep peak learning rate on a fixed seed and token budget.",
     },
+    "post-train": {
+        "label": "Post-Training Method",
+        "arms": ["lora-sft", "full-sft", "rlvr-grpo"],
+        "description": "Compare LoRA SFT, Full SFT, and verifiable-reward RLVR on a fixed base model.",
+    },
 }
+
+SHIP_CLASSES: list[dict[str, Any]] = [
+    {"id": "ned-7m", "label": "Ned Kelly 7M", "params_m": 7, "tier": "local"},
+    {"id": "edith-70m", "label": "Edith Cowan 70M", "params_m": 70, "tier": "edge"},
+    {"id": "emery-500m", "label": "Fred Emery 500M", "params_m": 500, "tier": "mobile", "aliases": ["emery-300m"]},
+    {"id": "onprem-1b", "label": "On-Premise 1B", "params_m": 1000, "tier": "on-premise"},
+]
+
+OPENSHELL_POSTURES: dict[str, dict[str, Any]] = {
+    "airgapped": {
+        "network_mode": "deny_all",
+        "egress": [],
+        "description": "Zero outbound network, read-only weights, brokered credentials only.",
+    },
+    "brokered-api": {
+        "network_mode": "allowlist",
+        "egress": ["api.internal.local:443"],
+        "description": "Read-only weights with outbound egress limited to an explicit broker allowlist.",
+    },
+    "developer": {
+        "network_mode": "allowlist",
+        "egress": ["localhost:*"],
+        "description": "Local loopback inspection with read-only weights and passport verification.",
+    },
+}
+
+
+def render_openshell_policy_yaml(model: str = "edith-70m", posture: str = "airgapped") -> str:
+    """Render canonical NVIDIA OpenShell `SandboxPolicy` YAML (shared by Web, Desktop, and TUI)."""
+    meta = OPENSHELL_POSTURES.get(posture, OPENSHELL_POSTURES["airgapped"])
+    egress = meta["egress"]
+    egress_yaml = "[]" if not egress else "\n" + "\n".join(f"      - {h}" for h in egress)
+    safe_name = "".join(c if c.isalnum() or c == "-" else "-" for c in model.lower()).strip("-") or "model"
+    return (
+        "apiVersion: openshell.nvidia.com/v1alpha1\n"
+        "kind: SandboxPolicy\n"
+        "metadata:\n"
+        f"  name: nothingup-{safe_name}-{posture}\n"
+        "spec:\n"
+        f"  model: {model}\n"
+        f"  posture: {posture}\n"
+        "  filesystem:\n"
+        "    readOnly:\n"
+        "      - /weights\n"
+        "      - /passport/model-passport.json\n"
+        "    writable:\n"
+        "      - /tmp/sandbox\n"
+        "  network:\n"
+        f"    mode: {meta['network_mode']}\n"
+        f"    allowEgress: {egress_yaml}\n"
+        "  credentials:\n"
+        "    brokeredOnly: true\n"
+        "    mountEnvSecrets: false\n"
+        "  audit:\n"
+        "    requirePassportHash: true\n"
+        "    logFormat: jsonl\n\n"
+        "# Launch command:\n"
+        f"# openshell sandbox run --policy openshell-policy.yaml -- nothingup infer {model}\n"
+    )
 
 FINETUNE_METHODS: list[dict[str, Any]] = [
     {"id": "lora", "label": "LoRA (Low-Rank Adapter)", "local_supported": True, "hf_supported": True},
@@ -133,8 +197,10 @@ FACTORY_CAPABILITIES: dict[str, Any] = {
         "factory": "https://github.com/Nothing-up/factory",
     },
     "surfaces": FACTORY_SURFACES,
+    "ship_classes": SHIP_CLASSES,
     "experiment_axes": EXPERIMENT_AXES,
     "finetune_methods": FINETUNE_METHODS,
+    "openshell_postures": list(OPENSHELL_POSTURES.keys()),
 }
 
 

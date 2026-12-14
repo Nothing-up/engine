@@ -7,7 +7,6 @@ and checkpoint metadata construction so the two training loops cannot drift apar
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import math
 import os
@@ -733,74 +732,8 @@ def load_spec(path: str | Path) -> dict:
     return spec
 
 
-NOT_HASHED = (
-    "name",
-    "ship",
-    "experiment",
-    "question",
-    "fitout",  # the named fitout a voyage is a variation of (S5 policy 'fitout'): a label, so naming it moves no id
-    "charter",  # where it sails (a GPU hired from Vast.ai, thorp/viable/s1_operations/charter.py), not what it is
-    "gpu",  # the GPU class a hire must be (13 November: the deep 50m does not fit an RTX 4090): where, not what
-    "cards",  # how many of that class one hire holds (26 November; tests/kernel/test_cards.py proves N cards train as one)
-    # the expedition it sails for, named outright (11 November, item 11; fleet.expedition_of_spec): no spec or run
-    # carried the key that day, so no id moved (tests/viable/test_run_state.py holds every spec and run to it)
-    "expedition",
-    # the charter version, arm and seed a spec was rendered from (thorp/charter_render.py, 14 November): provenance, a
-    # label, since the values it was rendered to already say what the voyage is. Not `charter`: that is a Vast hire.
-    "chartered",
-    # which shape the document is written in (thorp/run_schema.py, 18 November): a label about the envelope, so
-    # stamping it moves no id. The id tracks what the run is; the schema version tracks how it is written.
-    "schema_version",
-    # where a step's time goes, read by torch.profiler on the box (thorp/step_profile.py, 26 November): a reading of
-    # the machine, not a setting of the voyage
-    "profile",
-    # writing evaluators a hired box keeps in its loop rather than leaving to this Mac (`writers_deferred`, 26 November):
-    # where a reading is taken, not what it is
-    "score_aboard",
-    # how often those aboard writers read (`aboard_every`, 26 November): when a reading is taken, not what it is
-    "score_aboard_every",
-    # counted model parameters stamped before sailing (70m-fixes-plan Step 4): a reading of the shape, not a setting
-    "params",
-    # hardware/kernel execution profile (ExecutionSpec): auto-tuned per box without moving the scientific run_id
-    "execution",
-    # raised from random weights rather than fitted out of a base (2 December): a label on the run, not a setting
-    "scratch",
-)  # labels: a run's id is its settings, never what it is called or what it is for
-
-
-def canonical(spec: dict) -> str:
-    return json.dumps(
-        {k: v for k, v in spec.items() if k not in NOT_HASHED},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-
-
-def run_id(spec: dict) -> str:
-    """A run's identity.
-
-    A **chartered** spec is identified by its voyage — the size's charter, the base version it was rendered
-    from and the arm — not by the values that voyage happens to render to (16 November, Justin: "a run id
-    should be tied back to the charter, the base version of the charter and the arm"). So a retired field,
-    a renderer change or a value the catalogue now spells differently cannot move a run's id, and an
-    imported version renders back to itself whatever the renderer has since stopped writing.
-
-    A spec with no `chartered` block predates the charters and keeps its hash of the values: the whole
-    pre-16-November fleet is untouched by this rule.
-
-    A size is hashed under its key, not the name it is shown by (21 November: the 9m is shown as the 6m, and a spec
-    that says `chartered.size: 6m` is the 9m it always was, thorp/models/sizes.py `KEPT`): renaming a size moves no id.
-    """
-    from nothingup.kernel.models import sizes
-
-    ch = spec.get("chartered") or {}
-    if ch:
-        size = ch.get("size")
-        size = sizes.KEPT.get(size, size) if isinstance(size, str) else size  # anything else hashes exactly as before
-        body = f"chartered:{size}@{ch.get('version')}+{ch.get('arm')}+s{ch.get('seed')}"
-        return hashlib.sha1(body.encode()).hexdigest()
-    return hashlib.sha1(canonical(spec).encode()).hexdigest()
+from nothingup.kernel.spec import NOT_HASHED, canonical  # noqa: E402, F401
+from nothingup.kernel.spec import run_id as run_id  # noqa: E402, F401, F811
 
 
 def set_name(list_path: str) -> str:

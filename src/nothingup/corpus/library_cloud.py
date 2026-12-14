@@ -533,9 +533,11 @@ _LOCK = threading.Lock()
 
 
 def tier_store(tier: str, fallback_uri: str = "") -> _object_store.ObjectStore:
-    uri = (os.environ.get(TIER_ENV[tier]) or "").strip() or fallback_uri
+    env_key = TIER_ENV[tier]
+    legacy_key = env_key.replace("NOTHINGUP_", "THORP_", 1)
+    uri = (os.environ.get(env_key) or os.environ.get(legacy_key) or "").strip() or fallback_uri
     if not uri:
-        raise RuntimeError(f"no store for the {tier} tier: set {TIER_ENV[tier]} (e.g. az://library-{tier})")
+        raise RuntimeError(f"no store for the {tier} tier: set {env_key} (e.g. az://library-{tier})")
     with _LOCK:
         st = _STORES.get(uri)
         if st is None:

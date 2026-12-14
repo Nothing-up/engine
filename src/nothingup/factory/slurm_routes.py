@@ -20,43 +20,10 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from nothingup.factory.deps import is_operator as _is_operator
+from nothingup.factory.deps import require_auth as _require_auth
+from nothingup.factory.deps import resolve_caller as _caller
 from nothingup.viable.s1_operations import slurm
-
-
-def _caller(request: Request, *, local_mode: bool) -> str | None:
-    if local_mode:
-        return "local"
-    from nothingup.app.dash import auth
-    from nothingup.viable import api_keys
-
-    who = auth.request_user(request.headers.get("cookie"))
-    if who:
-        return who
-    authorization = request.headers.get("authorization")
-    if api_keys.extract_bearer_api_key(authorization):
-        try:
-            info = auth.request_api_key_user(authorization, request.method, request.url.path)
-            return info["username"] if info else None
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-    return None
-
-
-def _is_operator(caller: str | None, *, local_mode: bool) -> bool:
-    if local_mode:
-        return True
-    if not caller:
-        return False
-    from nothingup.app.dash import auth
-
-    return bool(auth.is_operator(caller))
-
-
-def _require_auth(request: Request, *, local_mode: bool) -> str:
-    who = _caller(request, local_mode=local_mode)
-    if not who:
-        raise HTTPException(status_code=401, detail="Authentication required (cookie or nu_live_ bearer API key).")
-    return who
 
 
 def _require_cluster_access(caller: str, cluster_id: str, *, local_mode: bool, admin_only: bool = False) -> dict[str, Any]:

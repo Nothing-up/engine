@@ -386,25 +386,28 @@ def _facets(grouped: list[dict], f: dict, source_labels: dict[str, str] | None =
 
 
 def _unsorted(s) -> list[dict]:
-    """The sources left out of every room on purpose, and what is still in none of its bookcases: packed volumes of web pages
-    or books on every subject (library_tree.AWAITING), which cannot be put in one room as a volume. Justin, 12 December:
-    "Leave them unsorted" (the alternatives were re-packing by subject or an article index)."""
+    """Every source that still has documents not placed in any bookcase: packed multi-subject volumes
+    (library_tree.AWAITING) plus any newly gathered source awaiting a rule or classifier pass."""
     from nothingup.corpus import library_tree
 
     rows = s.execute(
         text(
             "select d.source, src.name, count(*) n, coalesce(sum(d.chars), 0) chars "
-            "from library.documents d join library.sources src on src.id = d.source "
-            "where d.source = any(:keys) and not exists (select 1 from library.bookcase_books v where v.id = d.id) "
+            "from library.documents d left join library.sources src on src.id = d.source "
+            "where not exists (select 1 from library.bookcase_books v where v.id = d.id) "
             "group by 1, 2 order by 4 desc"
         ),
-        {"keys": list(library_tree.AWAITING)},
     ).mappings()
     return [
-        {"key": r["source"], "name": r["name"] or r["source"], "reason": library_tree.AWAITING[r["source"]],
-         "documents": r["n"], "chars": int(r["chars"])}
+        {
+            "key": r["source"],
+            "name": r["name"] or r["source"],
+            "reason": library_tree.AWAITING.get(r["source"], "waiting for a room rule or classifier pass"),
+            "documents": r["n"],
+            "chars": int(r["chars"]),
+        }
         for r in rows
-    ]  # fmt: skip
+    ]
 
 
 def tree() -> dict:

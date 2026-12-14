@@ -1,0 +1,189 @@
+"""Tests for Library API routes (`/api/library/*`, `/api/book*`, `/api/wings*`) and room placement rules."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from nothingup.corpus import library_tree
+from nothingup.factory import library_routes
+from nothingup.factory.server import create_app
+from nothingup.kernel.errors import NotFound
+
+# ---- Library tree & classifier unit tests ----
+
+
+def test_tree_and_rules_have_no_problems():
+    assert library_tree.tree_problems() == []
+    assert library_tree.rule_problems() == []
+
+
+def test_single_subject_sources_moved_out_of_awaiting():
+    for src in ("maths-hott", "maths-judson", "kno-generics", "kno-arc-corpus", "arc-corpus"):
+        assert src in library_tree.SOURCE_RULES
+        assert src not in library_tree.AWAITING
+
+
+def test_newly_mapped_catalogue_sources_have_rules():
+    for src, expected_bc in (
+        ("chronicling-america", "english/news-and-the-press/american"),
+        ("trove", "english/australian-english/press"),
+        ("common-pile-code-rust", "skills/code/systems-code"),
+        ("common-pile-code-typescript", "skills/code/javascript"),
+        ("tool-python-docs", "skills/code/python"),
+        ("tool-mdn", "skills/tools-and-the-web/how-the-web-works"),
+        ("tool-mlx", "skills/tools-and-the-web/linux-and-small-boxes"),
+        ("physics-arxiv-cc-by", "knowledge/science-and-health/physics-and-chemistry"),
+        ("maths-mathlib4", "skills/mathematics/maths-on-the-web"),
+        ("maths-openstax", "skills/mathematics/maths-textbooks"),
+        ("taught-health", "knowledge/science-and-health/medicine-and-health"),
+        ("taught-agriculture", "knowledge/the-land/agriculture"),
+        ("taught-mining", "knowledge/the-land/mining"),
+        ("taught-robotics", "skills/robotics-and-machines/builders-questions"),
+    ):
+        puts = library_tree.SOURCE_RULES[src]
+        assert puts[0].bookcase == expected_bc
+        assert puts[0].primary is True
+
+
+def test_subject_classifier_places_textbooks_and_local_lessons():
+    cases = [
+        ("Calculus Volume 1", "OpenStax", "openstax-calc-1", "skills/mathematics/maths-textbooks"),
+        ("Anatomy and Physiology 2e", "OpenStax", "openstax-ap", "knowledge/science-and-health/medicine-and-health"),
+        ("Organic Chemistry", "LibreTexts", "lt-ochem", "knowledge/science-and-health/physics-and-chemistry"),
+        ("Introduction to Python Programming", "OpenStax", "openstax-py", "skills/code/python"),
+        ("Principles of Macroeconomics 3e", "OpenStax", "openstax-econ", "knowledge/society-law-culture/economics-and-business"),
+        ("U.S. History", "OpenStax", "openstax-ushist", "knowledge/history/the-americas"),
+        ("Australian History: Colonial Foundations", "ACARA", "acara-hist", "knowledge/history/australias-past"),
+        ("ROS 2 Autonomous Navigation", "Lab", "local-ros2-01", "skills/robotics-and-machines/builders-questions"),
+        ("Who she is: Edith Cowan", "Nothing Up", "au-identity-01", "character/who-she-is/identity"),
+        ("Chat lessons: everyday talk", "Nothing Up", "local-chat-01", "conversation/everyday-talk/chat-lessons"),
+    ]
+    for title, author, doc_id, expected in cases:
+        got = library_tree.subject_for(title, author, doc_id)
+        assert got is not None, f"unclassified: {title}"
+        assert got[0] == expected, f"{title}: expected {expected}, got {got[0]}"
+
+
+# ---- Library HTTP API tests (local & cloud modes) ----
+
+
+def test_library_tree_and_rooms_local_mode():
+    library_routes.clear_cache()
+    app = create_app(local_mode=True, api_token="")
+    client = TestClient(app)
+
+    r = client.get("/api/library/tree")
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["wings"]) == 5
+    assert all(len(w["rooms"]) == 5 for w in body["wings"])
+    assert set(body["licence_labels"]) == {"free", "credit", "noncommercial", "unrecorded"}
+
+    r_room = client.get("/api/library/room", params={"wing": "english", "room": "australian-english"})
+    assert r_room.status_code == 200
+    assert r_room.json()["room"]["key"] == "australian-english"
+
+    r_books = client.get(
+        "/api/library/room_books",
+        params={"wing": "english", "room": "australian-english", "source": "hansard"},
+    )
+    assert r_books.status_code == 200
+    assert r_books.json()["books"] == []
+
+    assert client.get("/api/library/room", params={"wing": "nope", "room": "x"}).status_code == 404
+    assert client.get("/api/library/room", params={"wing": "english", "room": "nope"}).status_code == 404
+
+
+def test_library_sources_and_summary_local_mode():
+    library_routes.clear_cache()
+    app = create_app(local_mode=True, api_token="")
+    client = TestClient(app)
+
+    r_src = client.get("/api/library_sources")
+    assert r_src.status_code == 200
+    sources = r_src.json()["sources"]
+    assert len(sources) > 20
+    assert all("publisher_href" in s for s in sources)
+
+    r_sum = client.get("/api/library/summary")
+    assert r_sum.status_code == 200
+    assert "source_counts" in r_sum.json()
+
+
+def test_library_tree_and_room_cloud_mode_delegates_to_library_rooms():
+    library_routes.clear_cache()
+    sample_tree = {
+        "wings": [{"key": "english", "name": "English", "about": "", "rooms": [], "documents": 10, "chars": 1000, "licence": {}}],
+        "library": {"documents": 12, "placed_documents": 10, "awaiting_documents": 2},
+        "licence_labels": {"free": "Free for any use"},
+        "unsorted": [],
+    }
+    sample_room = {
+        "wing": {"key": "english", "name": "English", "about": ""},
+        "room": {"key": "literature", "name": "Literature", "about": ""},
+        "bookcases": [],
+        "sources": [],
+        "facets": {},
+    }
+    sample_books = {
+        "total": 1,
+        "offset": 0,
+        "limit": 50,
+        "sort": "title",
+        "order": "asc",
+        "books": [{"id": "pg1", "title": "Test Book"}],
+        "facets": {},
+    }
+
+    app = create_app(local_mode=False, api_token="")
+    client = TestClient(app)
+
+    with (
+        patch("nothingup.corpus.library_rooms.tree", return_value=sample_tree) as m_tree,
+        patch("nothingup.corpus.library_rooms.room", return_value=sample_room) as m_room,
+        patch("nothingup.corpus.library_rooms.books", return_value=sample_books) as m_books,
+    ):
+        r1 = client.get("/api/library/tree")
+        assert r1.status_code == 200
+        assert r1.json()["library"]["placed_documents"] == 10
+        # Cached on second request
+        r2 = client.get("/api/library/tree")
+        assert r2.status_code == 200
+        assert m_tree.call_count == 1
+
+        r_room = client.get("/api/library/room", params={"wing": "english", "room": "literature"})
+        assert r_room.status_code == 200
+        assert r_room.json()["room"]["key"] == "literature"
+        m_room.assert_called_once()
+
+        r_books = client.get(
+            "/api/library/room_books",
+            params={"wing": "english", "room": "literature", "licence": "free"},
+        )
+        assert r_books.status_code == 200
+        assert r_books.json()["total"] == 1
+        m_books.assert_called_once()
+
+    with patch("nothingup.corpus.library_rooms.room", side_effect=NotFound("no wing 'missing'")):
+        assert client.get("/api/library/room", params={"wing": "missing", "room": "x"}).status_code == 404
+
+
+def test_api_book_error_mapping():
+    app = create_app(local_mode=True, api_token="")
+    client = TestClient(app)
+
+    with patch("nothingup.factory.library_routes._book_read", side_effect=LookupError("no book nope")):
+        assert client.get("/api/book", params={"id": "nope"}).status_code == 404
+
+    with patch("nothingup.factory.library_routes._book_read", side_effect=PermissionError("not readable")):
+        assert client.get("/api/book", params={"id": "secret"}).status_code == 403
+
+    with patch(
+        "nothingup.factory.library_routes._book_read",
+        return_value={"book_id": "pg1", "title": "Hello", "chars": 5, "offset": 0, "text": "Hello"},
+    ):
+        r = client.get("/api/book", params={"id": "pg1"})
+        assert r.status_code == 200
+        assert r.json()["text"] == "Hello"

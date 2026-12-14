@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from nothingup.factory.deps import require_operator, resolve_caller
 from nothingup.viable import local_desktop, mail
 from nothingup.viable.s5_policy import compute_supply
 
@@ -28,59 +28,15 @@ log = logging.getLogger("nothingup.factory.marketplace_routes")
 
 
 def _caller(request: Request, *, local_mode: bool) -> str | None:
-    if local_mode:
-        return "local"
-    from nothingup.app.dash import auth
-    from nothingup.viable import api_keys
-
-    who = auth.request_user(request.headers.get("cookie"))
-    if who:
-        return who
-    authorization = request.headers.get("authorization")
-    if api_keys.extract_bearer_api_key(authorization):
-        try:
-            info = auth.request_api_key_user(authorization, request.method, request.url.path)
-            return info["username"] if info else None
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-    return None
+    return resolve_caller(request, local_mode=local_mode)
 
 
 def _require_operator(request: Request, *, local_mode: bool) -> str:
-    who = _caller(request, local_mode=local_mode)
-    if not who:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-    if local_mode:
-        return who
-    from nothingup.app.dash import auth
-
-    if not auth.is_operator(who):
-        raise HTTPException(status_code=403, detail="Operator access required.")
-    return who
+    return require_operator(request, local_mode=local_mode)
 
 
-def _local_conn() -> sqlite3.Connection:
-    path = local_desktop.default_desktop_db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS compute_supply_offers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            contact TEXT NOT NULL,
-            hardware TEXT NOT NULL,
-            gpus INTEGER NOT NULL DEFAULT 1,
-            availability TEXT NOT NULL DEFAULT '',
-            location TEXT NOT NULL DEFAULT '',
-            notes TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'new',
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    return conn
+def _local_conn():
+    return local_desktop._connect()
 
 
 def _local_add(

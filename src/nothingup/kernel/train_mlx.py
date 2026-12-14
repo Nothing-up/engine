@@ -28,7 +28,9 @@ except (
 ):  # a CUDA box without MLX: a torch voyage (thorp/train_torch.py) needs none of it
     mx = nn = optim = tree_flatten = tree_map = tree_unflatten = cast(Any, None)
 
-from nothingup.kernel import paths, protocols, spec_keys, train_common
+from nothingup.kernel import paths, protocols, spec as run_spec_mod, train_common
+from nothingup.kernel.spec import NOT_HASHED, canonical, run_id
+from nothingup.kernel.train_common import load_spec, set_name
 from nothingup.kernel.models.backend import backend_of
 from nothingup.kernel.step_mlx import (  # noqa: F401
     _AT_END_PREFIX,
@@ -143,111 +145,8 @@ METRICS_EVERY = 50
 # ---------------------------------------------------------------- the spec
 
 
-def load_spec(path: str | Path) -> dict:
-    """A run document, from an on-disk `.json`/`.yaml` file or from `fleet.run_specs` (Option A).
-
-    Local existing files take precedence when present (supporting air-gapped Vast boxes reading
-    `data/charter/<rid>.{json,yaml}` and ad-hoc local spec paths); otherwise resolves from `fleet.run_specs`.
-    """
-    from nothingup.kernel import protocols, run_schema
-
-    spec: dict | None = None
-    p_raw = Path(path)
-    resolved = p_raw if p_raw.is_file() else paths.resolve(path)
-    if Path(resolved).is_file():
-        if str(resolved).lower().endswith(".json"):
-            spec = json.loads(Path(resolved).read_text(encoding="utf-8"))
-        else:
-            with open(resolved, encoding="utf-8") as f:
-                spec = yaml.safe_load(f)
-    else:
-        hook = protocols.get_hook("load_spec_from_store")
-        if hook is not None:
-            spec = hook(str(path))
-        if spec is None:
-            raise FileNotFoundError(f"RunSpec {path!r} not found at {resolved} or in fleet.run_specs")
-
-    if spec is None:
-        raise FileNotFoundError(f"RunSpec {path!r} not found at {resolved} or in fleet.run_specs")
-    run_schema.ensure(spec)  # the document's shape, before the id is computed
-    ladder_hook = protocols.get_hook("ensure_ladder")
-    if ladder_hook is not None:
-        ladder_hook(spec)  # the Ogden/Kipling measurement contract, before the id is computed
-    return spec
-
-
-NOT_HASHED = (
-    "name",
-    "ship",
-    "experiment",
-    "question",
-    "fitout",  # the named fitout a voyage is a variation of (S5 policy 'fitout'): a label, so naming it moves no id
-    "charter",  # where it sails (a GPU hired from Vast.ai, thorp/viable/s1_operations/charter.py), not what it is
-    "gpu",  # the GPU class a hire must be (13 November: the deep 50m does not fit an RTX 4090): where, not what
-    "cards",  # how many of that class one hire holds (26 November; tests/kernel/test_cards.py proves N cards train as one)
-    # the expedition it sails for, named outright (11 November, item 11; fleet.expedition_of_spec): no spec or run
-    # carried the key that day, so no id moved (tests/viable/test_run_state.py holds every spec and run to it)
-    "expedition",
-    # the charter version, arm and seed a spec was rendered from (thorp/charter_render.py, 14 November): provenance, a
-    # label, since the values it was rendered to already say what the voyage is. Not `charter`: that is a Vast hire.
-    "chartered",
-    # which shape the document is written in (thorp/run_schema.py, 18 November): a label about the envelope, so
-    # stamping it moves no id. The id tracks what the run is; the schema version tracks how it is written.
-    "schema_version",
-    # where a step's time goes, read by torch.profiler on the box (thorp/step_profile.py, 26 November): a reading of
-    # the machine, not a setting of the voyage
-    "profile",
-    # writing evaluators a hired box keeps in its loop rather than leaving to this Mac (`writers_deferred`, 26 November):
-    # where a reading is taken, not what it is
-    "score_aboard",
-    # how often those aboard writers read (`aboard_every`, 26 November): when a reading is taken, not what it is
-    "score_aboard_every",
-    # counted model parameters stamped before sailing (70m-fixes-plan Step 4): a reading of the shape, not a setting
-    "params",
-    # hardware/kernel execution profile (ExecutionSpec): auto-tuned per box without moving the scientific run_id
-    "execution",
-    # raised from random weights rather than fitted out of a base (2 December): a label on the run, not a setting
-    "scratch",
-)  # labels: a run's id is its settings, never what it is called or what it is for
-
-
-def canonical(spec: dict) -> str:
-    return json.dumps(
-        {k: v for k, v in spec.items() if k not in NOT_HASHED},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-
-
-def run_id(spec: dict) -> str:
-    """A run's identity.
-
-    A **chartered** spec is identified by its voyage — the size's charter, the base version it was rendered
-    from and the arm — not by the values that voyage happens to render to (16 November, Justin: "a run id
-    should be tied back to the charter, the base version of the charter and the arm"). So a retired field,
-    a renderer change or a value the catalogue now spells differently cannot move a run's id, and an
-    imported version renders back to itself whatever the renderer has since stopped writing.
-
-    A spec with no `chartered` block predates the charters and keeps its hash of the values: the whole
-    pre-16-November fleet is untouched by this rule.
-
-    A size is hashed under its key, not the name it is shown by (21 November: the 9m is shown as the 6m, and a spec
-    that says `chartered.size: 6m` is the 9m it always was, thorp/models/sizes.py `KEPT`): renaming a size moves no id.
-    """
-    from nothingup.kernel.models import sizes
-
-    ch = spec.get("chartered") or {}
-    if ch:
-        size = ch.get("size")
-        size = sizes.KEPT.get(size, size) if isinstance(size, str) else size  # anything else hashes exactly as before
-        body = f"chartered:{size}@{ch.get('version')}+{ch.get('arm')}+s{ch.get('seed')}"
-        return hashlib.sha1(body.encode()).hexdigest()
-    return hashlib.sha1(canonical(spec).encode()).hexdigest()
-
-
-def set_name(list_path: str) -> str:
-    return Path(list_path).stem
+# Spec loading (`load_spec`), hashing (`NOT_HASHED`, `canonical`, `run_id`), and `set_name`
+# are imported from `nothingup.kernel.spec` / `nothingup.kernel.train_common` as the single source of truth.
 
 
 # ---------------------------------------------------------------- environment
@@ -699,11 +598,10 @@ def _train(spec: dict, prep: Prepared, rec: Any, buf, stop_after: int | None, lo
     rec = rec or recorder()
     log = log or Log(paths.runs_dir() / f"{rid}.log")
     buf.log = log
-    # 18 November (the audit, 1.3): the torch loop refuses a key it was never taught, this one trained past it in silence.
-    # A warning, not a refusal: a spec that was valid yesterday must still sail, and the list is a snapshot of the keys
-    # in ships/specs (thorp/spec_keys.py, held to them by tests/kernel/test_spec_keys.py).
-    if stray := spec_keys.unknown(spec, NOT_HASHED):
-        log(f"WARNING: spec keys the MLX loop has not been told of, so nothing reads them: {', '.join(stray)}")
+    try:
+        run_spec_mod.RunSpec.from_dict(spec).check_backend("mlx")
+    except (ValueError, run_spec_mod.UnsupportedSpec) as exc:
+        log(f"WARNING: spec check for MLX backend: {exc}")
     o, m = spec["optim"], spec["model"]
     precision = o.get("precision", "bf16")
     tok = prep.tokeniser

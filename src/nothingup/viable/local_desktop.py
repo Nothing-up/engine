@@ -60,6 +60,22 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS compute_supply_offers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            contact TEXT NOT NULL,
+            hardware TEXT NOT NULL,
+            gpus INTEGER NOT NULL DEFAULT 1,
+            availability TEXT NOT NULL DEFAULT '',
+            location TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'new',
+            created_at TEXT NOT NULL
+        )
+        """
+    )
     conn.commit()
     return conn
 

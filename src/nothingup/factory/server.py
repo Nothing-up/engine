@@ -9,13 +9,11 @@ Every `/api/factory/*` route works identically in:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 import sys
 import time
 import uuid
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -25,18 +23,21 @@ from fastapi.responses import JSONResponse
 from nothingup import __version__
 from nothingup.app.dash.routes import _router
 from nothingup.app.dash.routes import factory as factory_routes
-from nothingup.factory.capabilities import EXPERIMENT_AXES, get_capabilities
+from nothingup.factory.capabilities import (
+    EXPERIMENT_AXES,
+    get_capabilities,
+    render_openshell_policy_yaml,
+)
+from nothingup.factory.deps import resolve_caller
 from nothingup.factory.hardware import probe_hardware
 from nothingup.factory.smoke import run_local_smoke
 from nothingup.kernel import finetune_hf, run_schema
+from nothingup.kernel import spec as run_spec_mod
 from nothingup.viable import content_pipelines, hf_preflight, local_desktop, pipeline_yaml
 
 
 def _load_run_schema() -> dict[str, Any]:
-    schema_path = Path(__file__).resolve().parents[1] / "kernel" / "schemas" / "run.schema.json"
-    if schema_path.is_file():
-        return json.loads(schema_path.read_text(encoding="utf-8"))
-    return run_schema.export_schema() if hasattr(run_schema, "export_schema") else {}
+    return run_spec_mod.schema_dict()
 
 
 def _is_pg_configured() -> bool:
@@ -103,22 +104,10 @@ def _configure_dash_router(*, local_mode: bool) -> None:
         return dict(request.query_params)
 
     def caller_fn(request: Request) -> str | None:
-        if local_mode:
-            return "local"
-        from nothingup.app.dash import auth
-        from nothingup.viable import api_keys
-
-        who = auth.request_user(request.headers.get("cookie"))
-        if who:
-            return who
-        authorization = request.headers.get("authorization")
-        if api_keys.extract_bearer_api_key(authorization):
-            try:
-                info = auth.request_api_key_user(authorization, request.method, request.url.path)
-                return info["username"] if info else None
-            except PermissionError:
-                return None
-        return None
+        try:
+            return resolve_caller(request, local_mode=local_mode)
+        except HTTPException:
+            return None
 
     _router.configure(
         answered=answered,
@@ -278,6 +267,18 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             return {"ok": True, "plan": plan, "job": saved}
         return {"ok": True, "plan": plan}
 
+    @app.post("/api/factory/openshell-policy")
+    async def api_factory_openshell_policy(request: Request) -> dict[str, Any]:
+        body = await request.json() if await request.body() else {}
+        model = str(body.get("model") or "edith-70m").strip() or "edith-70m"
+        posture = str(body.get("posture") or "airgapped").strip() or "airgapped"
+        return {
+            "ok": True,
+            "model": model,
+            "posture": posture,
+            "yaml": render_openshell_policy_yaml(model=model, posture=posture),
+        }
+
     @app.get("/api/factory/local/runs")
     def api_factory_local_runs() -> dict[str, Any]:
         return {"ok": True, "runs": local_desktop.list_local_jobs()}
@@ -394,6 +395,13 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             if not target:
                 return {"ok": False, "error": "Provide ?repo=org/model"}
             return hf_preflight.preflight_hf_repo(target)
+
+    # Mount Library wings, rooms, sources, and book reader routes (`/api/library/*`, `/api/book*`, `/api/wings*`)
+    from nothingup.factory.library_routes import build_library_router
+    from nothingup.factory.public_routes import build_public_router
+
+    app.include_router(build_library_router(local_mode=local_mode))
+    app.include_router(build_public_router(local_mode=local_mode))
 
     # Mount Australian DC Slurm integration routes (Mode A push & Mode B outbound bridge)
     from nothingup.factory.marketplace_routes import build_marketplace_router

@@ -20,8 +20,14 @@ import re
 import string
 from collections.abc import Sequence
 
-import langdetect
-from absl import logging
+try:
+    import langdetect
+except ImportError:
+    langdetect = None  # type: ignore[assignment]
+try:
+    from absl import logging
+except ImportError:
+    import logging  # type: ignore[no-redef]
 
 from . import instructions_util
 

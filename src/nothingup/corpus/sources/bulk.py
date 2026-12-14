@@ -63,6 +63,53 @@ class BulkSource(Protocol):
     def books(self, *, limit: int | None = None, offset: int = 0, **kw) -> Iterator[BulkBook]: ...
 
 
+@dataclass
+class VolumeDirSource:
+    """Data-driven BulkSource for corpora stored as `data/<dir_name>/volumes.json` + `text/<id>.txt`.
+
+    Replaces repeated boilerplate adapter classes across `corpus/sources/*.py`.
+    """
+
+    key: str
+    prefix: str
+    name: str
+    licence: str
+    default_author: str
+    dir_name: str | None = None
+    author_field: str | None = None
+    language: str = "en"
+    unsigned: bool = True
+    extra_fields: tuple[str, ...] = ()
+    extra_static: dict[str, str] = field(default_factory=dict)
+    bool_fields: tuple[str, ...] = ()
+
+    def books(self, *, limit: int | None = None, offset: int = 0, **_) -> Iterator[BulkBook]:
+        root = paths.data_dir() / (self.dir_name or self.key)
+        vols = json.loads((root / "volumes.json").read_text(encoding="utf-8"))
+        for i, v in enumerate(vols[offset:]):
+            if limit is not None and i >= limit:
+                return
+            text = (root / "text" / f"{v['id']}.txt").read_text(encoding="utf-8")
+            author = (v.get(self.author_field) if self.author_field else None) or self.default_author
+            year = v.get("year")
+            published = int(year) if year is not None else None
+            extra: dict = {"source": self.key, "licence": self.licence, "url": v["url"], **self.extra_static}
+            for k in self.extra_fields:
+                extra[k] = v.get(k, "")
+            for k in self.bool_fields:
+                extra[k] = bool(v.get(k))
+            yield BulkBook(
+                ident=safe_id(v["id"]),
+                title=v["title"],
+                authors=author,
+                language=self.language,
+                published=published,
+                origin=v["url"],
+                text=text,
+                extra=extra,
+            )
+
+
 BULK_SOURCES: dict[str, BulkSource] = {}
 
 

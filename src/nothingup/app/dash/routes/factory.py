@@ -1691,8 +1691,19 @@ def api_factory_hull_screen_status(screen_id: str = "") -> dict[str, Any]:
         pass
 
     # 2. Enrich each arm with S2 queue + Vast hire + ledger metrics + log tail
-    from nothingup.app.dash.common import _metric
     from nothingup.viable import ledger_read
+
+    def _metric(run: str, name: str, which: str = "last"):
+        if ledger_read.ledger_pg():
+            from nothingup.viable import ledger_store
+
+            return ledger_store.metric_at(run, name, which)
+        order = "desc" if which == "last" else "asc"
+        rows = ledger_read.rows(
+            f"select step, value from metrics where run_id=? and name=? order by step {order}, rowid {order} limit 1",
+            [run, name],
+        )
+        return rows[0]["value"] if rows else None
 
     arm_defaults = {a["hull_id"]: a for a in _HULL_SCREEN_ARMS}
     arms_out: list[dict[str, Any]] = []

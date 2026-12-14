@@ -2106,12 +2106,6 @@ def lint_queue() -> list[str]:
 def _line_label(text: str) -> str:
     """A queue line as a reader names it ("command thorp score 300k@c3", "S4 intelligence audit", the fitout's
     name): console_tools already names lines that way, and S2's page reads the same names the chat does."""
-    with contextlib.suppress(Exception):
-        from nothingup.viable import app_hooks
-
-        fn = app_hooks.get("queue_line")
-        if fn is not None:
-            return fn(text)
     return text.strip()
 
 
@@ -2495,13 +2489,7 @@ def audit() -> dict:
 def site_language() -> dict:
     """The language the site speaks (S5, policy 'language'): the choice, who made it, and what translates what the
     shipped files do not hold (PLaMo, in the visitor's browser, when the reader asks)."""
-    try:
-        from nothingup.viable import app_hooks
-
-        fn = app_hooks.get("translate_status")
-        return fn() if fn is not None else {}
-    except Exception as e:  # noqa: BLE001  the store may be down: the audit says so, it does not fail
-        return {"error": str(e)}
+    return {}
 
 
 if __name__ == "__main__":

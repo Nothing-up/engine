@@ -114,14 +114,9 @@ def _passkey_rp(request: Request) -> tuple[str, str]:
 
 def resolve_session_user(request: Request) -> str | None:
     """Resolve authenticated username from HttpOnly session cookie or scoped `Bearer nu_...` key."""
-    who = auth.request_user(request.headers.get("cookie"))
-    if who:
-        return who
-    authorization = request.headers.get("authorization")
-    if api_keys.extract_bearer_api_key(authorization):
-        info = auth.request_api_key_user(authorization, request.method, request.url.path)
-        return info["username"] if info else None
-    return None
+    from nothingup.factory.deps import resolve_caller
+
+    return resolve_caller(request, local_mode=False)
 
 
 def login_status_payload(who: str | None, *, created_passkey: dict | None = None) -> dict[str, Any]:

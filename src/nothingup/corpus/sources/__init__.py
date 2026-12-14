@@ -30,7 +30,10 @@ def _cloud_text(book_id: str) -> str | None:
     it; None when the register does not let the site show the book, or it is not exported yet."""
     import os
 
-    if not os.environ.get("NOTHINGUP_LIBRARY_PRIVATE", "").strip():
+    if not (
+        os.environ.get("NOTHINGUP_LIBRARY_PRIVATE", "").strip()
+        or os.environ.get("THORP_LIBRARY_PRIVATE", "").strip()
+    ):
         return None
     from nothingup.corpus import library_cloud
 

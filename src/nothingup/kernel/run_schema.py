@@ -28,16 +28,15 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 
-_HERE = Path(__file__).with_name("schemas") / "run.schema.json"
-
-
 class SchemaError(ValueError):
     """A document that is not a run, or is a run of a shape this build does not read."""
 
 
 @lru_cache(maxsize=1)
 def schema() -> dict:
-    return json.loads(_HERE.read_text(encoding="utf-8"))
+    from nothingup.kernel.spec import schema_dict
+
+    return schema_dict()
 
 
 def _is_type(value: Any, name: str) -> bool:
@@ -154,7 +153,7 @@ def migrate(doc: dict) -> dict:
     It refuses if the id would move. That refusal is the whole migration: a converter that changes what a
     run is has not converted it, it has replaced it.
     """
-    from nothingup.kernel.train_mlx import canonical, run_id
+    from nothingup.kernel.spec import canonical, run_id
 
     before = run_id(doc)
     before_bytes = canonical(doc)

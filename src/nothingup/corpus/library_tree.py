@@ -481,6 +481,10 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "pc-hearings": [P(f"{AU}/spoken-record"), S(f"{SPEECH}/hearings-and-committees")],
     "rc-hearings": [P(f"{AU}/spoken-record"), S(f"{SPEECH}/hearings-and-committees")],
     "gutenberg-australia": [P(f"{AU}/literature", 0.7)],
+    "trove": [P(f"{AU}/press"), S(f"{HIST}/australias-past")],
+    "slnsw": [P(f"{HIST}/australias-past"), S(f"{AU}/literature", 0.6)],
+    "slv": [P(f"{HIST}/australias-past"), S(f"{AU}/literature", 0.6)],
+    "slq": [P(f"{HIST}/australias-past"), S(f"{AU}/press", 0.6)],
     "gutenberg": [P(f"{LIT}/general-shelf", 0.3)],
     "common-pile-pre-1929": [P(f"{LIT}/general-shelf", 0.3)],
     "blbooks": [P(f"{LIT}/general-shelf", 0.3)],
@@ -489,6 +493,7 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "common-pile-loc": [P(f"{LIT}/general-shelf", 0.3)],
     "us-pd-news": [P(f"{NEWS}/american")],
     "americanstories": [P(f"{NEWS}/american")],
+    "chronicling-america": [P(f"{NEWS}/american")],
     "common-pile-uk-hansard": [P(f"{SPEECH}/parliaments")],
     "scottish-parliament": [P(f"{SPEECH}/parliaments")],
     "oireachtas": [P(f"{SPEECH}/parliaments")],
@@ -509,44 +514,88 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "open-australian-legal": [P(f"{SOC}/law")],
     "legislation": [P(f"{SOC}/law")],
     "legislation-text": [P(f"{SOC}/law")],
+    "cultural-icons": [P(f"{SOC}/arts-and-design"), S(f"{AU}/literature", 0.6)],
     "kno-stackexchange-tech": [P(f"{TECH}/computing-and-ai", 0.6), S(f"{QA}/forum-questions")],
+    "kno-generics": [P(f"{SCI}/medicine-and-health")],
+    "kno-arc-corpus": [P(f"{SCI}/science-on-the-web", 0.7)],
+    "arc-corpus": [P(f"{SCI}/science-on-the-web", 0.7)],
     "vert-health-openfda": [P(f"{SCI}/medicine-and-health")],
     "vert-health-medlineplus": [P(f"{SCI}/medicine-and-health")],
     "vert-health-stackexchange": [P(f"{SCI}/medicine-and-health"), S(f"{QA}/forum-questions")],
     "vert-health-epmc-cc-by": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/science-papers")],
     "vert-health-epmc-nc": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/science-papers")],
+    "taught-health": [P(f"{SCI}/medicine-and-health")],
     "vert-robotics-arxiv-cc-by": [P(f"{TECH}/robotics-research")],
     "vert-robotics-arxiv-nc": [P(f"{TECH}/robotics-research")],
+    "taught-robotics": [P(f"{ROBO}/builders-questions"), S(f"{TECH}/robotics-research")],
     "land-daff": [P(f"{LAND}/agriculture")],
     "land-qld": [P(f"{LAND}/agriculture")],
+    "land-fao-by": [P(f"{LAND}/agriculture")],
+    "land-fao-nc": [P(f"{LAND}/agriculture")],
+    "land-usda": [P(f"{LAND}/agriculture")],
     "vert-ag-usda-handbooks": [P(f"{LAND}/agriculture")],
     "vert-ag-epmc-cc-by": [P(f"{LAND}/agriculture")],
     "vert-ag-epmc-nc": [P(f"{LAND}/agriculture")],
+    "vert-ag-apvma": [P(f"{LAND}/agriculture")],
     "vert-ag-stackexchange": [P(f"{LAND}/agriculture"), S(f"{QA}/forum-questions")],
+    "taught-agriculture": [P(f"{LAND}/agriculture")],
     "land-ga": [P(f"{LAND}/mining")],
     "vert-mining-usgs": [P(f"{LAND}/mining")],
     "vert-mining-usbm-niosh": [P(f"{LAND}/mining")],
     "vert-mining-ga-au": [P(f"{LAND}/mining")],
     "vert-mining-epmc-oa": [P(f"{LAND}/mining")],
     "vert-mining-epmc-nc": [P(f"{LAND}/mining")],
+    "vert-mining-omf": [P(f"{LAND}/mining")],
     "vert-mining-stackexchange": [P(f"{LAND}/mining"), S(f"{QA}/forum-questions")],
+    "taught-mining": [P(f"{LAND}/mining")],
+    "physics-arxiv-cc0": [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")],
+    "physics-arxiv-cc-by": [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")],
+    "physics-arxiv-cc-by-sa": [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")],
+    "cyber-ashby-intro": [P(f"{SCI}/science-papers", 0.8)],
+    "cyber-arxiv-cc0": [P(f"{SCI}/science-papers", 0.6)],
     "cyber-arxiv-cc-by": [P(f"{SCI}/science-papers", 0.6)],
+    "cyber-arxiv-cc-by-sa": [P(f"{SCI}/science-papers", 0.6)],
+    "cyber-arxiv-cc-by-nc-sa": [P(f"{SCI}/science-papers", 0.6)],
+    "cyber-papers-cc0": [P(f"{SCI}/science-papers", 0.6)],
     "cyber-papers-cc-by": [P(f"{SCI}/science-papers", 0.6)],
+    "cyber-papers-cc-by-sa": [P(f"{SCI}/science-papers", 0.6)],
+    "cyber-papers-cc-by-nc": [P(f"{SCI}/science-papers", 0.6)],
+    "cyber-papers-cc-by-nc-sa": [P(f"{SCI}/science-papers", 0.6)],
+    "tool-arxiv-abstracts": [P(f"{SCI}/science-papers")],
     # Skills
     "finemath": [P(f"{MATH}/maths-on-the-web")],
     "finemath-3": [P(f"{MATH}/maths-on-the-web")],
+    "maths-mathlib4": [P(f"{MATH}/maths-on-the-web")],
+    "maths-proofwiki": [P(f"{MATH}/maths-on-the-web")],
+    "maths-arxiv-cc0": [P(f"{MATH}/maths-on-the-web", 0.8), S(f"{SCI}/science-papers", 0.6)],
+    "maths-arxiv-cc-by": [P(f"{MATH}/maths-on-the-web", 0.8), S(f"{SCI}/science-papers", 0.6)],
+    "maths-arxiv-cc-by-sa": [P(f"{MATH}/maths-on-the-web", 0.8), S(f"{SCI}/science-papers", 0.6)],
+    "maths-arxiv-cc-by-nc-sa": [P(f"{MATH}/maths-on-the-web", 0.8), S(f"{SCI}/science-papers", 0.6)],
     "openmathreasoning": [P(f"{MATH}/model-written-maths")],
     "dolma3-cranemath": [P(f"{MATH}/model-written-maths")],
     "dolma3-cranemath-c37": [P(f"{MATH}/model-written-maths")],
     "dolma3-megamatt": [P(f"{MATH}/model-written-maths")],
     "dolma3-math-books": [P(f"{MATH}/maths-textbooks")],
     "dolma3-math-books-c37": [P(f"{MATH}/maths-textbooks")],
+    "maths-hott": [P(f"{MATH}/maths-textbooks")],
+    "maths-judson": [P(f"{MATH}/maths-textbooks")],
+    "maths-beezer": [P(f"{MATH}/maths-textbooks")],
+    "maths-hefferon": [P(f"{MATH}/maths-textbooks")],
+    "maths-openstax": [P(f"{MATH}/maths-textbooks")],
+    "maths-stacks": [P(f"{MATH}/maths-textbooks")],
     "tinygsm": [P(f"{MATH}/word-problems")],
     "reasoning-traces": [P(f"{LOGIC}/reasoning-traces"), S(f"{TOOLS}/tool-traces", 0.5)],
     "dolma3-qwq-traces": [P(f"{LOGIC}/reasoning-traces")],
     "dolma3-qwq-traces-c37": [P(f"{LOGIC}/reasoning-traces")],
     "common-pile-code-python": [P(f"{CODE}/python")],
     "common-pile-code-javascript": [P(f"{CODE}/javascript")],
+    "common-pile-code-typescript": [P(f"{CODE}/javascript")],
+    "common-pile-code-c": [P(f"{CODE}/systems-code")],
+    "common-pile-code-cpp": [P(f"{CODE}/systems-code")],
+    "common-pile-code-go": [P(f"{CODE}/systems-code")],
+    "common-pile-code-rust": [P(f"{CODE}/systems-code")],
+    "common-pile-code-shell": [P(f"{CODE}/systems-code")],
+    "common-pile-code-java": [P(f"{CODE}/other-languages")],
     "stack-edu-python": [P(f"{CODE}/python")],
     "stack-edu-javascript": [P(f"{CODE}/javascript")],
     "dolma3-cranecode": [P(f"{CODE}/python")],
@@ -556,11 +605,30 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "stack-edu-rust": [P(f"{CODE}/systems-code")],
     "stack-edu-shell": [P(f"{CODE}/systems-code")],
     "stack-edu-sql": [P(f"{CODE}/other-languages")],
+    "tool-python-docs": [P(f"{CODE}/python")],
+    "tool-github-docs": [P(f"{CODE}/programmers-writing")],
     "vert-health-fhir": [P(f"{CODE}/interface-standards")],
     "function-calling-open": [P(f"{TOOLS}/function-calling")],
     "hermes-function-calling": [P(f"{TOOLS}/function-calling")],
     "tool-whatwg": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-w3c": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-w3c-notes": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-mdn": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-webdev": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-chrome-dev": [P(f"{TOOLS}/how-the-web-works")],
     "tool-web-almanac": [P(f"{TOOLS}/how-the-web-works")],
+    "tool-ecma262": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-eloquent-js": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-nodejs": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-react": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-typescript": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-v8": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-vue": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-deno": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-bun": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-astro": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-ui-sdk": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
+    "tool-shadcn": [P(f"{TOOLS}/how-the-web-works"), S(f"{CODE}/javascript")],
     "tool-vite": [P(f"{TOOLS}/how-the-web-works")],
     "tool-svelte": [P(f"{TOOLS}/how-the-web-works")],
     "tool-transformers-js": [P(f"{TOOLS}/how-the-web-works")],
@@ -572,6 +640,11 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "tool-ubuntu-desktop": [P(f"{TOOLS}/linux-and-small-boxes")],
     "tool-raspberry-pi": [P(f"{TOOLS}/linux-and-small-boxes")],
     "tool-llama-cpp": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-android": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-swift": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-litert": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-mlx": [P(f"{TOOLS}/linux-and-small-boxes")],
+    "tool-coremltools": [P(f"{TOOLS}/linux-and-small-boxes")],
     "vert-robotics-ros2-docs": [P(f"{ROBO}/ros2")],
     "vert-robotics-ros2-interfaces": [P(f"{ROBO}/ros2")],
     "vert-robotics-px4-docs": [P(f"{ROBO}/px4-and-ardupilot")],
@@ -679,30 +752,40 @@ COMMON_CORPUS_TITLES: list[tuple[str, list[Put]]] = [
 ]
 
 # Sources whose documents are mixed in subject, or lab-made lessons with no subject label: no rule places them by
-# source. They wait for a classifier pass (or title rules) that puts each document in its own bookcase.
+# source. Individual-document sources (CLASSIFIABLE_AWAITING) are placed by `classify_unplaced()`; packed multi-subject
+# volumes (Wikipedia, FineWeb-Edu, Longmino) remain unplaced until topic-sharded at ingest.
 AWAITING: dict[str, str] = {
-    "fineweb-edu": "educational web pages, every subject",
-    "wikipedia-en-2026": "an encyclopaedia, every subject: one article at a time",
-    "wikipedia-en": "an encyclopaedia, every subject",
-    "wikipedia-simple": "an encyclopaedia, every subject",
-    "dolma3-longmino-synth": "long synthetic documents from scanned PDFs, every subject",
-    "common-pile-doab": "open-access academic books, every subject",
-    "common-pile-pressbooks": "open textbooks, every subject",
-    "common-pile-libretexts": "open textbooks, every subject",
-    "common-pile-oercommons": "open course material, every subject",
-    "kno-openstax": "textbooks, every subject",
-    "kno-openstax-nc": "textbooks, every subject",
-    "kno-wikibooks": "textbooks, every subject",
-    "kno-wikiversity": "course material, every subject",
-    "kno-generics": "generic medicines notes, to read",
-    "kno-acara": "the Australian curriculum, every subject",
-    "kno-arc-corpus": "science sentences for the ARC question sets",
-    "arc-corpus": "science sentences for the ARC question sets",
+    "fineweb-edu": "educational web pages, every subject (packed volumes)",
+    "wikipedia-en-2026": "an encyclopaedia, every subject: one article at a time (packed volumes)",
+    "wikipedia-en": "an encyclopaedia, every subject (packed volumes)",
+    "wikipedia-simple": "an encyclopaedia, every subject (packed volumes)",
+    "dolma3-longmino-synth": "long synthetic documents from scanned PDFs, every subject (packed volumes)",
+    "common-pile-doab": "open-access academic books, every subject (classified per title)",
+    "common-pile-pressbooks": "open textbooks, every subject (classified per title)",
+    "common-pile-libretexts": "open textbooks, every subject (classified per title)",
+    "common-pile-oercommons": "open course material, every subject (classified per title)",
+    "kno-openstax": "textbooks, every subject (classified per title)",
+    "kno-openstax-nc": "textbooks, every subject (classified per title)",
+    "kno-wikibooks": "textbooks, every subject (classified per title)",
+    "kno-wikiversity": "course material, every subject (classified per title)",
+    "kno-acara": "the Australian curriculum, every subject (classified per title)",
     "au-localised": "lab-made lessons of every kind (maths, logic, code, tools, chat), told apart by title",
     "local": "lab-made lessons of every kind, told apart by title",
-    "maths-hott": "a maths book",
-    "maths-judson": "a maths book",
 }
+# Individual-document multi-subject sources that `classify_unplaced()` sorts into bookcases by title/id
+CLASSIFIABLE_AWAITING: tuple[str, ...] = (
+    "common-pile-doab",
+    "common-pile-pressbooks",
+    "common-pile-libretexts",
+    "common-pile-oercommons",
+    "kno-openstax",
+    "kno-openstax-nc",
+    "kno-wikibooks",
+    "kno-wikiversity",
+    "kno-acara",
+    "au-localised",
+    "local",
+)
 # the mix's own Wikipedia (every subject), and its PDF adult-content shard, which belongs in no bookcase (68 volumes)
 AWAITING_DOLMA_FAMILIES = {"dolma1_7-wiki-en", "olmocr_science_pdfs-adult_content"}
 
@@ -821,6 +904,14 @@ def rule_problems() -> list[str]:
     ]
     for src in set(SOURCE_RULES) & set(AWAITING):
         out.append(f"source {src} is both placed and awaiting")
+    for label, rules in (
+        ("genre", GENRE_RULES),
+        ("history", HISTORY_SHELF_RULES),
+        ("subject", SUBJECT_CLASSIFIER_RULES),
+    ):
+        for bc, _pat, _conf in rules:
+            if bc not in keys:
+                out.append(f"{label} classifier rule: no bookcase {bc}")
     return out
 
 
@@ -1130,6 +1221,240 @@ def refresh(s, concurrently: bool = True) -> None:
             f"refresh materialized view {'concurrently ' if concurrently else ''}library.bookcase_books"
         )
     )
+
+
+# ------------------------------------------------------------------------------------------- unplaced subject classifier
+
+# Title / id subject classifier for individual-document multi-subject sources (CLASSIFIABLE_AWAITING: textbooks,
+# open courseware, Australian curriculum, and lab-made `local` / `au-localised` lessons). Ordered specific-before-general
+# so "Medical Ethics" lands in Medicine & health rather than Religion & belief, and "Python Programming" lands in Python
+# rather than Computing & AI.
+SUBJECT_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
+    # Character & house lessons (check first for `local` / `au-localised` lesson ids and titles)
+    ("character/who-she-is/identity", r"\b(identity|who she is|edith cowan)\b", 0.75),
+    (f"{RATE}/ratings", r"\b(rating[s ]?lesson|classification rating|age rating|au-ratings)\b", 0.75),
+    (f"{HARM}/child-safety", r"\b(child safety|esafety|keeping children safe)\b", 0.75),
+    (f"{HARM}/evil", r"\b(on evil|atrocity|genocide|tyranny)\b", 0.65),
+    (f"{CHAR}/compass", r"\b(compass|restraint|moral compass|virtue ethics)\b", 0.65),
+    (f"{CHAR}/voltaire", r"\b(voltaire|candide)\b", 0.7),
+    # Skills: Robotics, Tools, Code, Logic, Maths
+    (
+        f"{ROBO}/builders-questions",
+        r"\b(robotics?|ros ?2|px4|ardupilot|mavlink|uav|drone|autonomous vehicle|mechatronics?)\b",
+        0.7,
+    ),
+    (f"{TOOLS}/five-browser-tools", r"\b(five[- ]tool|browser[- ]tools?|tool[- ]episode)\b", 0.75),
+    (f"{TOOLS}/function-calling", r"\b(function[- ]calling|tool[- ]calling|xlam)\b", 0.75),
+    (f"{TOOLS}/tool-traces", r"\b(tool[- ]trace|reasoning[- ]trace)\b", 0.75),
+    (f"{TOOLS}/how-the-web-works", r"\b(html5?|css3?|http|web development|web design|web api|dom|rest api)\b", 0.65),
+    (f"{TOOLS}/linux-and-small-boxes", r"\b(linux|unix|ubuntu|debian|raspberry pi|kernel|bash|posix)\b", 0.65),
+    (f"{CODE}/python", r"\b(python|django|flask|pandas|numpy|pytorch)\b", 0.75),
+    (f"{CODE}/javascript", r"\b(javascript|typescript|ecmascript|node\.?js|react|svelte|vue)\b", 0.75),
+    (f"{CODE}/systems-code", r"\b(c\+\+|rust programming|golang|assembly language|systems programming|shell script)\b", 0.7),
+    (
+        f"{CODE}/programmers-writing",
+        r"\b(programming|software engineering|data structures?|algorithms?|compilers?|git|debugging|coding)\b",
+        0.6,
+    ),
+    (
+        f"{LOGIC}/reasoning-lessons",
+        r"\b(formal logic|symbolic logic|critical thinking|reasoning lesson|deductive|syllogism|predicate logic)\b",
+        0.7,
+    ),
+    (f"{MATH}/word-problems", r"\b(word problems?|gsm8k|math problems?|arithmetic problems?)\b", 0.7),
+    (
+        f"{MATH}/maths-textbooks",
+        r"\b(mathematics?|maths?|calculus|algebra|geometry|trigonometry|statistics|probability|differential equations?|"
+        r"number theory|topology|combinatorics|discrete math|precalculus|arithmetic|real analysis|complex analysis)\b",
+        0.7,
+    ),
+    # Knowledge: Science & health
+    (
+        f"{SCI}/medicine-and-health",
+        r"\b(medicine|medical|anatomy|physiology|nursing|pharmacology|clinical|pathology|surgery|public health|"
+        r"epidemiology|nutrition|health science|dentistry|psychiatry|immunology|neuroscience|healthcare|disease)\b",
+        0.7,
+    ),
+    (
+        f"{SCI}/physics-and-chemistry",
+        r"\b(physics|chemistry|chemical|quantum|thermodynamics|electromagnetism|mechanics|optics|organic chemistry|"
+        r"inorganic chemistry|biochemistry|spectroscopy|relativity|astrophysics)\b",
+        0.7,
+    ),
+    (
+        f"{SCI}/life-sciences",
+        r"\b(biology|biological|microbiology|genetics|botany|zoology|ecology|evolution|cell biology|molecular biology|"
+        r"marine biology|entomology|ornithology|biotechnology|life sciences?)\b",
+        0.7,
+    ),
+    (
+        f"{SCI}/earth-and-space",
+        r"\b(astronomy|geology|geoscience|meteorology|oceanography|earth science|planetary|cosmology|seismology|"
+        r"volcanology|mineralogy|climate science|atmospheric)\b",
+        0.7,
+    ),
+    # Knowledge: The land
+    (f"{LAND}/agriculture", r"\b(agriculture|agricultural|agronomy|farming|horticulture|livestock|forestry|soil science)\b", 0.7),
+    (f"{LAND}/mining", r"\b(mining|metallurgy|ore|mineral processing|geotechnical|quarrying)\b", 0.7),
+    (f"{LAND}/water", r"\b(hydrology|water resources?|irrigation|watershed|groundwater|desalination)\b", 0.65),
+    (f"{LAND}/energy", r"\b(renewable energy|solar power|nuclear energy|power systems?|petroleum|thermopower|energy engineering)\b", 0.65),
+    (
+        f"{LAND}/environment-and-geography",
+        r"\b(geography|environmental science|conservation|sustainability|cartography|gis|natural resources?)\b",
+        0.65,
+    ),
+    # Knowledge: Technology
+    (
+        f"{TECH}/computing-and-ai",
+        r"\b(computer science|artificial intelligence|machine learning|deep learning|neural networks?|cybersecurity|"
+        r"cryptography|computer networks?|databases?|operating systems?|distributed systems?|information technology)\b",
+        0.65,
+    ),
+    (f"{TECH}/electronics", r"\b(electronics?|circuits?|semiconductors?|microcontrollers?|signal processing|vlsi|embedded)\b", 0.65),
+    (
+        f"{TECH}/industry-and-engineering",
+        r"\b(engineering|manufacturing|materials science|structural|civil engineering|mechanical engineering|fluid mechanics)\b",
+        0.6,
+    ),
+    (f"{TECH}/transport", r"\b(aviation|aerospace|maritime|railways?|automotive|transportation)\b", 0.6),
+    # Knowledge: Society, law & culture
+    (
+        f"{SOC}/law",
+        r"\b(law|legal|constitutional|jurisprudence|statutes?|criminal justice|tort|contract law|international law|courts?)\b",
+        0.65,
+    ),
+    (
+        f"{SOC}/politics-and-government",
+        r"\b(politics|political science|government|civics|democracy|public policy|international relations|diplomacy|governance)\b",
+        0.65,
+    ),
+    (
+        f"{SOC}/economics-and-business",
+        r"\b(economics?|macroeconomics|microeconomics|accounting|finance|financial|business|management|marketing|"
+        r"entrepreneurship|organizational behavior|supply chain|commerce)\b",
+        0.65,
+    ),
+    (
+        f"{SOC}/religion-and-belief",
+        r"\b(religion|theology|philosophy|ethics|metaphysics|epistemology|bible|biblical|buddhism|islam|hinduism|christianity)\b",
+        0.6,
+    ),
+    (
+        f"{SOC}/arts-and-design",
+        r"\b(art history|fine arts?|music theory|music|architecture|graphic design|photography|cinema|film studies|sculpture|painting)\b",
+        0.6,
+    ),
+    (
+        f"{SOC}/education-and-work",
+        r"\b(education|pedagogy|curriculum|teaching|learning|psychology|sociology|anthropology|linguistics|social work|careers?)\b",
+        0.55,
+    ),
+    # Knowledge: History
+    (f"{HIST}/australias-past", r"\b(australian history|history of australia|indigenous australia|colonial australia)\b", 0.7),
+    (f"{HIST}/ancient-and-classical", r"\b(ancient history|classical|roman empire|ancient greece|mesopotamia|egyptology|archaeology)\b", 0.65),
+    (f"{HIST}/britain-and-europe", r"\b(european history|british history|medieval|renaissance|world war)\b", 0.6),
+    (f"{HIST}/the-americas", r"\b(u\.?s\.? history|american history|canadian history|latin american history)\b", 0.65),
+    (f"{HIST}/asia-africa-pacific", r"\b(asian history|african history|pacific history|world history|history of china|history of india)\b", 0.6),
+    (f"{HIST}/general-history", r"\b(history|historical|historiography|civilization)\b", 0.55),
+    # Conversation
+    (f"{TALK}/chat-lessons", r"\b(chat[- ]lessons?|conversation[- ]lessons?|dialogue[- ]lessons?|smoltalk|open[- ]chat|everyday talk)\b", 0.7),
+    (f"{QA}/qa-pairs", r"\b(q&a|qa[- ]pairs?|question[- ]answer|quiz|flashcards?)\b", 0.65),
+    (f"{DIAL}/interviews", r"\b(interview|oral history)\b", 0.6),
+    # English: Everyday writing & Literature
+    (f"{EVERY}/sport", r"\b(sport|kinesiology|exercise science|athletics|physical education|fitness)\b", 0.6),
+    (f"{EVERY}/food", r"\b(culinary|cooking|gastronomy|food science|baking|cookbook)\b", 0.6),
+    (f"{EVERY}/travel", r"\b(travel|tourism|hospitality)\b", 0.6),
+    (f"{LIT}/verse", r"\b(poetry|poems?|verse|poetics)\b", 0.6),
+    (f"{LIT}/drama", r"\b(drama|theatre|theater|playwriting|shakespeare)\b", 0.6),
+    (
+        f"{LIT}/essays-and-letters",
+        r"\b(composition|rhetoric|technical writing|academic writing|creative writing|grammar|english literature|literary)\b",
+        0.55,
+    ),
+)
+
+
+def subject_for(title: str | None, author: str | None = None, doc_id: str | None = None) -> tuple[str, float] | None:
+    """Best-matching bookcase `(bookcase_key, confidence)` for an unplaced document based on its title, author, and id."""
+    hay = f"{title or ''} {author or ''} {(doc_id or '').replace('-', ' ').replace('_', ' ')}"
+    for bookcase, pattern, confidence in SUBJECT_CLASSIFIER_RULES:
+        if re.search(pattern, hay, re.IGNORECASE):
+            return bookcase, confidence
+    return None
+
+
+def classify_unplaced(s, *, sources: tuple[str, ...] = CLASSIFIABLE_AWAITING) -> dict[str, int]:
+    """Classify documents from individual-document multi-subject sources (CLASSIFIABLE_AWAITING) into bookcases.
+
+    Deletes only previous `how = 'classifier'` rows on those sources so hand-curated and rule-based rows survive.
+    Inserts `is_primary = true` only when the document has no primary bookcase yet, honouring the one-primary index.
+    Idempotent: safe to re-run after `place()` or after new gathers.
+    """
+    src_list = list(sources)
+    if not src_list:
+        return {}
+    s.execute(
+        text(
+            "delete from library.document_bookcases x using library.documents d "
+            "where x.document_id = d.id and x.how = 'classifier' and d.source = any(:sources)"
+        ),
+        {"sources": src_list},
+    )
+    rows = (
+        s.execute(
+            text(
+                "select d.id, d.title, d.author from library.documents d "
+                "where d.source = any(:sources) "
+                "and not exists (select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)"
+            ),
+            {"sources": src_list},
+        )
+        .mappings()
+        .all()
+    )
+    counts: dict[str, int] = {}
+    batch: list[dict] = []
+    for r in rows:
+        got = subject_for(r["title"], r["author"], r["id"])
+        if not got:
+            continue
+        bookcase, confidence = got
+        counts[bookcase] = counts.get(bookcase, 0) + 1
+        batch.append({"id": r["id"], "bc": bookcase, "conf": confidence})
+    for i in range(0, len(batch), 2000):
+        s.execute(
+            text(
+                "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
+                "select :id, :bc, not exists (select 1 from library.document_bookcases x "
+                "where x.document_id = :id and x.is_primary), 'classifier', :conf "
+                "on conflict (document_id, bookcase_key) do nothing"
+            ),
+            batch[i : i + 2000],
+        )
+    return counts
+
+
+def classify_all(s) -> dict[str, dict[str, int]]:
+    """Run all classifier passes (Literature genres, History regions/topics, and multi-subject awaiting sources)."""
+    return {
+        "literature": classify_literature(s),
+        "history": classify_history(s),
+        "unplaced": classify_unplaced(s),
+    }
+
+
+def sync_all(s, *, concurrently: bool = True) -> dict:
+    """Seed the tree, apply all placement rules, run all classifiers, refresh `bookcase_books`, and report coverage."""
+    seeded = seed(s)
+    placed = place(s)
+    classified = classify_all(s)
+    refresh(s, concurrently=concurrently)
+    return {
+        "seeded": seeded,
+        "placed": placed,
+        "classified": classified,
+        "coverage": coverage(s),
+    }
 
 
 def coverage(s) -> dict:

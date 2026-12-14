@@ -252,3 +252,6 @@ class FactoryClient:
 
     def save_pipeline_yaml(self, yaml_text: str) -> dict[str, Any]:
         return self.post("/api/factory/local/pipelines", {"yaml": yaml_text})
+
+    def openshell_policy(self, *, model: str = "edith-70m", posture: str = "airgapped") -> dict[str, Any]:
+        return self.post("/api/factory/openshell-policy", {"model": model, "posture": posture})

@@ -37,16 +37,7 @@ LAST = 3  # a class's set-up is the median of its last few hires that sailed
 
 def _from_log() -> dict[int, dict]:
     """The hires the charter's log can still time, by instance (the timing table's own reading)."""
-    out: dict[int, dict] = {}
-    with contextlib.suppress(Exception):
-        from nothingup.viable import app_hooks
-
-        fn = app_hooks.get("charter_settings")
-        if fn is not None:
-            for c in fn(limit=500).get("charters") or []:
-                if c.get("instance") is not None:
-                    out[int(c["instance"])] = c
-    return out
+    return {}
 
 
 def _ts(at) -> float | None:

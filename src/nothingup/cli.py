@@ -156,6 +156,36 @@ def _cmd_runs(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_library(args: argparse.Namespace) -> int:
+    from nothingup.corpus import library_tree
+    from nothingup.viable import store
+
+    action = args.library_cmd
+    if action == "check":
+        problems = library_tree.tree_problems() + library_tree.rule_problems()
+        print(json.dumps({"ok": not problems, "problems": problems}, indent=2))
+        return 0 if not problems else 1
+    with store.session() as s:
+        if action == "seed":
+            res = library_tree.seed(s)
+        elif action == "place":
+            res = library_tree.place(s)
+        elif action == "classify":
+            res = library_tree.classify_all(s)
+        elif action == "refresh":
+            library_tree.refresh(s, concurrently=not args.blocking)
+            res = {"refreshed": True, "concurrently": not args.blocking}
+        elif action == "coverage":
+            res = library_tree.coverage(s)
+        elif action == "sync":
+            res = library_tree.sync_all(s, concurrently=not args.blocking)
+        else:
+            print(f"unknown library action: {action}", file=sys.stderr)
+            return 2
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _cmd_login(args: argparse.Namespace) -> int:
     from nothingup.app.dash import auth
 
@@ -486,6 +516,24 @@ def build_parser() -> argparse.ArgumentParser:
     s_sb.add_argument("--once", action="store_true", help="Run a single poll/heartbeat/lease cycle and exit")
     s_sb.add_argument("--dry-run", action="store_true", help="Stage scripts locally without calling sbatch")
     s_sb.set_defaults(fn=_cmd_slurm)
+
+    s_lib = sub.add_parser("library", help="Manage the Library wing/room/bookcase tree and document placement")
+    s_lib_sub = s_lib.add_subparsers(dest="library_cmd", required=True)
+    for name, help_text in (
+        ("check", "Validate tree structure and placement/classifier rules (no DB required)"),
+        ("seed", "Upsert the 5 wings, 25 rooms, and bookcases into Postgres"),
+        ("place", "Apply source, Dolma topic, Common Corpus title, and collection placement rules"),
+        ("classify", "Run literature, history, and multi-subject awaiting title classifiers"),
+        ("coverage", "Report placed vs. unplaced documents and characters by source"),
+    ):
+        sp_lib = s_lib_sub.add_parser(name, help=help_text)
+        sp_lib.set_defaults(fn=_cmd_library)
+    s_lib_ref = s_lib_sub.add_parser("refresh", help="Refresh the library.bookcase_books materialized view")
+    s_lib_ref.add_argument("--blocking", action="store_true", help="Refresh without CONCURRENTLY (needed on first populate)")
+    s_lib_ref.set_defaults(fn=_cmd_library)
+    s_lib_sync = s_lib_sub.add_parser("sync", help="Seed, place, classify, refresh bookcase_books, and print coverage")
+    s_lib_sync.add_argument("--blocking", action="store_true", help="Refresh without CONCURRENTLY")
+    s_lib_sync.set_defaults(fn=_cmd_library)
 
     return p
 
