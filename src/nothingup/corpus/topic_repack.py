@@ -124,16 +124,23 @@ def normalize_weborganizer_label(label: str) -> str:
 
 
 _ALT_SEP = re.compile(r"\n?<eos>\s*<bos>\n?")
+_WIKI_ARTICLE_SPLIT = re.compile(r"(?m)(?=^== [^\n=]+ ==[ \t]*\n\n)")
 
 
 def split_pieces(raw_text: str) -> list[str]:
-    """Split a packed volume into individual non-empty articles/pages."""
+    """Split a packed volume into individual non-empty articles/pages.
+
+    Handles both `<eos>/<bos>`-delimited open-corpus volumes (Dolma, FineWeb-Edu, Common Pile) and
+    `== Article Title ==\\n\\n`-delimited Wikipedia dump volumes.
+    """
     if not raw_text:
         return []
     if SEP in raw_text:
         parts = raw_text.split(SEP)
     elif "<eos>" in raw_text and "<bos>" in raw_text:
         parts = _ALT_SEP.split(raw_text)
+    elif raw_text.lstrip().startswith("== ") and "\n== " in raw_text:
+        parts = _WIKI_ARTICLE_SPLIT.split(raw_text)
     else:
         parts = [raw_text]
     out: list[str] = []
@@ -143,7 +150,14 @@ def split_pieces(raw_text: str) -> list[str]:
             cleaned = cleaned[5:].strip()
         if cleaned.endswith("<eos>"):
             cleaned = cleaned[:-5].strip()
-        if cleaned:
+        if not cleaned:
+            continue
+        if cleaned.startswith("== ") and "\n== " in cleaned:
+            for sub in _WIKI_ARTICLE_SPLIT.split(cleaned):
+                sub_clean = sub.strip()
+                if sub_clean:
+                    out.append(sub_clean)
+        else:
             out.append(cleaned)
     return out
 
