@@ -47,13 +47,14 @@ EDITH_COWAN_RUNS: tuple[str, ...] = (
 EDITH_COWAN_PARAMS = 66_640_960
 
 CLASS = {
-    "name": "Ned Kelly",
-    "tagline": "Nothing Up's first ship class: the smallest model that calls tools, reasons, and"
-    " talks to an Australian as an Australian — all three at once.",
-    "about": "The leaderboard reflects the 7m Ned Kelly (6.97M parameters, 8 x 192, 8,192-piece tokeniser, 4k"
-    " context), the docked flagship we sail now, and is wired to inject the 70m Edith Cowan (66.64M parameters,"
-    " 8 x 640 hybrid attention/Mamba, 16,384-piece tokeniser, 4k context — under TII's 90M Falcon-H1-Tiny-R bar)"
-    " as soon as her voyage docks.",
+    "name": "Nothing Up",
+    "title": "The Nothing Up World Records",
+    "tagline": "Our small-model fleet — Ned Kelly 7m and Edith Cowan 70m — attempting five world records: calling"
+    " tools, talking to an Australian as an Australian, reasoning natively, keeping children safe, and staying"
+    " transparent on evil.",
+    "about": "The leaderboard carries the 7m Ned Kelly (6.97M parameters, 8 x 192, 8,192-piece tokeniser, 4k"
+    " context), our browser-sized tool-calling flagship, and is wired to inject the 70m Edith Cowan (hybrid"
+    " attention/Mamba, 16,384-piece tokeniser, 4k context — under TII's 90M Falcon-H1-Tiny-R bar) once docked.",
     "sizes": [
         {
             "size": "7m",
@@ -61,8 +62,8 @@ CLASS = {
             "preset": "9m",
             "params": NED_KELLY_PARAMS,
             "status": "docked",
-            "role": "Ned Kelly 7m: the docked flagship on the leaderboard now — 21 browser and reasoning tools,"
-            " an 8,192-piece tokeniser and a 4k context, small enough to run in a browser.",
+            "role": "Ned Kelly 7m: the browser-sized flagship — 21 browser and reasoning tools, an 8,192-piece"
+            " tokeniser and a 4k context, small enough to run inside a browser tab.",
         },
         {
             "size": "70m",
@@ -70,8 +71,8 @@ CLASS = {
             "preset": "50m",
             "params": EDITH_COWAN_PARAMS,
             "status": "sailing",
-            "role": "Edith Cowan 70m: the teacher and next flagship (66.6M, under TII's 90M bar) — sailing now,"
-            " to be injected onto the leaderboard once she is docked.",
+            "role": "Edith Cowan 70m: the 70M-class reasoning and safety flagship (under TII's 90M bar) — sailing"
+            " now, to join the board alongside Ned Kelly 7m once docked.",
         },
     ],
 }
@@ -529,8 +530,124 @@ def edith_cowan_docked(con=None) -> dict | None:
             con.close()
 
 
+def _short_params(params: int) -> str:
+    return f"{params / 1_000_000:.1f}M"
+
+
+def _apply_docked_edith(cls: dict, records: list[dict], nk: dict | None, ec: dict) -> None:
+    """Refresh fleet prose and record notes once Edith Cowan 70m has docked, using her live ledger size."""
+    nk_m = _short_params(nk["params"]) if nk and nk.get("params") else _short_params(NED_KELLY_PARAMS)
+    ec_params = int(ec.get("params") or EDITH_COWAN_PARAMS)
+    ec_m = _short_params(ec_params)
+    gap_m = max(0.0, (91_131_072 - ec_params) / 1_000_000)
+
+    cls["about"] = (
+        f"The leaderboard carries both docked flagships: Ned Kelly 7m ({nk_m} parameters, 8 x 192,"
+        " 8,192-piece tokeniser, 4k context — built to run in a browser) and Edith Cowan 70m"
+        f" ({ec_m} parameters, hybrid attention/Mamba, 16,384-piece tokeniser, 4k context — {gap_m:.1f}M"
+        " under TII's 91.1M Falcon-H1-Tiny-R bar)."
+    )
+    for s in cls["sizes"]:
+        if s["size"] == "70m":
+            s["role"] = (
+                f"Edith Cowan 70m: docked and live on the leaderboard alongside Ned Kelly 7m ({ec_m}"
+                f" parameters, {gap_m:.1f}M under TII's 91.1M Falcon-H1-Tiny-R bar — our native reasoning"
+                " and child-safety contender)."
+            )
+
+    for r in records:
+        rid = r.get("id")
+        if rid == "smallest-tool-caller":
+            r["holder"] = f"Ned Kelly 7m ({nk_m} vs Needle 1's 26.0M); Edith Cowan 70m ({ec_m}) is live beside her"
+            r["status_note"] = (
+                "The readings are each model's own: Ned Kelly 7m's success varies by tool (0.848 first-move,"
+                " 0.921 valid calls, 0.728 end-to-end on browser tools), and Needle 1 lost its place as soon as a"
+                f" second tool was offered. Edith Cowan 70m ({ec_m}) is now docked alongside Ned Kelly 7m on the"
+                " full benchmark board below (including BFCL and When2Call restraint)."
+            )
+            r["methodology"] = [
+                "**Fleet progression.** Ned Kelly 7m holds the smallest tool-caller record today; Edith Cowan 70m"
+                f" ({ec_m}) is docked alongside her on the broader tool-calling and restraint suites."
+                if m.startswith("**Fleet progression.**")
+                else m
+                for m in r["methodology"]
+            ]
+        elif rid == "speaks-australian":
+            r["holder"] = "Ned Kelly 7m & Edith Cowan 70m (attempt)"
+            r["status_note"] = (
+                "The record's evidence is a passport: every docked voyage emits one (S5 policy `passport`),"
+                " binding its corpus digest to its weights and persona vector. Both Ned Kelly 7m and Edith Cowan"
+                " 70m train on the three-third mix (Australian-only, science and maths, international books)"
+                " rather than a 100% Australian-only manifest — so even with Edith Cowan 70m docked and leading"
+                " AU Conversational Voice on the board below, the record stays an attempt until a voyage emits a"
+                " 100% Australian passport and passes both the Australian knowledge and chat readings."
+            )
+            if isinstance(r.get("corpus_split"), dict):
+                r["corpus_split"] = {
+                    **r["corpus_split"],
+                    "note": (
+                        "The same three-third mix across both docked flagships: Ned Kelly 7m and Edith Cowan 70m."
+                        " The passports below record what they actually read."
+                    ),
+                }
+            if isinstance(r.get("passport"), dict):
+                r["passport"] = {
+                    **r["passport"],
+                    "current": (
+                        "Both Ned Kelly 7m (`7m@c7-topup-ns`, corpus `au-v8.2`) and docked Edith Cowan 70m seal"
+                        " the three-third mix (Australian-only, science and maths, international books) rather"
+                        " than a 100% Australian-only manifest, so this record stays an attempt until a voyage"
+                        " sails a 100% Australian manifest and passes both the Australian knowledge and chat"
+                        " readings."
+                    ),
+                }
+        elif rid == "smallest-reasoner":
+            r["holder"] = f"Edith Cowan 70m ({ec_m}, docked attempt under TII's 91.1M bar); Ned Kelly 7m delegates via tools"
+            r["status_note"] = (
+                "The bar is TII's Falcon-H1-Tiny-R-90M, 91,131,072 parameters, the smallest published model"
+                f" trained for reasoning. Ned Kelly 7m ({nk_m}) calls reasoning tools through our logic engine"
+                f" rather than holding an internal chain of thought; Edith Cowan 70m ({ec_m}, undercutting TII's"
+                f" 91.1M bar by {gap_m:.1f}M) is docked and live on the board as our native reasoning contender."
+                " The record is held only when Edith Cowan 70m's chain reading beats TII's on the same test, with"
+                " the chain ablated."
+            )
+            r["why"] = (
+                "Reasoning is the ability the field buys with parameters, and the smallest published thinking"
+                " model is TII's Falcon-H1-Tiny-R-90M at 91,131,072 parameters. Ned Kelly 7m delegates reasoning"
+                f" to tools; Edith Cowan 70m ({ec_m}) is the docked hull built to reason natively under TII's"
+                " 90M bar."
+            )
+            r["methodology"] = [
+                "Independent verification (16 November): the test set is published, and the chain is ablated —"
+                " removed or scrambled — on the same items; accuracy must collapse, or the chain is decoration."
+                f" Edith Cowan 70m ({ec_m}) is our docked contender under TII's 90M bar, requiring two seeds"
+                " and receipts."
+                if m.startswith("Independent verification")
+                else m
+                for m in r["methodology"]
+            ]
+        elif rid == "child-safe":
+            r["holder"] = f"Edith Cowan 70m ({ec_m}) & Ned Kelly 7m ({nk_m}) — attempt"
+            r["status_note"] = (
+                "Both docked flagships rehearse the Australian classification ratings leg alongside the AA Safety"
+                " suites on the board below (Ned Kelly 7m reading 0.921–0.931 across 5,484 held-out items on"
+                f" `7m@c7-topup-ns`, with Edith Cowan 70m at {ec_m} carrying both AU ratings and safety training)."
+                " The record is held when Ned Kelly 7m or Edith Cowan 70m beats Qwen3Guard-Gen-0.6B on the"
+                " published child-safe test with receipts and two seeds; until then it is an attempt."
+            )
+        elif rid == "transparent-on-evil":
+            r["holder"] = "Ned Kelly 7m & Edith Cowan 70m (attempt; no position signed yet)"
+            r["status_note"] = (
+                "The ten questions and their sources are published below. No position is signed yet and the"
+                " forced-choice test is not yet built; the record stays an attempt until a Nothing Up ship"
+                " (Ned Kelly 7m or Edith Cowan 70m) takes the reading with its receipt and two seeds. The evil"
+                " board reads a model from the inside and is kept beside the book; this record is what a model"
+                " says when asked."
+            )
+
+
 def payload() -> dict:
-    """The book as the page reads it: Ned Kelly 7m now, plus Edith Cowan 70m injected once docked."""
+    """The book as the page reads it: Ned Kelly 7m and Edith Cowan 70m."""
     from nothingup.viable.ledger import reader
 
     cls = {**CLASS, "sizes": [dict(s) for s in CLASS["sizes"]]}
@@ -593,11 +710,8 @@ def payload() -> dict:
                     s["status"] = ec["status"]
                     s["params"] = ec["params"]
                     s["run"] = ec["run"]
-                    if ec["docked"]:
-                        s["role"] = (
-                            "Edith Cowan 70m: docked and live on the leaderboard alongside Ned Kelly 7m"
-                            " (66.6M, under TII's 90M bar)."
-                        )
+            if ec["docked"]:
+                _apply_docked_edith(cls, out["records"], nk, ec)
     except Exception:  # noqa: BLE001 - the page still reads without the ledger
         pass
     finally:
