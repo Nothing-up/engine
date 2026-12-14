@@ -43,7 +43,7 @@ class _FiniteJSONResponse(JSONResponse):
     def render(self, content: Any) -> bytes:
         return json.dumps(_finite(content), default=str).encode()
 
-_CACHE_TTL_S = 60.0
+_CACHE_TTL_S = 300.0
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
 

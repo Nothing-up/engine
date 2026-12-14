@@ -394,7 +394,7 @@ def _unsorted(s) -> list[dict]:
         text(
             "select d.source, src.name, count(*) n, coalesce(sum(d.chars), 0) chars "
             "from library.documents d left join library.sources src on src.id = d.source "
-            "where not exists (select 1 from library.bookcase_books v where v.id = d.id) "
+            "where not exists (select 1 from library.document_bookcases x where x.document_id = d.id) "
             "group by 1, 2 order by 4 desc"
         ),
     ).mappings()
