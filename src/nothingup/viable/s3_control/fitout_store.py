@@ -40,7 +40,11 @@ def url() -> str:
     fail loudly rather than accidentally writing to a local Postgres cluster.
 
     NOTHINGUP_PG_USER / NOTHINGUP_PG_PASSWORD replace the URL's credentials without rewriting the URL."""
-    u = os.environ.get("NOTHINGUP_PG", "").strip() or config.store_url()
+    u = (
+        os.environ.get("NOTHINGUP_PG", "").strip()
+        or os.environ.get("THORP_PG", "").strip()
+        or config.store_url()
+    )
     if not u:
         raise RuntimeError(
             "No Postgres store configured: set NOTHINGUP_PG or write store.url in data/config.json."

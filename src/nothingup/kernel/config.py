@@ -90,8 +90,8 @@ def mode() -> str:
 
 
 def locked() -> bool:
-    """Whether NOTHINGUP_PG is set in the environment, in which case this file cannot choose the store."""
-    return bool(os.environ.get("NOTHINGUP_PG", "").strip())
+    """Whether NOTHINGUP_PG or THORP_PG is set in the environment, in which case this file cannot choose the store."""
+    return bool(os.environ.get("NOTHINGUP_PG", "").strip() or os.environ.get("THORP_PG", "").strip())
 
 
 def store_url() -> str:
@@ -123,11 +123,12 @@ def describe() -> dict:
     store_module = _sm_fn() if _sm_fn is not None else None
 
     s = store()
-    effective = os.environ.get("NOTHINGUP_PG", "").strip() or s["url"] or DEFAULT_LOCAL_URL
+    env_pg = os.environ.get("NOTHINGUP_PG", "").strip() or os.environ.get("THORP_PG", "").strip()
+    effective = env_pg or s["url"] or DEFAULT_LOCAL_URL
     return {
         "mode": s["mode"],
         "url": store_module._safe(effective) if store_module is not None else effective,
-        "configured": bool(s["url"] or os.environ.get("NOTHINGUP_PG", "").strip()),
+        "configured": bool(s["url"] or env_pg),
         "locked": locked(),
         "source": "environment" if locked() else ("file" if s["url"] else "default"),
         "path": str(path()),
