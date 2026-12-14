@@ -37,8 +37,16 @@ class MailMessage:
     subject: str
     text: str
     html: str
-    kind: str  # "otp" | "partner_invite"
+    kind: str  # "otp" | "partner_invite" | "partner_inquiry" | "partner_receipt"
     meta: dict[str, str]
+    reply_to: str | None = None
+
+
+DEFAULT_PARTNER_NOTIFY_EMAIL = "justin@nothingup.org"
+
+
+def partner_notify_email() -> str:
+    return (os.environ.get("PARTNER_NOTIFY_EMAIL") or DEFAULT_PARTNER_NOTIFY_EMAIL).strip()
 
 
 # Optional sink hook for unit/integration tests (when set, captures every outgoing MailMessage).
@@ -64,15 +72,16 @@ def _is_internet_mode() -> bool:
 
 
 def _send_resend(msg: MailMessage, api_key: str) -> None:
-    payload = json.dumps(
-        {
-            "from": mail_from(),
-            "to": [msg.to],
-            "subject": msg.subject,
-            "text": msg.text,
-            "html": msg.html,
-        }
-    ).encode("utf-8")
+    body: dict[str, object] = {
+        "from": mail_from(),
+        "to": [msg.to],
+        "subject": msg.subject,
+        "text": msg.text,
+        "html": msg.html,
+    }
+    if msg.reply_to:
+        body["reply_to"] = msg.reply_to
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         "https://api.resend.com/emails",
         data=payload,
@@ -89,16 +98,17 @@ def _send_resend(msg: MailMessage, api_key: str) -> None:
 
 
 def _send_postmark(msg: MailMessage, server_token: str) -> None:
-    payload = json.dumps(
-        {
-            "From": mail_from(),
-            "To": msg.to,
-            "Subject": msg.subject,
-            "TextBody": msg.text,
-            "HtmlBody": msg.html,
-            "MessageStream": os.environ.get("POSTMARK_STREAM") or "outbound",
-        }
-    ).encode("utf-8")
+    body: dict[str, object] = {
+        "From": mail_from(),
+        "To": msg.to,
+        "Subject": msg.subject,
+        "TextBody": msg.text,
+        "HtmlBody": msg.html,
+        "MessageStream": os.environ.get("POSTMARK_STREAM") or "outbound",
+    }
+    if msg.reply_to:
+        body["ReplyTo"] = msg.reply_to
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         "https://api.postmarkapp.com/email",
         data=payload,
@@ -119,20 +129,21 @@ def _send_acs(msg: MailMessage, endpoint: str, access_key: str) -> None:
     base = endpoint.strip().rstrip("/")
     path_and_query = "/emails:send?api-version=2023-03-31"
     url = f"{base}{path_and_query}"
-    sender = mail_from()
+    sender = (os.environ.get("ACS_EMAIL_SENDER") or mail_from()).strip()
     if "<" in sender and ">" in sender:
         sender = sender.split("<", 1)[1].split(">", 1)[0].strip()
-    body_bytes = json.dumps(
-        {
-            "senderAddress": sender,
-            "content": {
-                "subject": msg.subject,
-                "plainText": msg.text,
-                "html": msg.html,
-            },
-            "recipients": {"to": [{"address": msg.to}]},
-        }
-    ).encode("utf-8")
+    acs_payload: dict[str, object] = {
+        "senderAddress": sender,
+        "content": {
+            "subject": msg.subject,
+            "plainText": msg.text,
+            "html": msg.html,
+        },
+        "recipients": {"to": [{"address": msg.to}]},
+    }
+    if msg.reply_to:
+        acs_payload["replyTo"] = [{"address": msg.reply_to}]
+    body_bytes = json.dumps(acs_payload).encode("utf-8")
     date_hdr = format_datetime(datetime.now(UTC), usegmt=True)
     content_hash = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
     host = urlparse(base).netloc
@@ -189,15 +200,15 @@ def send(msg: MailMessage) -> str:
             acs_endpoint = acs_endpoint or parsed_ep
             acs_key = acs_key or parsed_key
 
+    if (provider in ("", "acs")) and acs_endpoint and acs_key:
+        _send_acs(msg, acs_endpoint, acs_key)
+        return "acs"
     if (provider in ("", "resend")) and resend_key:
         _send_resend(msg, resend_key)
         return "resend"
     if (provider in ("", "postmark")) and postmark_token:
         _send_postmark(msg, postmark_token)
         return "postmark"
-    if (provider in ("", "acs")) and acs_endpoint and acs_key:
-        _send_acs(msg, acs_endpoint, acs_key)
-        return "acs"
 
     if not _is_internet_mode() or provider == "stdout":
         log.info(
@@ -305,3 +316,136 @@ def send_partner_invite(
         )
     )
     return transport, invite_url
+
+
+def send_compute_partner_inquiry(
+    *,
+    offer_id: int | str,
+    name: str,
+    contact: str,
+    availability: str = "",
+    location: str = "",
+    hardware: str = "",
+    gpus: int | None = None,
+    notes: str = "",
+    to_email: str | None = None,
+    base_url: str | None = None,
+) -> str:
+    """Email a new `/partners/compute` inquiry to `PARTNER_NOTIFY_EMAIL` (default `justin@nothingup.org`)."""
+    recipient = (to_email or partner_notify_email()).strip()
+    base = (base_url or site_url()).rstrip("/")
+    triage_url = f"{base}/provider-chamber"
+    path_label = availability.strip() or "Compute Partnership"
+    subject = f"[Compute Partner #{offer_id}] {name.strip()} — {path_label}"
+
+    rows = [
+        ("Proposal ID", f"#{offer_id}"),
+        ("Organisation", name.strip()),
+        ("Work Email", contact.strip()),
+        ("Partnership Path", path_label),
+    ]
+    if location.strip():
+        rows.append(("Facility & State", location.strip()))
+    if hardware.strip():
+        rows.append(("GPU / Cluster Spec", hardware.strip()))
+    if gpus is not None and gpus > 0 and hardware.strip():
+        rows.append(("Total GPUs", str(gpus)))
+    if notes.strip():
+        rows.append(("Notes", notes.strip()))
+
+    text_lines = [
+        f"New Australian Sovereign Compute Partner inquiry (#{offer_id})",
+        "",
+        *[f"{k}: {v}" for k, v in rows],
+        "",
+        f"Reply directly to this email to respond to {contact.strip()}.",
+        f"Triage dashboard: {triage_url}",
+    ]
+    text_body = "\n".join(text_lines)
+
+    html_rows = "".join(
+        f"<tr><td style=\"padding:6px 12px 6px 0;color:#78716c;font-size:13px;vertical-align:top;white-space:nowrap;\">"
+        f"{html.escape(k)}</td>"
+        f"<td style=\"padding:6px 0;color:#0c0a09;font-size:14px;\">{html.escape(v)}</td></tr>"
+        for k, v in rows
+    )
+    html_body = (
+        "<!doctype html><html><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+        "color:#1c1917;background:#fafaf9;padding:24px;\">"
+        "<div style=\"max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e7e5e4;border-radius:10px;padding:28px;\">"
+        f"<h2 style=\"margin:0 0 14px;font-size:19px;\">New Compute Partner Inquiry #{html.escape(str(offer_id))}</h2>"
+        f"<table style=\"width:100%;border-collapse:collapse;margin:0 0 18px;\">{html_rows}</table>"
+        f"<p style=\"margin:0 0 10px;color:#57534e;font-size:13px;line-height:1.5;\">"
+        f"Hit <strong>Reply</strong> to email <strong>{html.escape(contact.strip())}</strong> directly.</p>"
+        f"<p style=\"margin:0;font-size:13px;\"><a href=\"{html.escape(triage_url)}\" "
+        "style=\"color:#0c0a09;font-weight:600;\">Open Provider Chamber triage &rarr;</a></p>"
+        "</div></body></html>"
+    )
+    reply_addr = contact.strip() if "@" in contact else None
+    return send(
+        MailMessage(
+            to=recipient,
+            subject=subject,
+            text=text_body,
+            html=html_body,
+            kind="partner_inquiry",
+            meta={
+                "offer_id": str(offer_id),
+                "name": name.strip(),
+                "contact": contact.strip(),
+                "availability": path_label,
+            },
+            reply_to=reply_addr,
+        )
+    )
+
+
+def send_compute_partner_receipt(
+    *,
+    offer_id: int | str,
+    name: str,
+    contact: str,
+    availability: str = "",
+    base_url: str | None = None,
+) -> str:
+    """Send a short acknowledgement email to the compute partner who submitted the form."""
+    recipient = contact.strip()
+    base = (base_url or site_url()).rstrip("/")
+    path_label = availability.strip() or "Compute Partnership"
+    notify_addr = partner_notify_email()
+    subject = f"Received: Nothing Up compute partnership proposal #{offer_id}"
+    text_body = (
+        f"Hi {name.strip()},\n\n"
+        f"We've received your compute partnership proposal (#{offer_id}) for {path_label}.\n\n"
+        f"Our infrastructure team will follow up within 48 hours to coordinate next steps. "
+        f"You can reply directly to this email if you'd like to share additional details.\n\n"
+        f"— Nothing Up\n{base}/partners/compute"
+    )
+    html_body = (
+        "<!doctype html><html><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+        "color:#1c1917;background:#fafaf9;padding:24px;\">"
+        "<div style=\"max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e7e5e4;border-radius:10px;padding:28px;\">"
+        f"<h2 style=\"margin:0 0 12px;font-size:19px;\">Proposal #{html.escape(str(offer_id))} received</h2>"
+        f"<p style=\"margin:0 0 14px;color:#57534e;font-size:15px;line-height:1.5;\">"
+        f"Thanks, <strong>{html.escape(name.strip())}</strong> &mdash; we&rsquo;ve recorded your proposal for "
+        f"<strong>{html.escape(path_label)}</strong>."
+        "</p>"
+        "<p style=\"margin:0 0 16px;color:#57534e;font-size:14px;line-height:1.5;\">"
+        "Our infrastructure team will follow up within 48 hours to schedule preflight or Cohort 1 setup. "
+        "Reply directly to this email anytime with extra notes."
+        "</p>"
+        f"<p style=\"margin:0;color:#78716c;font-size:13px;\">&mdash; Nothing Up &middot; "
+        f"<a href=\"{html.escape(base + '/partners/compute')}\" style=\"color:#57534e;\">Compute Partners</a></p>"
+        "</div></body></html>"
+    )
+    return send(
+        MailMessage(
+            to=recipient,
+            subject=subject,
+            text=text_body,
+            html=html_body,
+            kind="partner_receipt",
+            meta={"offer_id": str(offer_id), "name": name.strip()},
+            reply_to=notify_addr,
+        )
+    )

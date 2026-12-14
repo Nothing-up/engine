@@ -68,11 +68,21 @@ param slowRequestMs string = '2000'
 @description('Canonical public site URL used in Data Centre Partner invite links.')
 param siteUrl string = 'https://nothingup.org'
 
-@description('Transactional email provider (resend, postmark, acs, or empty to auto-detect from configured secrets).')
-param mailProvider string = 'resend'
+@description('Transactional email provider (acs, resend, postmark, or empty to auto-detect from configured secrets — prefers Azure Communication Services when configured).')
+param mailProvider string = ''
 
-@description('Sender header for auth verification codes and partner invite emails.')
+@description('Sender header for auth verification codes, partner invites, and partner inquiry notifications.')
 param mailFrom string = 'Nothing Up <auth@nothingup.org>'
+
+@description('Optional verified Azure Communication Services sender address override (e.g. DoNotReply@<domain>).')
+param acsEmailSender string = ''
+
+@description('Destination email address for Compute Partner intake notifications.')
+param partnerNotifyEmail string = 'justin@nothingup.org'
+
+@secure()
+@description('Azure Communication Services Email connection string (Demiton ACS resource; stored in Key Vault when provided).')
+param acsEmailConnectionString string = ''
 
 @secure()
 @description('Resend API key for transactional auth emails (stored in Key Vault when provided).')
@@ -121,6 +131,14 @@ resource pgUri 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   name: 'thorp-pg'
   properties: {
     value: 'postgresql://${effectivePgUser}:${uriComponent(effectivePgPassword)}@${pg.properties.fullyQualifiedDomainName}:5432/thorp?${effectivePgSslQuery}'
+  }
+}
+
+resource acsSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(acsEmailConnectionString)) {
+  parent: vault
+  name: 'acs-email-connection-string'
+  properties: {
+    value: acsEmailConnectionString
   }
 }
 
@@ -214,7 +232,13 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
           keyVaultUrl: '${vault.properties.vaultUri}secrets/thorp-pg'
           identity: apiIdentity.id
         }
-      ], !empty(resendApiKey) ? [
+      ], !empty(acsEmailConnectionString) ? [
+        {
+          name: 'acs-email-connection-string'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/acs-email-connection-string'
+          identity: apiIdentity.id
+        }
+      ] : [], !empty(resendApiKey) ? [
         {
           name: 'resend-api-key'
           keyVaultUrl: '${vault.properties.vaultUri}secrets/resend-api-key'
@@ -264,7 +288,21 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'THORP_MAIL_FROM'
               value: mailFrom
             }
-          ], !empty(resendApiKey) ? [
+            {
+              name: 'PARTNER_NOTIFY_EMAIL'
+              value: partnerNotifyEmail
+            }
+          ], !empty(acsEmailSender) ? [
+            {
+              name: 'ACS_EMAIL_SENDER'
+              value: acsEmailSender
+            }
+          ] : [], !empty(acsEmailConnectionString) ? [
+            {
+              name: 'ACS_EMAIL_CONNECTION_STRING'
+              secretRef: 'acs-email-connection-string'
+            }
+          ] : [], !empty(resendApiKey) ? [
             {
               name: 'RESEND_API_KEY'
               secretRef: 'resend-api-key'

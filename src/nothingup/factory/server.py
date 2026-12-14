@@ -396,8 +396,10 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             return hf_preflight.preflight_hf_repo(target)
 
     # Mount Australian DC Slurm integration routes (Mode A push & Mode B outbound bridge)
+    from nothingup.factory.marketplace_routes import build_marketplace_router
     from nothingup.factory.slurm_routes import build_slurm_router
 
+    app.include_router(build_marketplace_router(local_mode=local_mode))
     app.include_router(build_slurm_router(local_mode=local_mode))
 
     # Mount the complete `/api/factory/*` router (templates, ship-classes, modes, inspect, compose, register,
