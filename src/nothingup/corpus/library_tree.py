@@ -1522,7 +1522,13 @@ def sync_all(s, *, concurrently: bool = True) -> dict:
 def coverage(s) -> dict:
     """What is placed and what is not, by characters, inside a store session `s`: totals, the share placed, and
     the unplaced sources (with whether each one is a known gap) with their documents and characters."""
-    tot = s.execute(text("select count(*), coalesce(sum(chars), 0) from library.documents")).one()
+    tot = s.execute(
+        text(
+            "select count(*), coalesce(sum(chars), 0) from library.documents "
+            "where coalesce(set, '') <> 'repacked-legacy' "
+            "and title not like '%olmocr_science_pdfs-adult_content%'"
+        )
+    ).one()
     placed = s.execute(
         text(
             "select count(*), coalesce(sum(d.chars), 0) from library.documents d "
@@ -1532,7 +1538,9 @@ def coverage(s) -> dict:
     gaps = s.execute(
         text(
             "select d.source, count(*) n, coalesce(sum(d.chars), 0) c from library.documents d "
-            "where not exists (select 1 from library.document_bookcases x where x.document_id = d.id) "
+            "where coalesce(d.set, '') <> 'repacked-legacy' "
+            "and d.title not like '%olmocr_science_pdfs-adult_content%' "
+            "and not exists (select 1 from library.document_bookcases x where x.document_id = d.id) "
             "group by 1 order by 3 desc"
         )
     ).all()

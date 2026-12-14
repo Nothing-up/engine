@@ -191,7 +191,9 @@ def _summary_from_pg() -> dict[str, Any]:
                 text(
                     "select source, coalesce(nullif(language, ''), 'en') as language, "
                     "count(*) as books, coalesce(sum(chars), 0) as chars "
-                    "from library.documents group by 1, 2"
+                    "from library.documents "
+                    "where coalesce(set, '') <> 'repacked-legacy' "
+                    "group by 1, 2"
                 )
             )
             .mappings()

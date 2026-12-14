@@ -447,7 +447,13 @@ def tree() -> dict:
             )
         ).mappings().all()
         doc_rows = s.execute(
-            text("select source, count(*) as n, coalesce(sum(chars), 0) as chars from library.documents group by 1")
+            text(
+                "select source, count(*) as n, coalesce(sum(chars), 0) as chars "
+                "from library.documents "
+                "where coalesce(set, '') <> 'repacked-legacy' "
+                "and title not like '%olmocr_science_pdfs-adult_content%' "
+                "group by 1"
+            )
         ).mappings().all()
 
         by_wing: dict[str, dict[str, int]] = {}
