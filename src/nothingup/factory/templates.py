@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from nothingup.kernel import curriculum, paths
-from nothingup.viable import spec_store
+from nothingup.viable import spec_store, store
 
 
 def registered_specs_dir() -> Path:
@@ -32,7 +32,7 @@ def chartered_70m_c30_spec() -> dict[str, Any] | None:
         doc = spec_store.get_spec("70m@c30")
         if isinstance(doc, dict):
             return doc
-    except Exception:  # noqa: BLE001
+    except (store.StoreDown, OSError, RuntimeError):
         pass
     return None
 

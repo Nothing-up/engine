@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib.metadata
 import importlib.util
 import os
 import platform
@@ -24,7 +25,7 @@ def _detect_ram_gb() -> float:
                 ).strip()
             )
             return round(raw / (1024**3), 1)
-        except Exception:  # noqa: BLE001
+        except (OSError, subprocess.SubprocessError, ValueError):
             return 16.0
     if system == "Windows":
         try:
@@ -45,7 +46,7 @@ def _detect_ram_gb() -> float:
             stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
                 return round(stat.ullTotalPhys / (1024**3), 1)
-        except Exception:  # noqa: BLE001
+        except (AttributeError, OSError):
             return 16.0
     if os.path.isfile("/proc/meminfo"):
         try:
@@ -54,7 +55,7 @@ def _detect_ram_gb() -> float:
                     if line.startswith("MemTotal:"):
                         kb = int(line.split()[1])
                         return round(kb / (1024**2), 1)
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, IndexError):
             pass
     return 16.0
 
@@ -68,7 +69,7 @@ def _detect_cpu_brand() -> str:
             ).strip()
             if brand:
                 return brand
-        except Exception:  # noqa: BLE001
+        except (OSError, subprocess.SubprocessError):
             pass
     if os.path.isfile("/proc/cpuinfo"):
         try:
@@ -76,7 +77,7 @@ def _detect_cpu_brand() -> str:
                 for line in fh:
                     if line.lower().startswith("model name"):
                         return line.split(":", 1)[1].strip()
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, IndexError):
             pass
     return platform.processor() or platform.machine() or "Local CPU"
 
@@ -97,7 +98,7 @@ def _detect_nvidia_gpu() -> tuple[str | None, float]:
         if "," in first:
             name, mem_mb = first.split(",", 1)
             return name.strip(), round(float(mem_mb.strip()) / 1024.0, 1)
-    except Exception:  # noqa: BLE001
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return None, 0.0
 
@@ -136,17 +137,13 @@ def probe_hardware() -> dict[str, Any]:
             backend = "mlx"
             accel_budget_gb = round(memory_gb * 0.72, 1)
             try:
-                import importlib.metadata as md
-
-                mlx_version = md.version("mlx")
-            except Exception:  # noqa: BLE001
+                mlx_version = importlib.metadata.version("mlx")
+            except importlib.metadata.PackageNotFoundError:
                 mlx_version = "installed"
             if importlib.util.find_spec("mlx_lm") is not None:
                 try:
-                    import importlib.metadata as md
-
-                    mlx_lm_version = md.version("mlx-lm")
-                except Exception:  # noqa: BLE001
+                    mlx_lm_version = importlib.metadata.version("mlx-lm")
+                except importlib.metadata.PackageNotFoundError:
                     mlx_lm_version = "installed"
             accelerator = f"Apple Silicon Metal / MLX {mlx_version}"
     else:
@@ -154,10 +151,8 @@ def probe_hardware() -> dict[str, Any]:
         if importlib.util.find_spec("torch") is not None:
             backend = "torch"
             try:
-                import importlib.metadata as md
-
-                torch_version = md.version("torch")
-            except Exception:  # noqa: BLE001
+                torch_version = importlib.metadata.version("torch")
+            except importlib.metadata.PackageNotFoundError:
                 torch_version = "installed"
         if gpu_name:
             cuda_available = True
