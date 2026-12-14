@@ -912,6 +912,9 @@ def rule_problems() -> list[str]:
         for bc, _pat, _conf in rules:
             if bc not in keys:
                 out.append(f"{label} classifier rule: no bookcase {bc}")
+    for pfx, bc, _conf in PREFIX_CLASSIFIER_RULES:
+        if bc not in keys:
+            out.append(f"prefix rule {pfx}: no bookcase {bc}")
     return out
 
 
@@ -979,6 +982,16 @@ def place(s) -> dict[str, int]:
             {"src": COMMON_CORPUS_SOURCE, "pat": pat},
             puts,
             "title",
+        )
+    # Topic-sharded repacked volumes from any source (`<Source> · topic:<topic> · volume <n>`)
+    for topic, puts in DOLMA_TOPICS.items():
+        counts["topic"] += _insert(
+            s,
+            "d.title like :pat and not exists "
+            "(select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)",
+            {"pat": f"% · topic:{topic} · volume %"},
+            puts,
+            "topic",
         )
     counts["collection"] = _place_collection_lists(s) if has_collections else 0
     return counts
@@ -1226,6 +1239,50 @@ def refresh(s, concurrently: bool = True) -> None:
 
 # ------------------------------------------------------------------------------------------- unplaced subject classifier
 
+# Deterministic document-id prefix rules for lab-generated `au-localised` and `local` lessons (checked before
+# general title regexes so every known synthetic/local family lands in its exact bookcase).
+PREFIX_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
+    ("aul-rtr-", f"{LOGIC}/reasoning-traces", 0.9),
+    ("aul-openmathreasoning-", f"{MATH}/model-written-maths", 0.9),
+    ("aul-chh-", f"{TALK}/people-talking", 0.9),
+    ("aul-sfo-", f"{RATE}/open-safety", 0.9),
+    ("aul-breadth-", f"{LOGIC}/reasoning-lessons", 0.85),
+    ("aul-autalk-", f"{ABOUT}/working-together", 0.9),
+    ("aul-ratings-", f"{RATE}/ratings", 0.9),
+    ("aul-game-", f"{EVERY}/entertainment-and-games", 0.85),
+    ("sci-", f"{SCI}/science-on-the-web", 0.85),
+    ("arc-", f"{SCI}/science-on-the-web", 0.85),
+    ("primer-", f"{SCI}/science-on-the-web", 0.85),
+    ("retmix-", f"{TALK}/chat-lessons", 0.85),
+    ("srcmix-", f"{TALK}/chat-lessons", 0.85),
+    ("talk-", f"{TALK}/chat-lessons", 0.85),
+    ("talk2-", f"{TALK}/chat-lessons", 0.85),
+    ("conv-", f"{TALK}/chat-lessons", 0.85),
+    ("ifp-", f"{TALK}/chat-lessons", 0.85),
+    ("ifc128-", f"{TALK}/chat-lessons", 0.85),
+    ("ifc64-", f"{TALK}/chat-lessons", 0.85),
+    ("ifc32-", f"{TALK}/chat-lessons", 0.85),
+    ("rsn-", f"{LOGIC}/reasoning-lessons", 0.85),
+    ("chain-", f"{LOGIC}/reasoning-lessons", 0.85),
+    ("card-", f"{LOGIC}/reasoning-lessons", 0.85),
+    ("tutor-", f"{LOGIC}/reasoning-lessons", 0.85),
+    ("nk-chain-", f"{LOGIC}/reasoning-lessons", 0.85),
+    ("nk-trace-", f"{LOGIC}/reasoning-traces", 0.85),
+    ("nk-held-", f"{LOGIC}/reasoning-lessons", 0.85),
+    ("nk-tools", f"{TOOLS}/tool-traces", 0.85),
+    ("nk-syn-", f"{TOOLS}/tool-traces", 0.85),
+    ("tool-", f"{TOOLS}/tool-traces", 0.85),
+    ("tool3-", f"{TOOLS}/tool-traces", 0.85),
+    ("tool4-", f"{TOOLS}/tool-traces", 0.85),
+    ("think-", f"{TOOLS}/tool-traces", 0.85),
+    ("search-", f"{TOOLS}/tool-traces", 0.85),
+    ("ogden-", f"{LIT}/general-shelf", 0.7),
+    ("shuf-", f"{LIT}/general-shelf", 0.7),
+    ("blimp-", f"{LIT}/general-shelf", 0.7),
+    ("icon-", f"{AU}/literature", 0.8),
+    ("galileo-", f"{DIAL}/philosophical-dialogues", 0.85),
+)
+
 # Title / id subject classifier for individual-document multi-subject sources (CLASSIFIABLE_AWAITING: textbooks,
 # open courseware, Australian curriculum, and lab-made `local` / `au-localised` lessons). Ordered specific-before-general
 # so "Medical Ethics" lands in Medicine & health rather than Religion & belief, and "Python Programming" lands in Python
@@ -1272,8 +1329,8 @@ SUBJECT_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
     # Knowledge: Science & health
     (
         f"{SCI}/medicine-and-health",
-        r"\b(medicine|medical|anatomy|physiology|nursing|pharmacology|clinical|pathology|surgery|public health|"
-        r"epidemiology|nutrition|health science|dentistry|psychiatry|immunology|neuroscience|healthcare|disease)\b",
+        r"\b(medicine|medical|anatomy|physiology|nurs(?:ing|es?)|pharmacology|clinical|pathology|surgery|public health|"
+        r"population health|epidemiology|nutrition|health science|dentistry|psychiatry|immunology|neuroscience|healthcare|disease)\b",
         0.7,
     ),
     (
@@ -1308,7 +1365,7 @@ SUBJECT_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
     (
         f"{TECH}/computing-and-ai",
         r"\b(computer science|artificial intelligence|machine learning|deep learning|neural networks?|cybersecurity|"
-        r"cryptography|computer networks?|databases?|operating systems?|distributed systems?|information technology)\b",
+        r"cryptography|computer networks?|databases?|operating systems?|distributed systems?|information technology|information systems?)\b",
         0.65,
     ),
     (f"{TECH}/electronics", r"\b(electronics?|circuits?|semiconductors?|microcontrollers?|signal processing|vlsi|embedded)\b", 0.65),
@@ -1321,7 +1378,7 @@ SUBJECT_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
     # Knowledge: Society, law & culture
     (
         f"{SOC}/law",
-        r"\b(law|legal|constitutional|jurisprudence|statutes?|criminal justice|tort|contract law|international law|courts?)\b",
+        r"\b(law|legal|constitutional|jurisprudence|statutes?|criminal justice|tort|contract law|international law|courts?|intellectual property)\b",
         0.65,
     ),
     (
@@ -1347,14 +1404,14 @@ SUBJECT_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
     ),
     (
         f"{SOC}/education-and-work",
-        r"\b(education|pedagogy|curriculum|teaching|learning|psychology|sociology|anthropology|linguistics|social work|careers?)\b",
+        r"\b(education|pedagogy|curriculum|teaching|learning|college success|psychology|sociology|anthropology|linguistics|social work|careers?)\b",
         0.55,
     ),
     # Knowledge: History
     (f"{HIST}/australias-past", r"\b(australian history|history of australia|indigenous australia|colonial australia)\b", 0.7),
     (f"{HIST}/ancient-and-classical", r"\b(ancient history|classical|roman empire|ancient greece|mesopotamia|egyptology|archaeology)\b", 0.65),
     (f"{HIST}/britain-and-europe", r"\b(european history|british history|medieval|renaissance|world war)\b", 0.6),
-    (f"{HIST}/the-americas", r"\b(u\.?s\.? history|american history|canadian history|latin american history)\b", 0.65),
+    (f"{HIST}/the-americas", r"\b(u\.?s\.? history|american history|canadian history|latin american history|pursuit of happiness)\b", 0.65),
     (f"{HIST}/asia-africa-pacific", r"\b(asian history|african history|pacific history|world history|history of china|history of india)\b", 0.6),
     (f"{HIST}/general-history", r"\b(history|historical|historiography|civilization)\b", 0.55),
     # Conversation
@@ -1369,15 +1426,19 @@ SUBJECT_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
     (f"{LIT}/drama", r"\b(drama|theatre|theater|playwriting|shakespeare)\b", 0.6),
     (
         f"{LIT}/essays-and-letters",
-        r"\b(composition|rhetoric|technical writing|academic writing|creative writing|grammar|english literature|literary)\b",
+        r"\b(composition|rhetoric|technical writing|academic writing|creative writing|writing guide|grammar|english literature|literary)\b",
         0.55,
     ),
 )
 
 
 def subject_for(title: str | None, author: str | None = None, doc_id: str | None = None) -> tuple[str, float] | None:
-    """Best-matching bookcase `(bookcase_key, confidence)` for an unplaced document based on its title, author, and id."""
-    hay = f"{title or ''} {author or ''} {(doc_id or '').replace('-', ' ').replace('_', ' ')}"
+    """Best-matching bookcase `(bookcase_key, confidence)` for an unplaced document based on its id prefix, title, and author."""
+    low_id = (doc_id or "").lower()
+    for prefix, bookcase, confidence in PREFIX_CLASSIFIER_RULES:
+        if low_id.startswith(prefix):
+            return bookcase, confidence
+    hay = f"{title or ''} {author or ''} {low_id.replace('-', ' ').replace('_', ' ')}"
     for bookcase, pattern, confidence in SUBJECT_CLASSIFIER_RULES:
         if re.search(pattern, hay, re.IGNORECASE):
             return bookcase, confidence

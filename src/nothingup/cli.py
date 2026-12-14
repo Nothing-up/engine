@@ -165,6 +165,25 @@ def _cmd_library(args: argparse.Namespace) -> int:
         problems = library_tree.tree_problems() + library_tree.rule_problems()
         print(json.dumps({"ok": not problems, "problems": problems}, indent=2))
         return 0 if not problems else 1
+    if action == "repack":
+        from nothingup.corpus import topic_repack
+
+        sources = list(topic_repack.PACKED_MULTI_SUBJECT_SOURCES) if args.all else [args.source]
+        clf = topic_repack.make_classifier(args.backend, batch_size=args.batch_size)
+        results = []
+        for src in sources:
+            r = topic_repack.repack_source(
+                src,
+                classifier=clf,
+                limit=args.limit,
+                dry_run=args.dry_run,
+                prune_unreferenced=args.prune_unreferenced,
+                local_dir=Path(args.local_dir) if args.local_dir else None,
+                refresh_view=not args.no_refresh,
+            )
+            results.append(r.as_dict())
+        print(json.dumps({"backend": clf.name, "results": results}, indent=2))
+        return 0
     if action == "sync":
         with store.session() as s:
             seeded = library_tree.seed(s)
@@ -543,6 +562,25 @@ def build_parser() -> argparse.ArgumentParser:
     s_lib_sync = s_lib_sub.add_parser("sync", help="Seed, place, classify, refresh bookcase_books, and print coverage")
     s_lib_sync.add_argument("--blocking", action="store_true", help="Refresh without CONCURRENTLY")
     s_lib_sync.set_defaults(fn=_cmd_library)
+
+    s_lib_repack = s_lib_sub.add_parser(
+        "repack",
+        help="Topic-shard and re-pack packed multi-subject volumes into room-aligned ~4M-char volumes",
+    )
+    s_lib_repack.add_argument("--source", default="", help="Single packed source key (e.g. wikipedia-en-2026)")
+    s_lib_repack.add_argument("--all", action="store_true", help="Re-pack all packed multi-subject sources (smallest first)")
+    s_lib_repack.add_argument("--backend", choices=["auto", "weborganizer", "lexical"], default="auto")
+    s_lib_repack.add_argument("--batch-size", type=int, default=32)
+    s_lib_repack.add_argument("--limit", type=int, default=None, help="Max input volumes per source")
+    s_lib_repack.add_argument("--local-dir", default="", help="Optional local texts dir instead of cloud Parquet")
+    s_lib_repack.add_argument("--dry-run", action="store_true", help="Classify and report topic counts without writing")
+    s_lib_repack.add_argument(
+        "--prune-unreferenced",
+        action="store_true",
+        help="Delete legacy mixed volumes not referenced by any run, tokeniser, or eval deck",
+    )
+    s_lib_repack.add_argument("--no-refresh", action="store_true", help="Skip refreshing library.bookcase_books after each source")
+    s_lib_repack.set_defaults(fn=_cmd_library)
 
     return p
 

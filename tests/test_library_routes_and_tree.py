@@ -59,11 +59,43 @@ def test_subject_classifier_places_textbooks_and_local_lessons():
         ("ROS 2 Autonomous Navigation", "Lab", "local-ros2-01", "skills/robotics-and-machines/builders-questions"),
         ("Who she is: Edith Cowan", "Nothing Up", "au-identity-01", "character/who-she-is/identity"),
         ("Chat lessons: everyday talk", "Nothing Up", "local-chat-01", "conversation/everyday-talk/chat-lessons"),
+        ("Population Health for Nurses (OpenStax)", "OpenStax", "kno-openstax-population-health-001", "knowledge/science-and-health/medicine-and-health"),
+        ("College Success (OpenStax)", "OpenStax", "kno-openstax-college-success-001", "knowledge/society-law-culture/education-and-work"),
+        ("Introduction to Intellectual Property (OpenStax)", "OpenStax", "kno-openstax-introduction-intellectual-property-001", "knowledge/society-law-culture/law"),
+        ("Foundations of Information Systems (OpenStax)", "OpenStax", "kno-openstax-nc-foundations-information-systems-001", "knowledge/technology/computing-and-ai"),
+        ("Reasoning traces five-tools-v1-bare", "Lab", "aul-rtr-0001", "skills/logic-and-reasoning/reasoning-traces"),
+        ("science sentences 1", "Lab", "sci-0001", "knowledge/science-and-health/science-on-the-web"),
+        ("talk turns 1000 (marked)", "Lab", "talk-m-1000", "conversation/everyday-talk/chat-lessons"),
+        ("tool lessons 1", "Lab", "tool3-0001", "skills/tools-and-the-web/tool-traces"),
+        ("Bunnings digest", "Lab", "icon-bunnings-01", "english/australian-english/literature"),
     ]
     for title, author, doc_id, expected in cases:
         got = library_tree.subject_for(title, author, doc_id)
         assert got is not None, f"unclassified: {title}"
         assert got[0] == expected, f"{title}: expected {expected}, got {got[0]}"
+
+
+def test_topic_repack_splits_classifies_and_repacks_volumes():
+    from nothingup.corpus import topic_repack
+
+    assert topic_repack.normalize_weborganizer_label("Science, Math & Tech.") == "science_math_and_technology"
+    assert topic_repack.normalize_weborganizer_label("Crime & Law") == "crime_and_law"
+    assert topic_repack.normalize_weborganizer_label("Adult") == topic_repack.EXCLUDED_TOPIC
+
+    med_article = "Clinical pharmacology and patient diagnosis in hospital surgery and anatomy."
+    code_article = "Writing Python functions with pytest unit tests, git modules, and REST APIs."
+    law_article = "The Supreme Court verdict on constitutional legislation and contract tort law."
+    packed = "\n<eos>\n<bos>\n".join([med_article, code_article, law_article])
+
+    clf = topic_repack.LexicalTopicClassifier()
+    vols, counts, excluded = topic_repack.repack_texts_in_memory([packed], clf, target_chars=500)
+    assert excluded == 0
+    assert counts["health"] == 1
+    assert counts["software_development"] == 1
+    assert counts["crime_and_law"] == 1
+    assert set(vols) == {"health", "software_development", "crime_and_law"}
+    for topic in vols:
+        assert topic in library_tree.DOLMA_TOPICS
 
 
 # ---- Library HTTP API tests (local & cloud modes) ----
