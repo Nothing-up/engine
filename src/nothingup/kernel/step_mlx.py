@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import time
 from datetime import UTC, datetime
@@ -24,9 +23,40 @@ try:
 except ImportError:
     mx = nn = optim = tree_flatten = tree_map = tree_unflatten = cast(Any, None)
 
-from nothingup.kernel import data, paths, protocols
+from nothingup.kernel import data, protocols
 from nothingup.kernel.models import registry
 from nothingup.kernel.models.backend import backend_of
+from nothingup.kernel.train_common import (  # noqa: F401
+    _voyages_waiting,
+    abroad,
+    checkpoint_root,
+    checkpoint_steps,
+    conclusion_ids,
+    deferred_abroad,
+    latest_checkpoint,
+    lr_at,
+    micro_rows,
+    offline_evaluators,
+    offline_plan,
+    parent_run,
+    pinned_steps,
+    plateau_steps,
+    probe_at,
+    probe_windows,
+    prune_checkpoints,
+    prune_plan,
+    pull_idle,
+    reader,
+    retain,
+    retention,
+    scaffold_on,
+    scaffold_weight,
+    scaffold_weights,
+    scored_at,
+    stop_flag,
+    unscored_steps,
+    writers_deferred,
+)
 
 evaluators = protocols.hook_proxy("evaluators_mod")
 shards = protocols.hook_proxy("shards_mod")
@@ -36,8 +66,6 @@ _ledger = protocols.hook_proxy("ledger_mod")
 METRICS_EVERY = 50
 
 
-def reader(*a, **k):
-    return _ledger.reader(*a, **k)
 
 
 def recorder(*a, **k):
@@ -58,18 +86,8 @@ def _checkpoint_tokeniser(ckpt: Path) -> str | None:
 # ---------------------------------------------------------------- checkpoints
 
 
-def checkpoint_root(rid: str) -> Path:
-    return paths.checkpoints_dir() / rid
 
 
-def latest_checkpoint(rid: str) -> Path | None:
-    root = checkpoint_root(rid)
-    if not root.exists():
-        return None
-    # step-N only: a half-written step-N.tmp (a crash between state.json and the rename) or a pruned
-    # .step-N.pruned is never a checkpoint (11 November)
-    done = [p for p in root.glob("step-*") if p.name[5:].isdigit() and (p / "state.json").exists()]
-    return max(done, key=lambda p: int(p.name[5:]), default=None)
 
 
 def save_checkpoint(rid: str, step: int, master, opt, state: dict) -> Path:
@@ -96,108 +114,22 @@ def save_checkpoint(rid: str, step: int, master, opt, state: dict) -> Path:
 # nor a step whose deferred evaluators (eval.offline) `thorp score` has still to read from it.
 
 
-def retention(spec: dict) -> tuple[int, int] | None:
-    """(keep_last, keep_every) from the spec's checkpoint block, or None to keep every checkpoint. keep_last is
-    at least 1 (1 when only keep_every is given); keep_every 0 keeps no milestones."""
-    c = spec.get("checkpoint") or {}
-    if c.get("keep_last") is None and c.get("keep_every") is None:
-        return None
-    return max(1, int(c.get("keep_last") or 1)), max(0, int(c.get("keep_every") or 0))
 
 
-def checkpoint_steps(rid: str) -> list[int]:
-    """The steps of a run's complete checkpoints (state.json written), oldest first."""
-    root = checkpoint_root(rid)
-    if not root.exists():
-        return []
-    return sorted(
-        int(p.name[5:]) for p in root.glob("step-*") if p.name[5:].isdigit() and (p / "state.json").exists()
-    )
 
 
-def _voyages_waiting() -> list[dict]:
-    """The specs of every voyage queued or at sea at home, read from the queue store + `fleet.run_specs`."""
-    from nothingup.kernel import protocols
-
-    hook = protocols.get_hook("voyages_waiting")
-    return hook() if hook is not None else []
 
 
-def plateau_steps(rid: str) -> set[int]:
-    """The steps of a run's plateau checkpoints (state.json says `plateau: true`): the last step at the peak rate of
-    a WSD voyage, the parent every later leg branches from (26 November). Kept whatever the retention, whether or not a
-    voyage is waiting on it yet."""
-    out: set[int] = set()
-    for s in checkpoint_steps(rid):
-        try:
-            st = json.loads((checkpoint_root(rid) / f"step-{s}" / "state.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(st, dict) and st.get("plateau"):
-            out.add(s)
-    return out
 
 
-def pinned_steps(rid: str, name: str | None = None, specs: list[dict] | None = None) -> set[int]:
-    """The steps of this run a queued or at-sea voyage reads by step: a `seeded_from` naming the run (by id or
-    by its name; by name it may mean another run of that name, so it is kept to be safe) with a `step`."""
-    specs = _voyages_waiting() if specs is None else specs
-    out: set[int] = set()
-    for s in specs:
-        seed = s.get("seeded_from") or {}
-        ref = str(seed.get("run") or "")
-        if seed.get("step") is not None and ref and (ref == rid or (name and ref == name)):
-            out.add(int(seed["step"]))
-    return out
 
 
-def prune_plan(rid: str, keep_last: int, keep_every: int, pinned: set[int] | frozenset[int] = frozenset()) -> list[Path]:
-    """The checkpoints retention would delete: neither among the newest `keep_last`, nor a multiple of
-    `keep_every`, nor pinned, nor the newest, nor a plateau (`plateau_steps`)."""
-    steps = checkpoint_steps(rid)
-    keep = set(steps[-max(1, keep_last) :]) | set(pinned) | plateau_steps(rid)
-    if keep_every:
-        keep |= {s for s in steps if s % keep_every == 0}
-    return [checkpoint_root(rid) / f"step-{s}" for s in steps if s not in keep]
 
 
-def unscored_steps(rid: str, look) -> set[int]:
-    """The steps whose evaluators the loop deferred (eval.offline, item 5) and `thorp score` has not yet all
-    scored: a checkpoint step among them is the weights `thorp score` will read, so it is kept until then."""
-    plan = offline_plan(rid, look)
-    return {s for s, names in plan.items() if not set(names) <= scored_at(rid, s, look)}
 
 
-def prune_checkpoints(rid: str, keep_last: int, keep_every: int, apply: bool = False, name: str | None = None,
-                      look=None) -> list[Path]:  # fmt: skip
-    """The checkpoints of `rid` that retention deletes, deleted when `apply`. Kept besides: a step a waiting
-    voyage seeds from, and a step whose deferred evaluators are not yet scored (read from `look`, the ledger in
-    hand, else the reader). Each is first renamed out of the `step-*` pattern, so a half-deleted one is never
-    read as a checkpoint."""
-    import shutil
-
-    pinned = pinned_steps(rid, name) | unscored_steps(rid, look if look is not None else reader())
-    doomed = prune_plan(rid, keep_last, keep_every, pinned)
-    if apply:
-        for d in doomed:
-            gone = d.with_name(f".{d.name}.pruned")
-            d.rename(gone)
-            shutil.rmtree(gone)
-    return doomed
 
 
-def retain(spec: dict, rid: str, log, look=None) -> None:
-    """After a checkpoint is written: delete what the spec's retention does not keep. Never raises (a failed
-    prune keeps every checkpoint, and costs disk, not the voyage)."""
-    r = retention(spec)
-    if r is None:
-        return
-    try:
-        gone = prune_checkpoints(rid, *r, apply=True, name=spec.get("name"), look=look)
-        if gone:
-            log(f"checkpoints: pruned {', '.join(d.name for d in gone)} (keep_last {r[0]}, keep_every {r[1]})")
-    except Exception as e:  # noqa: BLE001
-        log(f"checkpoints: none pruned ({e.__class__.__name__}: {e})")
 
 
 # Stopping on a signal (11 November, the audit's item 10): neither loop handled SIGTERM, so a preempted box or a
@@ -219,9 +151,6 @@ class Stop:
 _stops: list[Stop] = []
 
 
-def stop_flag() -> Stop:
-    """The flag the training loop in hand reads: the one `stoppable` set, or one no signal will raise."""
-    return _stops[-1] if _stops else Stop()
 
 
 class stoppable:
@@ -278,53 +207,8 @@ def load_master(ckpt: Path):
 # ---------------------------------------------------------------- the loop
 
 
-def lr_at(step: int, total: int, o: dict) -> float:
-    lr, warm, floor = o["lr"], o["warmup_steps"], o["lr"] * o["min_lr_ratio"]
-    if step < warm:
-        return lr * (step + 1) / warm
-    if o.get("schedule", "cosine") == "wsd":
-        # warm-up, hold, then cool (14 November, the 300k juice experiments; Hägele et al. 2024): the rate held at
-        # its peak until the last `cooldown` share of the voyage, then brought to the floor along 1 - sqrt(progress),
-        # which their runs found better than a straight line
-        cool = float(o.get("cooldown", 0.2))
-        start = total - max(1, int(round(cool * total)))
-        if step < start:
-            return lr
-        prog = min(1.0, (step - start) / max(1, total - start))
-        return floor + (lr - floor) * (1 - math.sqrt(prog))
-    if o.get("schedule", "cosine") != "cosine":
-        return lr
-    prog = min(1.0, (step - warm) / max(1, total - warm))
-    return floor + (lr - floor) * 0.5 * (1 + math.cos(math.pi * prog))
 
 
-def micro_rows(o: dict, window: int, rows: int) -> int:
-    """The windows one micro-step reads, from `optim.micro_batch` (tokens a micro-step).
-
-    `optim.batch_tokens` stays the EFFECTIVE batch: a micro-step's loss is divided by the number of micro-steps
-    before backward, so the accumulated gradient is the full batch's, and the optimiser steps, clips and schedules
-    once. Absent or null means one micro-step of the whole batch: today's behaviour, and no validation that a batch
-    smaller than the window would fail (the stream floors it to one window).
-    """
-    if not o.get("micro_batch"):
-        return rows
-    micro = int(o["micro_batch"])
-    if micro <= 0:
-        raise ValueError(f"optim.micro_batch is {micro}: it must be a positive number of tokens")
-    if micro % window:
-        raise ValueError(
-            f"optim.micro_batch is {micro} tokens, not a whole number of the {window}-piece window"
-        )
-    mr = micro // window
-    if mr > rows:
-        raise ValueError(
-            f"optim.micro_batch is {micro} tokens ({mr} windows), more than the {rows} windows a step reads"
-        )
-    if rows % mr:
-        raise ValueError(
-            f"optim.micro_batch is {micro} tokens ({mr} windows), which does not divide the {rows} windows a step reads"
-        )
-    return mr
 
 
 def accumulated_grads(step_fn, x, y, args, rows_per_micro: int):
@@ -418,24 +302,6 @@ def to_compute(master, precision: str):
     return tree_map(lambda p: p.astype(dt), master)
 
 
-def parent_run(ref: str, what: str, log=None) -> dict:
-    """A parent voyage's run row (a seed, a teacher, a heads' donor). Named by its run id (forty hex characters), it
-    is that run, which must be finished; named by name, it is as it always was, the newest finished run with that
-    name. A name resolves to whichever run of it finished last (11 November, the audit's item 3: 22 names are
-    reused), so the id used is logged here and kept in the voyage's provenance (thorp/versioning.py)."""
-    versioning = protocols.require_hook("versioning_mod")()
-
-    if versioning.is_run_id(ref):
-        rows = reader().get_run(ref)
-        if not rows or rows.get("status") != "finished":
-            raise LookupError(f"{what}: no finished run {ref}")
-    else:
-        rows = reader().get_run_by_name(ref, finished=True)
-        if not rows:
-            raise LookupError(f"{what}: no finished run named {ref!r}")
-    if log is not None:
-        log(f"{what}: {ref} is run {rows['run_id']}")
-    return rows
 
 
 def seeded_master(spec: dict, seed: dict, master, vocab: int, log, tokeniser_id: str | None = None) -> tuple:
@@ -671,17 +537,6 @@ CONCLUSION_WORDS = (
 CONCLUSION_SPAN = 8  # pieces after the word that count as its conclusion
 
 
-def conclusion_ids(tok) -> list[int]:
-    """The pieces that open a conclusion, as the tokeniser writes them after a space, capitalised or not."""
-    out = set()
-    for w in CONCLUSION_WORDS:
-        for form in (w, w.capitalize()):
-            ids = tok.encode(" " + form)
-            if (
-                len(ids) == 1
-            ):  # whole-word pieces only: a fragment of a longer word would mark noise
-                out.add(int(ids[0]))
-    return sorted(out)
 
 
 def copy_mask(x, y, kind: str, markers: Any = None):
@@ -807,77 +662,14 @@ def metre_target(x, card: str, flags: dict | None = None):
     return hit / mx.maximum(n, 1e-6)[..., None], n > 0
 
 
-def scaffold_weight(step: int, total: int, sc: dict) -> float:
-    """The scaffold's weight at this step: full to hold x total, then linearly down to its floor (0 unless set) at
-    fade x total, and the floor after."""
-    w = float(sc.get("weight", 1.0))
-    rel = sc.get(
-        "release"
-    )  # the release stage (2026-11-08, the 21m): the pull off from this share of the voyage
-    if rel is not None and step >= float(rel) * total:
-        return 0.0
-    pulse = probe_at(step, total, sc)
-    scale = 1.0 if pulse is None else float(pulse.get("to", 0.0))
-    fade = sc.get("fade")
-    if fade is None:
-        return w * scale
-    floor = float(sc.get("floor", 0.0))
-    hold, end = float(sc.get("hold", 0.0)) * total, float(fade) * total
-    if step < hold:
-        return w * scale
-    if step >= end:
-        return floor * scale
-    return (floor + (w - floor) * (end - step) / max(end - hold, 1.0)) * scale
 
 
-def probe_windows(total: int, sc: dict) -> list[tuple[int, int, dict]]:
-    """The probe phase (Kipling, aim 4): `probes: [{at, steps, to}]` pulses the pull down for `steps` steps from
-    `at` (a share of the voyage), to `to` times its scheduled weight (0 unless set), then lets it return. Each
-    window as (first step, first step after it, the probe)."""
-    out = []
-    for p in sc.get("probes") or []:
-        a = int(float(p["at"]) * total)
-        out.append((a, a + int(p["steps"]), p))
-    return out
 
 
-def probe_at(step: int, total: int, sc: dict) -> dict | None:
-    """The probe this step falls in, if any."""
-    for a, b, p in probe_windows(total, sc):
-        if a <= step < b:
-            return p
-    return None
 
 
-def scaffold_weights(step: int, total: int, sc: dict) -> list[float]:
-    """The weight of every pinned head at this step. A head may carry its own `hold`, `fade`, `floor`
-    and `release`; anything it does not name falls back to the scaffold's. With no per-head overrides
-    this is the old single schedule repeated, so every existing fitout is unchanged (10 November:
-    the induction card needed a fade of its own while the basic cards were released)."""
-    out = []
-    for h in sc.get("heads") or []:
-        s = dict(sc)
-        for key in ("hold", "fade", "floor", "release"):
-            if key in h:
-                s[key] = h[key]
-        out.append(scaffold_weight(step, total, s))
-    return out
 
 
-def pull_idle(step: int, total: int, sc: dict | None, probing: bool = False, aligned: bool = False) -> bool:
-    """Whether the step about to run (0-based `step`) may be the plain step: every pinned head's weight is zero and so
-    is the riddles' (19 November, the training ROI analysis: 12 hours of the week's Mac steps computed the pinned
-    maps at weight zero, ~22 ms a pin a step). A pull at weight zero adds exactly zero to the gradient, so the plain
-    step trains the same weights. Never while probing (its distances are read every step) or aligning (the alignment
-    has its own weight), and never on a step whose readings are written (every METRICS_EVERY and the first), so
-    `scaffold/loss` stays in the ledger at the sieves' cadence."""
-    if not sc or probing or aligned:
-        return False
-    if step == 0 or (step + 1) % METRICS_EVERY == 0:
-        return False
-    if any(w != 0.0 for w in scaffold_weights(step, total, sc)):
-        return False
-    return not (sc.get("riddles") and scaffold_weight(step, total, sc) != 0.0)
 
 
 def scaffold_phase(step: int, total: int, sc: dict) -> str:
@@ -895,15 +687,6 @@ def scaffold_picks(sc: dict) -> dict[int, list[int]]:
     return picks
 
 
-def scaffold_on(step: int, total: int, sc: dict) -> list[float]:
-    """1 for each scaffolded head and riddle whose start (`from`, a share of the voyage; 0 unless set) has come, else
-    0 (The Smallest Bridge, 2026-11-08: the Basics first, a Stage 1 only once what it sits on is held): the heads in
-    order, then the comparator and the bridge."""
-    on = [1.0 if step >= float(h.get("from", 0.0)) * total else 0.0 for h in sc.get("heads") or []]
-    rid = sc.get("riddles") or {}
-    return on + [
-        1.0 if k in rid and step >= float(rid[k].get("from", 0.0)) * total else 0.0 for k in RIDDLES
-    ]
 
 
 def scaffold_head_losses(
@@ -1092,44 +875,12 @@ WRITERS: dict[str, tuple[str, ...]] = {
 DEFER_ABROAD_ENV = "NOTHINGUP_DEFER_ABROAD"  # "0" keeps every evaluator in the loop on a box, as before 19 November
 
 
-def abroad() -> bool:
-    """Whether this process trains on a hired box (it writes its own ledger, NOTHINGUP_SHIP_LOG; the charter sets it)."""
-    return os.environ.get("NOTHINGUP_SHIP_LOG") == "1"
 
 
-def deferred_abroad(spec: dict) -> list[str]:
-    """The writing evaluators this process leaves to the Mac: `writers_deferred` on a hired box, none at home."""
-    if not abroad() or os.environ.get(DEFER_ABROAD_ENV, "1") == "0":
-        return []
-    return writers_deferred(spec)
 
 
-def writers_deferred(spec: dict) -> list[str]:
-    """The writing evaluators a hired box leaves to this Mac: every one the voyage runs, in the loop or in its light
-    reading, except one a milestone reads (a milestone is judged in the loop, so its evaluator must run there). Pure:
-    the charter asks it at home, to price a box's readings without them."""
-    ev = spec.get("eval") or {}
-    ran = list(dict.fromkeys(list(ev.get("evaluators") or []) + list((ev.get("light") or {}).get("evaluators") or [])))
-    read = [str(m.get("metric") or "") for m in spec.get("milestones") or [] if isinstance(m, dict)]
-    # `score_aboard` (a label, 26 November, Justin: "keeping score tool calling on the box"): writers the box keeps in
-    # its loop, since this Mac took over 1 h 40 min for one 50m `browser_tools` reading and the flagship makes ~60
-    aboard = set(spec.get("score_aboard") or [])
-    return [n for n in ran if n in WRITERS and n not in aboard and not any(r.startswith(WRITERS[n]) for r in read)]
 
 
-def offline_evaluators(spec: dict) -> list[str]:
-    """eval.offline, checked: the names the loop defers to `thorp score`, and on a hired box the writing evaluators
-    (`deferred_abroad`). ce_bpb stays in the loop (it is the score that may stop a voyage, and the milestones read
-    it); a name the loop would never run is a mistake, not a no-op."""
-    ev = spec.get("eval") or {}
-    off = list(ev.get("offline") or [])
-    if "ce_bpb" in off:
-        raise ValueError("eval.offline: ce_bpb is the loop's own score and stays in the loop")
-    ran = set(ev.get("evaluators") or []) | set((ev.get("light") or {}).get("evaluators") or [])
-    stray = [n for n in off if n not in ran]
-    if stray:
-        raise ValueError(f"eval.offline names {stray}, which are not among the voyage's evaluators")
-    return off + [n for n in deferred_abroad(spec) if n not in off]
 
 
 def save_snapshot(rid: str, step: int, master, torch: bool = False) -> Path:
@@ -1504,15 +1255,6 @@ def saved_weights(rid: str) -> dict[int, Path]:
     return out
 
 
-def offline_plan(rid: str, look) -> dict[int, list[str]]:
-    """step -> the evaluators the loop deferred there (its `eval_offline` artifacts), in the loop's order."""
-    plan: dict[int, list[str]] = {}
-    for r in look.query(
-        "select step, text from artifacts where run_id=:rid and kind='eval_offline' order by step", {"rid": rid}
-    ):
-        names = plan.setdefault(int(r["step"]), [])
-        names += [n for n in json.loads(r["text"] or "{}").get("evaluators") or [] if n not in names]
-    return plan
 
 
 # 26 November (Justin, auditing 16 held lines: "Yes, drop the 14"): a run's deferred readings can be marked not wanted.
@@ -1571,20 +1313,6 @@ def pending_offline(look, at_sea: set[str] | frozenset[str] = frozenset()) -> di
     return out
 
 
-def scored_at(rid: str, step: int, look) -> set[str]:
-    """The evaluators that have returned at a step: those with an `eval/seconds/<name>` there."""
-    ledger_store = protocols.require_hook("ledger_store_mod")()
-
-    if isinstance(look, ledger_store.PgLedger):
-        return {
-            r["name"].removeprefix("eval/seconds/")
-            for r in ledger_store.metrics_matching(rid, "eval/seconds/")
-            if int(r["step"]) == int(step)
-        }
-    rows = look.query(
-        "select distinct name from metrics where run_id=? and step=? and name like 'eval/seconds/%'", [rid, step]
-    )
-    return {r["name"].removeprefix("eval/seconds/") for r in rows}
 
 
 
