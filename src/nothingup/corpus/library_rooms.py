@@ -385,28 +385,39 @@ def _facets(grouped: list[dict], f: dict, source_labels: dict[str, str] | None =
 # ------------------------------------------------------------------------------------------------------------ the tree
 
 
-def _unsorted(s) -> list[dict]:
-    """Every source that still has documents not placed in any bookcase: packed multi-subject volumes
-    (library_tree.AWAITING) plus any newly gathered source awaiting a rule or classifier pass."""
+def _unsorted_from_totals(
+    s,
+    doc_by_source: dict[str, tuple[int, int]],
+    placed_by_source: dict[str, tuple[int, int]],
+) -> list[dict]:
+    """Every source that still has documents not placed in any bookcase, computed from per-source totals minus
+    primary-placed totals (avoids an 890k-row anti-join on cold starts)."""
     from nothingup.corpus import library_tree
 
-    rows = s.execute(
-        text(
-            "select d.source, src.name, count(*) n, coalesce(sum(d.chars), 0) chars "
-            "from library.documents d left join library.sources src on src.id = d.source "
-            "where not exists (select 1 from library.document_bookcases x where x.document_id = d.id) "
-            "group by 1, 2 order by 4 desc"
-        ),
-    ).mappings()
+    unplaced = [
+        (src, tot_n - placed_by_source.get(src, (0, 0))[0], tot_c - placed_by_source.get(src, (0, 0))[1])
+        for src, (tot_n, tot_c) in doc_by_source.items()
+        if tot_n > placed_by_source.get(src, (0, 0))[0]
+    ]
+    if not unplaced:
+        return []
+    names = {
+        r["id"]: r["name"]
+        for r in s.execute(
+            text("select id, name from library.sources where id = any(:keys)"),
+            {"keys": [u[0] for u in unplaced]},
+        ).mappings()
+    }
+    unplaced.sort(key=lambda x: (-x[2], -x[1], x[0]))
     return [
         {
-            "key": r["source"],
-            "name": r["name"] or r["source"],
-            "reason": library_tree.AWAITING.get(r["source"], "waiting for a room rule or classifier pass"),
-            "documents": r["n"],
-            "chars": int(r["chars"]),
+            "key": src,
+            "name": names.get(src) or src,
+            "reason": library_tree.AWAITING.get(src, "waiting for a room rule or classifier pass"),
+            "documents": n,
+            "chars": int(c),
         }
-        for r in rows
+        for src, n, c in unplaced
     ]
 
 
@@ -415,33 +426,57 @@ def tree() -> dict:
     bookcases of one room is counted once there; one in two rooms is counted in each."""
     from nothingup.viable import store
 
-    def mix(where: str, key: str) -> dict:
-        return {
-            r[key]: r
-            for r in s.execute(
-                text(
-                    f"select v.{key}, count(*) n, coalesce(sum(v.chars), 0) chars, "
-                    + ", ".join(
-                        f"count(*) filter (where v.posture = '{p}') {g}"
-                        for g, (p, _) in LICENCE_GROUPS.items()
-                    )
-                    + f" from library.bookcase_books v where {where} group by 1"
-                )
-            ).mappings()
-        }
+    def _blank() -> dict[str, int]:
+        return {"n": 0, "chars": 0, **{g: 0 for g in LICENCE_GROUPS}}
+
+    def _add(bucket: dict[str, int], n: int, chars: int, group: str) -> None:
+        bucket["n"] += n
+        bucket["chars"] += chars
+        bucket[group] += n
 
     with store.session() as s:
         wings, rooms, cases = _tree_rows(s)
-        by_room = mix("v.first_in_room", "room_key")
-        by_case = mix("true", "bookcase_key")
-        by_wing = mix("v.first_in_wing", "wing_key")
-        total = s.execute(text("select count(*) from library.documents")).scalar() or 0
-        # every placed document has exactly one primary row (document_bookcases_one_primary)
-        placed = (
-            s.execute(text("select count(*) from library.bookcase_books where is_primary")).scalar()
-            or 0
+        # Single scan of library.bookcase_books computes wing, room, bookcase, and primary-placed counts together.
+        agg_rows = s.execute(
+            text(
+                "select v.wing_key, v.room_key, v.bookcase_key, v.posture, "
+                "v.first_in_wing, v.first_in_room, v.is_primary, v.source, "
+                "count(*) as n, coalesce(sum(v.chars), 0) as chars "
+                "from library.bookcase_books v "
+                "group by 1, 2, 3, 4, 5, 6, 7, 8"
+            )
+        ).mappings().all()
+        doc_rows = s.execute(
+            text("select source, count(*) as n, coalesce(sum(chars), 0) as chars from library.documents group by 1")
+        ).mappings().all()
+
+        by_wing: dict[str, dict[str, int]] = {}
+        by_room: dict[str, dict[str, int]] = {}
+        by_case: dict[str, dict[str, int]] = {}
+        placed_by_source: dict[str, list[int]] = {}
+        placed = 0
+        for r in agg_rows:
+            n = int(r["n"])
+            chars = int(r["chars"])
+            g = POSTURE_TO_GROUP.get(r["posture"], "unrecorded")
+            _add(by_case.setdefault(r["bookcase_key"], _blank()), n, chars, g)
+            if r["first_in_room"]:
+                _add(by_room.setdefault(r["room_key"], _blank()), n, chars, g)
+            if r["first_in_wing"]:
+                _add(by_wing.setdefault(r["wing_key"], _blank()), n, chars, g)
+            if r["is_primary"]:
+                placed += n
+                ps = placed_by_source.setdefault(r["source"], [0, 0])
+                ps[0] += n
+                ps[1] += chars
+
+        doc_by_source = {r["source"]: (int(r["n"]), int(r["chars"])) for r in doc_rows}
+        total = sum(v[0] for v in doc_by_source.values())
+        unsorted_sources = _unsorted_from_totals(
+            s,
+            doc_by_source,
+            {k: (v[0], v[1]) for k, v in placed_by_source.items()},
         )
-        unsorted_sources = _unsorted(s)
     out = []
     for w in wings:
         rs = []

@@ -46,19 +46,39 @@ class _FiniteJSONResponse(JSONResponse):
 _CACHE_TTL_S = 300.0
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
+_REFRESHING: set[str] = set()
 
 
 def clear_cache() -> None:
     """Clear in-process Library read caches (used by tests and after room placement)."""
     with _CACHE_LOCK:
         _CACHE.clear()
+        _REFRESHING.clear()
+
+
+def _refresh_bg(key: str, fn) -> None:
+    try:
+        val = fn()
+        with _CACHE_LOCK:
+            _CACHE[key] = (time.monotonic(), val)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        with _CACHE_LOCK:
+            _REFRESHING.discard(key)
 
 
 def _cached(key: str, fn) -> Any:
     now = time.monotonic()
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
-        if hit and now - hit[0] < _CACHE_TTL_S:
+        if hit:
+            if now - hit[0] < _CACHE_TTL_S:
+                return hit[1]
+            # Stale-while-revalidate: serve the cached answer immediately and refresh in the background
+            if key not in _REFRESHING:
+                _REFRESHING.add(key)
+                threading.Thread(target=_refresh_bg, args=(key, fn), daemon=True).start()
             return hit[1]
     val = fn()
     with _CACHE_LOCK:
