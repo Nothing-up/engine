@@ -156,3 +156,19 @@ def test_token_protection_enforced(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         headers={"X-NothingUp-Token": "secret-test-token"},
     )
     assert status_ok == 200
+
+    # CORS preflight from Tauri WKWebView (macOS) / WebView2 (Windows) never sends auth headers
+    from fastapi.testclient import TestClient
+
+    with TestClient(app) as http:
+        for origin in ("tauri://localhost", "http://tauri.localhost"):
+            preflight = http.options(
+                "/api/factory/hardware",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "x-nothingup-token",
+                },
+            )
+            assert preflight.status_code == 200
+            assert preflight.headers.get("access-control-allow-origin") == origin

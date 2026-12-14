@@ -144,28 +144,11 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
         description="Unified Factory API serving Web, macOS/Windows/Linux Desktop (Tauri), and Textual TUI.",
     )
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-            "http://localhost:4321",
-            "http://localhost:5173",
-            "http://localhost:1420",
-            "http://127.0.0.1:4321",
-            "http://127.0.0.1:5173",
-            "http://127.0.0.1:1420",
-        ],
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
     @app.middleware("http")
     async def request_context_and_auth(request: Request, call_next):
         request.state.rid = uuid.uuid4().hex[:12]
+        if request.method == "OPTIONS":
+            return await call_next(request)
         if token and request.url.path.startswith("/api/") and request.url.path != "/api/health":
             hdr = request.headers.get("x-nothingup-token", "")
             auth_hdr = request.headers.get("authorization", "")
@@ -190,6 +173,28 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
                 if info is None:
                     return JSONResponse(status_code=401, content={"error": "API key is invalid or revoked"})
         return await call_next(request)
+
+    # Register CORSMiddleware AFTER the auth middleware so Starlette runs CORS outermost:
+    # browser/WKWebView preflight OPTIONS requests from tauri://localhost succeed without
+    # sending X-NothingUp-Token, and error responses still carry Access-Control headers.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:4321",
+            "http://localhost:5173",
+            "http://localhost:1420",
+            "http://127.0.0.1:4321",
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1:1420",
+        ],
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     # --- Core status & auth ---
 
