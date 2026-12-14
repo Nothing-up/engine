@@ -936,13 +936,14 @@ def _insert(s, where_sql: str, params: dict, puts: list[Put], how: str) -> int:
 
 
 def place(s) -> dict[str, int]:
-    """Apply the rules inside a store session `s`: delete the rows the rules wrote (how = source/topic/title), put
-    them again from the rules, leaving rows written by a classifier or by hand. Returns rows written by rule."""
-    s.execute(
-        text(
-            "delete from library.document_bookcases where how in ('source', 'topic', 'title', 'collection')"
-        )
-    )
+    """Apply the rules inside a store session `s`: delete the rows the rules wrote (how = source/topic/title, plus
+    collection when `ships/library/library-v1.json` is present), put them again from the rules, leaving rows written
+    by a classifier or by hand. Returns rows written by rule."""
+    from nothingup.kernel import paths
+
+    has_collections = (paths.ROOT / "ships" / "library" / "library-v1.json").is_file()
+    delete_hows = "('source', 'topic', 'title', 'collection')" if has_collections else "('source', 'topic', 'title')"
+    s.execute(text(f"delete from library.document_bookcases where how in {delete_hows}"))
     counts = {"source": 0, "topic": 0, "title": 0, "collection": 0}
     for src, puts in SOURCE_RULES.items():
         counts["source"] += _insert(s, "d.source = :src", {"src": src}, puts, "source")
@@ -979,7 +980,7 @@ def place(s) -> dict[str, int]:
             puts,
             "title",
         )
-    counts["collection"] = _place_collection_lists(s)
+    counts["collection"] = _place_collection_lists(s) if has_collections else 0
     return counts
 
 

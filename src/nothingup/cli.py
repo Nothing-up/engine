@@ -165,6 +165,17 @@ def _cmd_library(args: argparse.Namespace) -> int:
         problems = library_tree.tree_problems() + library_tree.rule_problems()
         print(json.dumps({"ok": not problems, "problems": problems}, indent=2))
         return 0 if not problems else 1
+    if action == "sync":
+        with store.session() as s:
+            seeded = library_tree.seed(s)
+            placed = library_tree.place(s)
+            classified = library_tree.classify_all(s)
+        with store.session() as s:
+            library_tree.refresh(s, concurrently=not args.blocking)
+            cov = library_tree.coverage(s)
+        res = {"seeded": seeded, "placed": placed, "classified": classified, "coverage": cov}
+        print(json.dumps(res, indent=2))
+        return 0
     with store.session() as s:
         if action == "seed":
             res = library_tree.seed(s)
@@ -177,8 +188,6 @@ def _cmd_library(args: argparse.Namespace) -> int:
             res = {"refreshed": True, "concurrently": not args.blocking}
         elif action == "coverage":
             res = library_tree.coverage(s)
-        elif action == "sync":
-            res = library_tree.sync_all(s, concurrently=not args.blocking)
         else:
             print(f"unknown library action: {action}", file=sys.stderr)
             return 2
