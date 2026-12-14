@@ -493,19 +493,52 @@ def _next_topic_vol_num(s, source: str, topic: str) -> int:
 
 
 def _prune_legacy_volumes(s, old_ids: list[str]) -> tuple[int, int]:
-    """Delete legacy un-sharded volumes that are NOT referenced by any run, tokeniser, or eval deck."""
+    """Delete legacy un-sharded volumes that are NOT referenced by any run, tokeniser, eval deck, or RESTRICT FK."""
     if not old_ids:
         return 0, 0
+    refs: list[tuple[str, str, str]] = [
+        ("fleet", "run_documents", "document_id"),
+        ("library", "tokeniser_documents", "document_id"),
+        ("library", "eval_deck_documents", "document_id"),
+    ]
+    seen_refs = set(refs)
+    try:
+        with s.begin_nested():
+            fk_rows = s.execute(
+                text(
+                    "select ns.nspname, cls.relname, att.attname "
+                    "from pg_constraint con "
+                    "join pg_class cls on cls.oid = con.conrelid "
+                    "join pg_namespace ns on ns.oid = cls.relnamespace "
+                    "join pg_attribute att on att.attrelid = con.conrelid and att.attnum = con.conkey[1] "
+                    "where con.contype = 'f' "
+                    "and con.confrelid = 'library.documents'::regclass "
+                    "and con.confdeltype <> 'c' "
+                    "and array_length(con.conkey, 1) = 1"
+                )
+            ).all()
+            for sch, tbl, col in fk_rows:
+                key = (str(sch), str(tbl), str(col))
+                if key not in seen_refs:
+                    seen_refs.add(key)
+                    refs.append(key)
+    except Exception:  # noqa: BLE001
+        pass
+
     referenced: set[str] = set()
-    for tbl in ("library.run_documents", "library.tokeniser_documents", "library.eval_deck_documents"):
+    for sch, tbl, col in refs:
+        if not (re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", sch) and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", tbl) and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", col)):
+            continue
         try:
-            got = s.execute(
-                text(f"select distinct document_id from {tbl} where document_id = any(:ids)"),
-                {"ids": old_ids},
-            ).scalars().all()
-            referenced.update(str(x) for x in got)
+            with s.begin_nested():
+                got = s.execute(
+                    text(f'select distinct "{col}" from "{sch}"."{tbl}" where "{col}" = any(:ids)'),
+                    {"ids": old_ids},
+                ).scalars().all()
+                referenced.update(str(x) for x in got)
         except Exception:  # noqa: BLE001
             continue
+
     deletable = [i for i in old_ids if i not in referenced]
     pruned = 0
     for i in range(0, len(deletable), 1000):
@@ -513,6 +546,41 @@ def _prune_legacy_volumes(s, old_ids: list[str]) -> tuple[int, int]:
         r = s.execute(text("delete from library.documents where id = any(:ids)"), {"ids": chunk})
         pruned += r.rowcount or 0
     return pruned, len(old_ids) - pruned
+
+
+def _iter_volume_texts(vols: list[dict[str, Any]], local_dir: Path | None = None):
+    """Yield `(vol_dict, raw_text)` pairs, fetching each cloud Parquet row group at most once."""
+    if local_dir is not None:
+        for v in vols:
+            p = Path(local_dir) / f"{v['id']}.txt"
+            if p.is_file():
+                yield v, p.read_text(encoding="utf-8", errors="replace")
+        return
+
+    import pyarrow.parquet as pq
+
+    groups: dict[tuple[str, str, int, str], list[dict[str, Any]]] = {}
+    for v in vols:
+        if not v.get("pq_key"):
+            continue
+        gk = (v.get("tier") or "private", str(v["pq_key"]), int(v["row_group"]), v.get("store_uri") or "")
+        groups.setdefault(gk, []).append(v)
+
+    cols = ("id", "text")
+    for (tier, pq_key, rg, store_uri), gvols in groups.items():
+        obj_store = library_cloud.tier_store(tier, store_uri)
+        size, md = library_cloud._footer(obj_store, pq_key)
+        rf = library_cloud._RangeFile(obj_store, pq_key, size)
+        rf.prefetch(*library_cloud._row_group_span(md, rg, cols))
+        tbl = pq.ParquetFile(rf, metadata=md).read_row_group(rg, columns=list(cols))
+        id_col = tbl.column("id")
+        txt_col = tbl.column("text")
+        for v in gvols:
+            ri = int(v["row_in_group"])
+            got_id = id_col[ri].as_py()
+            if got_id != v["id"]:
+                raise LookupError(f"{tier}/{pq_key} rg={rg} row={ri} holds {got_id!r}, not {v['id']!r}")
+            yield v, txt_col[ri].as_py()
 
 
 def repack_texts_in_memory(
@@ -594,112 +662,36 @@ def repack_source(
     res.input_volumes = len(vols)
 
     # Stream volume by volume, classify pieces in batches, and flush topic buffers whenever they reach `target_chars`.
+    # When not `dry_run`, flushed topic volumes stream directly into Parquet parts and upload to Azure Blob so peak
+    # RAM stays bounded even for 50 GB+ sources.
     buffers: dict[str, list[str]] = {}
     buf_lens: dict[str, int] = {}
     topic_piece_counts: Counter[str] = Counter()
     topic_char_counts: Counter[str] = Counter()
-    ready_volumes: list[dict[str, Any]] = []
+    ready_meta: list[dict[str, Any]] = []
     processed_old_ids: list[str] = []
-
-    def _flush_topic(topic: str) -> None:
-        cur = buffers.get(topic)
-        if not cur:
-            return
-        body = SEP.join(cur)
-        vol_num = topic_vol_counters[topic]
-        topic_vol_counters[topic] += 1
-        doc_id = f"{_safe_prefix(source)}-topic-{topic}-{vol_num:05d}"
-        title = f"{src_name} · topic:{topic} · volume {vol_num}"
-        raw = body.encode("utf-8")
-        ready_volumes.append(
-            {
-                "id": doc_id,
-                "topic": topic,
-                "source": source,
-                "licence": default_licence,
-                "title": title,
-                "author": default_author,
-                "language": default_lang,
-                "nation": default_nation,
-                "sha1": hashlib.sha1(raw).hexdigest(),
-                "sha256": hashlib.sha256(raw).hexdigest(),
-                "chars": len(body),
-                "text": body,
-            }
-        )
-        res.output_volumes += 1
-        res.output_chars += len(body)
-        buffers[topic] = []
-        buf_lens[topic] = 0
-
-    for idx, v in enumerate(vols, 1):
-        if local_dir is not None:
-            p = Path(local_dir) / f"{v['id']}.txt"
-            if not p.is_file():
-                continue
-            raw_text = p.read_text(encoding="utf-8", errors="replace")
-        else:
-            if not v.get("pq_key"):
-                continue
-            loc = library_cloud.Location(
-                tier=v["tier"] or "private",
-                key=v["pq_key"],
-                row_group=int(v["row_group"]),
-                row_in_group=int(v["row_in_group"]),
-                store_uri=v.get("store_uri") or "",
-            )
-            raw_text = library_cloud.read_at(loc, v["id"])["text"]
-        processed_old_ids.append(v["id"])
-        res.input_chars += len(raw_text)
-        pieces = split_pieces(raw_text)
-        res.input_pieces += len(pieces)
-        if not pieces:
-            continue
-        labels = clf.classify_batch(pieces)
-        for piece, topic in zip(pieces, labels, strict=True):
-            if topic == EXCLUDED_TOPIC or topic not in library_tree.DOLMA_TOPICS:
-                res.excluded_pieces += 1
-                continue
-            topic_piece_counts[topic] += 1
-            topic_char_counts[topic] += len(piece)
-            cur = buffers.setdefault(topic, [])
-            cur_len = buf_lens.get(topic, 0)
-            if cur and cur_len + len(SEP) + len(piece) > target_chars:
-                _flush_topic(topic)
-                buffers[topic] = [piece]
-                buf_lens[topic] = len(piece)
-            else:
-                cur.append(piece)
-                buf_lens[topic] = cur_len + (len(SEP) if len(cur) > 1 else 0) + len(piece)
-        if idx % 25 == 0 or idx == len(vols):
-            log(f"[{source}] {idx}/{len(vols)} vols · {res.input_pieces:,} pieces -> {res.output_volumes} topic vols")
-
-    for topic in list(buffers):
-        _flush_topic(topic)
-
-    res.topics = dict(topic_piece_counts)
-    res.topic_chars = dict(topic_char_counts)
-
-    if dry_run or not ready_volumes:
-        res.seconds = time.monotonic() - t0
-        return res
-
-    # Write new topic-sharded volumes into Parquet part(s), upload to Azure Blob, and commit DB metadata.
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    obj_store = library_cloud.tier_store("private")
-    schema = library_cloud._schema()
     written_files: list[dict[str, Any]] = []
     index_rows: list[dict[str, Any]] = []
+    obj_store: Any = None
 
     with tempfile.TemporaryDirectory(prefix="nothingup-repack-") as tmpdir:
         tmp_root = Path(tmpdir)
         part_num = next_part
         writer: Any = None
         cur_part: dict[str, Any] | None = None
-        buf: dict[str, list[Any]] = {c: [] for c in library_cloud.COLUMNS}
-        buf_bytes = 0
+        pq_buf: dict[str, list[Any]] = {c: [] for c in library_cloud.COLUMNS}
+        pq_buf_bytes = 0
+        pa_mod: Any = None
+        pq_mod: Any = None
+        pq_schema: Any = None
+
+        if not dry_run:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            pa_mod, pq_mod = pa, pq
+            obj_store = library_cloud.tier_store("private")
+            pq_schema = library_cloud._schema()
 
         def _open_part() -> None:
             nonlocal writer, cur_part, part_num
@@ -713,9 +705,9 @@ def repack_source(
                 "row_groups": 0,
                 "text_bytes": 0,
             }
-            writer = pq.ParquetWriter(
+            writer = pq_mod.ParquetWriter(
                 local_p,
-                schema,
+                pq_schema,
                 compression="zstd",
                 compression_level=library_cloud.ZSTD_LEVEL,
                 use_dictionary=["source", "licence"],
@@ -723,15 +715,15 @@ def repack_source(
             )
 
         def _flush_rg() -> None:
-            nonlocal buf, buf_bytes
-            if not buf["id"]:
+            nonlocal pq_buf, pq_buf_bytes
+            if not pq_buf["id"]:
                 return
             if writer is None:
                 _open_part()
             assert cur_part is not None
-            n = len(buf["id"])
-            writer.write_table(pa.table(buf, schema=schema), row_group_size=n)
-            for row_i, doc_id in enumerate(buf["id"]):
+            n = len(pq_buf["id"])
+            writer.write_table(pa_mod.table(pq_buf, schema=pq_schema), row_group_size=n)
+            for row_i, (doc_id, sha1) in enumerate(zip(pq_buf["id"], pq_buf["sha1"], strict=True)):
                 index_rows.append(
                     {
                         "document_id": doc_id,
@@ -739,13 +731,14 @@ def repack_source(
                         "key": cur_part["key"],
                         "row_group": cur_part["row_groups"],
                         "row_in_group": row_i,
+                        "sha1": sha1,
                     }
                 )
             cur_part["rows"] += n
             cur_part["row_groups"] += 1
-            cur_part["text_bytes"] += buf_bytes
-            buf = {c: [] for c in library_cloud.COLUMNS}
-            buf_bytes = 0
+            cur_part["text_bytes"] += pq_buf_bytes
+            pq_buf = {c: [] for c in library_cloud.COLUMNS}
+            pq_buf_bytes = 0
 
         def _close_part() -> None:
             nonlocal writer, cur_part
@@ -757,25 +750,96 @@ def repack_source(
             cur_part["file_bytes"] = cur_part["local"].stat().st_size
             cur_part["sha256"] = library_cloud._sha256(cur_part["local"])
             obj_store.upload_file(cur_part["local"], cur_part["key"])
+            cur_part["local"].unlink(missing_ok=True)
             written_files.append(cur_part)
             cur_part = None
 
-        for v in ready_volumes:
-            v_bytes = len(v["text"].encode("utf-8"))
-            if buf["id"] and buf_bytes + v_bytes > library_cloud.ROW_GROUP_BYTES:
+        def _write_volume(meta: dict[str, Any], body: str, raw_len: int) -> None:
+            nonlocal pq_buf_bytes
+            if dry_run:
+                return
+            if pq_buf["id"] and pq_buf_bytes + raw_len > library_cloud.ROW_GROUP_BYTES:
                 _flush_rg()
-            if cur_part is not None and cur_part["text_bytes"] + buf_bytes + v_bytes > library_cloud.PART_BYTES:
+            if cur_part is not None and cur_part["text_bytes"] + pq_buf_bytes + raw_len > library_cloud.PART_BYTES:
                 _close_part()
-            buf["id"].append(v["id"])
-            buf["source"].append(v["source"])
-            buf["licence"].append(v["licence"])
-            buf["title"].append(v["title"])
-            buf["published"].append(None)
-            buf["sha1"].append(v["sha1"])
-            buf["chars"].append(v["chars"])
-            buf["text"].append(v["text"])
-            buf_bytes += v_bytes
-        _close_part()
+            pq_buf["id"].append(meta["id"])
+            pq_buf["source"].append(meta["source"])
+            pq_buf["licence"].append(meta["licence"])
+            pq_buf["title"].append(meta["title"])
+            pq_buf["published"].append(None)
+            pq_buf["sha1"].append(meta["sha1"])
+            pq_buf["chars"].append(meta["chars"])
+            pq_buf["text"].append(body)
+            pq_buf_bytes += raw_len
+
+        def _flush_topic(topic: str) -> None:
+            cur = buffers.get(topic)
+            if not cur:
+                return
+            body = SEP.join(cur)
+            vol_num = topic_vol_counters[topic]
+            topic_vol_counters[topic] += 1
+            doc_id = f"{_safe_prefix(source)}-topic-{topic}-{vol_num:05d}"
+            title = f"{src_name} · topic:{topic} · volume {vol_num}"
+            raw = body.encode("utf-8")
+            meta = {
+                "id": doc_id,
+                "topic": topic,
+                "source": source,
+                "licence": default_licence,
+                "title": title,
+                "author": default_author,
+                "language": default_lang,
+                "nation": default_nation,
+                "sha1": hashlib.sha1(raw).hexdigest(),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "chars": len(body),
+            }
+            ready_meta.append(meta)
+            _write_volume(meta, body, len(raw))
+            res.output_volumes += 1
+            res.output_chars += len(body)
+            buffers[topic] = []
+            buf_lens[topic] = 0
+
+        for idx, (v, raw_text) in enumerate(_iter_volume_texts(vols, local_dir=local_dir), 1):
+            processed_old_ids.append(v["id"])
+            res.input_chars += len(raw_text)
+            pieces = split_pieces(raw_text)
+            res.input_pieces += len(pieces)
+            if not pieces:
+                continue
+            labels = clf.classify_batch(pieces)
+            for piece, topic in zip(pieces, labels, strict=True):
+                if topic == EXCLUDED_TOPIC or topic not in library_tree.DOLMA_TOPICS:
+                    res.excluded_pieces += 1
+                    continue
+                topic_piece_counts[topic] += 1
+                topic_char_counts[topic] += len(piece)
+                cur = buffers.setdefault(topic, [])
+                cur_len = buf_lens.get(topic, 0)
+                if cur and cur_len + len(SEP) + len(piece) > target_chars:
+                    _flush_topic(topic)
+                    buffers[topic] = [piece]
+                    buf_lens[topic] = len(piece)
+                else:
+                    cur.append(piece)
+                    buf_lens[topic] = cur_len + (len(SEP) if len(cur) > 1 else 0) + len(piece)
+            if idx % 25 == 0 or idx == len(vols):
+                log(f"[{source}] {idx}/{len(vols)} vols · {res.input_pieces:,} pieces -> {res.output_volumes} topic vols")
+
+        for topic in list(buffers):
+            _flush_topic(topic)
+
+        if not dry_run:
+            _close_part()
+
+    res.topics = dict(topic_piece_counts)
+    res.topic_chars = dict(topic_char_counts)
+
+    if dry_run or not ready_meta:
+        res.seconds = time.monotonic() - t0
+        return res
 
     with store.session() as s:
         # 1. Insert new topic-sharded document rows
@@ -792,14 +856,14 @@ def repack_source(
                 "sha256": v["sha256"],
                 "chars": v["chars"],
             }
-            for v in ready_volumes
+            for v in ready_meta
         ]
         for i in range(0, len(doc_params), 1000):
             s.execute(
                 text(
                     "insert into library.documents "
-                    "(id, source, title, author, language, nation, licence_id, sha1, sha256, chars, is_volume) "
-                    "values (:id, :source, :title, :author, :language, :nation, :licence_id, :sha1, :sha256, :chars, true) "
+                    "(id, source, title, author, language, nation, licence_id, sha1, sha256, chars) "
+                    "values (:id, :source, :title, :author, :language, :nation, :licence_id, :sha1, :sha256, :chars) "
                     "on conflict (id) do update set title = excluded.title, chars = excluded.chars, "
                     "sha1 = excluded.sha1, sha256 = excluded.sha256"
                 ),
@@ -830,16 +894,16 @@ def repack_source(
         for i in range(0, len(index_rows), 2000):
             s.execute(
                 text(
-                    "insert into library.text_index (document_id, tier, key, row_group, row_in_group) "
-                    "values (:document_id, :tier, :key, :row_group, :row_in_group) "
+                    "insert into library.text_index (document_id, tier, key, row_group, row_in_group, sha1) "
+                    "values (:document_id, :tier, :key, :row_group, :row_in_group, :sha1) "
                     "on conflict (document_id, tier) do update set key = excluded.key, "
-                    "row_group = excluded.row_group, row_in_group = excluded.row_in_group"
+                    "row_group = excluded.row_group, row_in_group = excluded.row_in_group, sha1 = excluded.sha1"
                 ),
                 index_rows[i : i + 2000],
             )
         # 3. Place every new topic-sharded volume directly into its room bookcase(s)
         bc_rows = []
-        for v in ready_volumes:
+        for v in ready_meta:
             for put in library_tree.DOLMA_TOPICS[v["topic"]]:
                 bc_rows.append(
                     {
