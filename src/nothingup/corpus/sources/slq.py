@@ -21,7 +21,7 @@ import csv
 import os
 from pathlib import Path
 
-import requests
+import httpx
 
 from nothingup.corpus import ocr
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
@@ -38,7 +38,7 @@ UA = "ThorpBooks/0.1 (https://github.com/Nothing-up/engine; book intake)"
 def _picq_rows(limit: int | None, offset: int) -> list[dict]:
     cache = paths.catalogue_dir() / "slq-picture-queensland.csv"
     if not cache.exists():
-        r = requests.get(PICQ_CSV, headers={"User-Agent": UA}, timeout=180)
+        r = httpx.get(PICQ_CSV, headers={"User-Agent": UA}, timeout=180, follow_redirects=True)
         r.raise_for_status()
         cache.write_bytes(r.content)
     rows = list(csv.DictReader(cache.open(encoding="utf-8", errors="replace")))
@@ -54,7 +54,7 @@ def _manifests(limit: int | None, offset: int) -> list[str]:
     if Path(url).exists():
         out = [ln.strip() for ln in Path(url).read_text().splitlines() if ln.strip()]
     else:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+        r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
         r.raise_for_status()
         d = r.json()
         out = [str(x) for x in _find_urls(d)]
@@ -76,7 +76,7 @@ def _find_urls(d) -> list:
 
 
 def _ocr_manifest(url: str) -> tuple[str, str, int]:
-    r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+    r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     d = r.json()
     label = d.get("label") or ""
@@ -91,7 +91,7 @@ def _ocr_manifest(url: str) -> tuple[str, str, int]:
                 continue
             page = base if "/full/" in base else base.rstrip("/") + "/full/full/0/default.jpg"
             try:
-                text += ocr.read(requests.get(page, headers={"User-Agent": UA}, timeout=120).content) + "\n\n"
+                text += ocr.read(httpx.get(page, headers={"User-Agent": UA}, timeout=120, follow_redirects=True).content) + "\n\n"
                 done += 1
             except Exception:  # noqa: BLE001
                 continue

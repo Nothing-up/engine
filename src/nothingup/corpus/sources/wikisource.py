@@ -32,11 +32,11 @@ def _get(params: dict) -> dict:
     every two seconds (21 November), so a 429 waits and asks again rather than ending the gather."""
     import time
 
-    import requests
+    import httpx
 
     for attempt in range(6):
         time.sleep(2.0)
-        r = requests.get(API, params={**params, "format": "json"}, headers={"User-Agent": UA}, timeout=60)
+        r = httpx.get(API, params={**params, "format": "json"}, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
         if r.status_code != 429:
             break
         time.sleep(15 * (attempt + 1))

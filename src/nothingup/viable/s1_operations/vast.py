@@ -63,14 +63,22 @@ def api_key() -> str:
 
 
 def http_transport(key: str | None = None, retries: int = 4) -> Transport:
-    import requests
+    import httpx
 
     def call(method: str, path: str, body: dict | None = None, query: dict | None = None) -> dict:
         headers = {"Authorization": f"Bearer {key or api_key()}", "Accept": "application/json"}
         for attempt in range(retries + 1):
             try:
-                r = requests.request(method, BASE + path, json=body, params=query, headers=headers, timeout=60)
-            except requests.exceptions.RequestException as e:
+                r = httpx.request(
+                    method,
+                    BASE + path,
+                    json=body,
+                    params=query,
+                    headers=headers,
+                    timeout=60,
+                    follow_redirects=True,
+                )
+            except httpx.HTTPError as e:
                 # 18 November (the audit): a connection error or a timeout escaped as a bare `requests` exception that
                 # nothing above caught as a VastError; now it is one, and `Vast.release` sends it again
                 raise VastUnreachable(f"{method} {path}: {type(e).__name__}: {str(e)[:200]}") from e

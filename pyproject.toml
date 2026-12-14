@@ -14,7 +14,6 @@ dependencies = [
     "numpy",
     "pydantic>=2.10",
     "pyyaml",
-    "requests",
     "sentencepiece",
     "tokenizers>=0.23",
     "safetensors>=0.4",

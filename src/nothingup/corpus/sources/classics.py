@@ -41,21 +41,13 @@ def _ensure(repo: str, directory: str) -> Path:
     root = paths.data_dir() / "classics" / directory
     if root.exists() and any(root.rglob("*.xml")):
         return root
-    import requests
-
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
+    from nothingup.corpus.sources.base import http_stream_to_file
 
     base = paths.data_dir() / "classics"
     base.mkdir(parents=True, exist_ok=True)
     archive = base / f"{directory}.zip"
     if not archive.exists():
-        with requests.get(
-            GITHUB.format(repo=repo), headers={"User-Agent": USER_AGENT}, stream=True, timeout=600
-        ) as r:
-            r.raise_for_status()
-            with archive.open("wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
+        http_stream_to_file(GITHUB.format(repo=repo), archive, timeout=600)
     with zipfile.ZipFile(archive) as z:
         z.extractall(base)
     return root

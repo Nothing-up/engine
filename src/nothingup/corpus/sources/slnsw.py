@@ -44,11 +44,11 @@ def _search_url() -> str:
 
 def _items(limit: int | None, offset: int) -> list[dict]:
     """The search results, each with a digital object URL where the site gives one."""
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
-    r = requests.get(_search_url(), headers={"User-Agent": USER_AGENT}, timeout=60)
+    r = httpx.get(_search_url(), headers={"User-Agent": USER_AGENT}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     data = r.json() or {}
     packet = ((data.get("response") or {}).get("resultPacket") or {})
@@ -64,11 +64,11 @@ def _items(limit: int | None, offset: int) -> list[dict]:
 
 def _iiif_images(manifest: str) -> list[str]:
     """The image URLs in a IIIF manifest (Presentation 2 or 3), in canvas order."""
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
-    r = requests.get(manifest, headers={"User-Agent": USER_AGENT}, timeout=60)
+    r = httpx.get(manifest, headers={"User-Agent": USER_AGENT}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     data = r.json() or {}
     out: list[str] = []
@@ -120,14 +120,14 @@ def _page_images(item: dict) -> list[str]:
 
 def _download(urls: list[str]) -> tuple[tempfile.TemporaryDirectory, list[Path]]:
     """Fetch page images to a temporary directory: tesseract reads files, not URLs."""
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
     tmp = tempfile.TemporaryDirectory(prefix="thorp-slnsw-")
     files: list[Path] = []
     for i, url in enumerate(urls):
-        r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=120)
+        r = httpx.get(url, headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
         r.raise_for_status()
         p = Path(tmp.name) / f"page-{i:04d}{Path(url.split('?', 1)[0]).suffix or '.jpg'}"
         p.write_bytes(r.content)

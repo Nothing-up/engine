@@ -51,8 +51,8 @@ def _floored(body: dict) -> dict:
 
 
 def _post(body: dict, headers: dict) -> dict:
-    """One live search, through the window cache and the daily cap. Raises CapReached, or requests' errors."""
-    import requests
+    """One live search, through the window cache and the daily cap. Raises CapReached, or httpx errors."""
+    import httpx
 
     ck = json.dumps(_floored(body), sort_keys=True, default=str)
     now = time.time()
@@ -66,7 +66,7 @@ def _post(body: dict, headers: dict) -> dict:
         if _DAY["n"] >= DAILY_CAP:
             raise CapReached(f"the day's {DAILY_CAP} live Exa calls are spent; the cap resets at 00:00 UTC")
         _DAY["n"] += 1
-    r = requests.post(ENDPOINT, json=body, headers=headers, timeout=TIMEOUT)
+    r = httpx.post(ENDPOINT, json=body, headers=headers, timeout=TIMEOUT, follow_redirects=True)
     r.raise_for_status()
     data = r.json() or {}
     with _LOCK:
@@ -234,7 +234,7 @@ def search_query(query: str, domains: list[str], num_results: int = 8) -> dict:
             "snippet": "stub extract from a domain no icon approved",
         })
         return {"items": items, "stub": True}
-    import requests
+    import httpx
 
     from nothingup.eval.ned_kelly import au as _au
 
@@ -249,7 +249,7 @@ def search_query(query: str, domains: list[str], num_results: int = 8) -> dict:
     headers = {"x-api-key": k, "Content-Type": "application/json"}
     try:
         data = _post(body, headers)
-    except (requests.RequestException, CapReached) as ex:  # a crawl failure is an item, never an exception up
+    except (httpx.HTTPError, CapReached) as ex:  # a crawl failure is an item, never an exception up
         return {"error": f"exa: {ex}"}
     items = []
     for row in (data.get("results") or []):

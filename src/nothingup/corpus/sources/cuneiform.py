@@ -122,17 +122,9 @@ def _atf_path():
     p = paths.data_dir() / "classics" / ATF_NAME
     if p.exists() and p.stat().st_size > 1_000_000:
         return p
-    import requests
+    from nothingup.corpus.sources.base import http_stream_to_file
 
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
-
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with requests.get(ATF_URL, headers={"User-Agent": USER_AGENT}, stream=True, timeout=600) as r:
-        r.raise_for_status()
-        with p.open("wb") as f:
-            for chunk in r.iter_content(1 << 20):
-                f.write(chunk)
-    return p
+    return http_stream_to_file(ATF_URL, p, timeout=600)
 
 
 def _records(path):

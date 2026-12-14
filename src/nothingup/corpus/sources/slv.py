@@ -23,7 +23,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import requests
+import httpx
 
 from nothingup.corpus import ocr
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
@@ -46,7 +46,7 @@ def _pids(limit: int | None, offset: int) -> list[str]:
     if Path(url).exists():  # a PID list
         pids = [ln.strip() for ln in Path(url).read_text().splitlines() if ln.strip()]
     else:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+        r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
         r.raise_for_status()
         d = r.json()
         pids = [str(x) for x in _find_pids(d)]
@@ -73,7 +73,7 @@ def _find_pids(d) -> list:
 
 def _pages(pid: str) -> list[tuple[int, str]]:
     """(order, image URL) of the manifest's pages, in the manifest's own sequence."""
-    r = requests.get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60)
+    r = httpx.get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     d = r.json()
     out = []
@@ -105,7 +105,7 @@ class SLV:
             text, done = "", 0
             for _order, url in pages:
                 try:
-                    img = requests.get(url, headers={"User-Agent": UA}, timeout=120).content
+                    img = httpx.get(url, headers={"User-Agent": UA}, timeout=120, follow_redirects=True).content
                     text += ocr.read(img) + "\n\n"
                     done += 1
                 except Exception:  # noqa: BLE001  a page that will not download is skipped and counted
@@ -128,7 +128,7 @@ class SLV:
 
 def _title(pid: str) -> str:
     try:
-        r = requests.get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60)
+        r = httpx.get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
         d = r.json()
         label = (d.get("label") or "")
         return label if isinstance(label, str) else ""

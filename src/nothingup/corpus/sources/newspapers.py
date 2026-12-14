@@ -42,10 +42,10 @@ class _RangeFile(io.RawIOBase):
     """A read-only seekable view of a remote file over HTTP Range requests (a parquet footer only)."""
 
     def __init__(self, url: str):
-        import requests
+        import httpx
 
         self.url = url
-        r = requests.get(url, headers={"Range": "bytes=0-0"}, allow_redirects=True, timeout=60)
+        r = httpx.get(url, headers={"Range": "bytes=0-0"}, timeout=60, follow_redirects=True)
         r.raise_for_status()
         cr = r.headers.get("Content-Range", "")
         self.size = int(cr.split("/")[-1]) if "/" in cr else int(r.headers.get("Content-Length", 0))
@@ -65,14 +65,14 @@ class _RangeFile(io.RawIOBase):
         return self.pos
 
     def read(self, n: int = -1) -> bytes:
-        import requests
+        import httpx
 
         if n is None or n < 0:
             n = self.size - self.pos
         if n <= 0:
             return b""
         end = min(self.size, self.pos + n) - 1
-        r = requests.get(self.url, headers={"Range": f"bytes={self.pos}-{end}"}, allow_redirects=True, timeout=60)
+        r = httpx.get(self.url, headers={"Range": f"bytes={self.pos}-{end}"}, timeout=60, follow_redirects=True)
         r.raise_for_status()
         data = r.content
         self.pos += len(data)

@@ -22,10 +22,11 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol
 from urllib.parse import urlparse
 
-import requests
+import httpx
 
 from nothingup.corpus import manifest
 from nothingup.kernel import paths
@@ -35,27 +36,121 @@ REQUEST_INTERVAL_S = 2.0
 _last: dict[str, float] = {}
 
 
-def http_get(url: str, timeout: int = 120) -> requests.Response:
-    """GET with the project's User-Agent, at most one request every two seconds per host, three
-    retries on connection errors and 5xx."""
+def http_get(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 120,
+    interval: float = REQUEST_INTERVAL_S,
+    retries: int = 4,
+) -> httpx.Response:
+    """GET with the project's User-Agent, per-host rate limiting, and retries on transport errors and 5xx."""
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
+    req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
     host = urlparse(url).netloc
-    r = None
-    for attempt in range(4):
-        wait = REQUEST_INTERVAL_S - (time.monotonic() - _last.get(host, 0.0))
+    r: httpx.Response | None = None
+    for attempt in range(max(1, retries)):
+        wait = interval - (time.monotonic() - _last.get(host, 0.0))
         if wait > 0:
             time.sleep(wait)
         _last[host] = time.monotonic()
         try:
-            r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
-        except requests.ConnectionError:
-            if attempt == 3:
+            r = httpx.get(
+                url,
+                params=params,
+                headers=req_headers,
+                timeout=timeout,
+                follow_redirects=True,
+            )
+        except httpx.TransportError:
+            if attempt == retries - 1:
                 raise
             continue
-        if r.status_code < 500 or attempt == 3:
+        if r.status_code < 500 or attempt == retries - 1:
             return r
+    assert r is not None
     return r
+
+
+def http_stream_to_file(
+    url: str,
+    dest: Path,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 600,
+    atomic: bool = True,
+    chunk_size: int = 1 << 20,
+) -> Path:
+    """Stream a large corpus archive to `dest` with `httpx`, optionally writing atomically via `.part`."""
+    from nothingup.corpus.sources.gutenberg import USER_AGENT
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
+    target = dest.with_suffix(dest.suffix + ".part") if atomic else dest
+    with httpx.stream(
+        "GET", url, headers=req_headers, timeout=timeout, follow_redirects=True
+    ) as r:
+        r.raise_for_status()
+        with target.open("wb") as f:
+            for chunk in r.iter_bytes(chunk_size):
+                f.write(chunk)
+    if atomic:
+        target.replace(dest)
+    return dest
+
+
+class HttpCorpusSource:
+    """Shared mixin/base for HTTP-backed corpus adapters (polite User-Agent, rate-limit, httpx)."""
+
+    user_agent: str = ""
+    request_interval_s: float = REQUEST_INTERVAL_S
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        base = {"User-Agent": self.user_agent} if self.user_agent else {}
+        return {**base, **(extra or {})}
+
+    def fetch_response(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 120,
+    ) -> httpx.Response:
+        return http_get(
+            url,
+            params=params,
+            headers=self._headers(headers),
+            timeout=timeout,
+            interval=self.request_interval_s,
+        )
+
+    def fetch_json(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 120,
+    ) -> Any:
+        r = self.fetch_response(url, params=params, headers=headers, timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+
+    def download_file(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 600,
+        atomic: bool = True,
+    ) -> Path:
+        return http_stream_to_file(
+            url, dest, headers=self._headers(headers), timeout=timeout, atomic=atomic
+        )
 
 
 @dataclass

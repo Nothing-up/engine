@@ -37,17 +37,9 @@ def corpus_path() -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     zpath = p.parent / ZIP
     if not zpath.exists():
-        import requests
+        from nothingup.corpus.sources.base import http_stream_to_file
 
-        from nothingup.corpus.sources.gutenberg import USER_AGENT
-
-        part = zpath.with_suffix(".part")
-        with requests.get(ZIP_URL, headers={"User-Agent": USER_AGENT}, stream=True, timeout=900) as r:
-            r.raise_for_status()
-            with part.open("wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
-        part.replace(zpath)
+        http_stream_to_file(ZIP_URL, zpath, timeout=900)
     with zipfile.ZipFile(zpath) as z:
         with z.open(MEMBER) as src, p.open("wb") as dst:
             while chunk := src.read(1 << 20):

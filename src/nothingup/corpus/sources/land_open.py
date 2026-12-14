@@ -170,11 +170,10 @@ class Polite:
     """One session, robots.txt honoured per host, and a wait between requests to the same host."""
 
     def __init__(self, delay: float = POLITE, ua: str = UA):
-        import requests
+        import httpx
 
         self.ua = ua
-        self.s = requests.Session()
-        self.s.headers["User-Agent"] = ua
+        self.s = httpx.Client(headers={"User-Agent": ua}, follow_redirects=True)
         self.delay = delay
         self.robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self.last: dict[str, float] = {}
@@ -216,21 +215,19 @@ class Polite:
         host = urlparse(url).netloc
         self.wait(host)
         try:
-            r = self.s.get(url, timeout=120, stream=bool(stream_max))
             body = b""
             if stream_max:
-                n = int(r.headers.get("Content-Length") or 0)
-                if n > stream_max:
-                    r.close()
-                    return (413, r.headers.get("Content-Type", ""), b"", r.url)
-                for chunk in r.iter_content(1 << 16):
-                    body += chunk
-                    if len(body) > stream_max:
-                        r.close()
-                        return (413, r.headers.get("Content-Type", ""), b"", r.url)
-            else:
-                body = r.content
-            return (r.status_code, r.headers.get("Content-Type", ""), body, r.url)
+                with self.s.stream("GET", url, timeout=120) as r:
+                    n = int(r.headers.get("Content-Length") or 0)
+                    if n > stream_max:
+                        return (413, r.headers.get("Content-Type", ""), b"", str(r.url))
+                    for chunk in r.iter_bytes(1 << 16):
+                        body += chunk
+                        if len(body) > stream_max:
+                            return (413, r.headers.get("Content-Type", ""), b"", str(r.url))
+                    return (r.status_code, r.headers.get("Content-Type", ""), body, str(r.url))
+            r = self.s.get(url, timeout=120)
+            return (r.status_code, r.headers.get("Content-Type", ""), r.content, str(r.url))
         except Exception as e:  # noqa: BLE001
             return (0, str(e)[:200], b"", url)
         finally:

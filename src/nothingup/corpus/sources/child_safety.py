@@ -61,9 +61,9 @@ _CHROME = {"Print page", "Print", "Share", "You are here", "Home", "On this page
 
 
 def _get(url: str) -> str:
-    import requests
+    import httpx
 
-    r = requests.get(url, headers={"User-Agent": UA}, timeout=60)
+    r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     return r.text
 

@@ -101,13 +101,13 @@ def root() -> Path:
 
 def _get(url: str, *, timeout: int = 60, max_bytes: int | None = None) -> tuple[int, bytes, str]:
     """(status, body, content type); a 4xx or 5xx is returned, not raised, so a wall is counted, not retried."""
-    import requests
+    import httpx
 
-    with requests.get(url, headers={"User-Agent": UA}, timeout=timeout, stream=True, allow_redirects=True) as r:
+    with httpx.stream("GET", url, headers={"User-Agent": UA}, timeout=timeout, follow_redirects=True) as r:
         if r.status_code >= 400:
             return r.status_code, b"", r.headers.get("content-type", "")
         body, n = [], 0
-        for chunk in r.iter_content(65536):
+        for chunk in r.iter_bytes(65536):
             n += len(chunk)
             if max_bytes and n > max_bytes:
                 return 413, b"", r.headers.get("content-type", "")
@@ -248,7 +248,7 @@ def harvest_openalex(log=print) -> dict:
     line in papers/candidates.jsonl (first topic wins; a second run adds to the first). OpenAlex's metadata is CC0.
     Without an API key a network shares one small daily budget (about a hundred requests): when OpenAlex refuses
     (401 or 429) the harvest stops, keeps what it has, and the next day's run carries on from the pages not read."""
-    import requests
+    import httpx
 
     seen: dict[str, dict] = {w["id"]: w for w in candidates()}
     done_path = candidates_path().with_name("pages-read.json")
@@ -262,7 +262,7 @@ def harvest_openalex(log=print) -> dict:
                 page += 1
                 n += 200
                 continue
-            r = requests.get("https://api.openalex.org/works", headers={"User-Agent": UA}, timeout=60, params={
+            r = httpx.get("https://api.openalex.org/works", follow_redirects=True, headers={"User-Agent": UA}, timeout=60, params={
                 "filter": f"title_and_abstract.search:{q},{_OA_FILTER}", "select": _OA_SELECT,
                 "per-page": 200, "page": page})  # fmt: skip
             if r.status_code in (401, 429):

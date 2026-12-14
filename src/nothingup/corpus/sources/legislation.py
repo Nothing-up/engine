@@ -28,7 +28,7 @@ _TAG = re.compile(r"<[^>]+>")
 
 
 def _titles(limit: int | None, offset: int) -> list[dict]:
-    import requests
+    import httpx
 
     out: list[dict] = []
     skip = offset
@@ -36,8 +36,8 @@ def _titles(limit: int | None, offset: int) -> list[dict]:
         want = 50 if limit is None else min(50, offset + limit - len(out))
         if want <= 0:
             break
-        r = requests.get(API, params={"$format": "json", "$top": want, "$skip": skip,
-                                      "$orderby": "id"}, headers={"User-Agent": UA}, timeout=60)  # fmt: skip
+        r = httpx.get(API, params={"$format": "json", "$top": want, "$skip": skip,
+                                      "$orderby": "id"}, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)  # fmt: skip
         r.raise_for_status()
         rows = (r.json() or {}).get("value") or []
         out += rows
@@ -50,7 +50,7 @@ def _titles(limit: int | None, offset: int) -> list[dict]:
 def _named(path: str) -> list[dict]:
     """Named titles (26 November: the classification and online safety instruments for the Safety wing): a file of
     register ids, one a line (`# ...` a comment), each looked up in the API for its name and making date."""
-    import requests
+    import httpx
 
     from nothingup.kernel import paths
 
@@ -59,17 +59,17 @@ def _named(path: str) -> list[dict]:
         ident = line.split("#", 1)[0].strip()
         if not ident:
             continue
-        r = requests.get(API, params={"$format": "json", "$filter": f"id eq '{ident}'"}, headers={"User-Agent": UA},
-                         timeout=60)  # fmt: skip
+        r = httpx.get(API, params={"$format": "json", "$filter": f"id eq '{ident}'"}, headers={"User-Agent": UA},
+                         timeout=60, follow_redirects=True)  # fmt: skip
         r.raise_for_status()
         out += (r.json() or {}).get("value") or [{"id": ident, "name": ident}]
     return out
 
 
 def _text(ident: str) -> str:
-    import requests
+    import httpx
 
-    r = requests.get(DOC.format(id=ident), headers={"User-Agent": UA}, timeout=60)
+    r = httpx.get(DOC.format(id=ident), headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     txt = _TAG.sub(" ", r.text or "")
     txt = re.sub(r"\s+", " ", txt).strip()
@@ -126,10 +126,10 @@ _RUN = re.compile(r"<w:t(?: [^>]*)?>([^<]*)</w:t>")
 
 
 def _latest_word(ident: str) -> dict | None:
-    import requests
+    import httpx
 
-    r = requests.get(DOCS, params={"$format": "json", "$filter": f"titleId eq '{ident}' and format eq 'Word' and type eq 'Primary'"},
-                     headers={"User-Agent": UA}, timeout=60)  # fmt: skip
+    r = httpx.get(DOCS, params={"$format": "json", "$filter": f"titleId eq '{ident}' and format eq 'Word' and type eq 'Primary'"},
+                     headers={"User-Agent": UA}, timeout=60, follow_redirects=True)  # fmt: skip
     r.raise_for_status()
     rows = (r.json() or {}).get("value") or []
     if not rows:
@@ -154,7 +154,7 @@ def word_text(data: bytes) -> str:
 
 
 def _doc_text(ident: str) -> tuple[str, dict | None]:
-    import requests
+    import httpx
 
     d = _latest_word(ident)
     if d is None:
@@ -162,7 +162,7 @@ def _doc_text(ident: str) -> tuple[str, dict | None]:
     key = (f"titleid='{d['titleId']}',start={d['start']},retrospectivestart={d['retrospectiveStart']},"
            f"rectificationversionnumber={d['rectificationVersionNumber']},type='{d['type']}',"
            f"uniqueTypeNumber={d['uniqueTypeNumber']},volumeNumber={d['volumeNumber']},format='{d['format']}'")  # fmt: skip
-    r = requests.get(DOC_ONE.format(key=key), headers={"User-Agent": UA}, timeout=300)
+    r = httpx.get(DOC_ONE.format(key=key), headers={"User-Agent": UA}, timeout=300, follow_redirects=True)
     r.raise_for_status()
     return (word_text(r.content) if r.content[:2] == b"PK" else ""), d
 

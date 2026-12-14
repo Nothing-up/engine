@@ -32,14 +32,14 @@ _TAIL = re.compile(r"\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG.*$", re.I | 
 
 def _entries() -> list[dict]:
     """Every indexed book: title, author, the .txt URL (or .html), and the posted year."""
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
     cache = paths.catalogue_dir() / "pga-index.txt"
     cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.exists():
-        r = requests.get(INDEX_URL, headers={"User-Agent": USER_AGENT}, timeout=120)
+        r = httpx.get(INDEX_URL, headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
         r.raise_for_status()
         cache.write_bytes(r.content)
     lines = cache.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -70,11 +70,11 @@ def _entries() -> list[dict]:
 
 
 def _text(url: str) -> str:
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
-    r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=120)
+    r = httpx.get(url, headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
     r.raise_for_status()
     t = r.text
     if url.endswith((".html", ".htm")) or "<html" in t[:500].lower():

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-import requests
+import httpx
 
 from nothingup.corpus import manifest
 from nothingup.kernel import paths
@@ -72,7 +72,7 @@ def book_id(gutenberg_id: int) -> str:
 # ---------------------------------------------------------------- catalogue
 
 
-def _get(url: str) -> requests.Response:
+def _get(url: str) -> httpx.Response:
     """GET with a project User-Agent, one request every two seconds, three retries on 5xx."""
     global _last_request
     for attempt in range(4):
@@ -82,8 +82,8 @@ def _get(url: str) -> requests.Response:
                 time.sleep(wait)
             _last_request = time.monotonic()
         try:
-            r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=60)
-        except requests.ConnectionError:
+            r = httpx.get(url, headers={"User-Agent": USER_AGENT}, timeout=60, follow_redirects=True)
+        except httpx.TransportError:
             if attempt == 3:
                 raise
             continue

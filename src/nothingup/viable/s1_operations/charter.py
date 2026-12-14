@@ -301,12 +301,12 @@ def cuda_lock_tag(
 def image_exists(ref: str, get=None) -> bool:
     """Whether a public image is in its registry (ghcr.io's anonymous pull token, then the manifest). False on any
     failure: a charter never hires an image it could not see."""
-    import requests
+    import httpx
 
     try:
         name, tag = ref.split("/", 1)[1].rsplit(":", 1)
         host = ref.split("/", 1)[0]
-        get = get or requests.get
+        get = get or (lambda u, **kw: httpx.get(u, follow_redirects=True, **kw))
         tok = get(f"https://{host}/token", params={"scope": f"repository:{name}:pull"}, timeout=15).json().get("token")
         r = get(f"https://{host}/v2/{name}/manifests/{tag}", timeout=15, headers={
             "Authorization": f"Bearer {tok}",

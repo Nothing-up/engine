@@ -70,7 +70,7 @@ def _sleep() -> None:
 
 
 def _get(url: str, params: dict) -> dict:
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
@@ -79,10 +79,10 @@ def _get(url: str, params: dict) -> dict:
     key = _key()
     params = {"encoding": "json", **params}
     try:
-        r = requests.get(url, params=params, headers={"User-Agent": USER_AGENT, "X-API-KEY": key}, timeout=120)
+        r = httpx.get(url, params=params, headers={"User-Agent": USER_AGENT, "X-API-KEY": key}, timeout=120, follow_redirects=True)
         r.raise_for_status()
-    except requests.RequestException as e:
-        raise type(e)(str(e).replace(key, "***")) from None  # never the key in an exception, whichever way it got there
+    except httpx.HTTPError as e:
+        raise httpx.HTTPError(str(e).replace(key, "***")) from None  # never the key in an exception, whichever way it got there
     return r.json() or {}
 
 

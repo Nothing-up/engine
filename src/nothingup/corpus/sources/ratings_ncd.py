@@ -22,7 +22,7 @@ import hashlib
 import re
 import time
 
-import requests
+import httpx
 
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
 
@@ -64,7 +64,7 @@ def _parse(a: str) -> dict | None:
 
 
 def _fetch(n: int) -> list[dict]:
-    r = requests.get(f"{LISTING}?page={n}", headers={"User-Agent": UA, "Accept": "text/html"}, timeout=60)
+    r = httpx.get(f"{LISTING}?page={n}", headers={"User-Agent": UA, "Accept": "text/html"}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     arts = re.findall(r"<article[^>]*>(.*?)</article>", r.text, re.S)
     return [f for f in (_parse(a) for a in arts) if f] if arts else []
@@ -97,13 +97,13 @@ class RatingsNCD:
         while limit is None or made < limit:
             try:
                 rows = _fetch(page)
-            except requests.HTTPError as e:
+            except httpx.HTTPStatusError as e:
                 if getattr(e.response, "status_code", None) in (403, 429, 502, 503, 504) and wait <= 3600:
                     time.sleep(wait)  # the firewall, or the site busy: wait it out and try the same page again
                     wait *= 2
                     continue
                 raise
-            except (requests.ConnectionError, requests.Timeout):
+            except (httpx.TransportError, httpx.TimeoutException):
                 if wait > 3600:
                     raise
                 time.sleep(wait)

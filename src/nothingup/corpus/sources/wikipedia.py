@@ -69,19 +69,9 @@ def dump_path(path: str | Path = "", url: str = DUMP_URL, cache: str = CACHE) ->
     p = paths.data_dir() / "wikipedia" / cache
     if p.exists() and p.stat().st_size > 0:
         return p
-    import requests
+    from nothingup.corpus.sources.base import http_stream_to_file
 
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
-
-    p.parent.mkdir(parents=True, exist_ok=True)
-    part = p.with_suffix(p.suffix + ".part")
-    with requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=600) as r:
-        r.raise_for_status()
-        with part.open("wb") as f:
-            for chunk in r.iter_content(1 << 20):
-                f.write(chunk)
-    part.replace(p)
-    return p
+    return http_stream_to_file(url, p, timeout=600)
 
 
 # ---------------------------------------------------------------- wikitext to plain text
@@ -369,9 +359,9 @@ EN_UA = "ThorpBooks/0.1 (https://github.com/Nothing-up/engine; book intake)"
 
 def _article(title: str) -> tuple[str, str]:
     """One article's plain text and its canonical title, from the MediaWiki API (TextExtracts), or ("", title)."""
-    import requests
+    import httpx
 
-    r = requests.get(EN_API, params={"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1,
+    r = httpx.get(EN_API, follow_redirects=True, params={"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1,
                                      "titles": title, "format": "json"}, headers={"User-Agent": EN_UA}, timeout=60)
     r.raise_for_status()
     for page in (((r.json() or {}).get("query") or {}).get("pages") or {}).values():

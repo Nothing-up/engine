@@ -12,7 +12,7 @@ import json
 import urllib.parse
 from typing import Any
 
-import requests
+import httpx
 
 from nothingup.factory.server import create_app
 
@@ -113,11 +113,10 @@ class FactoryClient:
         self._headers: dict[str, str] = {}
         if token:
             self._headers["X-NothingUp-Token"] = token
-        self._session: requests.Session | None = None
+        self._session: httpx.Client | None = None
         self._app: Any = None
         if self.base_url:
-            self._session = requests.Session()
-            self._session.headers.update(self._headers)
+            self._session = httpx.Client(headers=self._headers, follow_redirects=True)
         else:
             self._app = create_app(local_mode=local_mode, api_token=token or "")
 

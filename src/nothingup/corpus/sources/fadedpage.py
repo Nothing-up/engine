@@ -34,7 +34,7 @@ _ROW = re.compile(
 
 def _rows() -> list[dict]:
     """Every book in the all-books table (author, title, pid, year)."""
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
@@ -43,7 +43,7 @@ def _rows() -> list[dict]:
     if not cache.exists():
         out = []
         for start in range(0, TOTAL, PAGE):
-            r = requests.get(
+            r = httpx.get(
                 f"{BASE}/allbooks.php?range={start}&n={TOTAL}",
                 headers={"User-Agent": USER_AGENT},
                 timeout=120,
@@ -66,13 +66,13 @@ def _rows() -> list[dict]:
 
 
 def _text(pid: str) -> str:
-    import requests
+    import httpx
 
     from nothingup.corpus.sources.gutenberg import USER_AGENT
     from nothingup.corpus.sources.webtext import html_to_text
 
     for ext in (".txt", ".html"):
-        r = requests.get(f"{BASE}/books/{pid}/{pid}{ext}", headers={"User-Agent": USER_AGENT}, timeout=120)
+        r = httpx.get(f"{BASE}/books/{pid}/{pid}{ext}", headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
         if r.status_code != 200:
             continue
         ctype = r.headers.get("Content-Type", "")
