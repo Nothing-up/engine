@@ -160,6 +160,19 @@ PUBLISHERS: dict[str, tuple[str, str]] = {
     "dolma3-nemotron-qa": ("Allen Institute for AI, from NVIDIA's Nemotron-CC (QA by Mistral NeMo 12B)", ""),
     "dolma3-math-books": ("Allen Institute for AI, from M-A-P's Matrix", ""),
     "dolma3-cranecode": ("Allen Institute for AI (written by Qwen2.5-Coder-32B)", ""),
+    # Intellectual forums, open peer review & technical mailing lists (15 December, sources/forums.py)
+    "for-se-maths-logic": ("Stack Exchange (MathOverflow, Math, CSTheory)", ""),
+    "for-se-sciences": ("Stack Exchange (Sustainability)", ""),
+    "for-se-humanities-gov": ("Stack Exchange (History, Philosophy, Law, Politics & Humanities)", ""),
+    "for-open-peer-review": ("Open Peer Review (eLife, F1000Research, PeerJ & PLOS)", ""),
+    "for-biostars": ("Biostars Bioinformatics Q&A", ""),
+    "for-discourse-rust": ("Rust Project (internals.rust-lang.org)", ""),
+    "for-discourse-python": ("Python Software Foundation (discuss.python.org)", ""),
+    "for-discourse-ethresearch": ("Ethereum Research (ethresear.ch)", ""),
+    "for-ml-ietf": ("Internet Engineering Task Force (IETF)", ""),
+    "for-ml-w3c": ("World Wide Web Consortium (W3C)", ""),
+    "for-ml-python": ("Python Software Foundation (mail.python.org)", ""),
+    "for-ml-lkml": ("Linux Kernel Mailing Lists (lore.kernel.org)", ""),
 }
 
 # Dolma 3's cool-down sets with the 37 industry tests' items taken out (11 December, decision 607,

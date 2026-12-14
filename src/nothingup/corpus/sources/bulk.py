@@ -156,6 +156,7 @@ def bulk_sources() -> dict[str, BulkSource]:
         esafety,
         fadedpage,
         fomc,
+        forums,
         govinfo_chrg,
         hansard,
         land_open,

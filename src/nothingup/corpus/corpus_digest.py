@@ -189,6 +189,19 @@ RIGHTS_BY_SOURCE = {
     "vert-health-stackexchange": "cc-by-sa",
     "vert-health-epmc-cc-by": "cc-by",
     "vert-health-epmc-nc": "cc-by-nc",  # lab use only
+    # Intellectual forums, open peer review & technical mailing lists (15 December, sources/forums.py)
+    "for-se-maths-logic": "cc-by-sa",
+    "for-se-sciences": "cc-by-sa",
+    "for-se-humanities-gov": "cc-by-sa",
+    "for-open-peer-review": "cc-by",
+    "for-biostars": "cc-by-4.0",
+    "for-discourse-rust": "cc-by-nc-sa",  # lab use only
+    "for-discourse-python": "cc-by-nc-sa",  # lab use only
+    "for-discourse-ethresearch": "cc-by-nc-sa",  # lab use only
+    "for-ml-ietf": "noncommercial-archive",  # lab use only
+    "for-ml-w3c": "noncommercial-archive",  # lab use only
+    "for-ml-python": "noncommercial-archive",  # lab use only
+    "for-ml-lkml": "noncommercial-archive",  # lab use only
     # Ai2's Dolma 3 (9 December): each dataset card's own licence
     "dolma3-mix-150b": "odc-by-1.0",
     "dolma3-cranemath": "odc-by-1.0",

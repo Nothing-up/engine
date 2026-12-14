@@ -135,6 +135,19 @@ SOURCE_LAND: dict[str, str] = {
             "faded-page",
             "common-corpus-english",
             "museum",
+            # Intellectual forums, open peer review & technical mailing lists
+            "for-se-maths-logic",
+            "for-se-sciences",
+            "for-se-humanities-gov",
+            "for-open-peer-review",
+            "for-biostars",
+            "for-discourse-rust",
+            "for-discourse-python",
+            "for-discourse-ethresearch",
+            "for-ml-ietf",
+            "for-ml-w3c",
+            "for-ml-python",
+            "for-ml-lkml",
         )
     },  # fmt: skip
 }

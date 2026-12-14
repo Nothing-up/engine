@@ -609,6 +609,58 @@ SOURCES += [
 ]
 
 
+# Intellectual forums, open peer review & technical mailing lists (15 December 2026)
+_FORUMS_RULE = (
+    "the modern shelf: high-rigour human discussion corpora (Stack Exchange intellectual expansion, "
+    "CC BY open peer review, Biostars, plus lab-only Discourse and standards/OSS mailing lists); "
+    "No-Derivatives (ND) excluded and NC/archive sources strictly walled to Research builds"
+)
+
+
+def _forums_catalog_entry(key: str) -> dict:
+    from nothingup.corpus.sources import forums as forums_mod
+
+    s = forums_mod.SOURCES[key]
+    wall = s.get("wall", "")
+    rule = _FORUMS_RULE + ("; non-commercial text is for Research builds only, never Commercial" if wall else "")
+    return {
+        "key": key,
+        "name": s["name"],
+        "holds": s["holds"],
+        "after_rule": rule,
+        "licence": s["licence"],
+        "access": f"on the drive: data/sources/forums/{s['group']} (scripts/forums_fetch.py --source {key})",
+        "status": "admitted",
+        "kind": "bulk",
+        "adapter": key,
+        "unsigned": True,
+        "tokens": None,
+        "books": None,
+        "url": s["url"],
+        "wall": wall,
+        "how": f"uv run thorp gather {key} --set modern --allow-unsigned",
+    }
+
+
+SOURCES += [
+    _forums_catalog_entry(k)
+    for k in (
+        "for-se-maths-logic",
+        "for-se-sciences",
+        "for-se-humanities-gov",
+        "for-open-peer-review",
+        "for-biostars",
+        "for-discourse-rust",
+        "for-discourse-python",
+        "for-discourse-ethresearch",
+        "for-ml-ietf",
+        "for-ml-w3c",
+        "for-ml-python",
+        "for-ml-lkml",
+    )
+]
+
+
 # Ai2's Dolma 3 (9 December 2026). Justin: "I don't mind if we use training on model outputs as long as we can
 # use it for a commercial base", then "Yes, add them" for the parts that pass that test. The test is the writer's
 # licence, source by source: a model-written source passes only when the model that wrote it puts no limit and no
