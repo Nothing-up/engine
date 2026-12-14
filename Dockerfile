@@ -8,7 +8,7 @@ COPY pyproject.toml LICENSE README.md alembic.ini ./
 COPY src ./src
 COPY migrations ./migrations
 
-RUN uv pip install --system --no-cache ".[store]" 2>/dev/null || uv pip install --system --no-cache .
+RUN uv pip install --system --no-cache ".[store,cloud]"
 
 ENV HOST=0.0.0.0
 ENV PORT=8787

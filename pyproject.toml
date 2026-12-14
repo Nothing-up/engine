@@ -46,6 +46,10 @@ store = [
     "alembic>=1.13",
     "webauthn>=2.0",
 ]
+cloud = [
+    "azure-storage-blob",
+    "pyarrow>=18.0",
+]
 
 [dependency-groups]
 mac = [
