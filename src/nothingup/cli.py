@@ -185,6 +185,116 @@ def _cmd_partner_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_slurm(args: argparse.Namespace) -> int:
+    import os
+
+    from nothingup.viable.s1_operations import slurm
+
+    action = args.slurm_cmd
+    if action == "config":
+        pack = slurm.render_dc_integration_pack(
+            operator=args.operator,
+            cluster_id=args.cluster_id,
+            facility=args.facility,
+            city=args.city,
+            state=args.state,
+            node_range=args.nodes,
+            production_partition=args.prod_partition,
+            idle_partition=args.partition,
+            slurm_account=args.account,
+            gpu_model=args.gpu_model,
+            gpu_count=args.gpu_count,
+            grace_time_s=args.grace_time,
+            container_runtime=args.container_runtime,
+            nem_region=args.nem_region,
+            api_url=args.api_url,
+        )
+        if args.json:
+            print(json.dumps(pack, indent=2))
+        else:
+            print(pack["slurm_conf"])
+            print(pack["sacctmgr_setup"])
+            print(pack["epilog_sh"])
+            print(pack["mode_b_bridge_cmd"])
+            print()
+            print(pack["mode_a_rest_cmd"])
+        return 0
+
+    if action == "register":
+        created = slurm.register_cluster(
+            cluster_id=args.cluster_id,
+            operator=args.operator,
+            facility=args.facility,
+            gpu_model=args.gpu_model,
+            gpu_count=args.gpu_count,
+            mode=args.mode,
+            provider_id=args.provider_id,
+            org_id=args.org_id or None,
+            city=args.city,
+            state=args.state,
+            login_host=args.login_host or None,
+            ssh_port=args.ssh_port,
+            ssh_user=args.ssh_user,
+            ssh_key_path=args.ssh_key or None,
+            rest_url=args.rest_url or None,
+            rest_api_version=args.rest_api_version,
+            rest_token_env=args.rest_token_env or None,
+            slurm_user=args.slurm_user,
+            partition=args.partition,
+            account=args.account,
+            qos=args.qos or None,
+            container_runtime=args.container_runtime,
+            container_image=args.container_image,
+            vram_gb=args.vram_gb,
+            grace_time_s=args.grace_time,
+            max_walltime_hours=args.max_walltime,
+            dph_aud=args.dph_aud,
+            pue=args.pue,
+            object_store_uri=args.object_store or None,
+            nem_region=args.nem_region or None,
+        )
+        print(json.dumps(created, indent=2))
+        return 0
+
+    if action == "clusters":
+        print(json.dumps(slurm.list_clusters(status=args.status or None, mode=args.mode or None), indent=2))
+        return 0
+
+    if action == "probe":
+        print(json.dumps(slurm.probe_cluster(args.cluster_id), indent=2))
+        return 0
+
+    if action == "sail":
+        res = slurm.sail_voyage(
+            args.spec,
+            cluster_id=args.cluster_id or None,
+            owner=args.owner or None,
+            walltime_hours=args.hours,
+            work_root=args.work_root,
+            object_store_uri=args.object_store or "",
+            poll_s=args.poll_seconds,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if action == "bridge":
+        api_key = (args.api_key or os.environ.get("NOTHINGUP_API_KEY", "")).strip()
+        agent = slurm.SlurmBridgeAgent(
+            cluster_id=args.cluster_id,
+            partition=args.partition,
+            api_url=args.api_url,
+            api_key=api_key,
+            work_root=Path(args.work_root),
+            poll_seconds=args.poll_seconds,
+            drain_file=Path(args.drain_file) if args.drain_file else None,
+            dry_run=args.dry_run,
+        )
+        return int(agent.run_forever(once=args.once))
+
+    print(f"unknown slurm action {action!r}", file=sys.stderr)
+    return 2
+
+
 def _cmd_tui(args: argparse.Namespace) -> int:
     try:
         from nothingup_tui import launch_tui
@@ -288,6 +398,94 @@ def build_parser() -> argparse.ArgumentParser:
     s_pc.add_argument("--admin-email", required=True, help="Initial org admin work email")
     s_pc.add_argument("--url", default="", help="Site base URL for invite link (defaults to SITE_URL)")
     s_pc.set_defaults(fn=_cmd_partner_create)
+
+    from nothingup.viable.s1_operations import slurm
+
+    s_slurm = sub.add_parser("slurm", help="Australian DC Slurm integration (Mode A push & Mode B outbound bridge)")
+    s_slurm_sub = s_slurm.add_subparsers(dest="slurm_cmd", required=True)
+
+    s_sc = s_slurm_sub.add_parser("config", help="Print copy-pasteable slurm.conf scavenger config, epilog & bridge commands")
+    s_sc.add_argument("--operator", default="Australian Compute Partner")
+    s_sc.add_argument("--cluster-id", default="au-dc-slurm-01")
+    s_sc.add_argument("--facility", default="Sovereign AI Hall")
+    s_sc.add_argument("--city", default="Melbourne")
+    s_sc.add_argument("--state", default="VIC")
+    s_sc.add_argument("--nodes", default="gpu-[001-032]")
+    s_sc.add_argument("--prod-partition", default="production")
+    s_sc.add_argument("--partition", default="nothingup-idle")
+    s_sc.add_argument("--account", default="nothingup")
+    s_sc.add_argument("--gpu-model", default="H100 SXM")
+    s_sc.add_argument("--gpu-count", type=int, default=8)
+    s_sc.add_argument("--grace-time", type=int, default=90)
+    s_sc.add_argument("--container-runtime", choices=list(slurm.CONTAINER_RUNTIMES), default="pyxis")
+    s_sc.add_argument("--nem-region", default="VIC1")
+    s_sc.add_argument("--api-url", default="https://nothingup.org")
+    s_sc.add_argument("--json", action="store_true")
+    s_sc.set_defaults(fn=_cmd_slurm)
+
+    s_sr = s_slurm_sub.add_parser("register", help="Register a Mode A (SSH/slurmrestd) or Mode B Slurm cluster")
+    s_sr.add_argument("--cluster-id", required=True)
+    s_sr.add_argument("--mode", choices=list(slurm.SLURM_MODES), default="mode_b_bridge")
+    s_sr.add_argument("--operator", required=True)
+    s_sr.add_argument("--facility", required=True)
+    s_sr.add_argument("--gpu-model", required=True)
+    s_sr.add_argument("--gpu-count", type=int, default=8)
+    s_sr.add_argument("--vram-gb", type=int, default=80)
+    s_sr.add_argument("--provider-id", default="au-dc")
+    s_sr.add_argument("--org-id", default="")
+    s_sr.add_argument("--city", default="Melbourne")
+    s_sr.add_argument("--state", default="VIC")
+    s_sr.add_argument("--login-host", default="")
+    s_sr.add_argument("--ssh-port", type=int, default=22)
+    s_sr.add_argument("--ssh-user", default="nothingup")
+    s_sr.add_argument("--ssh-key", default="")
+    s_sr.add_argument("--rest-url", default="")
+    s_sr.add_argument("--rest-api-version", default=slurm.DEFAULT_REST_API_VERSION)
+    s_sr.add_argument("--rest-token-env", default="")
+    s_sr.add_argument("--slurm-user", default="nothingup")
+    s_sr.add_argument("--partition", default="nothingup-idle")
+    s_sr.add_argument("--account", default="nothingup")
+    s_sr.add_argument("--qos", default="")
+    s_sr.add_argument("--container-runtime", choices=list(slurm.CONTAINER_RUNTIMES), default="pyxis")
+    s_sr.add_argument("--container-image", default=slurm.DEFAULT_CONTAINER_IMAGE)
+    s_sr.add_argument("--grace-time", type=int, default=90)
+    s_sr.add_argument("--max-walltime", type=float, default=12.0)
+    s_sr.add_argument("--dph-aud", type=float, default=0.0)
+    s_sr.add_argument("--pue", type=float, default=None)
+    s_sr.add_argument("--object-store", default="")
+    s_sr.add_argument("--nem-region", default="")
+    s_sr.set_defaults(fn=_cmd_slurm)
+
+    s_sl = s_slurm_sub.add_parser("clusters", help="List registered Australian DC Slurm clusters")
+    s_sl.add_argument("--status", default="")
+    s_sl.add_argument("--mode", default="")
+    s_sl.set_defaults(fn=_cmd_slurm)
+
+    s_sp = s_slurm_sub.add_parser("probe", help="Probe live idle GPU count on a Mode A Slurm cluster")
+    s_sp.add_argument("cluster_id")
+    s_sp.set_defaults(fn=_cmd_slurm)
+
+    s_ss = s_slurm_sub.add_parser("sail", help="Submit and watch an au-only RunSpec on a Mode A Slurm cluster (or enqueue Mode B)")
+    s_ss.add_argument("spec")
+    s_ss.add_argument("--cluster-id", default="")
+    s_ss.add_argument("--owner", default="")
+    s_ss.add_argument("--hours", type=float, default=None)
+    s_ss.add_argument("--work-root", default="/scratch/nothingup")
+    s_ss.add_argument("--object-store", default="")
+    s_ss.add_argument("--poll-seconds", type=float, default=30.0)
+    s_ss.set_defaults(fn=_cmd_slurm)
+
+    s_sb = s_slurm_sub.add_parser("bridge", help="Run the Mode B outbound-only DC Slurm bridge daemon (zero inbound ports)")
+    s_sb.add_argument("--cluster-id", required=True)
+    s_sb.add_argument("--partition", default="nothingup-idle")
+    s_sb.add_argument("--api-url", default="https://nothingup.org")
+    s_sb.add_argument("--api-key", default="", help="Partner nu_live_ API key (defaults to NOTHINGUP_API_KEY env var)")
+    s_sb.add_argument("--work-root", default="/scratch/nothingup")
+    s_sb.add_argument("--poll-seconds", type=float, default=30.0)
+    s_sb.add_argument("--drain-file", default="", help="Optional path; when file exists, bridge pauses leasing and reports draining")
+    s_sb.add_argument("--once", action="store_true", help="Run a single poll/heartbeat/lease cycle and exit")
+    s_sb.add_argument("--dry-run", action="store_true", help="Stage scripts locally without calling sbatch")
+    s_sb.set_defaults(fn=_cmd_slurm)
 
     return p
 

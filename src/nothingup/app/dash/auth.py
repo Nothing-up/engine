@@ -238,6 +238,7 @@ PUBLIC_POST: frozenset[str] = frozenset(
         "/api/factory/hf/request-support",
         "/api/factory/compose",
         "/api/factory/hpc/script",
+        "/api/factory/slurm/config-preview",
         # logging in and out
         "/api/login",
         "/api/logout",

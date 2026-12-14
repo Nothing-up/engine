@@ -669,6 +669,32 @@ def partner_overview(username: str, org_id: str | None = None, *, is_operator: b
             .all()
         )
 
+        slurm_rows = []
+        try:
+            slurm_rows = (
+                s.execute(
+                    text(
+                        "select c.cluster_id as id, c.cluster_id as name, c.facility, c.gpu_model, "
+                        "       c.gpu_count as gpus_total, c.gpus_active, c.gpus_idle, c.status, "
+                        "       c.pue, c.mode as integration_mode, c.partition, c.gpu_hours_month, "
+                        "       c.last_heartbeat_at, coalesce(c.updated_at, c.created_at) as updated_at, "
+                        "       (select count(*)::int from fleet.au_dc_slurm_leases l "
+                        "        where l.cluster_id = c.cluster_id and l.status in ('submitted', 'running')) as active_leases, "
+                        "       (select l.run_id from fleet.au_dc_slurm_leases l "
+                        "        where l.cluster_id = c.cluster_id and l.status in ('submitted', 'running') "
+                        "        order by l.updated_at desc limit 1) as active_job "
+                        "from fleet.au_dc_slurm_clusters c "
+                        "where c.org_id = cast(:oid as uuid) or (cast(:pid as text) is not null and c.provider_id = cast(:pid as text)) "
+                        "order by c.cluster_id asc"
+                    ),
+                    {"oid": org["id"], "pid": pid},
+                )
+                .mappings()
+                .all()
+            )
+        except Exception:  # noqa: BLE001 - table may not exist in pre-migration test DBs
+            slurm_rows = []
+
         verified_tokens = 0
         credits_earned = 0
         credits_balance = 0
@@ -732,6 +758,45 @@ def partner_overview(username: str, org_id: str | None = None, *, is_operator: b
                 "status": str(r["status"] or "offline"),
                 "pue": float(r["pue"]) if r["pue"] is not None else None,
                 "active_job": str(r["active_job"]) if r["active_job"] else None,
+                "scheduler": "ssh",
+                "integration_mode": "static_ssh",
+                "partition": None,
+                "gpus_idle": max(0, gt - ga),
+                "heartbeat_fresh": None,
+            }
+        )
+
+    for r in slurm_rows:
+        gt = int(r["gpus_total"] or 0)
+        ga = int(r["gpus_active"] or 0)
+        gi = int(r["gpus_idle"] or 0)
+        gpus_total += gt
+        gpus_active += ga
+        gpu_hours_month += float(r["gpu_hours_month"] or 0.0)
+        training_jobs_active += int(r["active_leases"] or 0)
+        if r["updated_at"] and (latest_updated is None or r["updated_at"] > latest_updated):
+            latest_updated = r["updated_at"]
+        hb = r.get("last_heartbeat_at")
+        hb_fresh = None
+        if isinstance(hb, datetime):
+            now_dt = datetime.now(UTC) if hb.tzinfo else datetime.utcnow()
+            hb_fresh = (now_dt - hb).total_seconds() <= 180
+        nodes.append(
+            {
+                "id": str(r["id"]),
+                "name": str(r["name"]),
+                "facility": str(r["facility"] or ""),
+                "gpu_model": str(r["gpu_model"] or ""),
+                "gpus_total": gt,
+                "gpus_active": ga,
+                "status": str(r["status"] or "offline"),
+                "pue": float(r["pue"]) if r["pue"] is not None else None,
+                "active_job": str(r["active_job"]) if r["active_job"] else None,
+                "scheduler": "slurm",
+                "integration_mode": str(r["integration_mode"] or "mode_b_bridge"),
+                "partition": str(r["partition"] or "nothingup-idle"),
+                "gpus_idle": gi,
+                "heartbeat_fresh": hb_fresh,
             }
         )
 

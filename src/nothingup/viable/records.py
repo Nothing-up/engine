@@ -35,7 +35,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from nothingup.viable.s3_control.models import Base
@@ -1039,6 +1039,111 @@ class AuDcNode(Base):
     leased_by_run: Mapped[str | None] = mapped_column(Text, nullable=True)
     leased_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AuDcSlurmCluster(Base):
+    """Fleet: Australian sovereign data-centre Slurm cluster (Mode A push & Mode B outbound bridge)."""
+
+    __tablename__ = "au_dc_slurm_clusters"
+    __table_args__ = (
+        CheckConstraint("mode IN ('mode_a_ssh', 'mode_a_rest', 'mode_b_bridge')", name="au_dc_slurm_mode_check"),
+        CheckConstraint(
+            "container_runtime IN ('pyxis', 'apptainer', 'singularity', 'docker', 'bare')",
+            name="au_dc_slurm_runtime_check",
+        ),
+        CheckConstraint("status IN ('online', 'draining', 'offline')", name="au_dc_slurm_status_check"),
+        CheckConstraint("gpu_count >= 1", name="au_dc_slurm_gpu_count_pos"),
+        CheckConstraint("grace_time_s >= 0", name="au_dc_slurm_grace_nonneg"),
+        Index("au_dc_slurm_clusters_status_idx", "status", "mode", "gpu_model"),
+        {"schema": FLEET},
+    )
+
+    cluster_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    provider_id: Mapped[str] = mapped_column(Text, default="au-dc", server_default="au-dc")
+    org_id: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
+    operator: Mapped[str] = mapped_column(Text)
+    facility: Mapped[str] = mapped_column(Text)
+    city: Mapped[str] = mapped_column(Text, default="Melbourne", server_default="Melbourne")
+    state: Mapped[str] = mapped_column(Text, default="VIC", server_default="VIC")
+    country: Mapped[str] = mapped_column(Text, default="AU", server_default="AU")
+    mode: Mapped[str] = mapped_column(Text, default="mode_b_bridge", server_default="mode_b_bridge")
+    login_host: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ssh_port: Mapped[int] = mapped_column(Integer, default=22, server_default="22")
+    ssh_user: Mapped[str] = mapped_column(Text, default="nothingup", server_default="nothingup")
+    ssh_key_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rest_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rest_api_version: Mapped[str] = mapped_column(Text, default="v0.0.41", server_default="v0.0.41")
+    rest_token_env: Mapped[str | None] = mapped_column(Text, nullable=True)
+    slurm_user: Mapped[str] = mapped_column(Text, default="nothingup", server_default="nothingup")
+    partition: Mapped[str] = mapped_column(Text, default="nothingup-idle", server_default="nothingup-idle")
+    account: Mapped[str] = mapped_column(Text, default="nothingup", server_default="nothingup")
+    qos: Mapped[str | None] = mapped_column(Text, nullable=True)
+    container_runtime: Mapped[str] = mapped_column(Text, default="pyxis", server_default="pyxis")
+    container_image: Mapped[str] = mapped_column(
+        Text,
+        default="ghcr.io/demitonapp/thorp-box:latest",
+        server_default="ghcr.io/demitonapp/thorp-box:latest",
+    )
+    gpu_model: Mapped[str] = mapped_column(Text)
+    gpu_count: Mapped[int] = mapped_column(Integer, default=8, server_default="8")
+    gpus_idle: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    gpus_active: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    vram_gb: Mapped[int] = mapped_column(Integer, default=80, server_default="80")
+    grace_time_s: Mapped[int] = mapped_column(Integer, default=90, server_default="90")
+    max_walltime_hours: Mapped[float] = mapped_column(Float, default=12.0, server_default="12.0")
+    dph_aud: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
+    dph_usd: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
+    cooling: Mapped[str] = mapped_column(Text, default="direct_liquid", server_default="direct_liquid")
+    pue: Mapped[float | None] = mapped_column(Float, nullable=True)
+    object_store_uri: Mapped[str | None] = mapped_column(Text, nullable=True)
+    nem_region: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, default="online", server_default="online")
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    bridge_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gpu_hours_month: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AuDcSlurmLease(Base):
+    """Fleet: Slurm job lease & telemetry record for Mode A push and Mode B outbound bridge."""
+
+    __tablename__ = "au_dc_slurm_leases"
+    __table_args__ = (
+        CheckConstraint("mode IN ('mode_a_ssh', 'mode_a_rest', 'mode_b_bridge')", name="au_dc_slurm_leases_mode_check"),
+        CheckConstraint(
+            "status IN ('queued', 'leased', 'submitted', 'running', 'completed', 'preempted', 'failed', 'cancelled')",
+            name="au_dc_slurm_leases_status_check",
+        ),
+        CheckConstraint("requested_gpus >= 1", name="au_dc_slurm_leases_gpus_pos"),
+        Index("au_dc_slurm_leases_status_idx", "status", "cluster_id", "created_at"),
+        Index("au_dc_slurm_leases_run_idx", "run_id", "created_at"),
+        {"schema": FLEET},
+    )
+
+    lease_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    cluster_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey(f"{FLEET}.au_dc_slurm_clusters.cluster_id", ondelete="CASCADE"), nullable=True
+    )
+    run_id: Mapped[str] = mapped_column(Text)
+    spec_json: Mapped[str] = mapped_column(Text)
+    mode: Mapped[str] = mapped_column(Text, default="mode_b_bridge", server_default="mode_b_bridge")
+    slurm_job_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_gpus: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    gpu_model_filter: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, default="queued", server_default="queued")
+    owner_username: Mapped[str | None] = mapped_column(Text, nullable=True)
+    exit_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    elapsed_seconds: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
+    gpu_hours: Mapped[float] = mapped_column(Float, default=0.0, server_default="0.0")
+    consumed_energy_joules: Mapped[float | None] = mapped_column(Float, nullable=True)
+    progress_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    leased_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class SponsorPool(Base):

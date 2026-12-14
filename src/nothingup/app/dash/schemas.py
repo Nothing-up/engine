@@ -208,7 +208,7 @@ class BillingProfile(BaseModel):
 
 
 class PartnerNode(BaseModel):
-    """One attached GPU host reporting to the Nothing Up scheduler."""
+    """One attached GPU host or Slurm scavenger cluster reporting to the Nothing Up scheduler."""
 
     id: str
     name: str
@@ -219,6 +219,11 @@ class PartnerNode(BaseModel):
     status: Literal["online", "draining", "offline"]
     pue: float | None = None
     active_job: str | None = None
+    scheduler: Literal["ssh", "slurm"] = "ssh"
+    integration_mode: str | None = None
+    partition: str | None = None
+    gpus_idle: int | None = None
+    heartbeat_fresh: bool | None = None
 
 
 class PartnerOverview(BaseModel):

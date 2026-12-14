@@ -640,11 +640,23 @@ def sail_voyage(
     cards = max(1, int(spec.get("cards") or 1))
     want_gpus = [str(spec["gpu"])] if spec.get("gpu") else []
 
-    node = lease_node(run_id=rid, gpus=want_gpus or None, min_cards=cards)
+    node = None if str(spec.get("scheduler") or "").strip().lower() == "slurm" else lease_node(
+        run_id=rid, gpus=want_gpus or None, min_cards=cards
+    )
     if node is None:
+        from nothingup.viable.s1_operations import slurm
+
+        if slurm.online_clusters(gpus=want_gpus or None, min_cards=cards):
+            return slurm.sail_voyage(
+                spec,
+                owner=resolved_owner,
+                log=log,
+                sleep=sleep,
+                poll_s=poll_s,
+            )
         raise ch.NoOffer(
-            f"no idle Australian sovereign DC node in fleet.au_dc_nodes satisfies "
-            f"{cards}x {spec.get('gpu') or 'GPU'} for {spec.get('name') or rid}"
+            f"no idle Australian sovereign DC node in fleet.au_dc_nodes or online Slurm cluster in "
+            f"fleet.au_dc_slurm_clusters satisfies {cards}x {spec.get('gpu') or 'GPU'} for {spec.get('name') or rid}"
         )
 
     rec = recorder()

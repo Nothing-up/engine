@@ -162,12 +162,59 @@ class StaticSSHPoolProvider:
         return torchrun_command(spec_path, num_gpus, object_store_uri=object_store_uri)
 
 
+class SlurmPoolProvider:
+    """Australian data-centre Slurm scavenger pool (`fleet.au_dc_slurm_clusters`, Mode A push & Mode B bridge)."""
+
+    name = "au-dc"
+
+    def __init__(self, clusters: list[Offer] | None = None):
+        self._explicit_clusters = list(clusters) if clusters is not None else None
+
+    def offers(self) -> list[Offer]:
+        if self._explicit_clusters is not None:
+            return list(self._explicit_clusters)
+        from nothingup.viable.s1_operations import slurm
+
+        out: list[Offer] = []
+        for c in slurm.online_clusters():
+            # For Mode B bridges with a fresh heartbeat, prefer live `gpus_idle`; otherwise fall back to `gpu_count`.
+            avail = int(c["gpus_idle"]) if (c["mode"] == "mode_b_bridge" and c.get("heartbeat_fresh") and int(c["gpus_idle"]) > 0) else int(c["gpu_count"])
+            out.append(
+                Offer(
+                    provider=self.name,
+                    offer_id=f"slurm:{c['cluster_id']}",
+                    gpu=str(c["gpu_model"]),
+                    num_gpus=max(1, avail),
+                    dph_total=float(c["dph_usd"]),
+                    region=f"{c['city']}, {c['state']}, {c['country']}",
+                    reliability=0.995,
+                    offer_type="preemptible",
+                )
+            )
+        return out
+
+    def search(self, spec: ClusterSpec, limit: int = 5) -> list[Offer]:
+        want_gpu = spec.gpu.strip().upper()
+        matched = [
+            o
+            for o in self.offers()
+            if (not want_gpu or o.gpu.upper() == want_gpu or want_gpu in o.gpu.upper())
+            and o.num_gpus >= spec.num_gpus
+            and (o.dph_total <= spec.max_dph_per_gpu * spec.num_gpus or o.dph_total == 0.0)
+        ]
+        return sorted(matched, key=lambda o: o.dph_total)[:limit]
+
+    def launch_command(self, spec_path: str, num_gpus: int, *, object_store_uri: str = "") -> str:
+        return torchrun_command(spec_path, num_gpus, object_store_uri=object_store_uri)
+
+
 class AustralianSovereignProvider:
     """GPU hosts whose cards, disks and network sit in Australia, for a job whose seeds, corpus or weights must not
     leave Australian jurisdiction (`residency: au-only`).
 
-    Queries onboarded Australian datacentre SSH nodes (`StaticSSHPoolProvider` / `fleet.au_dc_nodes`) first, falling
-    back to Azure `australiaeast` GPU VM quotes when needed. Vast.ai is never asked.
+    Queries onboarded Australian datacentre Slurm scavenger clusters (`SlurmPoolProvider`) and SSH nodes
+    (`StaticSSHPoolProvider` / `fleet.au_dc_nodes`) first, falling back to Azure `australiaeast` GPU VM quotes
+    when needed. Vast.ai is never asked.
     """
 
     name = "au-dc"
@@ -177,14 +224,17 @@ class AustralianSovereignProvider:
         nodes: list[Offer] | None = None,
         azure: AzureVMProvider | None = None,
         ssh_pool: StaticSSHPoolProvider | None = None,
+        slurm_pool: SlurmPoolProvider | None = None,
     ):
         self._pool = ssh_pool or StaticSSHPoolProvider(nodes=nodes)
+        self._slurm = slurm_pool or SlurmPoolProvider(clusters=[] if nodes is not None else None)
         self._azure = azure or AzureVMProvider(region="australiaeast")
 
     def search(self, spec: ClusterSpec, limit: int = 5) -> list[Offer]:
-        own = self._pool.search(spec, limit=limit)
+        own_ssh = self._pool.search(spec, limit=limit)
+        own_slurm = self._slurm.search(spec, limit=limit)
         cloud = self._azure.search(spec, limit=limit) if self._azure.region == "australiaeast" else []
-        return sorted(own + cloud, key=lambda o: o.dph_total)[:limit]
+        return sorted(own_slurm + own_ssh + cloud, key=lambda o: o.dph_total)[:limit]
 
     def launch_command(self, spec_path: str, num_gpus: int, *, object_store_uri: str = "") -> str:
         return torchrun_command(spec_path, num_gpus, object_store_uri=object_store_uri)
@@ -252,4 +302,6 @@ def get_provider(name: str, **kwargs) -> ComputeProvider:
         return AzureVMProvider(**kwargs)
     if name == "au-dc":
         return AustralianSovereignProvider(**kwargs)
-    raise ValueError(f"unknown compute provider {name!r} (available: vast, azure, au-dc)")
+    if name == "au-slurm":
+        return SlurmPoolProvider(**kwargs)
+    raise ValueError(f"unknown compute provider {name!r} (available: vast, azure, au-dc, au-slurm)")
