@@ -401,12 +401,65 @@ def parse_sacct_output(stdout: str) -> dict[str, Any] | None:
     return None
 
 
-def _format_walltime(hours: float, *, max_hours: float = 12.0) -> tuple[str, float]:
+def format_walltime(hours: float, *, max_hours: float = 12.0) -> tuple[str, float]:
     clamped = max(0.25, min(float(max_hours or 12.0), float(hours or 4.0)))
     total_sec = int(round(clamped * 3600))
     hh, rem = divmod(total_sec, 3600)
     mm, ss = divmod(rem, 60)
     return f"{hh:02d}:{mm:02d}:{ss:02d}", clamped
+
+
+_format_walltime = format_walltime
+
+
+def render_sbatch_headers(
+    *,
+    job_name: str,
+    partition: str,
+    account: str,
+    time: str,
+    output: str,
+    nodes: int = 1,
+    ntasks: int = 1,
+    ntasks_per_node: int | None = None,
+    gpus_per_node: int | None = None,
+    gres: str | None = None,
+    cpus_per_task: int | None = None,
+    qos: str = "",
+    exclusive: bool = False,
+    mem_gb: int | None = None,
+    signal_grace_s: int = 0,
+    error: str = "",
+) -> str:
+    """Render canonical `#SBATCH` directive lines shared by Mode A/B Slurm and Pawsey Setonix."""
+    lines = [
+        f"#SBATCH --job-name={job_name}",
+        f"#SBATCH --partition={partition}",
+        f"#SBATCH --account={account}",
+    ]
+    if qos:
+        lines.append(f"#SBATCH --qos={qos}")
+    lines.append(f"#SBATCH --nodes={nodes}")
+    lines.append(f"#SBATCH --ntasks={ntasks}")
+    if ntasks_per_node is not None:
+        lines.append(f"#SBATCH --ntasks-per-node={ntasks_per_node}")
+    if gpus_per_node is not None:
+        lines.append(f"#SBATCH --gpus-per-node={gpus_per_node}")
+    if gres:
+        lines.append(f"#SBATCH --gres={gres}")
+    if cpus_per_task is not None:
+        lines.append(f"#SBATCH --cpus-per-task={cpus_per_task}")
+    if exclusive:
+        lines.append("#SBATCH --exclusive")
+    elif mem_gb is not None:
+        lines.append(f"#SBATCH --mem={mem_gb}G")
+    lines.append(f"#SBATCH --time={time}")
+    if signal_grace_s > 0:
+        lines.append(f"#SBATCH --signal=B:TERM@{signal_grace_s}")
+    lines.append(f"#SBATCH --output={output}")
+    if error:
+        lines.append(f"#SBATCH --error={error}")
+    return "\n".join(lines)
 
 
 def _clean_slurm_ident(value: str, label: str) -> str:
@@ -484,8 +537,19 @@ def render_sbatch_script(
     else:
         launch = f"srun bash -lc {shlex.quote(train_cmd)}"
 
-    qos_line = f"#SBATCH --qos={qos}\n" if qos else ""
-    signal_line = f"#SBATCH --signal=B:TERM@{grace_s}\n" if grace_s > 0 else ""
+    sbatch_block = render_sbatch_headers(
+        job_name=short_name,
+        partition=partition,
+        account=account,
+        qos=qos,
+        nodes=1,
+        ntasks=1,
+        gres=f"gpu:{cards}",
+        time=wall_str,
+        signal_grace_s=grace_s,
+        output=f"{run_dir}/slurm-%j.out",
+        error=f"{run_dir}/slurm-%j.err",
+    )
     store_export = f"export NOTHINGUP_OBJECT_STORE={shlex.quote(store_uri)}\n" if store_uri else ""
 
     return f"""#!/bin/bash
@@ -494,15 +558,7 @@ def render_sbatch_script(
 # Run: {spec.get('name') or run_id} (run_id: {run_id})
 # Mode: {cluster.get('mode')} · Runtime: {runtime} · Preemption GraceTime: {grace_s}s (SIGTERM -> checkpoint flush)
 
-#SBATCH --job-name={short_name}
-#SBATCH --partition={partition}
-#SBATCH --account={account}
-{qos_line}#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --gres=gpu:{cards}
-#SBATCH --time={wall_str}
-{signal_line}#SBATCH --output={run_dir}/slurm-%j.out
-#SBATCH --error={run_dir}/slurm-%j.err
+{sbatch_block}
 
 set -euo pipefail
 

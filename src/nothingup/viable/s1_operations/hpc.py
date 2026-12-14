@@ -316,12 +316,8 @@ def starter_spec_for_class(model_class: str, *, name: str | None = None, target:
     return doc
 
 
-def _format_walltime(hours: float, *, max_hours: int) -> tuple[str, float]:
-    clamped = max(0.25, min(float(max_hours), float(hours or 4.0)))
-    total_sec = int(round(clamped * 3600))
-    hh, rem = divmod(total_sec, 3600)
-    mm, ss = divmod(rem, 60)
-    return f"{hh:02d}:{mm:02d}:{ss:02d}", clamped
+from nothingup.viable.s1_operations.slurm import format_walltime as _format_walltime
+from nothingup.viable.s1_operations.slurm import render_sbatch_headers
 
 
 def _clean_project(project: str, default: str) -> str:
@@ -496,8 +492,20 @@ echo "  cd $RUN_DIR && qsub voyage.pbs"
         # Pawsey Setonix (HPE Cray EX · Slurm · AMD Instinct MI250X ROCm · HPE Slingshot-11)
         gpu_account = proj if proj.endswith("-gpu") else f"{proj}-gpu"
         base_proj = proj[:-4] if proj.endswith("-gpu") else proj
-        exclusive_line = "#SBATCH --exclusive\n" if devs_per_node == per_node else ""
-        mem_line = "" if devs_per_node == per_node else f"#SBATCH --mem={devs_per_node * int(qmeta['mem_gb_per_device'])}G\n"
+        sbatch_block = render_sbatch_headers(
+            account=gpu_account,
+            partition=qname,
+            job_name=short_job_name,
+            nodes=nodes,
+            ntasks=total_devs,
+            ntasks_per_node=devs_per_node,
+            gpus_per_node=devs_per_node,
+            cpus_per_task=int(qmeta["cpus_per_device"]),
+            exclusive=devs_per_node == per_node,
+            mem_gb=None if devs_per_node == per_node else devs_per_node * int(qmeta["mem_gb_per_device"]),
+            time=wall_str,
+            output=f"thorp-{rid[:12]}-%j.slurm.log",
+        )
         work_root = f"/scratch/{base_proj}/$USER/thorp"
         run_dir = f"{work_root}/runs/{rid}"
         default_sif = sif_path.strip() or f"{work_root}/containers/thorp-rocm.sif"
@@ -507,16 +515,7 @@ echo "  cd $RUN_DIR && qsub voyage.pbs"
 # Run: {parsed.name} (run_id: {rid})
 # Partition: {qname} ({total_devs} MI250X GCDs = {total_devs / 2:.1f} physical MI250X cards across {nodes} node(s) · ~{est_su} SU)
 
-#SBATCH --account={gpu_account}
-#SBATCH --partition={qname}
-#SBATCH --job-name={short_job_name}
-#SBATCH --nodes={nodes}
-#SBATCH --ntasks={total_devs}
-#SBATCH --ntasks-per-node={devs_per_node}
-#SBATCH --gpus-per-node={devs_per_node}
-#SBATCH --cpus-per-task={int(qmeta["cpus_per_device"])}
-{exclusive_line}{mem_line}#SBATCH --time={wall_str}
-#SBATCH --output=thorp-{rid[:12]}-%j.slurm.log
+{sbatch_block}
 
 set -euo pipefail
 

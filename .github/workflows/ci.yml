@@ -14,7 +14,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uvx ruff check src/nothingup/factory src/nothingup/cli.py tests
+      - run: >-
+          uvx ruff check
+          src/nothingup/factory
+          src/nothingup/cli.py
+          src/nothingup/kernel/spec.py
+          src/nothingup/kernel/run_schema.py
+          src/nothingup/kernel/protocols.py
+          src/nothingup/kernel/train_helpers.py
+          src/nothingup/viable/store.py
+          src/nothingup/viable/local_desktop.py
+          src/nothingup/corpus/sources/bulk.py
+          src/nothingup/corpus/sources/fomc.py
+          src/nothingup/corpus/sources/ni_assembly.py
+          src/nothingup/corpus/sources/pc_hearings.py
+          src/nothingup/corpus/sources/nasa_oral_history.py
+          src/nothingup/corpus/sources/nt_hansard.py
+          src/nothingup/corpus/sources/pm_transcripts.py
+          src/nothingup/corpus/sources/rc_hearings.py
+          src/nothingup/corpus/sources/royal_commissions.py
+          src/nothingup/corpus/sources/uk_committee_evidence.py
+          src/nothingup/app/dash/routes/factory.py
+          tests
 
   test:
     strategy:
