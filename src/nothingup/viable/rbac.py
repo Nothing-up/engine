@@ -126,8 +126,11 @@ VSM_ACCESS: dict[Role, dict[str, tuple[str, ...]]] = {
 ROLE_MONTHLY_QUOTA_USD: dict[str, float] = {
     "founder": 500.0,
     "sovereign": 500.0,
+    "admin": 500.0,
     "operator": 50.0,
     "auditor": 0.0,
+    "partner": 0.0,
+    "builder": 0.0,
     "learner": 0.0,
     "visitor": 0.0,
 }
@@ -135,8 +138,11 @@ ROLE_MONTHLY_QUOTA_USD: dict[str, float] = {
 ROLE_LABELS: dict[str, str] = {
     "founder": "Founder",
     "sovereign": "Sovereign",
+    "admin": "Admin",
     "operator": "Operator",
     "auditor": "Auditor",
+    "partner": "Compute Partner",
+    "builder": "Builder",
     "learner": "Learner",
     "visitor": "Visitor",
 }
@@ -163,6 +169,10 @@ def parse_role(role: Role | str | None, *, default: Role = Role.VISITOR) -> Role
     key = str(role).strip().lower()
     if key == "founder":
         return Role.SOVEREIGN
+    if key == "admin":
+        return Role.OPERATOR
+    if key in ("builder", "partner"):
+        return Role.LEARNER
     try:
         return Role(key)
     except ValueError:

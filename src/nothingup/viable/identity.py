@@ -178,6 +178,22 @@ def _consent_table() -> None:
     return None
 
 
+def ensure_member_record(handle: str) -> None:
+    """Auto-provision a default consent record (post_training=false) for an authenticated user on first access."""
+    h = str(handle or "").strip()
+    if not h:
+        return
+    with store.session() as s:
+        s.execute(
+            text(
+                "insert into public.member_consent (handle, post_training, terms) "
+                "values (:h, false, '') on conflict (handle) do nothing"
+            ),
+            {"h": h},
+        )
+        s.commit()
+
+
 def consent(handle: str, post_training: bool | None = None, terms: str = "") -> dict:
     """Read (``post_training`` None) or set a member's post-training consent, recording when and under which terms.
     The default is **no**: a member is not post-trained on until they say so, and the row is the receipt. Deleting

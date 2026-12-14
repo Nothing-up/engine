@@ -22,6 +22,13 @@ dependencies = [
     "huggingface-hub>=0.26",
 ]
 
+[project.optional-dependencies]
+store = [
+    "psycopg[binary]>=3.2",
+    "alembic>=1.13",
+    "webauthn>=2.0",
+]
+
 [dependency-groups]
 mac = [
     "mlx; sys_platform == 'darwin'",
@@ -45,6 +52,7 @@ store = [
     "psycopg[binary]>=3.2",
     "sqlalchemy>=2.0",
     "alembic>=1.13",
+    "webauthn>=2.0",
 ]
 cloud = [
     "azure-storage-blob",

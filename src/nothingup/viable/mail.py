@@ -1,0 +1,286 @@
+"""Transactional email delivery for unified auth (6-digit login codes & Data Centre Partner invites).
+
+Provider selection via environment variables:
+- `RESEND_API_KEY`: sends via Resend (`https://api.resend.com/emails`)
+- `POSTMARK_SERVER_TOKEN`: sends via Postmark (`https://api.postmarkapp.com/email`)
+- `ACS_EMAIL_ENDPOINT` + `ACS_EMAIL_ACCESS_KEY`: sends via Azure Communication Services Email REST API
+- Local dev fallback: when no mail provider is configured and `THORP_MODE` is not `internet`,
+  prints the 6-digit code or invite URL to stdout and logs it so local testing works offline.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import format_datetime
+from urllib.parse import quote, urlparse
+
+log = logging.getLogger("nothingup.viable.mail")
+
+DEFAULT_SITE_URL = "https://nothingup.org"
+DEFAULT_MAIL_FROM = "Nothing Up <auth@nothingup.org>"
+
+
+@dataclass(frozen=True, slots=True)
+class MailMessage:
+    to: str
+    subject: str
+    text: str
+    html: str
+    kind: str  # "otp" | "partner_invite"
+    meta: dict[str, str]
+
+
+# Optional sink hook for unit/integration tests (when set, captures every outgoing MailMessage).
+_TEST_SINK: Callable[[MailMessage], None] | None = None
+
+
+def set_test_sink(sink: Callable[[MailMessage], None] | None) -> None:
+    """Install (or clear with `None`) a test callback that intercepts all outgoing emails."""
+    global _TEST_SINK
+    _TEST_SINK = sink
+
+
+def site_url() -> str:
+    return (os.environ.get("SITE_URL") or DEFAULT_SITE_URL).strip().rstrip("/")
+
+
+def mail_from() -> str:
+    return (os.environ.get("THORP_MAIL_FROM") or os.environ.get("MAIL_FROM") or DEFAULT_MAIL_FROM).strip()
+
+
+def _is_internet_mode() -> bool:
+    return (os.environ.get("THORP_MODE") or "local").strip().lower() == "internet"
+
+
+def _send_resend(msg: MailMessage, api_key: str) -> None:
+    payload = json.dumps(
+        {
+            "from": mail_from(),
+            "to": [msg.to],
+            "subject": msg.subject,
+            "text": msg.text,
+            "html": msg.html,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "thorp-dash/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status >= 300:
+            raise RuntimeError(f"Resend returned HTTP {resp.status}")
+
+
+def _send_postmark(msg: MailMessage, server_token: str) -> None:
+    payload = json.dumps(
+        {
+            "From": mail_from(),
+            "To": msg.to,
+            "Subject": msg.subject,
+            "TextBody": msg.text,
+            "HtmlBody": msg.html,
+            "MessageStream": os.environ.get("POSTMARK_STREAM") or "outbound",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.postmarkapp.com/email",
+        data=payload,
+        method="POST",
+        headers={
+            "X-Postmark-Server-Token": server_token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status >= 300:
+            raise RuntimeError(f"Postmark returned HTTP {resp.status}")
+
+
+def _send_acs(msg: MailMessage, endpoint: str, access_key: str) -> None:
+    """Send via Azure Communication Services Email REST API (HMAC-SHA256 signed request)."""
+    base = endpoint.strip().rstrip("/")
+    path_and_query = "/emails:send?api-version=2023-03-31"
+    url = f"{base}{path_and_query}"
+    sender = mail_from()
+    if "<" in sender and ">" in sender:
+        sender = sender.split("<", 1)[1].split(">", 1)[0].strip()
+    body_bytes = json.dumps(
+        {
+            "senderAddress": sender,
+            "content": {
+                "subject": msg.subject,
+                "plainText": msg.text,
+                "html": msg.html,
+            },
+            "recipients": {"to": [{"address": msg.to}]},
+        }
+    ).encode("utf-8")
+    date_hdr = format_datetime(datetime.now(UTC), usegmt=True)
+    content_hash = base64.b64encode(hashlib.sha256(body_bytes).digest()).decode("ascii")
+    host = urlparse(base).netloc
+    string_to_sign = f"POST\n{path_and_query}\n{date_hdr};{host};{content_hash}"
+    sig = base64.b64encode(
+        hmac.new(base64.b64decode(access_key), string_to_sign.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("ascii")
+    req = urllib.request.Request(
+        url,
+        data=body_bytes,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "x-ms-date": date_hdr,
+            "x-ms-content-sha256": content_hash,
+            "Authorization": f"HMAC-SHA256 SignedHeaders=x-ms-date;host;x-ms-content-sha256&Signature={sig}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status >= 300:
+            raise RuntimeError(f"Azure Communication Services returned HTTP {resp.status}")
+
+
+def send(msg: MailMessage) -> str:
+    """Deliver `msg` via the configured provider (or stdout in local mode). Returns the transport name."""
+    if _TEST_SINK is not None:
+        _TEST_SINK(msg)
+        return "test-sink"
+
+    provider = (os.environ.get("THORP_MAIL_PROVIDER") or "").strip().lower()
+    resend_key = (os.environ.get("RESEND_API_KEY") or "").strip()
+    postmark_token = (os.environ.get("POSTMARK_SERVER_TOKEN") or "").strip()
+    acs_endpoint = (os.environ.get("ACS_EMAIL_ENDPOINT") or "").strip()
+    acs_key = (os.environ.get("ACS_EMAIL_ACCESS_KEY") or "").strip()
+
+    if (provider in ("", "resend")) and resend_key:
+        _send_resend(msg, resend_key)
+        return "resend"
+    if (provider in ("", "postmark")) and postmark_token:
+        _send_postmark(msg, postmark_token)
+        return "postmark"
+    if (provider in ("", "acs")) and acs_endpoint and acs_key:
+        _send_acs(msg, acs_endpoint, acs_key)
+        return "acs"
+
+    if not _is_internet_mode() or provider == "stdout":
+        log.info(
+            "mail [local stdout] kind=%s to=%s subject=%r meta=%s",
+            msg.kind,
+            msg.to,
+            msg.subject,
+            msg.meta,
+            extra={"event": "mail.local_fallback", "kind": msg.kind, "to": msg.to},
+        )
+        print(f"\n[thorp mail] To: {msg.to}\n[thorp mail] Subject: {msg.subject}\n{msg.text}\n", flush=True)
+        return "stdout"
+
+    raise RuntimeError(
+        "no transactional mail provider is configured (set RESEND_API_KEY, POSTMARK_SERVER_TOKEN, "
+        "or ACS_EMAIL_ENDPOINT + ACS_EMAIL_ACCESS_KEY)"
+    )
+
+
+def send_login_code(email: str, code: str, *, expires_minutes: int = 10) -> str:
+    """Send a 6-digit verification code email with NO clickable login link (immune to email link scanners)."""
+    clean_code = str(code).strip()
+    subject = f"{clean_code} is your Nothing Up sign-in code"
+    text_body = (
+        f"Your Nothing Up sign-in code is:\n\n"
+        f"    {clean_code}\n\n"
+        f"Enter this 6-digit code in the sign-in form. It expires in {expires_minutes} minutes "
+        f"and can only be used once.\n\n"
+        f"If you did not request this code, you can safely ignore this email."
+    )
+    html_body = (
+        "<!doctype html><html><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+        "color:#1c1917;background:#fafaf9;padding:24px;\">"
+        "<div style=\"max-width:460px;margin:0 auto;background:#ffffff;border:1px solid #e7e5e4;border-radius:10px;padding:28px;\">"
+        "<h2 style=\"margin:0 0 12px;font-size:20px;\">Your Nothing Up sign-in code</h2>"
+        "<p style=\"margin:0 0 18px;color:#57534e;font-size:15px;line-height:1.5;\">"
+        "Enter this 6-digit code in your browser to finish signing in:"
+        "</p>"
+        f"<div style=\"font-size:32px;font-weight:700;letter-spacing:0.28em;text-align:center;"
+        f"padding:14px 16px;background:#f5f5f4;border-radius:8px;color:#0c0a09;margin:0 0 18px;\">"
+        f"{html.escape(clean_code)}</div>"
+        f"<p style=\"margin:0;color:#78716c;font-size:13px;line-height:1.5;\">"
+        f"This code expires in {int(expires_minutes)} minutes and works once. "
+        f"If you didn&rsquo;t request it, you can ignore this message."
+        "</p></div></body></html>"
+    )
+    return send(
+        MailMessage(
+            to=email,
+            subject=subject,
+            text=text_body,
+            html=html_body,
+            kind="otp",
+            meta={"code": clean_code},
+        )
+    )
+
+
+def send_partner_invite(
+    email: str,
+    *,
+    org_name: str,
+    role: str,
+    token: str,
+    base_url: str | None = None,
+) -> tuple[str, str]:
+    """Send a Data Centre Partner invite email. Returns `(transport, invite_url)`."""
+    role_label = {"admin": "Admin", "ops": "Ops", "viewer": "Viewer"}.get(role.lower(), role.title())
+    base = (base_url or site_url()).rstrip("/")
+    invite_url = f"{base}/login?invite={quote(token, safe='')}"
+    subject = f"You're invited to {org_name} on Nothing Up"
+    text_body = (
+        f"You've been invited to join {org_name} as {role_label} on the Nothing Up Compute Partner Portal.\n\n"
+        f"Open your invite link to sign in with a 6-digit email verification code (no password or SSO setup needed):\n\n"
+        f"  {invite_url}\n\n"
+        f"This invite expires in 7 days."
+    )
+    html_body = (
+        "<!doctype html><html><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+        "color:#1c1917;background:#fafaf9;padding:24px;\">"
+        "<div style=\"max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e7e5e4;border-radius:10px;padding:28px;\">"
+        f"<h2 style=\"margin:0 0 12px;font-size:20px;\">Join {html.escape(org_name)} on Nothing Up</h2>"
+        f"<p style=\"margin:0 0 18px;color:#57534e;font-size:15px;line-height:1.5;\">"
+        f"You&rsquo;ve been invited as <strong>{html.escape(role_label)}</strong> to the Compute Partner Portal "
+        f"for <strong>{html.escape(org_name)}</strong>."
+        "</p>"
+        f"<p style=\"margin:0 0 20px;\"><a href=\"{html.escape(invite_url)}\" "
+        "style=\"display:inline-block;background:#0c0a09;color:#ffffff;text-decoration:none;"
+        "padding:10px 18px;border-radius:6px;font-weight:600;font-size:14px;\">"
+        "Accept invite &amp; sign in &rarr;</a></p>"
+        f"<p style=\"margin:0 0 8px;color:#78716c;font-size:13px;word-break:break-all;\">{html.escape(invite_url)}</p>"
+        "<p style=\"margin:0;color:#78716c;font-size:13px;line-height:1.5;\">"
+        "You&rsquo;ll verify with a 6-digit code sent to your work email — no corporate SSO integration needed. "
+        "This link expires in 7 days."
+        "</p></div></body></html>"
+    )
+    transport = send(
+        MailMessage(
+            to=email,
+            subject=subject,
+            text=text_body,
+            html=html_body,
+            kind="partner_invite",
+            meta={"org_name": org_name, "role": role, "invite_url": invite_url},
+        )
+    )
+    return transport, invite_url

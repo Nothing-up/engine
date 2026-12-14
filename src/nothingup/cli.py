@@ -156,6 +156,35 @@ def _cmd_runs(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_login(args: argparse.Namespace) -> int:
+    from nothingup.app.dash import auth
+
+    return int(auth.main(args.rest))
+
+
+def _cmd_partner_create(args: argparse.Namespace) -> int:
+    from nothingup.viable import orgs
+
+    try:
+        res = orgs.create_partner_org_with_admin(
+            name=args.name,
+            slug=args.slug,
+            admin_email=args.admin_email,
+            provider_id=(args.provider_id or "").strip() or None,
+            base_url=(args.url or "").strip() or None,
+        )
+    except (ValueError, FileExistsError, LookupError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    org = res["org"]
+    print(f"Created Data Centre partner org: {org['name']} (slug={org['slug']}, id={org['id']})")
+    if org.get("provider_id"):
+        print(f"Linked provider_id: {org['provider_id']}")
+    print(f"Admin invite sent to: {res['invite']['email']} (valid 7 days)")
+    print(f"Invite link: {res['invite_url']}")
+    return 0
+
+
 def _cmd_tui(args: argparse.Namespace) -> int:
     try:
         from nothingup_tui import launch_tui
@@ -241,10 +270,29 @@ def build_parser() -> argparse.ArgumentParser:
     s_tui.add_argument("--snapshot", action="store_true", help="Render a non-interactive snapshot and exit")
     s_tui.set_defaults(fn=_cmd_tui)
 
+    s_login = sub.add_parser("login", help="Authenticate CLI via email OTP or manage passkey logins")
+    s_login.add_argument("rest", nargs=argparse.REMAINDER)
+    s_login.set_defaults(fn=_cmd_login)
+
+    s_partner = sub.add_parser("partner", help="Provision and manage Data Centre partner organisations")
+    s_partner_sub = s_partner.add_subparsers(dest="partner_cmd", required=True)
+    s_pc = s_partner_sub.add_parser("create", help="Create a Data Centre partner org and send an admin invite")
+    s_pc.add_argument("--name", required=True, help="Organisation display name, e.g. 'ResetData'")
+    s_pc.add_argument("--slug", required=True, help="Unique URL slug, e.g. resetdata")
+    s_pc.add_argument("--provider-id", default="", help="Linked governance provider_id, e.g. resetdata-mel")
+    s_pc.add_argument("--admin-email", required=True, help="Initial org admin work email")
+    s_pc.add_argument("--url", default="", help="Site base URL for invite link (defaults to SITE_URL)")
+    s_pc.set_defaults(fn=_cmd_partner_create)
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "login":
+        from nothingup.app.dash import auth
+
+        return int(auth.main(raw_argv[1:]))
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     return int(args.fn(args))

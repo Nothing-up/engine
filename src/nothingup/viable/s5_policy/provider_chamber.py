@@ -91,6 +91,14 @@ def issue_token(provider_id: str) -> str:
     return token
 
 
+def _check_provider_active(s, provider_id: str) -> None:
+    row = s.execute(text("select active from metasystem.s5_providers where provider_id = :pid"), {"pid": provider_id}).first()
+    if row is None:
+        raise ValueError(f"no provider {provider_id!r}")
+    if not row.active:
+        raise ValueError("this provider is not active")
+
+
 def _check_token(s, provider_id: str, token: str) -> None:
     row = s.execute(text("select token_hash, active from metasystem.s5_providers where provider_id = :pid"), {"pid": provider_id}).first()
     if row is None:
@@ -296,10 +304,13 @@ def chamber() -> dict:
     }
 
 
-def ballot(provider_id: str, token: str) -> dict:
+def ballot(provider_id: str, token: str = "", *, authorized: bool = False) -> dict:
     """A provider's private ballot: its credits, what it has spent, and its votes so far."""
     with store.session() as s:
-        _check_token(s, provider_id, token)
+        if authorized:
+            _check_provider_active(s, provider_id)
+        else:
+            _check_token(s, provider_id, token)
         epoch = s.execute(text("select * from metasystem.s5_vote_epochs where status = 'open' order by epoch_id desc limit 1")).first()
         if epoch is None:
             raise ValueError("no epoch is open")
@@ -329,7 +340,14 @@ def ballot(provider_id: str, token: str) -> dict:
     }
 
 
-def cast_vote(provider_id: str, token: str, proposal_id: int, votes: int) -> dict:
+def cast_vote(
+    provider_id: str,
+    token: str,
+    proposal_id: int,
+    votes: int,
+    *,
+    authorized: bool = False,
+) -> dict:
     """Set a provider's votes on one proposal, paying votes² from its remaining credits."""
     votes = int(votes)
     if votes < 0:
@@ -337,7 +355,10 @@ def cast_vote(provider_id: str, token: str, proposal_id: int, votes: int) -> dic
     if votes > 1000:
         raise ValueError("too many votes: the cap is 1,000 on one proposal")
     with store.session() as s:
-        _check_token(s, provider_id, token)
+        if authorized:
+            _check_provider_active(s, provider_id)
+        else:
+            _check_token(s, provider_id, token)
         epoch = s.execute(text("select * from metasystem.s5_vote_epochs where status = 'open' order by epoch_id desc limit 1")).first()
         if epoch is None:
             raise ValueError("no epoch is open")
@@ -377,7 +398,7 @@ def cast_vote(provider_id: str, token: str, proposal_id: int, votes: int) -> dic
                 ),
                 {"id": int(proposal_id), "p": provider_id, "e": epoch.epoch_id, "v": votes, "c": c},
             )
-    return ballot(provider_id, token)
+    return ballot(provider_id, token, authorized=authorized)
 
 
 def voice_ledger(provider_id: str, limit: int = 100) -> dict:

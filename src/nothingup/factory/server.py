@@ -102,8 +102,23 @@ def _configure_dash_router(*, local_mode: bool) -> None:
     def q_fn(request: Request) -> dict[str, str]:
         return dict(request.query_params)
 
-    def caller_fn(_request: Request) -> str | None:
-        return "local" if local_mode else None
+    def caller_fn(request: Request) -> str | None:
+        if local_mode:
+            return "local"
+        from nothingup.app.dash import auth
+        from nothingup.viable import api_keys
+
+        who = auth.request_user(request.headers.get("cookie"))
+        if who:
+            return who
+        authorization = request.headers.get("authorization")
+        if api_keys.extract_bearer_api_key(authorization):
+            try:
+                info = auth.request_api_key_user(authorization, request.method, request.url.path)
+                return info["username"] if info else None
+            except PermissionError:
+                return None
+        return None
 
     _router.configure(
         answered=answered,
@@ -153,13 +168,30 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
         request.state.rid = uuid.uuid4().hex[:12]
         if token and request.url.path.startswith("/api/") and request.url.path != "/api/health":
             hdr = request.headers.get("x-nothingup-token", "")
-            auth = request.headers.get("authorization", "")
-            bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            auth_hdr = request.headers.get("authorization", "")
+            bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
             if hdr != token and bearer != token:
                 return JSONResponse(status_code=401, content={"error": "Missing or invalid Nothing Up API token."})
+        elif not local_mode and request.url.path.startswith("/api/"):
+            from nothingup.app.dash import auth
+            from nothingup.viable import api_keys
+
+            auth_hdr = request.headers.get("authorization")
+            if api_keys.extract_bearer_api_key(auth_hdr):
+                try:
+                    info = await asyncio.to_thread(
+                        auth.request_api_key_user,
+                        auth_hdr,
+                        request.method,
+                        request.url.path,
+                    )
+                except PermissionError as exc:
+                    return JSONResponse(status_code=403, content={"error": str(exc)})
+                if info is None:
+                    return JSONResponse(status_code=401, content={"error": "API key is invalid or revoked"})
         return await call_next(request)
 
-    # --- Core status & local auth ---
+    # --- Core status & auth ---
 
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
@@ -170,26 +202,27 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             "local_mode": local_mode,
         }
 
-    @app.get("/api/login")
-    def api_login() -> dict[str, Any]:
-        if local_mode:
+    if local_mode:
+        @app.get("/api/login")
+        def api_login_local() -> dict[str, Any]:
             return {
                 "logged_in": True,
                 "username": "local",
+                "email": None,
                 "configured": True,
                 "has_passkey": False,
                 "role": "owner",
                 "role_label": "Local Operator",
                 "monthly_credit_usd": 0,
+                "orgs": [],
+                "active_org_id": None,
+                "needs_passkey_prompt": False,
                 "local_mode": True,
             }
-        return {
-            "logged_in": False,
-            "username": None,
-            "configured": True,
-            "has_passkey": False,
-            "monthly_credit_usd": 0,
-        }
+    else:
+        from nothingup.factory.auth_routes import build_auth_router
+
+        app.include_router(build_auth_router())
 
     # --- Unified Factory meta, hardware, schema, and local SQLite endpoints ---
 

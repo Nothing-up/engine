@@ -13,19 +13,36 @@ column now and then); a model without it is one where an extra key is a change w
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict
 
 
+class OrgMembership(BaseModel):
+    """One organisation membership linked to a signed-in account."""
+
+    id: str
+    slug: str
+    name: str
+    kind: Literal["datacentre", "startup", "university", "operator"]
+    role: Literal["admin", "ops", "viewer"]
+    provider_id: str | None = None
+
+
 class LoginStatus(BaseModel):
-    """GET /api/login: who is logged in, their role & monthly training credit, and whether any passkey is registered."""
+    """GET /api/login: who is logged in, their email, role, org memberships, and passkey state."""
 
     logged_in: bool
     username: str | None
+    email: str | None = None
     configured: bool
     has_passkey: bool = False
     role: str | None = None
     role_label: str | None = None
     monthly_credit_usd: float = 0.0
+    orgs: list[OrgMembership] = []
+    active_org_id: str | None = None
+    needs_passkey_prompt: bool | None = None
 
 
 class SponsorPoolBadge(BaseModel):
@@ -117,13 +134,131 @@ class TrainingQuotaReport(BaseModel):
 
 
 class LoginResult(BaseModel):
-    """POST /api/login, /api/logout, and passkey verify routes: the login's answer (the error bodies are separate shapes)."""
+    """POST /api/login, /api/logout, email OTP verify, and passkey verify routes."""
 
     logged_in: bool
     username: str | None = None
+    email: str | None = None
+    configured: bool | None = None
+    has_passkey: bool | None = None
     role: str | None = None
     role_label: str | None = None
     monthly_credit_usd: float | None = None
+    orgs: list[OrgMembership] = []
+    active_org_id: str | None = None
+    needs_passkey_prompt: bool | None = None
+
+
+class InvitePreview(BaseModel):
+    """GET /api/login/invite: preview of a pending organisation invite."""
+
+    valid: bool
+    email: str | None = None
+    org_name: str
+    org_id: str
+    role: Literal["admin", "ops", "viewer"]
+
+
+class EmailCodeInviteSummary(BaseModel):
+    """Invite context returned alongside POST /api/login/email/request."""
+
+    org_name: str
+    org_id: str
+    role: Literal["admin", "ops", "viewer"]
+
+
+class EmailCodeRequestResponse(BaseModel):
+    """POST /api/login/email/request: confirmation that a 6-digit verification code was sent."""
+
+    sent: bool
+    expires_in: int = 600
+    is_new: bool = False
+    invite: EmailCodeInviteSummary | None = None
+
+
+class ApiKeyInfo(BaseModel):
+    """Metadata for one active scoped API key (secret is never returned again)."""
+
+    id: str
+    label: str
+    prefix: str
+    scope: Literal["full", "inference", "training"]
+    created_at: str | None = None
+    last_used_at: str | None = None
+
+
+class ApiKeyList(BaseModel):
+    """GET /api/settings/api-keys: active API keys for the signed-in user."""
+
+    keys: list[ApiKeyInfo]
+
+
+class ApiKeyCreateResponse(BaseModel):
+    """POST /api/settings/api-keys: newly minted API key (full secret shown once) and metadata."""
+
+    key: str
+    info: ApiKeyInfo
+
+
+class BillingProfile(BaseModel):
+    """GET/POST /api/settings/billing-profile: deferred tax country and optional ABN/VAT number."""
+
+    country: str
+    tax_id: str = ""
+
+
+class PartnerNode(BaseModel):
+    """One attached GPU host reporting to the Nothing Up scheduler."""
+
+    id: str
+    name: str
+    facility: str
+    gpu_model: str
+    gpus_total: int
+    gpus_active: int
+    status: Literal["online", "draining", "offline"]
+    pue: float | None = None
+    active_job: str | None = None
+
+
+class PartnerOverview(BaseModel):
+    """GET /api/partner/overview: live GPU utilisation, active workloads, credits, and nodes."""
+
+    org: OrgMembership
+    utilisation_pct: float
+    gpus_total: int
+    gpus_active: int
+    gpu_hours_month: float
+    training_jobs_active: int
+    inference_jobs_active: int
+    verified_tokens: int
+    credits_earned: int
+    credits_balance: int
+    nodes: list[PartnerNode]
+    updated_at: str | None = None
+
+
+class OrgMemberInfo(BaseModel):
+    """One active member or pending invite in a Data Centre partner organisation."""
+
+    id: str
+    email: str
+    username: str | None = None
+    role: Literal["admin", "ops", "viewer"]
+    status: Literal["active", "invited"]
+    created_at: str | None = None
+
+
+class OrgMemberList(BaseModel):
+    """GET /api/partner/orgs/{org_id}/members: active members and pending invites."""
+
+    members: list[OrgMemberInfo]
+
+
+class OrgInviteResponse(BaseModel):
+    """POST /api/partner/orgs/{org_id}/invites: newly created invite member entry."""
+
+    member: OrgMemberInfo
 
 
 class PasskeyInfo(BaseModel):

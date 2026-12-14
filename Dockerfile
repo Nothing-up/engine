@@ -4,8 +4,9 @@ WORKDIR /app
 
 RUN pip install --no-cache-dir uv
 
-COPY pyproject.toml LICENSE README.md ./
+COPY pyproject.toml LICENSE README.md alembic.ini ./
 COPY src ./src
+COPY migrations ./migrations
 
 RUN uv pip install --system --no-cache ".[store]" 2>/dev/null || uv pip install --system --no-cache .
 

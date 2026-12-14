@@ -143,9 +143,21 @@ def session() -> Session:
 BASELINE_REVISION = "e5f6a7b8c9d0"  # the baseline SQL carries the 1 December bindings (run_stages, runs.charter_*, books.filetype)
 
 
+def _resolve_migration_path(rel: str):
+    from pathlib import Path
+
+    p = paths.resolve(rel)
+    if p.exists():
+        return p
+    alt = Path(__file__).resolve().parents[4] / rel
+    if alt.exists():
+        return alt
+    return p
+
+
 def _bootstrap_baseline() -> bool:
     """Fast-path load of `baseline_pg18.sql` on a completely empty database (< 0.5 s)."""
-    baseline = paths.resolve("migrations/baseline_pg18.sql")
+    baseline = _resolve_migration_path("migrations/baseline_pg18.sql")
     if not baseline.exists():
         return False
     with engine().connect() as conn:
@@ -182,8 +194,8 @@ def migrate() -> None:
     from alembic.config import Config
 
     _bootstrap_baseline()
-    cfg = Config(str(paths.resolve("alembic.ini")))
-    cfg.set_main_option("script_location", str(paths.resolve("migrations")))
+    cfg = Config(str(_resolve_migration_path("alembic.ini")))
+    cfg.set_main_option("script_location", str(_resolve_migration_path("migrations")))
     command.upgrade(cfg, "head")
 
 
@@ -195,8 +207,8 @@ def _script_directory():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    cfg = Config(str(paths.resolve("alembic.ini")))
-    cfg.set_main_option("script_location", str(paths.resolve("migrations")))
+    cfg = Config(str(_resolve_migration_path("alembic.ini")))
+    cfg.set_main_option("script_location", str(_resolve_migration_path("migrations")))
     return ScriptDirectory.from_config(cfg)
 
 

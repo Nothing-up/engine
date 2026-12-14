@@ -32,18 +32,33 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import re
 import secrets
 import sys
+import threading
 import time
+from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
 
 from sqlalchemy import text
 
-from nothingup.viable import store
+from nothingup.viable import api_keys, mail, orgs, pricing, store
 
 COOKIE = "thorp_login"
 MAX_AGE = 30 * 24 * 3600
 ITERATIONS = 600_000
+OTP_TTL_SECONDS = 600
+OTP_MAX_ATTEMPTS = 5
+OTP_RATE_LIMIT = 5
+OTP_RATE_WINDOW_SECONDS = 900
+_TAX_ID_RE = re.compile(r"^[A-Za-z0-9 .-]{2,32}$")
+_USERNAME_CLEAN_RE = re.compile(r"[^a-z0-9_-]+")
+_OTP_RATE_LOCK = threading.Lock()
+_OTP_RATE_BUCKETS: dict[str, list[float]] = {}
+
+
+class RateLimitError(RuntimeError):
+    """Raised when an email or IP exceeds the OTP request rate limit (HTTP 429)."""
 
 # The reads answered without the cookie: what the public edition (frontend/src/lib/edition.ts) needs. Anything under
 # /api/ that is not here needs the login (24 November, audit #1: "unclassified = owner"). The public site keeps the
@@ -66,6 +81,7 @@ PUBLIC_GET: frozenset[str] = frozenset(
         "/api/images",
         "/api/image",
         "/api/login",
+        "/api/login/invite",
         "/api/docs",
         "/api/doc",
         "/api/decisions",
@@ -225,6 +241,8 @@ PUBLIC_POST: frozenset[str] = frozenset(
         # logging in and out
         "/api/login",
         "/api/logout",
+        "/api/login/email/request",
+        "/api/login/email/verify",
         "/api/login/passkey/options",
         "/api/login/passkey/verify",
         "/api/login/passkey/setup/options",
@@ -297,11 +315,14 @@ OWN_CREDENTIAL_POST_PREFIXES: tuple[str, ...] = ("/api/onboard/",)
 # `founder` accounts are customer/cohort builders (NOT fleet operators): they reach self-scoped
 # `/api/factory/*` and `/api/settings/*` routes via `ACCOUNT_GET`/`ACCOUNT_POST` without unlocking
 # operator fleet, drone, global spend log, or LMS reviewer APIs.
-OPERATOR_ROLES: frozenset[str] = frozenset({"sovereign", "operator", "auditor"})
+OPERATOR_ROLES: frozenset[str] = frozenset({"sovereign", "operator", "auditor", "admin"})
 
 ACCOUNT_GET: frozenset[str] = frozenset({
     "/api/login/passkeys",
     "/api/settings/training_quota",
+    "/api/settings/api-keys",
+    "/api/settings/billing-profile",
+    "/api/partner/overview",
     "/api/factory/templates",
     "/api/factory/jobs",
     "/api/factory/teaching/jobs",
@@ -312,6 +333,9 @@ ACCOUNT_POST: frozenset[str] = frozenset({
     "/api/login/passkey/register/options",
     "/api/login/passkey/register/verify",
     "/api/login/passkey/delete",
+    "/api/settings/api-keys",
+    "/api/settings/api-keys/revoke",
+    "/api/settings/billing-profile",
     "/api/factory/inspect",
     "/api/factory/register",
     "/api/factory/jobs/cancel",
@@ -326,9 +350,11 @@ ACCOUNT_POST: frozenset[str] = frozenset({
     "/api/factory/pipelines/delete",
 })
 
+ACCOUNT_PREFIXES: tuple[str, ...] = ("/api/partner/",)
+
 
 def is_operator_role(role: str | None) -> bool:
-    """True when `role` is an operator/privileged role (`founder`, `sovereign`, `operator`, `auditor`)."""
+    """True when `role` is an operator/privileged role (`sovereign`, `operator`, `auditor`, `admin`)."""
     return str(role or "").strip().lower() in OPERATOR_ROLES
 
 
@@ -340,13 +366,35 @@ def is_operator(username: str | None) -> bool:
 
 
 def is_account_route(method: str, path: str) -> bool:
-    """True for self-service account routes any signed-in user (including `learner`) may call."""
+    """True for self-service account & partner portal routes any signed-in user may call."""
     m = method.upper()
+    if path.startswith(ACCOUNT_PREFIXES):
+        return True
     if m in ("GET", "HEAD"):
         return path in ACCOUNT_GET
     if m == "POST":
         return path in ACCOUNT_POST
     return False
+
+
+def required_api_key_scope(method: str, path: str) -> str:
+    """Which `public.api_keys.scope` (`inference`, `training`, or `full`) permits a bearer API key on `path`."""
+    if path in ("/v1/models", "/v1/chat/completions", "/api/chat/stream") or path.startswith("/api/chat/"):
+        return "inference"
+    if (
+        path.startswith("/api/factory/")
+        or path.startswith("/api/runs")
+        or path in ("/api/run", "/api/metrics", "/api/evals", "/api/queue", "/api/settings/training_quota")
+    ):
+        return "training"
+    return "full"
+
+
+def is_api_key_builder_route(method: str, path: str) -> bool:
+    """True when a valid scoped `nu_...` API key from a builder/partner may access `path` in internet mode."""
+    if is_account_route(method, path):
+        return True
+    return path in ("/v1/models", "/v1/chat/completions", "/api/chat/stream") or path.startswith("/api/factory/")
 
 
 def needs_login(method: str, path: str) -> bool:
@@ -382,7 +430,8 @@ def _row(username: str, *, fresh: bool = False) -> dict | None:
     with store.session() as s:
         r = s.execute(
             text(
-                "select username, salt, hash, iterations, secret, role, monthly_credit_usd, sponsor_pool_id "
+                "select username, salt, hash, iterations, secret, role, monthly_credit_usd, "
+                "sponsor_pool_id, email, billing_country, billing_tax_id "
                 "from public.dash_logins where username = :u"
             ),
             {"u": username},
@@ -392,33 +441,351 @@ def _row(username: str, *, fresh: bool = False) -> dict | None:
     return dict(val) if val else None
 
 
+def invalidate_cache(username: str | None = None) -> None:
+    if username is None:
+        _LOGIN_ROW_CACHE.clear()
+    else:
+        _LOGIN_ROW_CACHE.pop(username, None)
+
+
 def user_profile(username: str | None) -> dict[str, object]:
-    """Return role, monthly training credit, and optional sponsor_pool_id for `username`."""
+    """Return role, email, org memberships, monthly training credit, and optional sponsor_pool_id for `username`."""
     from nothingup.viable import rbac
 
     if not username:
-        return {"username": None, "role": None, "role_label": None, "monthly_credit_usd": 0.0, "sponsor_pool_id": None}
+        return {
+            "username": None,
+            "email": None,
+            "role": None,
+            "role_label": None,
+            "monthly_credit_usd": 0.0,
+            "sponsor_pool_id": None,
+            "orgs": [],
+            "active_org_id": None,
+        }
     r = _row(username)
     if not r:
         return {
             "username": username,
+            "email": None,
             "role": "learner",
             "role_label": rbac.role_label("learner"),
             "monthly_credit_usd": 0.0,
             "sponsor_pool_id": None,
+            "orgs": [],
+            "active_org_id": None,
         }
     role = str(r.get("role") or "learner").strip().lower()
     role_default = rbac.monthly_quota_for_role(role)
     credit = float(r.get("monthly_credit_usd") or 0.0)
     if credit < role_default:
         credit = role_default
+    user_orgs = orgs.list_user_orgs(username)
+    dc_orgs = [o for o in user_orgs if o.get("kind") == "datacentre"]
+    active_org_id = dc_orgs[0]["id"] if dc_orgs else (user_orgs[0]["id"] if user_orgs else None)
     return {
         "username": username,
+        "email": str(r["email"]) if r.get("email") else None,
         "role": role,
         "role_label": rbac.role_label(role),
         "monthly_credit_usd": credit,
         "sponsor_pool_id": r.get("sponsor_pool_id"),
+        "orgs": user_orgs,
+        "active_org_id": active_org_id,
     }
+
+
+def get_billing_profile(username: str) -> dict[str, str]:
+    """Return `{country, tax_id}` for `username` from `public.dash_logins`."""
+    r = _row(username, fresh=True)
+    if not r:
+        return {"country": "AU", "tax_id": ""}
+    country = str(r.get("billing_country") or "AU").strip().upper() or "AU"
+    tax_id = str(r.get("billing_tax_id") or "").strip()
+    return {"country": country, "tax_id": tax_id}
+
+
+def set_billing_profile(username: str, country: str, tax_id: str = "") -> dict[str, str]:
+    """Validate 2-letter ISO country code + optional tax ID and persist on `public.dash_logins`."""
+    cc = pricing.country_code(country)
+    if not cc:
+        raise ValueError("country must be a two-letter ISO code, such as AU, NZ or DE")
+    tid = str(tax_id or "").strip()
+    if tid and not _TAX_ID_RE.fullmatch(tid):
+        raise ValueError("tax_id must be 2 to 32 letters, digits, spaces, dots or dashes")
+    with store.session() as s:
+        res = s.execute(
+            text(
+                "update public.dash_logins "
+                "set billing_country = :cc, billing_tax_id = :tid "
+                "where username = :u"
+            ),
+            {"cc": cc, "tid": tid, "u": username},
+        )
+        if not res.rowcount:
+            raise LookupError(f"no login called {username}")
+        s.execute(
+            text("update public.accounts set country = :cc, tax_id = :tid where handle = :u"),
+            {"cc": cc, "tid": tid or None, "u": username},
+        )
+        s.commit()
+    _LOGIN_ROW_CACHE.pop(username, None)
+    return {"country": cc, "tax_id": tid}
+
+
+def _otp_rate_check(email: str, client_ip: str = "") -> None:
+    now = time.monotonic()
+    keys = [f"email:{email}"]
+    if client_ip:
+        keys.append(f"ip:{client_ip}")
+    with _OTP_RATE_LOCK:
+        for k in keys:
+            recent = [t for t in _OTP_RATE_BUCKETS.get(k, []) if now - t < OTP_RATE_WINDOW_SECONDS]
+            if len(recent) >= OTP_RATE_LIMIT:
+                _OTP_RATE_BUCKETS[k] = recent
+                raise RateLimitError("too many verification code requests; please wait a few minutes")
+        for k in keys:
+            recent = [t for t in _OTP_RATE_BUCKETS.get(k, []) if now - t < OTP_RATE_WINDOW_SECONDS]
+            recent.append(now)
+            _OTP_RATE_BUCKETS[k] = recent
+        if len(_OTP_RATE_BUCKETS) > 4096:
+            for k in [k for k, v in _OTP_RATE_BUCKETS.items() if not v][:1024]:
+                _OTP_RATE_BUCKETS.pop(k, None)
+
+
+def clear_otp_rate_limits() -> None:
+    with _OTP_RATE_LOCK:
+        _OTP_RATE_BUCKETS.clear()
+
+
+def _hash_otp_code(code: str, salt: bytes) -> str:
+    mac = hmac.new(salt, code.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{salt.hex()}:{mac}"
+
+
+def _verify_otp_hash(code: str, stored: str) -> bool:
+    try:
+        salt_hex, expected_mac = stored.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+    actual = hmac.new(salt, code.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(actual, expected_mac)
+
+
+def _derive_unique_username(s, email: str, requested: str | None = None) -> str:
+    raw = str(requested or "").strip().lower() or email.split("@", 1)[0].lower()
+    base = _USERNAME_CLEAN_RE.sub("-", raw).strip("-_")[:26]
+    if len(base) < 2 or not base[0].isalnum():
+        base = "u-" + (base or secrets.token_hex(3))
+    candidate = base[:32]
+    for _ in range(12):
+        exists = s.execute(
+            text("select exists (select 1 from public.dash_logins where lower(username) = lower(:u))"),
+            {"u": candidate},
+        ).scalar()
+        if not exists:
+            return candidate
+        suffix = secrets.token_hex(2)
+        candidate = f"{base[:27]}-{suffix}"
+    return f"u-{secrets.token_hex(6)}"
+
+
+def request_email_code(email: str, *, invite_token: str | None = None, client_ip: str = "") -> dict:
+    """Generate and email a 6-digit OTP verification code (10m TTL, rate limited 5/15m)."""
+    clean_email = orgs.clean_email(email)
+    _otp_rate_check(clean_email, client_ip)
+
+    invite_summary: dict | None = None
+    invite_token_hash: str | None = None
+
+    if invite_token and invite_token.strip():
+        inv = orgs.lookup_invite(invite_token)
+        if inv["email"].lower() != clean_email:
+            raise ValueError("this invite was sent to a different email address")
+        invite_token_hash = orgs.hash_token(invite_token)
+        invite_summary = {"org_name": inv["org_name"], "org_id": inv["org_id"], "role": inv["role"]}
+    else:
+        pending = orgs.pending_invite_for_email(clean_email)
+        if pending:
+            invite_summary = {
+                "org_name": pending["org_name"],
+                "org_id": pending["org_id"],
+                "role": pending["role"],
+            }
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_hash = _hash_otp_code(code, secrets.token_bytes(16))
+    expires_at = datetime.now(UTC) + timedelta(seconds=OTP_TTL_SECONDS)
+
+    with store.session() as s:
+        recent_db = int(
+            s.execute(
+                text(
+                    "select count(*)::int from public.email_otp_codes "
+                    "where lower(email) = :e and created_at > now() - interval '15 minutes'"
+                ),
+                {"e": clean_email},
+            ).scalar()
+            or 0
+        )
+        if recent_db >= OTP_RATE_LIMIT:
+            raise RateLimitError("too many verification code requests; please wait a few minutes")
+
+        is_new = not bool(
+            s.execute(
+                text("select exists (select 1 from public.dash_logins where lower(email) = :e)"),
+                {"e": clean_email},
+            ).scalar()
+        )
+        s.execute(
+            text(
+                "update public.email_otp_codes set consumed_at = now() "
+                "where lower(email) = :e and consumed_at is null"
+            ),
+            {"e": clean_email},
+        )
+        s.execute(
+            text(
+                "insert into public.email_otp_codes (email, code_hash, invite_token_hash, expires_at) "
+                "values (:e, :h, :ith, :exp)"
+            ),
+            {"e": clean_email, "h": code_hash, "ith": invite_token_hash, "exp": expires_at},
+        )
+        s.commit()
+
+    mail.send_login_code(clean_email, code, expires_minutes=OTP_TTL_SECONDS // 60)
+    return {
+        "sent": True,
+        "expires_in": OTP_TTL_SECONDS,
+        "is_new": is_new,
+        "invite": invite_summary,
+    }
+
+
+def verify_email_code(
+    email: str,
+    code: str,
+    *,
+    username: str | None = None,
+    invite_token: str | None = None,
+) -> str:
+    """Verify a 6-digit email OTP, create the account if new, accept invites, and return `username`."""
+    clean_email = orgs.clean_email(email)
+    clean_code = re.sub(r"\s+", "", str(code or "")).strip()
+    if len(clean_code) != 6 or not clean_code.isdigit():
+        raise ValueError("verification code must be 6 digits")
+
+    explicit_invite: dict | None = None
+    explicit_invite_hash: str | None = None
+    if invite_token and invite_token.strip():
+        explicit_invite = orgs.lookup_invite(invite_token)
+        if explicit_invite["email"].lower() != clean_email:
+            raise ValueError("this invite was sent to a different email address")
+        explicit_invite_hash = orgs.hash_token(invite_token)
+
+    with store.session() as s:
+        otp = (
+            s.execute(
+                text(
+                    "select id, code_hash, invite_token_hash, attempts, expires_at "
+                    "from public.email_otp_codes "
+                    "where lower(email) = :e and consumed_at is null "
+                    "order by created_at desc limit 1 for update"
+                ),
+                {"e": clean_email},
+            )
+            .mappings()
+            .first()
+        )
+        if not otp or otp["expires_at"] <= datetime.now(UTC) or int(otp["attempts"]) >= OTP_MAX_ATTEMPTS:
+            raise PermissionError("verification code is invalid or expired")
+
+        if not _verify_otp_hash(clean_code, str(otp["code_hash"])):
+            next_attempts = int(otp["attempts"]) + 1
+            if next_attempts >= OTP_MAX_ATTEMPTS:
+                s.execute(
+                    text(
+                        "update public.email_otp_codes "
+                        "set attempts = :a, consumed_at = now() where id = :id"
+                    ),
+                    {"a": next_attempts, "id": otp["id"]},
+                )
+            else:
+                s.execute(
+                    text("update public.email_otp_codes set attempts = :a where id = :id"),
+                    {"a": next_attempts, "id": otp["id"]},
+                )
+            s.commit()
+            raise PermissionError("verification code is invalid or expired")
+
+        s.execute(
+            text("update public.email_otp_codes set consumed_at = now() where id = :id"),
+            {"id": otp["id"]},
+        )
+        otp_invite_hash = explicit_invite_hash or (str(otp["invite_token_hash"]) if otp["invite_token_hash"] else None)
+
+        existing = (
+            s.execute(
+                text("select username from public.dash_logins where lower(email) = :e"),
+                {"e": clean_email},
+            )
+            .mappings()
+            .first()
+        )
+        if existing:
+            resolved_user = str(existing["username"])
+        else:
+            pending_dc = False
+            if explicit_invite and explicit_invite.get("org_kind") == "datacentre":
+                pending_dc = True
+            else:
+                pending_dc = bool(
+                    s.execute(
+                        text(
+                            "select exists ("
+                            "  select 1 from public.org_invites i "
+                            "  join public.orgs o on o.id = i.org_id "
+                            "  where lower(i.email) = :e and o.kind = 'datacentre' "
+                            "    and i.accepted_at is null and i.revoked_at is null and i.expires_at > now()"
+                            ")"
+                        ),
+                        {"e": clean_email},
+                    ).scalar()
+                )
+            new_role = "partner" if pending_dc else "builder"
+            resolved_user = _derive_unique_username(s, clean_email, requested=username)
+            s.execute(
+                text(
+                    "insert into public.dash_logins "
+                    "(username, email, salt, hash, iterations, secret, role, monthly_credit_usd, "
+                    " billing_country, billing_tax_id) "
+                    "values (:u, :email, :salt, :hash, :it, :secret, :role, 0.0, 'AU', '')"
+                ),
+                {
+                    "u": resolved_user,
+                    "email": clean_email,
+                    "salt": secrets.token_bytes(16),
+                    "hash": secrets.token_bytes(32),
+                    "it": ITERATIONS,
+                    "secret": secrets.token_bytes(32),
+                    "role": new_role,
+                },
+            )
+        s.commit()
+
+    orgs.accept_invites_for_verified_email(resolved_user, clean_email, invite_token_hash=otp_invite_hash)
+    _LOGIN_ROW_CACHE.pop(resolved_user, None)
+    return resolved_user
+
+
+def request_api_key_user(authorization: str | None, method: str, path: str) -> dict | None:
+    """Authenticate an `Authorization: Bearer nu_...` header and enforce scope for `(method, path)`."""
+    raw_key = api_keys.extract_bearer_api_key(authorization)
+    if not raw_key:
+        return None
+    req_scope = required_api_key_scope(method, path)
+    return api_keys.verify_api_key(raw_key, required_scope=req_scope)
 
 
 def set_role(username: str, role: str, monthly_credit_usd: float | None = None) -> dict[str, object]:
@@ -546,21 +913,147 @@ def request_user(cookie_header: str | None) -> str | None:
 
 
 def set_cookie(tok: str, secure: bool = False) -> str:
-    """The login cookie. `Secure` is set when the browser reached the dash over HTTPS (24 November, audit #1): without
-    it a deployment behind TLS still lets the cookie travel in the clear on any plain-http request."""
-    return f"{COOKIE}={tok}; Path=/; Max-Age={MAX_AGE}; HttpOnly; SameSite=Strict" + ("; Secure" if secure else "")
+    """The login cookie. `SameSite=Lax` allows top-level link navigations while blocking cross-site POSTs;
+    `Secure` is set when the browser reached the dash over HTTPS."""
+    return f"{COOKIE}={tok}; Path=/; Max-Age={MAX_AGE}; HttpOnly; SameSite=Lax" + ("; Secure" if secure else "")
 
 
 def clear_cookie() -> str:
-    return f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+    return f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+
+
+def credentials_path():
+    """Path to `~/.config/thorp/credentials.json` (override with `THORP_CREDENTIALS_PATH` or `NOTHINGUP_CREDENTIALS_PATH`)."""
+    import os
+    from pathlib import Path
+
+    override = (os.environ.get("NOTHINGUP_CREDENTIALS_PATH") or os.environ.get("THORP_CREDENTIALS_PATH") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "thorp" / "credentials.json"
+
+
+def save_cli_credentials(
+    *,
+    api_url: str,
+    api_key: str,
+    scope: str = "full",
+    username: str | None = None,
+    email: str | None = None,
+) -> str:
+    """Persist a scoped `nu_...` API key with mode 0600."""
+    import json
+    import os
+
+    path = credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "api_url": api_url.rstrip("/"),
+        "api_key": api_key,
+        "scope": scope,
+        "username": username,
+        "email": email,
+        "saved_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    return str(path)
+
+
+def _cli_post_json(url: str, body: dict, *, cookie: str = "") -> tuple[int, dict, str]:
+    import json
+    import urllib.error
+    import urllib.request
+
+    headers = {"Content-Type": "application/json"}
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read() or b"{}"), resp.headers.get("Set-Cookie") or ""
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}"), ""
+
+
+def _cli_login(argv: list[str]) -> int:
+    import socket
+    import webbrowser
+
+    p = argparse.ArgumentParser(prog="nothingup login", description="authenticate the CLI and save a scoped API key")
+    p.add_argument("--url", default=mail.site_url(), help="Nothing Up base URL (default: SITE_URL or https://nothingup.org)")
+    p.add_argument("--email", default="", help="email address for 6-digit verification code sign-in")
+    p.add_argument("--scope", choices=["full", "inference", "training"], default="full", help="API key scope")
+    p.add_argument("--label", default=f"nothingup-cli ({socket.gethostname()})", help="API key label")
+    p.add_argument("--browser", action="store_true", help="open /login?next=/settings/keys in the browser and paste an API key")
+    p.add_argument("--no-browser", action="store_true", help="do not launch a web browser")
+    a = p.parse_args(argv)
+    base = a.url.rstrip("/")
+
+    if a.browser:
+        target = f"{base}/login?next=/settings/keys"
+        print(f"Sign in and create a {a.scope!r} API key at:\n  {target}")
+        if not a.no_browser:
+            webbrowser.open(target)
+        raw_key = getpass.getpass("Paste your nu_... API key: ").strip()
+        if not raw_key.startswith("nu_"):
+            print("error: expected an API key starting with nu_", file=sys.stderr)
+            return 1
+        saved = save_cli_credentials(api_url=base, api_key=raw_key, scope=a.scope)
+        print(f"Saved credentials to {saved}")
+        return 0
+
+    email = (a.email or input("Email address: ")).strip().lower()
+    if not email:
+        print("error: email address is required", file=sys.stderr)
+        return 1
+
+    status, res, _ = _cli_post_json(f"{base}/api/login/email/request", {"email": email})
+    if status != 200:
+        print(f"error: {res.get('error') or f'HTTP {status}'}", file=sys.stderr)
+        return 1
+    print(f"Sent a 6-digit verification code to {email} (expires in {res.get('expires_in', 600) // 60} min).")
+    code = input("6-digit verification code: ").strip()
+    status, login_res, set_cookie_hdr = _cli_post_json(
+        f"{base}/api/login/email/verify",
+        {"email": email, "code": code},
+    )
+    if status != 200 or not set_cookie_hdr:
+        print(f"error: {login_res.get('error') or f'HTTP {status}'}", file=sys.stderr)
+        return 1
+    session_cookie = set_cookie_hdr.split(";", 1)[0]
+    status, key_res, _ = _cli_post_json(
+        f"{base}/api/settings/api-keys",
+        {"label": a.label, "scope": a.scope},
+        cookie=session_cookie,
+    )
+    if status != 200 or not key_res.get("key"):
+        print(f"error: {key_res.get('error') or f'HTTP {status}'}", file=sys.stderr)
+        return 1
+    saved = save_cli_credentials(
+        api_url=base,
+        api_key=str(key_res["key"]),
+        scope=a.scope,
+        username=login_res.get("username"),
+        email=login_res.get("email") or email,
+    )
+    print(f"Signed in as {login_res.get('username') or email} and saved {a.scope!r} API key to {saved}")
+    return 0
 
 
 def main(argv: list[str]) -> int:
-    """`thorp login passkey [username]` mints a one-time passkey enrollment link; `remove`; `list`."""
+    """`nothingup login` (builder CLI auth), `passkey`, `set`, `remove`, `list`."""
     from nothingup.app.dash import passkey
 
-    p = argparse.ArgumentParser(prog="thorp login", description="the dashboard's passkey login")
+    subcommands = {"cli", "passkey", "set", "remove", "list"}
+    if not argv or (argv[0] not in subcommands and argv[0] not in ("-h", "--help")):
+        return _cli_login(argv)
+    if argv[0] == "cli":
+        return _cli_login(argv[1:])
+
+    p = argparse.ArgumentParser(prog="nothingup login", description="CLI authentication and passkey management")
     sub = p.add_subparsers(dest="what", required=True)
+    sub.add_parser("cli", help="sign in with email OTP or browser and save a scoped API key")
     sp = sub.add_parser("passkey", help="mint a one-time passkey enrollment link (no password needed)")
     sp.add_argument("username", nargs="?", default="justin")
     sp.add_argument("--url", default="http://localhost:4321", help="dashboard base URL")
