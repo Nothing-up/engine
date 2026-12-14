@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -16,7 +15,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
-import yaml
 
 try:
     import mlx.core as mx
@@ -28,10 +26,10 @@ except (
 ):  # a CUDA box without MLX: a torch voyage (thorp/train_torch.py) needs none of it
     mx = nn = optim = tree_flatten = tree_map = tree_unflatten = cast(Any, None)
 
-from nothingup.kernel import paths, protocols, spec as run_spec_mod, train_common
-from nothingup.kernel.spec import NOT_HASHED, canonical, run_id
-from nothingup.kernel.train_common import load_spec, set_name
+from nothingup.kernel import paths, protocols, train_common
+from nothingup.kernel import spec as run_spec_mod
 from nothingup.kernel.models.backend import backend_of
+from nothingup.kernel.spec import NOT_HASHED, canonical, run_id  # noqa: F401
 from nothingup.kernel.step_mlx import (  # noqa: F401
     _AT_END_PREFIX,
     AT_END,
@@ -118,6 +116,7 @@ from nothingup.kernel.step_mlx import (  # noqa: F401
     waive_offline,
     writers_deferred,
 )
+from nothingup.kernel.train_common import load_spec, set_name
 
 coordinated = protocols.hook_proxy("coordinated_mod")
 evaluators = protocols.hook_proxy("evaluators_mod")
@@ -1023,7 +1022,7 @@ def rescore(
     resolver: ListResolver = gutenberg_resolver,
     rec: Any | None = None,
     log=print,
-    canonical: bool = False,
+    canonical: bool = False,  # noqa: F811
     step: int | None = None,
 ) -> int:
     """Re-run the evaluators on a run's latest checkpoint (or the one at `step`); returns the step scored.

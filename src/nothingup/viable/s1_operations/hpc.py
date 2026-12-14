@@ -43,6 +43,8 @@ from typing import Any
 
 from nothingup.kernel import paths
 from nothingup.kernel import spec as spec_mod
+from nothingup.viable.s1_operations.slurm import format_walltime as _format_walltime
+from nothingup.viable.s1_operations.slurm import render_sbatch_headers
 
 DEFAULT_CUDA_SIF_URI = "docker://ghcr.io/demitonapp/thorp-box:latest"
 DEFAULT_ROCM_SIF_URI = "docker://rocm/pytorch:rocm6.2.4_ubuntu22.04_py3.10_pytorch_release_2.4.0"
@@ -314,10 +316,6 @@ def starter_spec_for_class(model_class: str, *, name: str | None = None, target:
     if name and name.strip():
         doc["name"] = name.strip()[:80]
     return doc
-
-
-from nothingup.viable.s1_operations.slurm import format_walltime as _format_walltime
-from nothingup.viable.s1_operations.slurm import render_sbatch_headers
 
 
 def _clean_project(project: str, default: str) -> str:

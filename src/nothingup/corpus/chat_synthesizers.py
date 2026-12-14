@@ -17,7 +17,11 @@ from __future__ import annotations
 import random
 
 from nothingup.corpus import turns
-from nothingup.corpus.library_builder import ArtifactSpec, LibraryBuilder, check_au_english_and_voice
+from nothingup.corpus.library_builder import (
+    ArtifactSpec,
+    LibraryBuilder,
+    check_au_english_and_voice,
+)
 
 
 def _format_dialogue(exchanges: list[tuple[str, str]]) -> str:

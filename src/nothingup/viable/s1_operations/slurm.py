@@ -37,10 +37,11 @@ import shlex
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import httpx
 from sqlalchemy import text
@@ -92,7 +93,7 @@ _LEASE_COLS = (
 
 def _instance_id_for_cluster(cluster_id: str) -> int:
     """Deterministic negative integer instance ID for `metasystem.s3_spend_events.instance` (distinct from SSH pool)."""
-    digest = int.from_bytes(hashlib.sha1(f"slurm:{cluster_id}".encode("utf-8")).digest()[:4], "big")
+    digest = int.from_bytes(hashlib.sha1(f"slurm:{cluster_id}".encode()).digest()[:4], "big")
     return -(1_000_000 + (digest % 890_000))
 
 
