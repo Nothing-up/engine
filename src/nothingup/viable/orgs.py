@@ -651,11 +651,17 @@ def partner_overview(username: str, org_id: str | None = None, *, is_operator: b
         node_rows = (
             s.execute(
                 text(
-                    "select id, name, facility, gpu_model, gpus_total, gpus_active, status, pue, "
-                    "       active_job, gpu_hours_month, training_jobs_active, inference_jobs_active, updated_at "
+                    "select node_id as id, node_id as name, facility, gpu_model, "
+                    "       gpu_count as gpus_total, "
+                    "       case when gpus_active > 0 then gpus_active "
+                    "            when status = 'leased' then gpu_count else 0 end as gpus_active, "
+                    "       case status when 'idle' then 'online' when 'leased' then 'online' else status end as status, "
+                    "       pue, leased_by_run as active_job, "
+                    "       gpu_hours_month, training_jobs_active, inference_jobs_active, "
+                    "       coalesce(updated_at, created_at) as updated_at "
                     "from fleet.au_dc_nodes "
                     "where org_id = cast(:oid as uuid) or (cast(:pid as text) is not null and provider_id = cast(:pid as text)) "
-                    "order by name asc"
+                    "order by node_id asc"
                 ),
                 {"oid": org["id"], "pid": pid},
             )

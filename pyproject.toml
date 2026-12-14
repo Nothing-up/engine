@@ -23,6 +23,24 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mac = [
+    "mlx; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-lm>=0.24; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+torch = [
+    "torch>=2.5",
+    "safetensors>=0.4",
+]
+cuda = [
+    "torch>=2.5",
+    "torchao>=0.18.0; sys_platform == 'linux'",
+    "liger-kernel; sys_platform == 'linux'",
+    "fla-core>=0.6.0; sys_platform == 'linux'",
+]
+hf = [
+    "peft>=0.15",
+    "transformers>=4.50",
+]
 store = [
     "psycopg[binary]>=3.2",
     "alembic>=1.13",

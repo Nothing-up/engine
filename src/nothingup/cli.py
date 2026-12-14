@@ -210,7 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_serve = sub.add_parser("serve", help="Start the unified Factory HTTP API (used by Web, Desktop, and TUI)")
     s_serve.add_argument("--host", default="127.0.0.1")
     s_serve.add_argument("--port", type=int, default=8787)
-    s_serve.add_argument("--local", action="store_true", default=True, help="Run in standalone local SQLite mode (default)")
+    s_serve.add_argument(
+        "--local",
+        action="store_true",
+        default=None,
+        help="Run in standalone local SQLite mode (default when NOTHINGUP_PG/THORP_PG is unset)",
+    )
     s_serve.add_argument("--cloud", dest="local", action="store_false", help="Run in Postgres cloud mode")
     s_serve.add_argument("--token", default="", help="Optional API bearer token for local IPC")
     s_serve.add_argument("--log-level", default="info")

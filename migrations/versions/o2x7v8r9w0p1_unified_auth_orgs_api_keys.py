@@ -1,14 +1,14 @@
-"""Unified auth (email OTP, orgs, partner invites, scoped API keys, billing profile) and DC nodes.
+"""Unified auth (email OTP, orgs, partner invites, scoped API keys, billing profile) and DC node telemetry.
 
-Revision ID: l3a4b5c6d7e8
-Revises: k2f3a4b5c6d7
+Revision ID: o2x7v8r9w0p1
+Revises: n1w6u7q8v9o0
 Create Date: 2026-12-14 15:00:00.000000
 
-Extends `public.dash_logins` with `email`, `billing_country`, and `billing_tax_id`, and adds:
+Extends `public.dash_logins` with `email`, `billing_country`, and `billing_tax_id`, adds:
 - `public.email_otp_codes` (6-digit email verification codes with attempt limits and TTL)
 - `public.orgs`, `public.org_memberships`, `public.org_invites` (Data Centre Partner orgs & RBAC)
 - `public.api_keys` (scoped, revocable `nu_...` bearer keys)
-- `fleet.au_dc_nodes` (Australian data centre GPU node telemetry for the Partner Portal)
+and extends `fleet.au_dc_nodes` with `org_id` and live partner telemetry counters.
 """
 
 from __future__ import annotations
@@ -17,8 +17,8 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "l3a4b5c6d7e8"
-down_revision: str | Sequence[str] | None = "k2f3a4b5c6d7"
+revision: str = "o2x7v8r9w0p1"
+down_revision: str | Sequence[str] | None = "n1w6u7q8v9o0"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -30,8 +30,7 @@ def upgrade() -> None:
         ALTER TABLE public.dash_logins
             ADD COLUMN IF NOT EXISTS email text,
             ADD COLUMN IF NOT EXISTS billing_country char(2) NOT NULL DEFAULT 'AU',
-            ADD COLUMN IF NOT EXISTS billing_tax_id text NOT NULL DEFAULT '',
-            ADD COLUMN IF NOT EXISTS sponsor_pool_id text
+            ADD COLUMN IF NOT EXISTS billing_tax_id text NOT NULL DEFAULT ''
         """
     )
     op.execute(
@@ -163,27 +162,16 @@ def upgrade() -> None:
         "ON public.api_keys (username)"
     )
 
-    # 6. Australian Data Centre GPU pool nodes (for Partner Portal live fleet telemetry)
+    # 6. Extend existing fleet.au_dc_nodes with partner org ownership and live telemetry fields
     op.execute(
         """
-        CREATE TABLE IF NOT EXISTS fleet.au_dc_nodes (
-            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-            org_id uuid NULL REFERENCES public.orgs(id) ON DELETE SET NULL,
-            provider_id text NULL,
-            name text NOT NULL,
-            facility text NOT NULL DEFAULT '',
-            gpu_model text NOT NULL DEFAULT '',
-            gpus_total integer NOT NULL DEFAULT 0 CHECK (gpus_total >= 0),
-            gpus_active integer NOT NULL DEFAULT 0 CHECK (gpus_active >= 0),
-            status text NOT NULL DEFAULT 'online' CHECK (status IN ('online', 'draining', 'offline')),
-            pue double precision NULL,
-            active_job text NULL,
-            gpu_hours_month double precision NOT NULL DEFAULT 0.0 CHECK (gpu_hours_month >= 0),
-            training_jobs_active integer NOT NULL DEFAULT 0 CHECK (training_jobs_active >= 0),
-            inference_jobs_active integer NOT NULL DEFAULT 0 CHECK (inference_jobs_active >= 0),
-            updated_at timestamptz NOT NULL DEFAULT now(),
-            created_at timestamptz NOT NULL DEFAULT now()
-        )
+        ALTER TABLE fleet.au_dc_nodes
+            ADD COLUMN IF NOT EXISTS org_id uuid NULL REFERENCES public.orgs(id) ON DELETE SET NULL,
+            ADD COLUMN IF NOT EXISTS gpus_active integer NOT NULL DEFAULT 0 CHECK (gpus_active >= 0),
+            ADD COLUMN IF NOT EXISTS gpu_hours_month double precision NOT NULL DEFAULT 0.0 CHECK (gpu_hours_month >= 0),
+            ADD COLUMN IF NOT EXISTS training_jobs_active integer NOT NULL DEFAULT 0 CHECK (training_jobs_active >= 0),
+            ADD COLUMN IF NOT EXISTS inference_jobs_active integer NOT NULL DEFAULT 0 CHECK (inference_jobs_active >= 0),
+            ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now()
         """
     )
     op.execute(
@@ -197,7 +185,19 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("DROP TABLE IF EXISTS fleet.au_dc_nodes")
+    op.execute("DROP INDEX IF EXISTS fleet.au_dc_nodes_provider_id_idx")
+    op.execute("DROP INDEX IF EXISTS fleet.au_dc_nodes_org_id_idx")
+    op.execute(
+        """
+        ALTER TABLE fleet.au_dc_nodes
+            DROP COLUMN IF EXISTS updated_at,
+            DROP COLUMN IF EXISTS inference_jobs_active,
+            DROP COLUMN IF EXISTS training_jobs_active,
+            DROP COLUMN IF EXISTS gpu_hours_month,
+            DROP COLUMN IF EXISTS gpus_active,
+            DROP COLUMN IF EXISTS org_id
+        """
+    )
     op.execute("DROP TABLE IF EXISTS public.api_keys")
     op.execute("DROP TABLE IF EXISTS public.org_invites")
     op.execute("DROP TABLE IF EXISTS public.org_memberships")

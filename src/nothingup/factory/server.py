@@ -40,7 +40,7 @@ def _load_run_schema() -> dict[str, Any]:
 
 
 def _is_pg_configured() -> bool:
-    return bool(os.environ.get("NOTHINGUP_PG", "").strip())
+    return bool(os.environ.get("NOTHINGUP_PG", "").strip() or os.environ.get("THORP_PG", "").strip())
 
 
 def build_experiment_plan(

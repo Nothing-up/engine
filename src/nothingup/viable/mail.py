@@ -156,6 +156,21 @@ def _send_acs(msg: MailMessage, endpoint: str, access_key: str) -> None:
             raise RuntimeError(f"Azure Communication Services returned HTTP {resp.status}")
 
 
+def _parse_acs_connection_string(conn_str: str) -> tuple[str, str]:
+    endpoint = ""
+    access_key = ""
+    for part in conn_str.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        kl = k.strip().lower()
+        if kl == "endpoint":
+            endpoint = v.strip()
+        elif kl == "accesskey":
+            access_key = v.strip()
+    return endpoint, access_key
+
+
 def send(msg: MailMessage) -> str:
     """Deliver `msg` via the configured provider (or stdout in local mode). Returns the transport name."""
     if _TEST_SINK is not None:
@@ -167,6 +182,12 @@ def send(msg: MailMessage) -> str:
     postmark_token = (os.environ.get("POSTMARK_SERVER_TOKEN") or "").strip()
     acs_endpoint = (os.environ.get("ACS_EMAIL_ENDPOINT") or "").strip()
     acs_key = (os.environ.get("ACS_EMAIL_ACCESS_KEY") or "").strip()
+    if not (acs_endpoint and acs_key):
+        acs_conn = (os.environ.get("ACS_EMAIL_CONNECTION_STRING") or "").strip()
+        if acs_conn:
+            parsed_ep, parsed_key = _parse_acs_connection_string(acs_conn)
+            acs_endpoint = acs_endpoint or parsed_ep
+            acs_key = acs_key or parsed_key
 
     if (provider in ("", "resend")) and resend_key:
         _send_resend(msg, resend_key)
