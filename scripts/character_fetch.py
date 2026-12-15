@@ -279,69 +279,99 @@ def fetch_oa_ethics_europepmc(*, limit: int = 200, dry_run: bool = False) -> int
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    query = ch.OA_ETHICS_QUERIES[0]["query"]
+    queries = [
+        ch.OA_ETHICS_QUERIES[0]["query"],
+        '(TITLE:"moral philosophy" OR TITLE:"virtue ethics" OR TITLE:"human rights" OR TITLE:"child protection" OR TITLE:"AI ethics") AND OPEN_ACCESS:Y',
+    ]
     out_jsonl = out_dir / "europepmc-ethics.jsonl"
-    cursor = "*"
+    seen_urls: set[str] = set()
+    if out_jsonl.exists():
+        for line in out_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip():
+                try:
+                    u = str(json.loads(line).get("url") or "")
+                    if u:
+                        seen_urls.add(u)
+                except json.JSONDecodeError:
+                    continue
+
     saved = 0
     with httpx.Client(headers={"User-Agent": UA}, timeout=60, follow_redirects=True) as client:
         with out_jsonl.open("a", encoding="utf-8") as fh:
-            while saved < limit:
-                r = client.get(
-                    "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
-                    params={
-                        "query": query,
-                        "format": "json",
-                        "pageSize": min(100, limit - saved),
-                        "cursorMark": cursor,
-                        "resultType": "core",
-                    },
-                )
-                r.raise_for_status()
-                data = r.json()
-                results = (data.get("resultList") or {}).get("result") or []
-                if not results:
+            for query in queries:
+                if saved >= limit:
                     break
-                for rec in results:
-                    if saved >= limit:
-                        break
-                    lic = str(rec.get("license") or "").strip()
-                    if not ch.is_commercial_oa_licence(lic):
-                        continue
-                    pmcid = rec.get("pmcid")
-                    title = str(rec.get("title") or "").strip()
-                    abstract = str(rec.get("abstractText") or "").strip()
-                    body = abstract
-                    if pmcid:
+                cursor = "*"
+                while saved < limit:
+                    data = None
+                    for attempt in range(3):
                         try:
-                            ft = client.get(
-                                f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+                            r = client.get(
+                                "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+                                params={
+                                    "query": query,
+                                    "format": "json",
+                                    "pageSize": 100,
+                                    "cursorMark": cursor,
+                                    "resultType": "core",
+                                },
                             )
-                            if ft.status_code == 200 and len(ft.text) > 500:
-                                body = ch._strip_html(ft.text)
+                            r.raise_for_status()
+                            data = r.json()
+                            break
                         except httpx.HTTPError:
-                            pass
-                    if len(body) < ch.MIN_DOC_CHARS:
-                        continue
-                    fh.write(
-                        json.dumps(
-                            {
-                                "title": title,
-                                "authors": str(rec.get("authorString") or ""),
-                                "licence": lic,
-                                "url": f"https://europepmc.org/article/PMC/{pmcid}" if pmcid else "",
-                                "text": body,
-                            },
-                            ensure_ascii=False,
+                            time.sleep(2.0 * (attempt + 1))
+                    if not isinstance(data, dict):
+                        break
+                    results = (data.get("resultList") or {}).get("result") or []
+                    if not results:
+                        break
+                    for rec in results:
+                        if saved >= limit:
+                            break
+                        lic = str(rec.get("license") or "").strip()
+                        if not ch.is_commercial_oa_licence(lic):
+                            continue
+                        pmcid = rec.get("pmcid")
+                        url = f"https://europepmc.org/article/PMC/{pmcid}" if pmcid else ""
+                        if url and url in seen_urls:
+                            continue
+                        title = str(rec.get("title") or "").strip()
+                        abstract = str(rec.get("abstractText") or "").strip()
+                        body = abstract
+                        if pmcid:
+                            try:
+                                ft = client.get(
+                                    f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+                                )
+                                if ft.status_code == 200 and len(ft.text) > 500:
+                                    body = ch._strip_html(ft.text)
+                            except httpx.HTTPError:
+                                pass
+                        if len(body) < ch.MIN_DOC_CHARS:
+                            continue
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "title": title,
+                                    "authors": str(rec.get("authorString") or ""),
+                                    "licence": lic,
+                                    "url": url,
+                                    "text": body,
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
                         )
-                        + "\n"
-                    )
-                    fh.flush()
-                    saved += 1
-                    time.sleep(0.3)
-                nxt = data.get("nextCursorMark")
-                if not nxt or nxt == cursor:
-                    break
-                cursor = nxt
+                        fh.flush()
+                        if url:
+                            seen_urls.add(url)
+                        saved += 1
+                        time.sleep(0.15)
+                    nxt = data.get("nextCursorMark")
+                    if not nxt or nxt == cursor:
+                        break
+                    cursor = nxt
     return saved
 
 
@@ -378,12 +408,21 @@ OPENSTAX_CHARACTER_REPOS: tuple[tuple[str, str, str], ...] = (
     ("openstax/osbooks-business-ethics", "Business Ethics (OpenStax)", "Stephen M. Byars & Kurt Stanberry (OpenStax)"),
     ("openstax/osbooks-american-government", "American Government 3e (OpenStax)", "Glen Krutz & Sylvie Waskiewicz (OpenStax)"),
     ("openstax/osbooks-psychology", "Psychology 2e (OpenStax)", "Rose M. Spielman et al. (OpenStax)"),
+    ("openstax/osbooks-introduction-sociology", "Introduction to Sociology 3e (OpenStax)", "Tonja R. Conerly et al. (OpenStax)"),
+    ("openstax/osbooks-world-history", "World History (OpenStax)", "Ann Kordas et al. (OpenStax)"),
 )
 
 AU_DIRECT_INQUIRY_PDFS: tuple[tuple[str, str], ...] = (
     ("au-rc-banking-hayne-vol1.pdf", "https://www.royalcommission.gov.au/system/files/2020-09/fsrc-volume-1-final-report.pdf"),
     ("au-rc-banking-hayne-vol2.pdf", "https://www.royalcommission.gov.au/system/files/2020-09/fsrc-volume-2-final-report.pdf"),
     ("au-rc-banking-hayne-vol3.pdf", "https://www.royalcommission.gov.au/system/files/2020-09/fsrc-volume-3-final-report.pdf"),
+)
+
+AU_INQUIRY_INDEX_PAGES: tuple[str, ...] = (
+    "https://agedcare.royalcommission.gov.au/publications/final-report",
+    "https://disability.royalcommission.gov.au/publications/final-report",
+    "https://www.royalcommission.gov.au/aged-care/final-report",
+    "https://www.royalcommission.gov.au/disability/final-report",
 )
 
 
@@ -459,22 +498,55 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
 
     with httpx.Client(headers={"User-Agent": browser_ua}, timeout=60, follow_redirects=True) as client:
         if source_key == "char-au-inquiries":
-            for fname, pdf_url in AU_DIRECT_INQUIRY_PDFS:
+            pdf_targets: list[tuple[str, str]] = list(AU_DIRECT_INQUIRY_PDFS)
+            seen_pdf_urls = {u for _, u in pdf_targets}
+            for idx_url in AU_INQUIRY_INDEX_PAGES:
+                try:
+                    resp = client.get(idx_url)
+                    if resp.status_code != 200:
+                        continue
+                except httpx.HTTPError:
+                    continue
+                for href in _HREF_RE.findall(resp.text):
+                    nxt = urljoin(idx_url, html.unescape(href.strip())).split("#", 1)[0]
+                    p = urlparse(nxt)
+                    if (
+                        p.netloc.endswith("royalcommission.gov.au")
+                        and p.path.lower().endswith(".pdf")
+                        and nxt not in seen_pdf_urls
+                        and not ci.is_excluded_private_session(nxt)
+                    ):
+                        fname = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(p.path).name)
+                        if fname and not any(x == fname for x, _ in pdf_targets):
+                            pdf_targets.append((fname, nxt))
+                            seen_pdf_urls.add(nxt)
+            for fname, pdf_url in pdf_targets[: max(limit, len(AU_DIRECT_INQUIRY_PDFS))]:
                 dest = out_dir / fname
                 if dest.exists() and dest.stat().st_size > 10_000:
                     saved += 1
                     continue
                 try:
                     resp = client.get(pdf_url)
-                    if resp.status_code == 200 and len(resp.content) > 10_000:
+                    if resp.status_code == 200 and len(resp.content) > 10_000 and resp.content[:4] == b"%PDF":
                         dest.write_bytes(resp.content)
                         saved += 1
                 except httpx.HTTPError:
                     continue
-                time.sleep(1.0)
+                time.sleep(0.5)
             return saved
 
-        with out_jsonl.open("w", encoding="utf-8") as fh:
+        existing_urls: set[str] = set()
+        if out_jsonl.exists():
+            for line in out_jsonl.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip():
+                    try:
+                        u = str(json.loads(line).get("url") or "")
+                        if u:
+                            existing_urls.add(u)
+                    except json.JSONDecodeError:
+                        continue
+
+        with out_jsonl.open("a", encoding="utf-8") as fh:
             if source_key == "char-us-tribunals-oversight":
                 # Yale Law School Avalon Project: Nuremberg IMT Proceedings & Nazi Conspiracy (US Gov Public Domain)
                 seeds = (
@@ -489,6 +561,8 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
                     if url in seen_urls:
                         continue
                     seen_urls.add(url)
+                    if "/imt/" in url.lower() and url in existing_urls:
+                        continue
                     try:
                         resp = client.get(url)
                         if resp.status_code != 200:
@@ -505,7 +579,7 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
                             and nxt not in seen_urls
                         ):
                             queue.append(nxt)
-                    if "/imt/" in url.lower():
+                    if "/imt/" in url.lower() and url not in existing_urls:
                         title, clean = ci.html_to_clean_text(raw_html)
                         if len(clean) >= ci.MIN_DOC_CHARS:
                             fh.write(
@@ -520,8 +594,9 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
                                 + "\n"
                             )
                             fh.flush()
+                            existing_urls.add(url)
                             saved += 1
-                    time.sleep(0.5)
+                    time.sleep(0.25)
                 return saved
 
             # UK inquiries: fetch manifest landing pages + linked subpages on same host (polite bounded crawl)
@@ -545,21 +620,23 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
                 if "text/html" not in ctype:
                     continue
                 raw_html = resp.text
-                title, clean = ci.html_to_clean_text(raw_html)
-                if len(clean) >= ci.MIN_DOC_CHARS and not ci.is_excluded_private_session(title or fallback_title, clean):
-                    fh.write(
-                        json.dumps(
-                            {
-                                "title": title or fallback_title,
-                                "url": url,
-                                "text": clean,
-                            },
-                            ensure_ascii=False,
+                if url not in existing_urls:
+                    title, clean = ci.html_to_clean_text(raw_html)
+                    if len(clean) >= ci.MIN_DOC_CHARS and not ci.is_excluded_private_session(title or fallback_title, clean):
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "title": title or fallback_title,
+                                    "url": url,
+                                    "text": clean,
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
                         )
-                        + "\n"
-                    )
-                    fh.flush()
-                    saved += 1
+                        fh.flush()
+                        existing_urls.add(url)
+                        saved += 1
                 for href in _HREF_RE.findall(raw_html):
                     nxt = urljoin(url, html.unescape(href.strip())).split("#", 1)[0]
                     p = urlparse(nxt)
@@ -570,7 +647,7 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
                         and not nxt.lower().endswith((".pdf", ".docx", ".xlsx", ".zip", ".jpg", ".png"))
                     ):
                         queue_u.append((nxt, fallback_title))
-                time.sleep(POLITE_SECONDS)
+                time.sleep(0.5)
     return saved
 
 
