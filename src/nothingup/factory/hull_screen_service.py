@@ -568,8 +568,207 @@ def _thorp_cli_cmd(spec_path: Path) -> list[str]:
     ]
 
 
+def _parse_tokens_label(raw: Any, default: int = _SCREEN_TARGET_TOKENS) -> int:
+    s = str(raw or "").strip().upper()
+    if not s:
+        return default
+    try:
+        if s.endswith("B"):
+            return max(10_000_000, int(float(s[:-1]) * 1_000_000_000))
+        if s.endswith("M"):
+            return max(10_000_000, int(float(s[:-1]) * 1_000_000))
+        return max(10_000_000, int(float(s)))
+    except ValueError:
+        return default
+
+
+def _fast_active_screen_check() -> dict[str, Any]:
+    """Fast O(1) active-arm check against S2 queue without running slow per-metric ledger sweeps."""
+    root = _hull_screens_dir()
+    latest_path = root / "latest.json"
+    if not latest_path.exists():
+        return {"has_screen": False, "active_machines": 0}
+    try:
+        sid = str(json.loads(latest_path.read_text(encoding="utf-8")).get("screen_id") or "")
+        manifest_path = root / sid / "screen.json"
+        if not sid or not manifest_path.exists():
+            return {"has_screen": False, "active_machines": 0}
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"has_screen": False, "active_machines": 0}
+
+    active = 0
+    try:
+        from nothingup.viable.s2_coordination import queue_store
+
+        pending = set(queue_store.pending_texts())
+        at_sea = {str(r.get("line") or r.get("text") or "").strip() for r in queue_store.at_sea()}
+        for arm in manifest.get("arms") or []:
+            ql = str(arm.get("queue_line") or "").strip()
+            if ql and (ql in pending or ql in at_sea):
+                active += 1
+    except Exception:  # noqa: BLE001
+        active = 0
+    return {"has_screen": True, "screen_id": sid, "active_machines": active}
+
+
+def _build_custom_screen_arm_spec(
+    screen_id: str,
+    idx: int,
+    raw_arm: dict[str, Any],
+    *,
+    ship: str,
+    target_tokens: int,
+    seed: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a valid RunSpec for a UI-submitted hull-screen arm (including 100M MCP Pre-Flight)."""
+    from nothingup.corpus import cleaning
+    from nothingup.eval import hull_eval
+    from nothingup.viable.scratch_planner import control_tokens_for
+
+    is_100m = "100m" in ship.lower()
+    width = 512 if is_100m else 512
+    preset = "100m" if is_100m else "70m"
+    depth_str = str(raw_arm.get("depth") or ("25L" if is_100m else "10L")).upper().rstrip("L")
+    n_layers = max(4, int(depth_str)) if depth_str.isdigit() else (25 if is_100m else 10)
+    heads = 4 if is_100m else 8
+    kv_heads = 2
+    head_dim = 128 if is_100m else 64
+    ffn = str(raw_arm.get("feed_forward") or "swiglu")
+    ffn_ratio = 2.75 if is_100m else 2.667
+    mixer = str(raw_arm.get("mixer") or "4:1-gdn")
+    positions = str(raw_arm.get("positions") or ("nope" if "gdn" in mixer else "rope"))
+    attn_gate = raw_arm.get("attn_gate")
+    val_res = bool(raw_arm.get("value_residual", False))
+
+    layout: list[dict[str, Any]] | None = None
+    if mixer in ("4:1-gdn", "3:1-gdn"):
+        period = 5 if mixer == "4:1-gdn" else 4
+        layout = []
+        for i in range(n_layers):
+            if (i + 1) % period == 0:
+                layout.append({"mixer": "attention", "feed_forward": ffn, "positions": positions, "head_dim": head_dim})
+            else:
+                layout.append(
+                    {
+                        "mixer": "deltanet",
+                        "feed_forward": ffn,
+                        "deltanet": {"heads": heads, "head_dim": head_dim, "d_conv": 4, "allow_neg_eigval": True},
+                    }
+                )
+
+    m_cfg: dict[str, Any] = {
+        "family": "gpt",
+        "preset": preset,
+        "backend": "torch",
+        "layers": n_layers,
+        "width": width,
+        "heads": heads,
+        "kv_heads": kv_heads,
+        "head_dim": head_dim,
+        "context": 2048,
+        "norm": "rmsnorm",
+        "qk_norm": True,
+        "positions": positions,
+        "feed_forward": ffn,
+        "ffn_ratio": ffn_ratio,
+        "value_residual": val_res,
+    }
+    if attn_gate and attn_gate != "none":
+        m_cfg["attn_gate"] = str(attn_gate)
+    if layout is not None:
+        m_cfg["layout"] = layout
+    if is_100m:
+        m_cfg["mtp"] = 1
+
+    slug_clean = f"arm-{idx + 1}-{mixer.replace(':', 'to')}-{n_layers}l"
+    label = str(raw_arm.get("label") or f"Arm {chr(65 + idx)}")
+    spec: dict[str, Any] = {
+        "name": f"{screen_id}-{slug_clean}",
+        "seed": seed,
+        "data": {
+            "passes": 1,
+            "mix": "rows",
+            "clean": cleaning.CURRENT,
+            "turns": "marks",
+            "licence": "commercial" if is_100m else "research",
+            "refuse": ["lists/hole-cards.csv", "lists/hole-cards-v2.csv", *hull_eval.HELD_OUT_SETS],
+            "stages": [
+                {"name": "english_probe", "passes": 3, "recipe": "lists/50m-probe-v1.csv"},
+                {"name": "knowledge_edu", "passes": 2, "recipe": "lists/library-v1/70m/open-education-web.csv"},
+                {"name": "skills_code", "passes": 2, "recipe": "lists/50m-stack-edu-v1.csv"},
+                {"name": "skills_tools", "passes": 2, "recipe": "lists/fc-xlam-v1.csv"},
+                {"name": "skills_reasoning", "passes": 2, "recipe": "lists/50m-reasoning-pack3-au-v1.csv"},
+                {"name": "conversation_chat", "passes": 1, "recipe": "lists/70m-chat-open-au-v1.csv"},
+                {"name": "character_safety", "passes": 2, "recipe": "lists/70m-safety-open-au-v1.csv"},
+            ],
+        },
+        "tokeniser": {
+            "kind": "byte-bpe" if is_100m else "spm-bpe",
+            "vocab": 32768 if is_100m else 16384,
+            "byte_fallback": True,
+            "symbols": control_tokens_for("nothingup-qwen3", tool_calling=True, reasoning=True)
+            if is_100m
+            else list(marks.CONTROL_TOKENS),
+        },
+        "model": m_cfg,
+        "optim": {
+            "name": "adamw+muon" if is_100m else "adamw",
+            "lr": 8e-4 if is_100m else 1e-3,
+            "betas": [0.9, 0.95],
+            "weight_decay": 0.1,
+            "grad_clip": 1.0,
+            "batch_tokens": 131072 if is_100m else 65536,
+            "schedule": "wsd-slope",
+        },
+        "phases": [
+            {
+                "name": "pretrain",
+                "until_tokens": target_tokens,
+                "save_checkpoint": True,
+                "context": 2048,
+                "schedule": "wsd-slope",
+                "lr_scale": [1.0, 0.85],
+                "fp8": "auto",
+                "max_span_tokens": 2048,
+                "atomic_pack": True,
+                "mix_weights": {
+                    "english": 0.25 if is_100m else 0.50,
+                    "knowledge": 0.20 if is_100m else 0.25,
+                    "skills": 0.45 if is_100m else 0.20,
+                    "conversation": 0.08 if is_100m else 0.03,
+                    "character": 0.02,
+                },
+            }
+        ],
+        "eval": hull_eval.hull_screen_eval_block(eval_every=2500, train_context=2048),
+        "execution": {
+            "kernels": "auto",
+            "dist_strategy": "auto",
+            "grad_comm_dtype": "bf16",
+            "sync_every": 16,
+            "ema_device": "auto",
+            "defer_generative_evals": True,
+            "tensor_core_align": 128 if is_100m else 64,
+        },
+        "checkpoint": {"every_steps": 5000, "keep_last": 2},
+        "gpu": "RTX 5090",
+        "cards": 1,
+    }
+    arm_meta = {
+        "hull_id": slug_clean,
+        "label": f"{label} ({mixer} · {n_layers}L)",
+        "params_label": "100M" if is_100m else "70M",
+        "est_hours": 0.85 if is_100m else 0.6,
+        "quote_usd": 2.20 if is_100m else 1.40,
+        "gpu": "RTX 5090",
+        "model": m_cfg,
+    }
+    return arm_meta, spec
+
+
 def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
-    """Confirm the $4.20 quote and schedule all 3 Edith 70M screen arms on the S2 Vast lane."""
+    """Confirm the quote and schedule all hull screen arms on the S2 Vast lane."""
     if not body.get("confirmed"):
         return {"launched": False, "error": "Explicit quote confirmation is required before hiring Vast GPUs."}
 
@@ -582,8 +781,8 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
             "error": "No Vast.ai API key configured. Add your Vast key under Settings / Queue before launching.",
         }
 
-    # Prevent accidental double-launch if a screen is currently active/queued unless `force: true`
-    existing = api_factory_hull_screen_status()
+    # Fast active-queue guard (avoids slow 90-query ledger sweep inside POST launch)
+    existing = _fast_active_screen_check()
     if existing.get("has_screen") and existing.get("active_machines", 0) > 0 and not body.get("force"):
         return {
             "launched": False,
@@ -594,32 +793,48 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
     quote_usd = float(body.get("quote_usd") or 4.20)
     hard_cap_usd = float(body.get("hard_cap_usd") or 5.00)
     ship = str(body.get("ship") or "edith-70m")
+    target_tokens = _parse_tokens_label(body.get("tokens_per_arm"), default=_SCREEN_TARGET_TOKENS)
+    seed = int(body.get("seed") or 42)
     screen_id = f"screen-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
 
-    # Specs live under ships/specs/hull-screens/<screen_id>/ so the S2 coordinator resolves `vast: hull-screens/...`
     specs_dir = paths.ships_dir() / "specs" / "hull-screens" / screen_id
     specs_dir.mkdir(parents=True, exist_ok=True)
     meta_dir = _hull_screens_dir() / screen_id
     meta_dir.mkdir(parents=True, exist_ok=True)
 
-    by_words = f"justin: confirmed ${quote_usd:.2f} 3-arm Edith 70M hull screen ({screen_id}) in Factory"
+    raw_arms = body.get("arms") if isinstance(body.get("arms"), list) and body.get("arms") else None
+    ship_tag = "100m" if "100m" in ship.lower() else "70m"
+    by_words = f"justin: confirmed ${quote_usd:.2f} {len(raw_arms) if raw_arms else len(_HULL_SCREEN_ARMS)}-arm {ship} hull screen ({screen_id}) in Factory"
     arms_meta: list[dict[str, Any]] = []
-    # Queue in reverse order with top=True so Arm 1 (GDN+NoPE) sits at the very top of S2's Vast lane
     prepared: list[tuple[dict[str, Any], dict[str, Any], str, Path, str]] = []
-    for arm in _HULL_SCREEN_ARMS:
-        hull_id = str(arm["hull_id"])
-        spec_dict = _build_screen_arm_spec(screen_id, arm)
-        rs = spec_mod.RunSpec.from_dict(spec_dict)
-        rid = rs.run_id
-        spec_path = specs_dir / f"{hull_id}.yaml"
-        spec_path.write_text(yaml.safe_dump(spec_dict, sort_keys=False, allow_unicode=True), encoding="utf-8")
-        qline = f"vast: hull-screens/{screen_id}/{hull_id}"
-        prepared.append((arm, spec_dict, rid, spec_path, qline))
+
+    if raw_arms:
+        for idx, raw_arm in enumerate(raw_arms):
+            arm, spec_dict = _build_custom_screen_arm_spec(
+                screen_id, idx, dict(raw_arm), ship=ship, target_tokens=target_tokens, seed=seed
+            )
+            hull_id = str(arm["hull_id"])
+            rs = spec_mod.RunSpec.from_dict(spec_dict)
+            rid = rs.run_id
+            spec_path = specs_dir / f"{hull_id}.yaml"
+            spec_path.write_text(yaml.safe_dump(spec_dict, sort_keys=False, allow_unicode=True), encoding="utf-8")
+            qline = f"vast: hull-screens/{screen_id}/{hull_id}"
+            prepared.append((arm, spec_dict, rid, spec_path, qline))
+    else:
+        for arm in _HULL_SCREEN_ARMS:
+            hull_id = str(arm["hull_id"])
+            spec_dict = _build_screen_arm_spec(screen_id, arm)
+            rs = spec_mod.RunSpec.from_dict(spec_dict)
+            rid = rs.run_id
+            spec_path = specs_dir / f"{hull_id}.yaml"
+            spec_path.write_text(yaml.safe_dump(spec_dict, sort_keys=False, allow_unicode=True), encoding="utf-8")
+            qline = f"vast: hull-screens/{screen_id}/{hull_id}"
+            prepared.append((arm, spec_dict, rid, spec_path, qline))
 
     from nothingup.eval import hull_eval
 
     for _arm, _spec_dict, _rid, _spec_path, qline in reversed(prepared):
-        queue_store.add(qline, top=True, ship="70m", by=by_words, charter=False)
+        queue_store.add(qline, top=True, ship=ship_tag, by=by_words, charter=False)
 
     for arm, spec_dict, rid, spec_path, qline in prepared:
         hull_id = str(arm["hull_id"])
@@ -637,8 +852,8 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
                 "spec_path": str(spec_path),
                 "queue_line": qline,
                 "log_path": str(paths.data_dir() / "runs" / "hull-screens" / screen_id / f"{hull_id}.out"),
-                "target_tokens": _SCREEN_TARGET_TOKENS,
-                "target_steps": _SCREEN_TARGET_STEPS,
+                "target_tokens": target_tokens,
+                "target_steps": int(target_tokens // max(1, int((spec_dict.get("optim") or {}).get("batch_tokens") or 65536))),
                 "kv_state_8k_mb": kv_8k["bf16_mb"],
                 "kv_state_8k_fp8_mb": kv_8k["fp8_mb"],
             }
@@ -659,7 +874,7 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
     return {
         "launched": True,
         "screen_id": screen_id,
-        "status": api_factory_hull_screen_status(screen_id),
+        "status": {"has_screen": True, **manifest},
     }
 
 
