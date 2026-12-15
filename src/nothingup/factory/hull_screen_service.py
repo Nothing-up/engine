@@ -832,10 +832,30 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
             qline = f"vast: hull-screens/{screen_id}/{hull_id}"
             prepared.append((arm, spec_dict, rid, spec_path, qline))
 
-    from nothingup.eval import hull_eval
+    from sqlalchemy import text as _sql_text
 
-    for _arm, _spec_dict, _rid, _spec_path, qline in reversed(prepared):
+    from nothingup.eval import hull_eval
+    from nothingup.viable import spec_store
+
+    for _arm, spec_dict, rid, _spec_path, qline in reversed(prepared):
+        try:
+            spec_store.put_spec(spec_dict, created_by=actor)
+        except Exception:  # noqa: BLE001 - local/offline fallback keeps YAML on disk
+            pass
         queue_store.add(qline, top=True, ship=ship_tag, by=by_words, charter=False)
+        try:
+            with store.session() as s:
+                s.execute(
+                    _sql_text(
+                        "update metasystem.s2_queue_lines "
+                        "set spec_id = :rid, owner_username = :who "
+                        "where text = :ql"
+                    ),
+                    {"rid": rid, "who": actor, "ql": qline},
+                )
+                s.commit()
+        except Exception:  # noqa: BLE001
+            pass
 
     for arm, spec_dict, rid, spec_path, qline in prepared:
         hull_id = str(arm["hull_id"])
