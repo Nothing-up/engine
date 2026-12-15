@@ -164,21 +164,34 @@ def post_factory_compose(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def api_factory_jobs() -> dict[str, Any]:
-    """The caller's own jobs on the queue, with the queue's size (2 December).
+    """The caller's own jobs on the queue, with queue size, S2 coordinator heartbeat, and active/recent voyages.
 
     Authorisation is the account, not the payload: a line belongs to the username the cookie proved, and another
     student's job is not returned at all — not filtered in the page, absent from the answer.
     """
+    from nothingup.app.dash import auth
     from nothingup.viable import jobs
 
     who = caller()
     if not who:
         return {"jobs": [], "error": "log in first", "login": True}
+    prof = auth.user_profile(who)
+    is_op = auth.is_operator_role(str(prof.get("role") or ""))
     try:
         rows, queue = jobs.mine(who)
+        coord = jobs.coordinator_status()
+        at_sea, recent = jobs.active_and_recent(include_all=is_op, recent_limit=10)
     except store.StoreDown as exc:
         return {"jobs": [], "queue": {}, "error": f"queue store is down: {exc}"}
-    return {"jobs": rows, "queue": queue, "username": who}
+    return {
+        "jobs": rows,
+        "at_sea": at_sea,
+        "recent": recent,
+        "queue": queue,
+        "coordinator": coord,
+        "username": who,
+        "is_operator": is_op,
+    }
 
 
 def post_factory_jobs_cancel(body: dict[str, Any]) -> dict[str, Any]:

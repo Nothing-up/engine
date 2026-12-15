@@ -804,62 +804,28 @@ def command(ln: Line) -> list[str] | str:
             f"lane {ln.lane!r} is of kind {kind!r}, which has no launcher (have: {', '.join(KINDS)}): "
             "teach lanes.command to launch it"
         )
-    if kind == "charter" and ln.lane == "au-dc" and os.environ.get("NOTHINGUP_LAUNCH") == "local":
-        return [sys.executable, "-m", "nothingup.viable.s1_operations.au_dc", "sail", spec]
     if kind == "charter" and ln.lane == "au-dc":
-        return [
-            "uv",
-            "run",
-            "--no-sync",
-            "--project",
-            "backend",
-            "--group",
-            "torch",
-            "python",
-            "-m",
-            "nothingup.viable.s1_operations.au_dc",
-            "sail",
-            spec,
-        ]
-    if kind == "charter" and os.environ.get("NOTHINGUP_LAUNCH") == "local":
-        # the venv's python, as the Mac lane under launchd (12 November: the purser's first routed voyages; uv
-        # has failed on its cache under launchd, and the venv already carries the torch group)
-        return [sys.executable, "-m", "thorp", "charter", "sail", spec]
+        return [sys.executable, "-m", "nothingup.viable.s1_operations.au_dc", "sail", spec]
     if kind == "charter":
-        return [
-            "uv",
-            "run",
-            "--no-sync",  # a launch never depends on uv re-resolving the lock (the 8 November 504 outage)
-            "--project",
-            "backend",
-            "--group",
-            "torch",
-            "thorp",
-            "charter",
-            "sail",
-            spec,
-        ]
-    # --no-sync: a launch must never depend on uv re-resolving the lock. On 8 November a spaCy model wheel
-    # answered 504 from GitHub and every voyage died in 30 seconds; the environment was intact all along.
-    # NOTHINGUP_LAUNCH=local runs the venv's python directly, for a host where uv cannot write its cache
-    # (9 November: every spec launch died with exit 2 until this was set).
-    if os.environ.get("NOTHINGUP_LAUNCH") == "local":
-        return [sys.executable, "-m", "nothingup.kernel.train_mlx", spec]
-    return ["uv", "run", "--no-sync", "--project", "backend", "thorp", "run", spec]
+        return [sys.executable, "-m", "nothingup.cli", "charter", "sail", spec]
+    return [sys.executable, "-m", "nothingup.kernel.train_mlx", spec]
 
 
 def _write_state(running: dict) -> None:
     """What each lane has out, recorded in metasystem.s2_lanes (the dashboard and the S2 lint read it from there)."""
+    from datetime import UTC, datetime
+
     from nothingup.viable import store
     from nothingup.viable.records import Lane
 
     slots = {lane: slots_of(lane) for lane in running}  # before the write session: never nest sessions
+    now = datetime.now(UTC)
     with store.session() as s:
         for lane, seats in running.items():
             first = seats[0] if seats else None
             line = " + ".join(x["line"].text for x in seats) if seats else None
             s.merge(Lane(lane=lane, line=line, pid=first["proc"].pid if first else None,
-                         since=first["since"] if first else None, seats=slots[lane]))  # fmt: skip
+                         since=first["since"] if first else None, seats=slots[lane], updated_at=now))  # fmt: skip
 
 
 def state() -> dict:

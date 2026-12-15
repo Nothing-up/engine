@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -413,6 +414,88 @@ def _cmd_flagship_gate(args: argparse.Namespace) -> int:
     return 0 if verdict["passed"] else 1
 
 
+def _materialize_vast_ssh_keys() -> None:
+    """Materialize container-injected Vast SSH keys from env vars into ~/.ssh with strict permissions."""
+    import base64
+
+    ssh_dir = Path.home() / ".ssh"
+    priv_raw = (os.environ.get("VAST_SSH_PRIVATE_KEY") or "").strip()
+    pub_raw = (os.environ.get("VAST_SSH_PUBLIC_KEY") or "").strip()
+    if not priv_raw and not pub_raw:
+        return
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    ssh_dir.chmod(0o700)
+    if priv_raw:
+        if "BEGIN " not in priv_raw and "\\n" not in priv_raw:
+            try:
+                decoded = base64.b64decode(priv_raw).decode("utf-8")
+                if "BEGIN " in decoded:
+                    priv_raw = decoded
+            except Exception:  # noqa: BLE001
+                pass
+        priv_text = priv_raw.replace("\\n", "\n").rstrip() + "\n"
+        priv_path = ssh_dir / "id_ed25519"
+        priv_path.write_text(priv_text, encoding="utf-8")
+        priv_path.chmod(0o600)
+    if pub_raw and pub_raw.startswith(("ssh-", "ecdsa-", "sk-")):
+        pub_path = ssh_dir / "id_ed25519.pub"
+        pub_path.write_text(pub_raw.strip() + "\n", encoding="utf-8")
+        pub_path.chmod(0o644)
+
+
+def _cmd_charter(args: argparse.Namespace) -> int:
+    """Hire, quote, attach, or audit Vast.ai GPU charters."""
+    _materialize_vast_ssh_keys()
+    from nothingup.viable.s1_operations import charter
+
+    action = args.charter_cmd
+    if action == "sail":
+        res = charter.sail(args.spec, gpu=args.gpu)
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+    if action == "quote":
+        res = charter.quote(args.spec, gpu=args.gpu)
+        out = {
+            "spec_name": (res.get("spec") or {}).get("name"),
+            "run_id": (res.get("plan") or {}).get("run_id"),
+            "quotes": res.get("quotes") or [],
+        }
+        print(json.dumps(out, indent=2, default=str))
+        return 0
+    if action == "attach":
+        res = charter.attach(args.target)
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+    if action == "audit":
+        from nothingup.viable.s3_control import charter as s3_charter
+
+        orphans = s3_charter.orphans(release=bool(args.release_orphans)) if hasattr(s3_charter, "orphans") else []
+        print(json.dumps({"orphans": orphans, "released": bool(args.release_orphans)}, indent=2, default=str))
+        return 0
+    return 1
+
+
+def _cmd_coordinator(args: argparse.Namespace) -> int:
+    """Run the S2 lane coordinator loop against Postgres (container or local daemon)."""
+    _materialize_vast_ssh_keys()
+    from nothingup.viable import store
+    from nothingup.viable.s2_coordination import lanes
+    from nothingup.viable.s2_coordination.notifier import alert
+
+    why = store.ping()
+    if why:
+        print(f"[coordinator] Postgres is not answering: {why}", flush=True)
+        return 1
+    try:
+        with lanes.one_coordinator():
+            alert(f"coordinator up (pid {os.getpid()}{', --keep' if args.keep else ''})", notify=False)
+            lanes.run(until_empty=not bool(args.keep), poll_s=float(args.poll_seconds))
+    except lanes.AlreadyRunning as exc:
+        print(f"[coordinator] {exc}", flush=True)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="nothingup",
@@ -649,6 +732,28 @@ def build_parser() -> argparse.ArgumentParser:
     s_gate = sub.add_parser("flagship-gate", help="Evaluate a candidate 100M metrics JSON against the flagship release gate")
     s_gate.add_argument("--metrics", required=True, help="Path to benchmark metrics JSON")
     s_gate.set_defaults(fn=_cmd_flagship_gate)
+
+    s_charter = sub.add_parser("charter", help="Hire, quote, attach, or audit Vast.ai GPU charters")
+    s_charter_sub = s_charter.add_subparsers(dest="charter_cmd", required=True)
+    s_cs = s_charter_sub.add_parser("sail", help="Hire a Vast.ai GPU, run a RunSpec, bring checkpoints home, and release")
+    s_cs.add_argument("spec", help="Spec path or fleet.run_specs payload name")
+    s_cs.add_argument("--gpu", default=None, help="Optional GPU class override (e.g. 'RTX 5090')")
+    s_cs.set_defaults(fn=_cmd_charter)
+    s_cq = s_charter_sub.add_parser("quote", help="Quote Vast.ai GPU offers for a RunSpec without hiring")
+    s_cq.add_argument("spec", help="Spec path or fleet.run_specs payload name")
+    s_cq.add_argument("--gpu", default=None)
+    s_cq.set_defaults(fn=_cmd_charter)
+    s_ca = s_charter_sub.add_parser("attach", help="Attach to an already-hired Vast.ai instance")
+    s_ca.add_argument("target", help="Run ID, instance ID, or name")
+    s_ca.set_defaults(fn=_cmd_charter)
+    s_cau = s_charter_sub.add_parser("audit", help="Audit active Vast.ai hires for orphans")
+    s_cau.add_argument("--release-orphans", action="store_true")
+    s_cau.set_defaults(fn=_cmd_charter)
+
+    s_coord = sub.add_parser("coordinator", help="Run the S2 queue coordinator daemon against Postgres")
+    s_coord.add_argument("--keep", action="store_true", help="Stay running when the queue drains (daemon mode)")
+    s_coord.add_argument("--poll-seconds", type=float, default=30.0, help="Queue poll interval in seconds")
+    s_coord.set_defaults(fn=_cmd_coordinator)
 
     return p
 

@@ -73,6 +73,13 @@ def checkpoints_carried(rid: str, spec: dict, rec: Ledger) -> list[str]:
 
 
 def _public_key(t: dict) -> str | None:
+    env_pub = (os.environ.get("VAST_SSH_PUBLIC_KEY") or "").strip()
+    if env_pub:
+        if env_pub.startswith(("ssh-", "ecdsa-", "sk-")):
+            return env_pub
+        p_env = Path(env_pub).expanduser()
+        if p_env.exists():
+            return p_env.read_text().strip()
     for p in [t.get("ssh_key")] + [str(Path.home() / ".ssh" / n) for n in ("id_ed25519.pub", "id_rsa.pub")]:
         if p and Path(p).expanduser().exists():
             return Path(p).expanduser().read_text().strip()

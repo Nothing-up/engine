@@ -88,6 +88,36 @@ param acsEmailConnectionString string = ''
 @description('Resend API key for transactional auth emails (stored in Key Vault when provided).')
 param resendApiKey string = ''
 
+@description('Whether to deploy the separate S2 queue coordinator Container App (ingress disabled, 0.25 vCPU / 0.5 GiB, KEDA scale-to-zero on Postgres queue depth).')
+param deployCoordinator bool = true
+
+@description('Name of the S2 queue coordinator Container App.')
+param coordinatorName string = 'thorp-coordinator'
+
+@description('Coordinator vCPU allocation (lightweight Vast.ai API + SSH/rsync orchestration only).')
+param coordinatorCpu string = '0.25'
+
+@description('Coordinator memory allocation.')
+param coordinatorMemory string = '0.5Gi'
+
+@description('Minimum coordinator replicas (0 = KEDA Postgres scale-to-zero when queue & at_sea are empty; 1 = always-on).')
+param coordinatorMinReplicas int = 0
+
+@secure()
+@description('Vast.ai API key for cloud GPU chartering (stored in Key Vault when provided; mounted ONLY on thorp-coordinator, never thorp-dash).')
+param vastApiKey string = ''
+
+@secure()
+@description('Private SSH key (PEM or base64-encoded PEM) used by thorp-coordinator to board hired Vast.ai GPUs.')
+param vastSshPrivateKey string = ''
+
+@description('Public SSH key (ssh-ed25519 ...) attached to hired Vast.ai GPUs by thorp-coordinator.')
+param vastSshPublicKey string = ''
+
+@secure()
+@description('Optional read-only Hugging Face token forwarded to hired Vast.ai boxes for hf:// megashard streaming.')
+param hfBoxToken string = ''
+
 // ---- Postgres: the internet Liberty Engine (docs/postgres-operations.md), already made -----------------------------------
 // The server and its `thorp` database exist (28 November: Burstable B1ms, v18, 64 GB, password auth, admin `thorp`), so
 // they are referenced, not declared: a declaration would reset the admin password to whatever this deploy is given.
@@ -147,6 +177,30 @@ resource resendSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empt
   name: 'resend-api-key'
   properties: {
     value: resendApiKey
+  }
+}
+
+resource vastApiKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(vastApiKey)) {
+  parent: vault
+  name: 'vast-api-key'
+  properties: {
+    value: vastApiKey
+  }
+}
+
+resource vastSshPrivSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(vastSshPrivateKey)) {
+  parent: vault
+  name: 'vast-ssh-private-key'
+  properties: {
+    value: vastSshPrivateKey
+  }
+}
+
+resource hfBoxTokenSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(hfBoxToken)) {
+  parent: vault
+  name: 'hf-box-token'
+  properties: {
+    value: hfBoxToken
   }
 }
 
@@ -333,5 +387,170 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
   ]
 }
 
+// ---- the S2 queue coordinator: separate ingress-disabled Container App (0.25 vCPU / 0.5 GiB) -----------------------
+//
+// Isolated from thorp-dash so API deploys never SIGTERM/recall in-flight Vast.ai GPU runs, Vast/SSH secrets never touch
+// the public web tier, and KEDA scales replicas 0 -> 1 automatically whenever metasystem.s2_queue_lines or s2_at_sea
+// has rows (returning to 0 when completely idle).
+
+resource coordinatorIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (deployCoordinator) {
+  name: '${coordinatorName}-id'
+  location: location
+}
+
+resource coordinatorKvRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployCoordinator) {
+  name: guid(vault.id, coordinatorName, 'kv-secrets-user')
+  scope: vault
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
+    principalId: coordinatorIdentity!.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+module coordinatorAcrPull 'acr-pull.bicep' = if (deployCoordinator) {
+  name: 'acr-pull-${coordinatorName}'
+  scope: resourceGroup(acrResourceGroup)
+  params: {
+    acrName: acrName
+    principalId: coordinatorIdentity!.properties.principalId
+  }
+}
+
+resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordinator) {
+  name: coordinatorName
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${coordinatorIdentity.id}': {}
+    }
+  }
+  properties: {
+    managedEnvironmentId: env.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      registries: [
+        {
+          server: '${acrName}.azurecr.io'
+          identity: coordinatorIdentity.id
+        }
+      ]
+      secrets: concat([
+        {
+          name: 'thorp-pg'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/thorp-pg'
+          identity: coordinatorIdentity.id
+        }
+      ], !empty(vastApiKey) ? [
+        {
+          name: 'vast-api-key'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/vast-api-key'
+          identity: coordinatorIdentity.id
+        }
+      ] : [], !empty(vastSshPrivateKey) ? [
+        {
+          name: 'vast-ssh-private-key'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/vast-ssh-private-key'
+          identity: coordinatorIdentity.id
+        }
+      ] : [], !empty(hfBoxToken) ? [
+        {
+          name: 'hf-box-token'
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/hf-box-token'
+          identity: coordinatorIdentity.id
+        }
+      ] : [])
+    }
+    template: {
+      terminationGracePeriodSeconds: 120
+      containers: [
+        {
+          name: 'coordinator'
+          image: apiImage
+          command: [
+            'nothingup'
+            'coordinator'
+            '--keep'
+            '--poll-seconds'
+            '30'
+          ]
+          resources: {
+            cpu: json(coordinatorCpu)
+            memory: coordinatorMemory
+          }
+          env: concat([
+            {
+              name: 'THORP_MODE'
+              value: thorpMode
+            }
+            {
+              name: 'THORP_PG'
+              secretRef: 'thorp-pg'
+            }
+            {
+              name: 'THORP_LOG_LEVEL'
+              value: logLevel
+            }
+            {
+              name: 'THORP_LOG_FORMAT'
+              value: logFormat
+            }
+          ], !empty(vastApiKey) ? [
+            {
+              name: 'VAST_API_KEY'
+              secretRef: 'vast-api-key'
+            }
+          ] : [], !empty(vastSshPrivateKey) ? [
+            {
+              name: 'VAST_SSH_PRIVATE_KEY'
+              secretRef: 'vast-ssh-private-key'
+            }
+          ] : [], !empty(vastSshPublicKey) ? [
+            {
+              name: 'VAST_SSH_PUBLIC_KEY'
+              value: vastSshPublicKey
+            }
+          ] : [], !empty(hfBoxToken) ? [
+            {
+              name: 'NOTHINGUP_BOX_HF_TOKEN'
+              secretRef: 'hf-box-token'
+            }
+          ] : [])
+        }
+      ]
+      scale: {
+        minReplicas: coordinatorMinReplicas
+        maxReplicas: 1
+        rules: [
+          {
+            name: 'pg-s2-queue'
+            custom: {
+              type: 'postgresql'
+              metadata: {
+                query: 'SELECT ((SELECT count(*) FROM metasystem.s2_queue_lines) + (SELECT count(*) FROM metasystem.s2_at_sea))::int'
+                targetQueryValue: '1'
+                activationTargetQueryValue: '0'
+              }
+              auth: [
+                {
+                  secretRef: 'thorp-pg'
+                  triggerParameter: 'connection'
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+  dependsOn: [
+    coordinatorKvRole
+    pgUri
+    coordinatorAcrPull
+  ]
+}
+
 output pgHost string = pg.properties.fullyQualifiedDomainName
 output appUrl string = 'https://${api.properties.configuration.ingress.fqdn}'
+output coordinatorAppName string = deployCoordinator ? coordinator.name : ''

@@ -84,7 +84,7 @@ def mine(username: str, *, limit: int = 50) -> tuple[list[dict], dict[str, int]]
         rows = (
             s.execute(
                 text(
-                    "select job_id, position, text, kind, lane, added_at, spec_id, visibility "
+                    "select job_id, position, text, kind, payload, lane, ship, added_at, spec_id, visibility "
                     "from metasystem.s2_queue_lines where owner_username = :u order by position limit :n"
                 ),
                 {"u": username, "n": int(limit)},
@@ -95,6 +95,89 @@ def mine(username: str, *, limit: int = 50) -> tuple[list[dict], dict[str, int]]
         total = s.execute(text("select count(*) from metasystem.s2_queue_lines")).scalar() or 0
         at_sea = s.execute(text("select count(*) from metasystem.s2_at_sea")).scalar() or 0
     return [dict(r) for r in rows], {"queued": int(total), "at_sea": int(at_sea)}
+
+
+def coordinator_status(*, stale_after_s: int = 180) -> dict:
+    """Return S2 coordinator liveness and per-lane state from Postgres (`metasystem.s2_lanes` + `s2_lane_defs`)."""
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC)
+    with store.session() as s:
+        lane_rows = (
+            s.execute(
+                text(
+                    "select d.lane, d.kind, d.enabled, coalesce(l.seats, d.seats) as seats, "
+                    "l.line, l.since, l.updated_at "
+                    "from metasystem.s2_lane_defs d "
+                    "left join metasystem.s2_lanes l on l.lane = d.lane "
+                    "order by d.lane"
+                )
+            )
+            .mappings()
+            .all()
+        )
+    lanes_out: list[dict] = []
+    latest_dt = None
+    for r in lane_rows:
+        upd = r["updated_at"]
+        if upd is not None:
+            if upd.tzinfo is None:
+                upd = upd.replace(tzinfo=UTC)
+            if latest_dt is None or upd > latest_dt:
+                latest_dt = upd
+        lanes_out.append(
+            {
+                "lane": r["lane"],
+                "kind": r["kind"],
+                "enabled": bool(r["enabled"]),
+                "seats": int(r["seats"]) if r["seats"] is not None else 1,
+                "line": r["line"],
+                "since": r["since"],
+                "updated_at": upd.isoformat() if upd is not None else None,
+            }
+        )
+    age_s = int(max(0.0, (now - latest_dt).total_seconds())) if latest_dt is not None else None
+    active = age_s is not None and age_s <= int(stale_after_s)
+    return {
+        "active": active,
+        "last_heartbeat": latest_dt.isoformat() if latest_dt is not None else None,
+        "age_s": age_s,
+        "stale_after_s": int(stale_after_s),
+        "lanes": lanes_out,
+    }
+
+
+def active_and_recent(*, include_all: bool = False, recent_limit: int = 10) -> tuple[list[dict], list[dict]]:
+    """Return currently running `s2_at_sea` voyages (enriched with `fleet.runs` progress) and recent history."""
+    if not include_all:
+        return [], []
+    with store.session() as s:
+        sea_rows = (
+            s.execute(
+                text(
+                    "select a.id, a.text, a.lane, a.seat, a.kind, a.name, a.run_id, a.started, a.started_ts, a.ship, "
+                    "r.status as run_status, r.tokens_seen, r.wall_minutes, r.hardware "
+                    "from metasystem.s2_at_sea a "
+                    "left join fleet.runs r on r.run_id = a.run_id "
+                    "order by a.id desc limit 25"
+                )
+            )
+            .mappings()
+            .all()
+        )
+        hist_rows = (
+            s.execute(
+                text(
+                    "select id, text, lane, started, status, run, ship "
+                    "from metasystem.s2_queue_history "
+                    "order by id desc limit :n"
+                ),
+                {"n": int(recent_limit)},
+            )
+            .mappings()
+            .all()
+        )
+    return [dict(r) for r in sea_rows], [dict(r) for r in hist_rows]
 
 
 def get(job_id: str) -> dict | None:
