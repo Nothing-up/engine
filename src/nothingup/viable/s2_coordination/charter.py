@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from nothingup.kernel import paths
@@ -26,18 +27,24 @@ class NoBerth(RuntimeError):
     pass
 
 
+def lock_dir() -> Path:
+    """Host-local directory for ephemeral POSIX flock files (avoids SMB/CIFS mandatory-lock EACCES on Azure Files)."""
+    d = Path(tempfile.gettempdir()) / "thorp-locks"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 @contextlib.contextmanager
 def berth(max_instances: int, name: str):
     """Hold one of the berths for the length of a charter; refuse at once when every berth is taken."""
     import fcntl
 
-    d = paths.data_dir()
-    d.mkdir(parents=True, exist_ok=True)
+    d = lock_dir()
     for i in range(max(1, int(max_instances))):
         f = open(d / f"charter-berth-{i}.lock", "a+")  # noqa: SIM115
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        except (BlockingIOError, PermissionError):
             f.close()
             continue
         try:

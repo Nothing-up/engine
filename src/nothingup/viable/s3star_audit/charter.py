@@ -24,15 +24,21 @@ def held_berths() -> set[str]:
     """The run ids whose charters are sailing now (their berth locks held by a live process)."""
     import fcntl
 
+    from nothingup.viable.s2_coordination.charter import lock_dir
+
     out = set()
-    for f in paths.data_dir().glob("charter-berth-*.lock"):
-        with open(f, "a+") as h:
-            try:
-                fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(h, fcntl.LOCK_UN)
-            except BlockingIOError:
-                h.seek(0)
-                out.add(h.read().strip())
+    for d in (lock_dir(), paths.data_dir()):
+        for f in d.glob("charter-berth-*.lock"):
+            with open(f, "a+") as h:
+                try:
+                    fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(h, fcntl.LOCK_UN)
+                except (BlockingIOError, PermissionError):
+                    try:
+                        h.seek(0)
+                        out.add(h.read().strip())
+                    except OSError:
+                        pass
     return out
 
 

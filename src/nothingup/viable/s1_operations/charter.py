@@ -407,12 +407,11 @@ def _uplink_lock(log=None):
     concurrent 7m hires (1.4 GB zstd cargo + 335 MB SQLite each) split the line to 0.5-0.7 MB/s and all
     trip the 30-min fit-out deadline. Holding one lock across line_check + put_tar + put lets each box
     use the full uplink in turn while training still runs in parallel across all seats."""
-    lock_path = paths.data_dir() / "charter" / "uplink.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = s2.lock_dir() / "uplink.lock"
     with lock_path.open("a+") as fh:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        except (BlockingIOError, PermissionError):
             t0 = time.time()
             if log:
                 log("charter: waiting on the home uplink (another box is uploading)")
