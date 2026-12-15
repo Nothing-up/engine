@@ -431,7 +431,10 @@ def prepare(
         else:
             pack_dir = paths.resolve(pack_ref)
         mf_path = pack_dir / "manifest.json"
-        manifest_only = os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY") == "1"
+        manifest_only = (
+            os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY") == "1"
+            or pack_ref.startswith(("az://", "hf://", "s3://"))
+        )
         need_bins = (not manifest_only) and (not mf_path.is_file() or not any(pack_dir.glob("shard-*.bin")))
         if not mf_path.is_file() or need_bins:
             from nothingup.kernel import object_store

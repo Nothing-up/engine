@@ -908,8 +908,12 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             if shard_bucket.used_for(rid) and not uses_rolling:
                 _phase(instance, "shards")
                 box.pull_shards(rid, shard_bucket.voyage_uri(rid), shard_bucket.box_token(shard_bucket.voyage_uri(rid)))
-            with contextlib.suppress(Exception):
-                box_mod.write_box_store_env(box, rid)
+            try:
+                written_env = box_mod.write_box_store_env(box, rid)
+                if written_env:
+                    log(f"charter: wrote scoped store credentials to {written_env}")
+            except Exception as e:  # noqa: BLE001
+                log(f"charter: WARNING write_box_store_env failed: {e!r}")
             if os.environ.get("NOTHINGUP_OBJECT_STORE"):
                 sea_trial.store_check(box, rid, log)
             box.launch(rid, **({"num_gpus": cards} if cards > 1 else {}), **({"micro_batch": micro} if micro else {}))

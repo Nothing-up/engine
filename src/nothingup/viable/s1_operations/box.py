@@ -87,7 +87,19 @@ def write_box_store_env(box, rid: str, payload: str | None = None) -> str | None
     rpath = remote_store_env_path(rid)
     parent = str(Path(rpath).parent)
     cmd = f"mkdir -p {parent} && umask 077 && cat > {rpath} && chmod 600 {rpath}"
-    box.run(cmd, input=text, check=True)
+    if hasattr(box, "opts") and hasattr(box, "host") and hasattr(box, "user"):
+        r = box.run(
+            ["ssh", *box.opts, f"{box.user}@{box.host}", cmd],
+            input=text,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            raise BoxError(f"write_box_store_env failed (exit {r.returncode}): {(r.stderr or '').strip()[-400:]}")
+    else:
+        box.run(cmd, input=text, check=True)
     return rpath
 
 
@@ -95,7 +107,10 @@ def cleanup_box_store_env(box, rid: str) -> None:
     """Remove scoped store credentials from the box on release."""
     rpath = remote_store_env_path(rid)
     try:
-        box.run(f"rm -f {rpath}", check=False)
+        if hasattr(box, "sh"):
+            box.sh(f"rm -f {rpath}", check=False, timeout=30, quiet=True)
+        else:
+            box.run(f"rm -f {rpath}", check=False)
     except Exception:  # noqa: BLE001
         pass
 
