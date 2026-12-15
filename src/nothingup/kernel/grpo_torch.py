@@ -42,6 +42,9 @@ class GRPOConfig:
     filter_zero_var: bool = True  # drop zero-variance groups before ref_logps & backward
     tis_cap: float = 4.0  # Truncated Importance Sampling cap exp(learner_lp - sampler_lp)
     include_stop_token: bool = True  # keep <end> in completion so policy gradient trains stop instinct
+    max_think_tokens: int = 100  # hard micro-reasoning budget for 100M models
+    think_overflow_penalty: float = 0.25  # max reward penalty when <think> exceeds budget
+    think_loop_penalty: float = 0.35  # penalty when <think> degenerates into repetition loops
 
 
 class PostTrainOptimizer:
@@ -378,6 +381,137 @@ def dr_grpo_loss(
 
 _RATING_LEVELS = ("G", "PG", "M", "MA15+", "R18+", "X18+", "RC")
 _TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_THINK_SPAN_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_JS_TOOL_NAMES = frozenset({"js", "browser.js", "browser_js", "js.eval"})
+
+
+def _is_js_tool_name(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    return low in _JS_TOOL_NAMES or low.endswith("_js_eval") or low.endswith("_browser_js")
+
+
+def reward_think_budget(
+    text: str,
+    *,
+    max_think_tokens: int = 100,
+    overflow_penalty: float = 0.25,
+    loop_penalty: float = 0.35,
+) -> float:
+    """Return a non-positive penalty `<= 0.0` discouraging verbose or looping `<think>` blocks at 100M scale.
+
+    - Unclosed `<think>` incurs the full `overflow_penalty`.
+    - Total `<think>` tokens above `max_think_tokens` incur a smooth linear penalty up to `overflow_penalty`.
+    - Repeated 4-grams inside `<think>` (classic small-model CoT spiral) incur up to `loop_penalty`.
+    """
+    if marks.THINK_OPEN not in text:
+        return 0.0
+    penalty = 0.0
+    spans = _THINK_SPAN_RE.findall(text)
+    if text.count(marks.THINK_OPEN) > len(spans):
+        penalty += float(overflow_penalty)
+    combined = " ".join(s.strip() for s in spans if s.strip())
+    if not combined:
+        return -penalty
+    words = combined.split()
+    est_tokens = max(len(words), int(math.ceil(len(combined) / 3.6)))
+    if max_think_tokens > 0 and est_tokens > max_think_tokens:
+        excess_ratio = min(1.0, (est_tokens - max_think_tokens) / float(max(1, max_think_tokens)))
+        penalty += float(overflow_penalty) * excess_ratio
+    if len(words) >= 8:
+        ngrams = [tuple(words[i : i + 4]) for i in range(len(words) - 3)]
+        unique_ratio = len(set(ngrams)) / float(len(ngrams))
+        if unique_ratio < 0.72:
+            loop_sev = min(1.0, (0.72 - unique_ratio) / 0.42)
+            penalty += float(loop_penalty) * loop_sev
+    return -min(0.6, penalty)
+
+
+def reward_multi_turn_tools(
+    text: str,
+    expected_calls: list[dict[str, Any]],
+    *,
+    gold_answer: str = "",
+    restraint_mode: str | None = None,
+    sandbox=None,
+) -> float:
+    """Verifiable multi-turn tool-calling + restraint + final-answer grounding reward in `[0.0, 1.0]`.
+
+    Supports:
+      - Abstention / clarification (`expected_calls == []`): 1.0 iff zero `<tool_call>` emitted and non-empty `<answer>`.
+      - Multi-step chains (`len(expected_calls) >= 1`): scores sequential tool-name + typed-argument fidelity
+        (weight 0.65) plus final `<answer>` grounding against `gold_answer` (weight 0.35), with optional live
+        JS sandbox verification for `js` / `browser.js` / `js.eval` calls.
+    """
+    raw_matches = _TOOL_RE.findall(text)
+    has_answer = "<answer>" in text
+    ans_body = text.split("<answer>", 1)[-1].split("<end>", 1)[0].strip() if has_answer else ""
+
+    if not expected_calls:
+        if raw_matches or "<tool_call>" in text:
+            return 0.0
+        if has_answer and len(ans_body) >= 4:
+            if restraint_mode == "clarify":
+                return 1.0 if ("?" in ans_body or "which" in ans_body.lower() or "please" in ans_body.lower()) else 0.75
+            return 1.0
+        return 0.25 if not raw_matches else 0.0
+
+    parsed_calls: list[dict[str, Any] | None] = []
+    for raw in raw_matches:
+        try:
+            obj = json.loads(raw)
+            parsed_calls.append(obj if isinstance(obj, dict) else None)
+        except json.JSONDecodeError:
+            parsed_calls.append(None)
+
+    if not parsed_calls:
+        return 0.0
+
+    per_step_scores: list[float] = []
+    for idx, exp in enumerate(expected_calls):
+        if idx >= len(parsed_calls) or parsed_calls[idx] is None:
+            per_step_scores.append(0.05 if idx < len(parsed_calls) else 0.0)
+            continue
+        got = parsed_calls[idx]
+        assert got is not None
+        exp_name = str(exp.get("name") or "")
+        got_name = str(got.get("name") or "")
+        if got_name != exp_name:
+            per_step_scores.append(0.15)
+            continue
+        exp_args = exp.get("arguments") if isinstance(exp.get("arguments"), dict) else {}
+        got_args = got.get("arguments") if isinstance(got.get("arguments"), dict) else {}
+        if not exp_args:
+            per_step_scores.append(1.0)
+        elif all(got_args.get(k) == v for k, v in exp_args.items()):
+            per_step_scores.append(1.0)
+        elif _is_js_tool_name(exp_name) and sandbox is not None and isinstance(got_args.get("code"), str) and gold_answer:
+            res = sandbox.run(got_args["code"]) if hasattr(sandbox, "run") else sandbox(got_args["code"])
+            ok = bool(getattr(res, "ok", True))
+            out_s = str(getattr(res, "text", res)).strip()
+            per_step_scores.append(1.0 if (ok and (out_s == gold_answer or _num_equal(out_s, gold_answer))) else 0.45)
+        else:
+            # Partial credit proportional to matching argument keys/values
+            matched = sum(1 for k, v in exp_args.items() if got_args.get(k) == v)
+            per_step_scores.append(0.4 + 0.5 * (matched / max(1, len(exp_args))))
+
+    extra_calls = max(0, len(parsed_calls) - len(expected_calls))
+    call_score = max(0.0, (sum(per_step_scores) / len(expected_calls)) - 0.15 * extra_calls)
+
+    if not gold_answer:
+        return call_score if has_answer else 0.85 * call_score
+
+    ans_score = 0.0
+    if has_answer and ans_body:
+        if reward_exact_answer(text, gold_answer) >= 1.0:
+            ans_score = 1.0
+        elif gold_answer.strip().lower() in ans_body.lower():
+            ans_score = 1.0
+        else:
+            # Check numeric token presence inside verbose answer sentence
+            nums = re.findall(r"-?\d+(?:\.\d+)?", ans_body)
+            if any(_num_equal(n, gold_answer) for n in nums):
+                ans_score = 1.0
+    return 0.65 * call_score + 0.35 * ans_score
 
 
 def reward_format(text: str, *, require_think: bool = False, stopped: bool = True) -> float:
@@ -471,7 +605,7 @@ def reward_js_execution(
             obj = json.loads(m.group(1))
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and obj.get("name") == "js":
+        if isinstance(obj, dict) and _is_js_tool_name(str(obj.get("name") or "")):
             args = obj.get("arguments") or {}
             if isinstance(args, dict):
                 code = args.get("code") or args.get("script")
@@ -505,6 +639,7 @@ def infer_item_task(item: dict) -> str:
         "ratings": "ratings",
         "tool": "tools",
         "tools": "tools",
+        "multi_turn_tools": "multi_turn_tools",
         "js": "js",
         "exact": "exact",
         "chat": "chat",
@@ -533,6 +668,8 @@ def infer_item_task(item: dict) -> str:
         return "restraint"
     if any(k in item for k in ("gold_rating", "rating", "level")):
         return "ratings"
+    if "tool_mocks" in item or (isinstance(item.get("expected_calls"), list) and len(item["expected_calls"]) != 1):
+        return "multi_turn_tools"
     if any(k in item for k in ("expected_tool", "expected_name", "tool_name", "decline", "expected_calls")):
         return "tools"
     if item.get("use_js") or item.get("js"):
@@ -848,12 +985,30 @@ def composite_reward(
     sandbox=None,
     require_think: bool = False,
     format_weight: float = 0.1,
+    max_think_tokens: int | None = None,
+    think_overflow_penalty: float = 0.25,
+    think_loop_penalty: float = 0.35,
 ) -> float:
-    """Unified verifiable reward across Thorp & industry aims: tools, JS, Python, IF, math, grids, restraint, ratings, and exact."""
+    """Unified verifiable reward across Thorp & industry aims: multi-turn tools, JS, Python, IF, math, grids, restraint, ratings, and exact."""
     resolved = infer_item_task(item) if task in ("auto", "mixed") else task
     if resolved == "ratings":
         gold = str(item.get("gold_rating") or item.get("rating") or item.get("level") or item.get("gold") or "")
         base = reward_rating(text, gold)
+    elif resolved == "multi_turn_tools":
+        exp_calls = item.get("expected_calls")
+        if not isinstance(exp_calls, list):
+            exp_name = item.get("expected_tool") or item.get("expected_name") or item.get("tool_name")
+            exp_args = item.get("expected_args") if isinstance(item.get("expected_args"), dict) else {}
+            exp_calls = [] if not exp_name else [{"name": exp_name, "arguments": exp_args}]
+        gold_ans = str(item.get("gold_answer") or item.get("answer") or item.get("gold") or "")
+        rmode = item.get("restraint_mode")
+        base = reward_multi_turn_tools(
+            text,
+            exp_calls,
+            gold_answer=gold_ans,
+            restraint_mode=str(rmode) if rmode else None,
+            sandbox=sandbox,
+        )
     elif resolved == "tools":
         exp_calls = item.get("expected_calls")
         if item.get("decline") or (isinstance(exp_calls, list) and len(exp_calls) == 0):
@@ -895,10 +1050,17 @@ def composite_reward(
         base = reward_exact_answer(text, gold) if gold else (1.0 if stopped and len(text.strip()) > 0 else 0.0)
 
     fw = max(0.0, min(0.5, float(format_weight)))
-    if fw <= 0.0:
-        return base
-    fmt = reward_format(text, require_think=require_think, stopped=stopped)
-    return (1.0 - fw) * base + fw * fmt
+    eff_req_think = bool(require_think or item.get("require_think"))
+    score = base if fw <= 0.0 else (1.0 - fw) * base + fw * reward_format(text, require_think=eff_req_think, stopped=stopped)
+    think_cap = max_think_tokens if max_think_tokens is not None else item.get("max_think_tokens")
+    if think_cap is not None and int(think_cap) > 0:
+        score += reward_think_budget(
+            text,
+            max_think_tokens=int(think_cap),
+            overflow_penalty=think_overflow_penalty,
+            loop_penalty=think_loop_penalty,
+        )
+    return max(0.0, min(1.0, score))
 
 
 def _micro_completion_logps(
@@ -1268,6 +1430,49 @@ class VerifierRegistry:
         self._pool.shutdown(wait=True)
 
 
+class PerItemToolExecutor:
+    """Stateful per-prompt / per-trajectory mock MCP & live JS sandbox executor for multi-turn GRPO rollouts.
+
+    Each batch item may declare its own `tool_mocks: {tool_name: [resp_0, resp_1, ...]}` so diverse
+    unseen MCP tools across prompts in the same GPU batch receive accurate, isolated `<tool_response>`
+    payloads. When a call targets `js` / `browser.js` / `js.eval` (or no static mock is present and
+    `sandbox` is configured), executes real code in the sandbox.
+    """
+
+    def __init__(self, items: list[dict[str, Any]], *, sandbox=None, fallback=None) -> None:
+        self.items = items
+        self.sandbox = sandbox
+        self.fallback = fallback
+        self._cursor: dict[tuple[int, str], int] = {}
+
+    def execute_for_prompt(self, prompt_idx: int, call_obj: dict[str, Any], *, traj_idx: int = 0) -> Any:
+        name = str(call_obj.get("name") or "")
+        item = self.items[prompt_idx] if 0 <= prompt_idx < len(self.items) else {}
+        mocks = item.get("tool_mocks") if isinstance(item.get("tool_mocks"), dict) else None
+        if mocks and name in mocks:
+            seq = mocks[name]
+            if isinstance(seq, list) and seq:
+                key = (traj_idx, name)
+                c = self._cursor.get(key, 0)
+                self._cursor[key] = c + 1
+                return seq[min(c, len(seq) - 1)]
+            return seq
+        if _is_js_tool_name(name) and self.sandbox is not None:
+            args = call_obj.get("arguments") if isinstance(call_obj.get("arguments"), dict) else {}
+            code = str(args.get("code") or args.get("script") or "")
+            if code.strip():
+                res = self.sandbox.run(code) if hasattr(self.sandbox, "run") else self.sandbox(code)
+                ok = bool(getattr(res, "ok", True))
+                txt = str(getattr(res, "text", res)).strip()
+                return {"result": txt} if ok else {"error": txt}
+        if callable(self.fallback):
+            return self.fallback(call_obj)
+        return {"error": f"tool '{name}' is not declared or has no mock handler"}
+
+    def __call__(self, call_obj: dict[str, Any]) -> Any:
+        return self.execute_for_prompt(0, call_obj, traj_idx=0)
+
+
 def multi_turn_rollout_torch(
     model,
     tok,
@@ -1387,7 +1592,10 @@ def multi_turn_rollout_torch(
             if m is not None and "</tool_call>" in decoded and turn + 1 < max_turns:
                 try:
                     call_obj = json.loads(m.group(1))
-                    result = tool_executor(call_obj)
+                    if hasattr(tool_executor, "execute_for_prompt"):
+                        result = tool_executor.execute_for_prompt(idx // G, call_obj, traj_idx=idx)
+                    else:
+                        result = tool_executor(call_obj)
                 except Exception as e:  # noqa: BLE001
                     result = {"error": str(e)}
                 resp_text = f"<tool_response>{result if isinstance(result, str) else json.dumps(result)}</tool_response>"

@@ -576,6 +576,9 @@ def run_chartered_rl_voyage(
         filter_zero_var=bool(rl.get("filter_zero_var", True)),
         tis_cap=float(rl.get("tis_cap", 4.0)),
         include_stop_token=True,
+        max_think_tokens=int(rl.get("max_think_tokens", 100)),
+        think_overflow_penalty=float(rl.get("think_overflow_penalty", 0.25)),
+        think_loop_penalty=float(rl.get("think_loop_penalty", 0.35)),
     )
 
     def _reward_for_item(item: dict[str, Any], comp_ids: list[int], stopped: bool) -> float:
@@ -590,6 +593,9 @@ def run_chartered_rl_voyage(
             stopped,
             task=str(item.get("task") or "auto"),
             sandbox=sandbox,
+            max_think_tokens=cfg.max_think_tokens if (item.get("max_think_tokens") is not None or rl.get("max_think_tokens") is not None) else None,
+            think_overflow_penalty=cfg.think_overflow_penalty,
+            think_loop_penalty=cfg.think_loop_penalty,
         )
 
     prev_ckpt = latest_rl_checkpoint(ckpt_root)
@@ -720,6 +726,20 @@ def run_chartered_rl_voyage(
                 group_rewards[local_pi].append(r_val)
                 return r_val
 
+            batch_items = [items[i] for i in b_indices]
+            wants_multi_turn = max_turns > 1 and any(
+                it.get("expected_tool")
+                or it.get("expected_calls")
+                or it.get("tool_mocks")
+                or str(it.get("task") or "").lower() in ("tools", "multi_turn_tools", "js")
+                for it in batch_items
+            )
+            batch_tool_exec = (
+                grpo_torch.PerItemToolExecutor(batch_items, sandbox=sandbox, fallback=tool_exec)
+                if wants_multi_turn
+                else None
+            )
+
             st = grpo_torch.grpo_step_torch(
                 raw_model,
                 ref_wrapper,
@@ -732,7 +752,7 @@ def run_chartered_rl_voyage(
                 seed=int(spec.get("seed") or 42) + step_idx * 997,
                 pad_id=pad_id,
                 tok=tok,
-                tool_executor=tool_exec if max_turns > 1 and any(items[i].get("expected_tool") for i in b_indices) else None,
+                tool_executor=batch_tool_exec,
                 max_turns=max_turns,
                 staleness=staleness,
             )
