@@ -28,11 +28,10 @@ jobs:
           docker build -t nothingup-ci-test -f - . <<'EOF'
           FROM nothingup-ci
           RUN uv pip install --system --no-cache pytest ruff
-          COPY tests ./tests
           EOF
       - name: Run ruff, CLI smoke checks, and pytest under 512 MiB container cap
         run: |
-          docker run --rm --memory=512m nothingup-ci-test sh -c "
+          docker run --rm --memory=512m -v "$PWD/tests:/app/tests:ro" nothingup-ci-test sh -c "
             set -e
             ruff check src tests
             nothingup train --help >/dev/null
