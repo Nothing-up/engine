@@ -20,7 +20,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import random
+import shutil
 import subprocess
 import sys
 import time
@@ -32,6 +34,21 @@ from typing import Any
 from nothingup.viable.hf_preflight import PERMISSIVE_HF_LICENSES
 
 HF_METHODS_BUILT: tuple[str, ...] = ("lora", "full_sft")
+HF_TRAIN_SCOPES: tuple[str, ...] = ("decoder_only", "decoder_and_projector", "all_towers")
+HF_MODALITIES: tuple[str, ...] = ("text", "image", "audio")
+_PROJECTOR_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "multi_modal_projector",
+        "mm_projector",
+        "visual_projector",
+        "vision_projector",
+        "audio_projector",
+        "merger",
+        "connector",
+        "embed_vision",
+        "embed_audio",
+    }
+)
 
 RLVR_NOT_BUILT = (
     "RLVR is not built for Hugging Face models yet: there is no reward loop over Hugging Face weights, "
@@ -55,28 +72,88 @@ class HfFineTunePlan:
     output_dir: Path
     command: list[str]
     passport: dict[str, Any]
+    modalities: tuple[str, ...] = ("text",)
+    train_scope: str = "decoder_only"
+    runner: str = "mlx_lm"
+
+
+def _safe_copy_media_ref(media_ref: str, src_root: Path, dst_root: Path) -> str:
+    """Validate and copy a relative `media_ref` asset from `src_root` into `dst_root`."""
+    rel = Path(media_ref)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise HfFineTuneError(f"Unsafe media_ref path outside dataset root: {media_ref!r}")
+    src_file = (src_root / rel).resolve()
+    src_root_resolved = src_root.resolve()
+    if src_root_resolved not in src_file.parents:
+        raise HfFineTuneError(f"Media reference escapes canonical directory: {media_ref!r}")
+    if src_file.is_file():
+        dst_file = (dst_root / rel).resolve()
+        if dst_root.resolve() not in dst_file.parents:
+            raise HfFineTuneError(f"Media destination escapes work directory: {media_ref!r}")
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        if not dst_file.exists():
+            shutil.copy2(src_file, dst_file)
+    return rel.as_posix()
 
 
 def prepare_mlx_jsonl_split(canonical_jsonl: Path, out_dir: Path, *, valid_ratio: float = 0.1) -> dict[str, Any]:
-    """Convert canonical `.jsonl` documents into `mlx_lm`-compatible `train.jsonl` and `valid.jsonl`."""
+    """Convert canonical `.jsonl` documents (text or multimodal messages) into `train.jsonl` and `valid.jsonl`."""
     if not canonical_jsonl.is_file():
         raise HfFineTuneError(f"Canonical dataset not found: {canonical_jsonl}")
 
     rows: list[dict[str, Any]] = []
+    seen_modalities: list[str] = ["text"]
+    media_assets: set[str] = set()
+    src_root = canonical_jsonl.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     raw_bytes = canonical_jsonl.read_bytes()
     canonical_sha = hashlib.sha256(raw_bytes).hexdigest()
     for line in raw_bytes.decode("utf-8").splitlines():
         if not line.strip():
             continue
         obj = json.loads(line)
-        text = str(obj.get("text") or "").strip()
-        if text:
-            rows.append({"text": text})
+        if isinstance(obj.get("messages"), list) and obj["messages"]:
+            images: list[str] = []
+            audio: list[str] = []
+            for msg in obj["messages"]:
+                if not isinstance(msg, dict):
+                    continue
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = str(part.get("type") or "").strip().lower()
+                    if ptype in ("image", "audio"):
+                        if ptype not in seen_modalities:
+                            seen_modalities.append(ptype)
+                        ref = str(part.get("media_ref") or part.get(ptype) or "").strip()
+                        if ref:
+                            safe_ref = _safe_copy_media_ref(ref, src_root, out_dir)
+                            part["media_ref"] = safe_ref
+                            media_assets.add(safe_ref)
+                            if ptype == "image":
+                                images.append(safe_ref)
+                            else:
+                                audio.append(safe_ref)
+            row_out: dict[str, Any] = {"messages": obj["messages"]}
+            if images:
+                row_out["images"] = images
+            if audio:
+                row_out["audio"] = audio
+            rows.append(row_out)
+        elif "prompt" in obj and "completion" in obj:
+            rows.append({"prompt": str(obj["prompt"]), "completion": str(obj["completion"])})
+        else:
+            text = str(obj.get("text") or "").strip()
+            if text:
+                rows.append({"text": text})
 
     if not rows:
         raise HfFineTuneError("Canonical dataset contains zero non-empty documents.")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     n_valid = max(1, int(round(len(rows) * valid_ratio))) if len(rows) > 1 else 0
     valid_rows = rows[:n_valid] if n_valid else rows[:1]
     train_rows = rows[n_valid:] if len(rows) > 1 else rows
@@ -92,6 +169,8 @@ def prepare_mlx_jsonl_split(canonical_jsonl: Path, out_dir: Path, *, valid_ratio
         "train_docs": len(train_rows),
         "valid_docs": len(valid_rows),
         "canonical_sha256": canonical_sha,
+        "modalities": seen_modalities,
+        "media_assets": len(media_assets),
     }
 
 
@@ -143,32 +222,90 @@ def build_hf_finetune_plan(
     iters = int(hf_base.get("iters") or 200)
     lr = float((spec.get("optim") or {}).get("lr") or 1e-4)
 
+    # Resolve declared + dataset-detected modalities and tower training scope
+    raw_mod_spec = spec.get("modalities") if isinstance(spec.get("modalities"), dict) else {}
+    declared_mods = (
+        raw_mod_spec.get("inputs")
+        or hf_base.get("modalities")
+        or []
+    )
+    modalities_list: list[str] = ["text"]
+    for src_mods in (declared_mods, split.get("modalities") or []):
+        for m in src_mods:
+            ms = str(m).strip().lower()
+            if ms not in HF_MODALITIES:
+                raise HfFineTuneError(f"Unsupported modality `{ms}`; choose from {', '.join(HF_MODALITIES)}.")
+            if ms not in modalities_list:
+                modalities_list.append(ms)
+    modalities = tuple(modalities_list)
+    is_multimodal = any(m != "text" for m in modalities)
+
+    raw_scope = hf_base.get("train_scope") or raw_mod_spec.get("train_scope")
+    train_scope = str(raw_scope or ("decoder_and_projector" if is_multimodal else "decoder_only")).strip().lower()
+    if train_scope not in HF_TRAIN_SCOPES:
+        raise HfFineTuneError(f"Unsupported train_scope `{train_scope}`; choose from {', '.join(HF_TRAIN_SCOPES)}.")
+
+    max_image_pixels = raw_mod_spec.get("max_image_pixels") or hf_base.get("max_image_pixels")
+    audio_sample_rate = raw_mod_spec.get("audio_sample_rate") or hf_base.get("audio_sample_rate")
+
     if backend == "mlx":
-        cmd = [
-            py,
-            "-m",
-            "mlx_lm",
-            "lora",
-            "--model",
-            repo_id,
-            "--data",
-            str(data_dir),
-            "--train",
-            "--iters",
-            str(iters),
-            "--learning-rate",
-            str(lr),
-            "--adapter-path",
-            str(output_dir),
-        ]
-        if method == "full_sft":
-            cmd.extend(["--fine-tune-type", "full"])
+        if "audio" in modalities:
+            raise HfFineTuneError(
+                "Audio multimodal fine-tuning is not supported on the local MLX backend yet; use backend='torch' (CUDA)."
+            )
+        if "image" in modalities:
+            runner = "mlx_vlm"
+            cmd = [
+                py,
+                "-m",
+                "mlx_vlm.lora",
+                "--model-path",
+                repo_id,
+                "--dataset",
+                str(data_dir),
+                "--iters",
+                str(iters),
+                "--learning-rate",
+                str(lr),
+                "--output-path",
+                str(output_dir),
+                "--lora-rank",
+                str(lora_rank),
+                "--lora-alpha",
+                str(lora_alpha),
+            ]
+            if train_scope == "all_towers":
+                cmd.append("--train-vision")
         else:
-            cmd.extend(["--fine-tune-type", "lora", "--num-layers", str(min(16, max(4, lora_rank // 2)))])
+            runner = "mlx_lm"
+            cmd = [
+                py,
+                "-m",
+                "mlx_lm",
+                "lora",
+                "--model",
+                repo_id,
+                "--data",
+                str(data_dir),
+                "--train",
+                "--iters",
+                str(iters),
+                "--learning-rate",
+                str(lr),
+                "--adapter-path",
+                str(output_dir),
+            ]
+            if method == "full_sft":
+                cmd.extend(["--fine-tune-type", "full"])
+            else:
+                cmd.extend(["--fine-tune-type", "lora", "--num-layers", str(min(16, max(4, lora_rank // 2)))])
     else:
+        runner = "torch_peft"
         job_cfg = {
             "repo_id": repo_id,
             "method": method,
+            "modalities": list(modalities),
+            "train_scope": train_scope,
             "data_dir": str(data_dir),
             "output_dir": str(output_dir),
             "iters": iters,
@@ -178,6 +315,10 @@ def build_hf_finetune_plan(
             "gradient_checkpointing": True,
             "passport_path": str(work_dir / "passport.json"),
         }
+        if max_image_pixels is not None:
+            job_cfg["max_image_pixels"] = int(max_image_pixels)
+        if audio_sample_rate is not None:
+            job_cfg["audio_sample_rate"] = int(audio_sample_rate)
         if str(hf_base.get("local_path") or "").strip():
             job_cfg["model_path"] = str(hf_base["local_path"]).strip()
         cfg_path = work_dir / "torch_hf_job.json"
@@ -191,6 +332,7 @@ def build_hf_finetune_plan(
         "created_at": datetime.now(UTC).isoformat(),
         "run_name": str(spec.get("name") or f"{repo_id.split('/')[-1]}-{method}"),
         "backend": backend,
+        "runner": runner,
         "base": {
             "source": "huggingface",
             "repo_id": repo_id,
@@ -204,9 +346,13 @@ def build_hf_finetune_plan(
             "canonical_sha256": split["canonical_sha256"],
             "train_docs": split["train_docs"],
             "valid_docs": split["valid_docs"],
+            "modalities": list(modalities),
+            "media_assets": int(split.get("media_assets") or 0),
         },
         "fitout": {
             "method": method,
+            "train_scope": train_scope,
+            "modalities": list(modalities),
             "lora_rank": lora_rank if method == "lora" else None,
             "lora_alpha": lora_alpha if method == "lora" else None,
             "iters": iters,
@@ -230,6 +376,9 @@ def build_hf_finetune_plan(
         output_dir=output_dir,
         command=cmd,
         passport=passport,
+        modalities=modalities,
+        train_scope=train_scope,
+        runner=runner,
     )
 
 
@@ -403,27 +552,62 @@ def _text_decoder_prefix(model: Any) -> str:
     return ""
 
 
-def freeze_to_text_decoder(model: Any) -> dict[str, Any]:
-    """Leave only the text decoder and the LM head trainable. For a plain `...ForCausalLM` that is every weight;
-    for a multimodal wrapper the vision/audio towers and projectors freeze."""
+def _is_projector_name(name: str) -> bool:
+    """True when a dotted parameter/module path belongs to a multimodal projector/connector."""
+    return any(seg in _PROJECTOR_SEGMENTS for seg in name.split("."))
+
+
+def apply_train_scope(model: Any, train_scope: str = "decoder_only") -> dict[str, Any]:
+    """Configure `requires_grad` across text decoder, multimodal projector, and vision/audio towers.
+
+    - `decoder_only`: text decoder + LM head trainable; vision/audio encoders and projectors frozen.
+    - `decoder_and_projector`: text decoder + LM head + multimodal projectors trainable; encoders frozen.
+    - `all_towers`: all model weights trainable (encoders, projectors, decoder, LM head).
+    """
+    if train_scope not in HF_TRAIN_SCOPES:
+        raise HfFineTuneError(f"Unsupported train_scope `{train_scope}`; choose from {', '.join(HF_TRAIN_SCOPES)}.")
+
     prefix = _text_decoder_prefix(model)
     head = model.get_output_embeddings()
     head_params = {id(p) for p in head.parameters()} if head is not None else set()
-    trainable = frozen = 0
+    trainable = frozen = projector_params = 0
     for name, p in model.named_parameters():
-        keep = (not prefix) or name.startswith(prefix + ".") or id(p) in head_params
+        is_proj = _is_projector_name(name)
+        is_dec_or_head = (not prefix) or name.startswith(prefix + ".") or id(p) in head_params
+        if train_scope == "all_towers":
+            keep = True
+        elif train_scope == "decoder_and_projector":
+            keep = is_dec_or_head or is_proj
+        else:
+            keep = is_dec_or_head
         p.requires_grad_(keep)
         if keep:
             trainable += p.numel()
+            if is_proj:
+                projector_params += p.numel()
         else:
             frozen += p.numel()
-    return {"decoder_prefix": prefix, "trainable_params": trainable, "frozen_params": frozen}
+    return {
+        "train_scope": train_scope,
+        "decoder_prefix": prefix,
+        "trainable_params": trainable,
+        "frozen_params": frozen,
+        "projector_params": projector_params,
+    }
 
 
-def lora_target_modules(model: Any, decoder_prefix: str) -> list[str]:
-    """Every linear layer of the text decoder by its full name: attention, MLP, and linear-attention/SSM
-    projections; never the LM head, the MoE router, per-expert layers, or anything in a vision/audio tower."""
+def freeze_to_text_decoder(model: Any) -> dict[str, Any]:
+    """Leave only the text decoder and the LM head trainable. For a plain `...ForCausalLM` that is every weight;
+    for a multimodal wrapper the vision/audio towers and projectors freeze."""
+    return apply_train_scope(model, "decoder_only")
+
+
+def lora_target_modules(model: Any, decoder_prefix: str, *, train_scope: str = "decoder_only") -> list[str]:
+    """Linear layers targeted by LoRA according to `train_scope`; never the LM head, MoE router, or per-expert layers."""
     import torch.nn as nn
+
+    if train_scope not in HF_TRAIN_SCOPES:
+        raise HfFineTuneError(f"Unsupported train_scope `{train_scope}`; choose from {', '.join(HF_TRAIN_SCOPES)}.")
 
     linear_types: tuple[type, ...] = (nn.Linear,)
     try:
@@ -436,13 +620,156 @@ def lora_target_modules(model: Any, decoder_prefix: str) -> list[str]:
     for name, mod in model.named_modules():
         if not isinstance(mod, linear_types):
             continue
-        if decoder_prefix and not name.startswith(decoder_prefix + "."):
+        in_decoder = (not decoder_prefix) or name.startswith(decoder_prefix + ".")
+        in_projector = _is_projector_name(name)
+        if train_scope == "decoder_only" and not in_decoder:
+            continue
+        if train_scope == "decoder_and_projector" and not (in_decoder or in_projector):
             continue
         leaf = name.rsplit(".", 1)[-1]
         if leaf in _ROUTER_LEAVES or "lm_head" in name or ".experts." in f".{name}.":
             continue
         out.append(name)
     return out
+
+
+def _has_media_rows(rows: list[dict[str, Any]]) -> bool:
+    for row in rows:
+        if row.get("images") or row.get("audio"):
+            return True
+        msgs = row.get("messages")
+        if isinstance(msgs, list):
+            for msg in msgs:
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and str(part.get("type") or "").lower() in ("image", "audio"):
+                            return True
+    return False
+
+
+def _resolve_media_path(data_dir: Path, media_ref: str) -> Path:
+    rel = Path(media_ref)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise HfFineTuneError(f"Unsafe media_ref path: {media_ref!r}")
+    root = data_dir.resolve()
+    full = (root / rel).resolve()
+    if root not in full.parents or not full.is_file():
+        raise HfFineTuneError(f"Media file not found inside data_dir: {media_ref!r}")
+    return full
+
+
+def _collate_multimodal(
+    rows: list[dict[str, Any]],
+    processor: Any,
+    data_dir: Path,
+    max_len: int,
+    device: Any,
+    *,
+    max_image_pixels: int | None = None,
+    audio_sample_rate: int | None = None,
+) -> dict[str, Any]:
+    """Build a multimodal tensor batch via `AutoProcessor`, masking padding & media placeholder tokens in `labels`."""
+    import torch
+
+    texts: list[str] = []
+    images: list[Any] = []
+    audios: list[Any] = []
+
+    for row in rows:
+        raw_msgs = row.get("messages")
+        if not isinstance(raw_msgs, list) or not raw_msgs:
+            texts.append(str(row.get("text") or ""))
+            continue
+        norm_msgs: list[dict[str, Any]] = []
+        for msg in raw_msgs:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "user")
+            content = msg.get("content")
+            if not isinstance(content, list):
+                norm_msgs.append({"role": role, "content": [{"type": "text", "text": str(content or "")}]})
+                continue
+            parts: list[dict[str, Any]] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = str(part.get("type") or "text").lower()
+                if ptype == "text":
+                    parts.append({"type": "text", "text": str(part.get("text") or "")})
+                elif ptype == "image":
+                    ref = str(part.get("media_ref") or part.get("image") or "").strip()
+                    if not ref:
+                        continue
+                    try:
+                        from PIL import Image
+                    except ImportError as exc:
+                        raise HfFineTuneError("Image fine-tuning needs Pillow (`uv sync --group multimodal`).") from exc
+                    img = Image.open(_resolve_media_path(data_dir, ref)).convert("RGB")
+                    if max_image_pixels and img.width * img.height > max_image_pixels:
+                        scale = math.sqrt(max_image_pixels / float(img.width * img.height))
+                        img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+                    images.append(img)
+                    parts.append({"type": "image"})
+                elif ptype == "audio":
+                    ref = str(part.get("media_ref") or part.get("audio") or "").strip()
+                    if not ref:
+                        continue
+                    try:
+                        import soundfile as sf
+                    except ImportError as exc:
+                        raise HfFineTuneError("Audio fine-tuning needs soundfile (`uv sync --group multimodal`).") from exc
+                    wav, sr = sf.read(str(_resolve_media_path(data_dir, ref)), dtype="float32")
+                    if getattr(wav, "ndim", 1) > 1:
+                        wav = wav.mean(axis=-1)
+                    if audio_sample_rate and sr != audio_sample_rate:
+                        # Linear fallback resample when scipy/torchaudio isn't installed
+                        import numpy as np
+
+                        new_len = max(1, int(round(len(wav) * float(audio_sample_rate) / float(sr))))
+                        wav = np.interp(np.linspace(0, len(wav) - 1, new_len), np.arange(len(wav)), wav).astype(np.float32)
+                    audios.append(wav)
+                    parts.append({"type": "audio"})
+            norm_msgs.append({"role": role, "content": parts})
+
+        if hasattr(processor, "apply_chat_template"):
+            rendered = processor.apply_chat_template(norm_msgs, tokenize=False, add_generation_prompt=False)
+        else:
+            rendered = "\n".join(
+                f"{m['role']}: " + " ".join(p.get("text", f"<{p.get('type', 'media')}>") for p in m["content"])
+                for m in norm_msgs
+            )
+        texts.append(str(rendered))
+
+    proc_kwargs: dict[str, Any] = {
+        "text": texts,
+        "return_tensors": "pt",
+        "padding": True,
+        "truncation": True,
+        "max_length": max_len,
+    }
+    if images:
+        proc_kwargs["images"] = images
+    if audios:
+        proc_kwargs["audio"] = audios
+    encoded = processor(**proc_kwargs)
+    batch: dict[str, Any] = {
+        k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in dict(encoded).items()
+    }
+    input_ids = batch["input_ids"]
+    labels = input_ids.clone()
+    tok = getattr(processor, "tokenizer", processor)
+    pad_id = getattr(tok, "pad_token_id", None)
+    if pad_id is not None:
+        labels[labels == pad_id] = -100
+    for attr in ("image_token_id", "video_token_id", "audio_token_id"):
+        special_id = getattr(processor, attr, None)
+        if special_id is None:
+            special_id = getattr(tok, attr, None)
+        if isinstance(special_id, int):
+            labels[labels == special_id] = -100
+    batch["labels"] = labels
+    return batch
 
 
 @dataclass(frozen=True)
@@ -471,6 +798,10 @@ class TorchJob:
     val_batches: int
     device: str | None
     trust_remote_code: bool
+    modalities: tuple[str, ...] = ("text",)
+    train_scope: str = "decoder_only"
+    max_image_pixels: int | None = None
+    audio_sample_rate: int | None = None
 
 
 def read_torch_job(cfg_path: Path) -> TorchJob:
@@ -504,6 +835,16 @@ def read_torch_job(cfg_path: Path) -> TorchJob:
     if iters < 1 or lr <= 0 or rank < 1:
         raise HfFineTuneError("`iters`, `lr` and `lora.rank` must be positive.")
     passport = cfg.get("passport_path")
+    raw_mods = cfg.get("modalities") or ["text"]
+    modalities = tuple(str(m).strip().lower() for m in raw_mods if str(m).strip()) or ("text",)
+    for m in modalities:
+        if m not in HF_MODALITIES:
+            raise HfFineTuneError(f"Unsupported modality `{m}`; choose from {', '.join(HF_MODALITIES)}.")
+    is_mm = any(m != "text" for m in modalities)
+    train_scope = str(cfg.get("train_scope") or ("decoder_and_projector" if is_mm else "decoder_only")).strip().lower()
+    if train_scope not in HF_TRAIN_SCOPES:
+        raise HfFineTuneError(f"Unsupported train_scope `{train_scope}`; choose from {', '.join(HF_TRAIN_SCOPES)}.")
+
     return TorchJob(
         repo_id=repo_id,
         method=method,
@@ -529,10 +870,22 @@ def read_torch_job(cfg_path: Path) -> TorchJob:
         val_batches=max(1, int(cfg.get("val_batches") or 25)),
         device=(str(cfg["device"]).strip() or None) if cfg.get("device") else None,
         trust_remote_code=bool(cfg.get("trust_remote_code", False)),
+        modalities=modalities,
+        train_scope=train_scope,
+        max_image_pixels=int(cfg["max_image_pixels"]) if cfg.get("max_image_pixels") else None,
+        audio_sample_rate=int(cfg["audio_sample_rate"]) if cfg.get("audio_sample_rate") else None,
     )
 
 
-def _mean_loss(model: Any, examples: list, *, batch_size: int, max_batches: int, pad_id: int, device: Any, autocast) -> float | None:
+def _mean_loss(
+    model: Any,
+    examples: list,
+    *,
+    batch_size: int,
+    max_batches: int,
+    collate_fn: Any,
+    autocast,
+) -> float | None:
     import torch
 
     if not examples:
@@ -545,7 +898,7 @@ def _mean_loss(model: Any, examples: list, *, batch_size: int, max_batches: int,
         for b, start in enumerate(range(0, len(examples), batch_size)):
             if b >= max_batches:
                 break
-            batch = _collate(examples[start : start + batch_size], pad_id, device)
+            batch = collate_fn(examples[start : start + batch_size])
             n = int((batch["labels"][:, 1:] != -100).sum())
             if n == 0:
                 continue
@@ -624,21 +977,53 @@ def execute_torch_job(cfg_path: Path, *, log=print) -> dict[str, Any]:
     rng = random.Random(job.seed)
 
     source = job.model_path or job.repo_id
-    log(f"[finetune_hf] loading {source} ({job.method}, dtype {str(load_dtype).removeprefix('torch.')}, {device})")
-    tokenizer = transformers.AutoTokenizer.from_pretrained(source, trust_remote_code=job.trust_remote_code)
+    log(
+        f"[finetune_hf] loading {source} ({job.method}, scope={job.train_scope}, "
+        f"modalities={','.join(job.modalities)}, dtype {str(load_dtype).removeprefix('torch.')}, {device})"
+    )
+
+    train_rows = _read_jsonl_rows(job.data_dir / "train.jsonl")
+    valid_rows = _read_jsonl_rows(job.data_dir / "valid.jsonl")
+    use_multimodal_data = _has_media_rows(train_rows) or _has_media_rows(valid_rows)
+
+    processor: Any = None
+    if use_multimodal_data or any(m != "text" for m in job.modalities):
+        try:
+            processor = transformers.AutoProcessor.from_pretrained(source, trust_remote_code=job.trust_remote_code)
+        except Exception as exc:  # noqa: BLE001
+            if use_multimodal_data:
+                raise HfFineTuneError(f"Multimodal dataset requires AutoProcessor for `{source}`: {exc}") from exc
+            processor = None
+
+    tokenizer = getattr(processor, "tokenizer", None) if processor is not None else None
+    if tokenizer is None:
+        tokenizer = transformers.AutoTokenizer.from_pretrained(source, trust_remote_code=job.trust_remote_code)
     pad_id = tokenizer.pad_token_id
     if pad_id is None:
         pad_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
 
-    train_rows = _read_jsonl_rows(job.data_dir / "train.jsonl")
-    valid_rows = _read_jsonl_rows(job.data_dir / "valid.jsonl")
-    train = [e for e in (_encode_row(tokenizer, r, job.max_seq_length) for r in train_rows) if e is not None]
-    valid = [e for e in (_encode_row(tokenizer, r, job.max_seq_length) for r in valid_rows) if e is not None]
+    if use_multimodal_data:
+        train: list[Any] = train_rows
+        valid: list[Any] = valid_rows
+        collate_fn = lambda chunk: _collate_multimodal(  # noqa: E731
+            chunk,
+            processor,
+            job.data_dir,
+            job.max_seq_length,
+            device,
+            max_image_pixels=job.max_image_pixels,
+            audio_sample_rate=job.audio_sample_rate,
+        )
+    else:
+        train = [e for e in (_encode_row(tokenizer, r, job.max_seq_length) for r in train_rows) if e is not None]
+        valid = [e for e in (_encode_row(tokenizer, r, job.max_seq_length) for r in valid_rows) if e is not None]
+        collate_fn = lambda chunk: _collate(chunk, pad_id, device)  # noqa: E731
+
     if not train:
         raise HfFineTuneError(f"No trainable examples in {job.data_dir / 'train.jsonl'}.")
 
     model, info = load_text_decoder_model(source, dtype=load_dtype, trust_remote_code=job.trust_remote_code)
-    freeze = freeze_to_text_decoder(model)
+    freeze = apply_train_scope(model, job.train_scope)
     if getattr(model, "config", None) is not None:
         model.config.use_cache = False
     if job.gradient_checkpointing and getattr(model, "supports_gradient_checkpointing", False):
@@ -652,9 +1037,9 @@ def execute_torch_job(cfg_path: Path, *, log=print) -> dict[str, Any]:
         except ImportError as exc:
             raise HfFineTuneError(f"LoRA needs peft (`uv sync --group hf`): {exc}") from exc
         peft_version = peft.__version__
-        lora_targets = lora_target_modules(model, freeze["decoder_prefix"])
+        lora_targets = lora_target_modules(model, freeze["decoder_prefix"], train_scope=job.train_scope)
         if not lora_targets:
-            raise HfFineTuneError(f"Found no linear layers in the text decoder of `{job.repo_id}` to put LoRA on.")
+            raise HfFineTuneError(f"Found no linear layers in `{job.repo_id}` for train_scope `{job.train_scope}`.")
         lcfg = peft.LoraConfig(
             r=job.lora_rank,
             lora_alpha=job.lora_alpha,
@@ -678,7 +1063,7 @@ def execute_torch_job(cfg_path: Path, *, log=print) -> dict[str, Any]:
     def lr_at(step: int) -> float:
         return job.lr * min(1.0, step / job.warmup) if job.warmup else job.lr
 
-    valid_before = _mean_loss(model, valid, batch_size=job.batch_size, max_batches=job.val_batches, pad_id=pad_id, device=device, autocast=autocast)
+    valid_before = _mean_loss(model, valid, batch_size=job.batch_size, max_batches=job.val_batches, collate_fn=collate_fn, autocast=autocast)
     log(f"[finetune_hf] {len(train)} train / {len(valid)} valid examples; {n_trainable:,} of {n_total:,} params train; valid loss {valid_before}")
 
     stream = _batch_stream(train, job.batch_size, rng)
@@ -693,7 +1078,7 @@ def execute_torch_job(cfg_path: Path, *, log=print) -> dict[str, Any]:
             opt.zero_grad(set_to_none=True)
             step_loss = 0.0
             for _ in range(job.grad_accum):
-                batch = _collate(next(stream), pad_id, device)
+                batch = collate_fn(next(stream))
                 trained_tokens += int((batch["labels"][:, 1:] != -100).sum())
                 with autocast():
                     loss = model(**batch).loss / job.grad_accum
@@ -710,7 +1095,7 @@ def execute_torch_job(cfg_path: Path, *, log=print) -> dict[str, Any]:
                 log_fh.write(json.dumps(rec) + "\n")
                 log(f"[finetune_hf] step {step}/{job.iters} loss {rec['train_loss']:.4f} tokens {trained_tokens:,}")
 
-    valid_after = _mean_loss(model, valid, batch_size=job.batch_size, max_batches=job.val_batches, pad_id=pad_id, device=device, autocast=autocast)
+    valid_after = _mean_loss(model, valid, batch_size=job.batch_size, max_batches=job.val_batches, collate_fn=collate_fn, autocast=autocast)
 
     if job.gradient_checkpointing and hasattr(model, "gradient_checkpointing_disable"):
         model.gradient_checkpointing_disable()
@@ -719,15 +1104,25 @@ def execute_torch_job(cfg_path: Path, *, log=print) -> dict[str, Any]:
     model.save_pretrained(str(job.output_dir), safe_serialization=True)
     tokenizer.save_pretrained(str(job.output_dir))
     processor_saved = False
-    if info["multimodal"] and job.method == "full_sft":
-        # the full weights keep their vision tower; ship the processor too so they still serve images
+    if info["multimodal"] or processor is not None:
+        # Ship the processor alongside both LoRA adapters and full weights so serving handles images/audio cleanly.
         try:
-            transformers.AutoProcessor.from_pretrained(source, trust_remote_code=job.trust_remote_code).save_pretrained(str(job.output_dir))
+            proc_to_save = processor or transformers.AutoProcessor.from_pretrained(source, trust_remote_code=job.trust_remote_code)
+            proc_to_save.save_pretrained(str(job.output_dir))
             processor_saved = True
-        except Exception as exc:  # noqa: BLE001 - optional: needs image libraries the box may lack
-            log(f"[finetune_hf] processor not saved ({type(exc).__name__}); text weights are complete")
+        except Exception as exc:  # noqa: BLE001 - optional: needs image/audio libraries the box may lack
+            log(f"[finetune_hf] processor not saved ({type(exc).__name__}); weights are complete")
 
     tail = losses[-job.steps_per_report :]
+    trained_part_desc = (
+        "all towers (encoders + projector + decoder)"
+        if job.train_scope == "all_towers"
+        else f"text decoder `{freeze['decoder_prefix']}` + multimodal projector + LM head"
+        if job.train_scope == "decoder_and_projector" and freeze["decoder_prefix"]
+        else f"text decoder `{freeze['decoder_prefix']}` + LM head"
+        if freeze["decoder_prefix"]
+        else "whole model"
+    )
     result = {
         "ok": True,
         "finished_at": datetime.now(UTC).isoformat(),
@@ -737,7 +1132,10 @@ def execute_torch_job(cfg_path: Path, *, log=print) -> dict[str, Any]:
         "model_class": info["model_class"],
         "model_type": info["model_type"],
         "multimodal": info["multimodal"],
-        "trained_part": f"text decoder `{freeze['decoder_prefix']}` + LM head" if freeze["decoder_prefix"] else "whole model",
+        "modalities": list(job.modalities),
+        "train_scope": job.train_scope,
+        "trained_part": trained_part_desc,
+        "projector_params": freeze.get("projector_params", 0),
         "frozen_params": freeze["frozen_params"] if job.method == "full_sft" else n_total - n_trainable,
         "trainable_params": n_trainable,
         "total_params": n_total,

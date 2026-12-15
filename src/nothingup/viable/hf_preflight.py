@@ -71,8 +71,72 @@ SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset(
         "olmo3",
         "glm4_moe_lite",
         "gpt_oss",
+        # Multimodal vision-language & audio-language architectures supported via AutoModelForImageTextToText /
+        # ...ForConditionalGeneration (PyTorch/PEFT + mlx_vlm for vision).
+        "gemma3",
+        "qwen2_vl",
+        "qwen2_5_vl",
+        "smolvlm",
+        "pixtral",
+        "llava",
+        "idefics3",
+        "qwen2_audio",
+        "voxtral",
     }
 )
+
+VISION_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "qwen3_5",
+        "qwen3_5_moe",
+        "gemma4",
+        "gemma3",
+        "mistral3",
+        "ministral3",
+        "qwen2_vl",
+        "qwen2_5_vl",
+        "smolvlm",
+        "pixtral",
+        "llava",
+        "idefics3",
+    }
+)
+AUDIO_MODEL_TYPES: frozenset[str] = frozenset({"qwen2_audio", "voxtral", "ultravox"})
+_VISION_PIPELINE_TAGS: frozenset[str] = frozenset(
+    {"image-text-to-text", "visual-question-answering", "image-to-text", "any-to-any"}
+)
+_AUDIO_PIPELINE_TAGS: frozenset[str] = frozenset(
+    {"audio-text-to-text", "automatic-speech-recognition", "any-to-any"}
+)
+
+
+def detect_modalities(cfg: dict[str, Any], meta: dict[str, Any] | None = None) -> list[str]:
+    """Infer supported input modalities (`['text']`, `['text', 'image']`, `['text', 'image', 'audio']`, etc.)."""
+    modalities: list[str] = ["text"]
+    model_type = str(cfg.get("model_type") or "").lower()
+    archs = [str(a) for a in (cfg.get("architectures") or []) if isinstance(a, str)]
+    pipeline_tag = str((meta or {}).get("pipeline_tag") or "").lower()
+    tags = {str(t).lower() for t in ((meta or {}).get("tags") or []) if isinstance(t, str)}
+
+    has_vision = (
+        bool(cfg.get("vision_config"))
+        or model_type in VISION_MODEL_TYPES
+        or pipeline_tag in _VISION_PIPELINE_TAGS
+        or "image-text-to-text" in tags
+        or any(any(tok in a for tok in ("Vision", "VL", "VLM")) for a in archs)
+    )
+    has_audio = (
+        bool(cfg.get("audio_config"))
+        or model_type in AUDIO_MODEL_TYPES
+        or pipeline_tag in _AUDIO_PIPELINE_TAGS
+        or "audio-text-to-text" in tags
+    )
+
+    if has_vision:
+        modalities.append("image")
+    if has_audio:
+        modalities.append("audio")
+    return modalities
 
 PERMISSIVE_HF_LICENSES: frozenset[str] = frozenset(
     {
@@ -184,17 +248,18 @@ def _build_github_issue_url(
     return f"{_GITHUB_ISSUES_NEW}?{qs}"
 
 
-def _estimate_quotes(params_total: int | None) -> dict[str, Any]:
-    """Compute LoRA & Full-SFT Economy/Balanced/Express quotes scaled to parameter count."""
+def _estimate_quotes(params_total: int | None, *, multimodal: bool = False) -> dict[str, Any]:
+    """Compute LoRA & Full-SFT Economy/Balanced/Express quotes scaled to parameter count and modality overhead."""
     p = float(params_total or 500_000_000)
     b_scale = max(0.07, p / 1_000_000_000.0)
     # LoRA fine-tune on ~25M domain tokens (or ~100M for >=3B)
     lora_tokens = int(25_000_000 if b_scale < 2.0 else 60_000_000)
     sft_tokens = int(80_000_000 if b_scale < 2.0 else 200_000_000)
+    mm_tps_mult = 0.72 if multimodal else 1.0
 
     def _tier_pack(tokens: int, method_mult: float) -> list[dict[str, Any]]:
         # Base throughput scales inversely with model size
-        base_tps = max(1_800.0, 48_000.0 / math.pow(b_scale, 0.82)) * method_mult
+        base_tps = max(1_800.0, 48_000.0 / math.pow(b_scale, 0.82)) * method_mult * mm_tps_mult
         if b_scale <= 1.8:
             specs = [
                 ("economy", "Economy", "Lowest cost · Longest", "1× RTX 4090 (bid)", 0.34, base_tps * 0.75),
@@ -240,7 +305,7 @@ def _estimate_quotes(params_total: int | None) -> dict[str, Any]:
             )
         return out
 
-    local_mlx_lora_gb = round(((p * 2.4) / (1024.0**3)) + 0.8, 1)
+    local_mlx_lora_gb = round(((p * 2.4) / (1024.0**3)) + (2.0 if multimodal else 0.8), 1)
     return {
         "lora": _tier_pack(lora_tokens, 1.35),
         "full_sft": _tier_pack(sft_tokens, 0.72),
@@ -322,6 +387,9 @@ def preflight_hf_repo(repo_id: str, *, fetcher: Fetcher | None = None) -> dict[s
 
     archs = [str(a) for a in (cfg.get("architectures") or []) if isinstance(a, str)]
     model_type = str(cfg.get("model_type") or "unknown").lower()
+    modalities = detect_modalities(cfg, meta)
+    is_multimodal = len(modalities) > 1
+    default_train_scope = "decoder_and_projector" if is_multimodal else "decoder_only"
 
     params_total: int | None = None
     st = meta.get("safetensors")
@@ -422,11 +490,11 @@ def preflight_hf_repo(repo_id: str, *, fetcher: Fetcher | None = None) -> dict[s
 
     supported = (model_type in SUPPORTED_MODEL_TYPES) or any(
         any(fam in a.lower() for fam in ("llama", "qwen", "mistral", "gemma", "phi", "gpt", "olmo", "starcoder"))
-        and a.endswith("ForCausalLM")
+        and (a.endswith("ForCausalLM") or a.endswith("ForConditionalGeneration"))
         for a in archs
     )
 
-    quotes = _estimate_quotes(params_total)
+    quotes = _estimate_quotes(params_total, multimodal=is_multimodal)
     if not supported:
         arch_display = ", ".join(archs) if archs else model_type
         res = {
@@ -436,6 +504,9 @@ def preflight_hf_repo(repo_id: str, *, fetcher: Fetcher | None = None) -> dict[s
             "gated": False,
             "architectures": archs,
             "model_type": model_type,
+            "modalities": modalities,
+            "multimodal": is_multimodal,
+            "default_train_scope": default_train_scope,
             "params_total": params_total,
             "params_label": params_label,
             "context_length": context_length,
@@ -454,6 +525,14 @@ def preflight_hf_repo(repo_id: str, *, fetcher: Fetcher | None = None) -> dict[s
             _CACHE[cleaned] = (now, res)
         return res
 
+    modality_note = f" ({' + '.join(modalities)})" if is_multimodal else ""
+    mlx_note = (
+        "PyTorch/CUDA (audio + text)"
+        if "audio" in modalities
+        else "Cloud GPU (PyTorch) & Local Apple Silicon MLX (mlx-vlm)"
+        if is_multimodal
+        else "Cloud GPU & Local Apple Silicon MLX"
+    )
     res = {
         "ok": True,
         "repo_id": cleaned,
@@ -461,6 +540,9 @@ def preflight_hf_repo(repo_id: str, *, fetcher: Fetcher | None = None) -> dict[s
         "gated": False,
         "architectures": archs,
         "model_type": model_type,
+        "modalities": modalities,
+        "multimodal": is_multimodal,
+        "default_train_scope": default_train_scope,
         "params_total": params_total,
         "params_label": params_label,
         "context_length": context_length,
@@ -473,7 +555,7 @@ def preflight_hf_repo(repo_id: str, *, fetcher: Fetcher | None = None) -> dict[s
         "commercial_guidance": commercial_guidance,
         "github_issue_url": None,
         "quotes": quotes,
-        "summary": f"{cleaned} ({params_label}, `{model_type}`) is ready for Cloud GPU & Local Apple Silicon MLX fine-tuning.",
+        "summary": f"{cleaned} ({params_label}, `{model_type}`){modality_note} is ready for {mlx_note} fine-tuning.",
     }
     if fetcher is None:
         _CACHE[cleaned] = (now, res)

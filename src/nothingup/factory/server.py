@@ -323,6 +323,9 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
         posture = str(body.get("posture") or "commercial").strip()
         method = str(body.get("method") or "lora").strip()
         corpus_text = str(body.get("corpus_text") or "Sample local fine-tune document.")
+        multimodal_samples = body.get("multimodal_samples")
+        modalities = body.get("modalities")
+        train_scope = body.get("train_scope")
         execute = bool(body.get("execute", False))
 
         if not repo_id:
@@ -330,27 +333,47 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
 
         slug = re.sub(r"[^a-z0-9-]+", "-", f"{repo_id.split('/')[-1]}-{method}-{int(time.time())}".lower())
         root = local_desktop.default_desktop_db_path().parent / "runs" / slug
-        docs = [p.strip() for p in corpus_text.split("\n\n") if p.strip()] or [corpus_text.strip() or "Sample text."]
-        content_pipelines.write_canonical_jsonl(
-            root / "canon",
-            docs,
-            licence_id="own",
-            posture="commercial_clean" if posture == "commercial" else "research",
-            vertical="other",
-            region="LOCAL",
-        )
+        canon_posture = "commercial_clean" if posture == "commercial" else "research"
+        if isinstance(multimodal_samples, list) and multimodal_samples:
+            try:
+                content_pipelines.write_canonical_multimodal_jsonl(
+                    root / "canon",
+                    multimodal_samples,
+                    licence_id="own",
+                    posture=canon_posture,
+                    vertical="other",
+                    region="LOCAL",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        else:
+            docs = [p.strip() for p in corpus_text.split("\n\n") if p.strip()] or [corpus_text.strip() or "Sample text."]
+            content_pipelines.write_canonical_jsonl(
+                root / "canon",
+                docs,
+                licence_id="own",
+                posture=canon_posture,
+                vertical="other",
+                region="LOCAL",
+            )
+        hf_base_cfg: dict[str, Any] = {
+            "repo_id": repo_id,
+            "license": license_tag,
+            "method": method,
+            "lora": {"rank": int(body.get("rank", 16)), "alpha": int(body.get("alpha", 32))},
+            "iters": int(body.get("iters", 60)),
+        }
+        if isinstance(modalities, list) and modalities:
+            hf_base_cfg["modalities"] = [str(m).strip().lower() for m in modalities if str(m).strip()]
+        if isinstance(train_scope, str) and train_scope.strip():
+            hf_base_cfg["train_scope"] = train_scope.strip().lower()
         spec = {
             "name": slug,
             "licence": posture,
-            "hf_base": {
-                "repo_id": repo_id,
-                "license": license_tag,
-                "method": method,
-                "lora": {"rank": int(body.get("rank", 16)), "alpha": int(body.get("alpha", 32))},
-                "iters": int(body.get("iters", 60)),
-            },
+            "hf_base": hf_base_cfg,
         }
-        backend = "mlx" if sys.platform == "darwin" else "torch"
+        requested_backend = str(body.get("backend") or "").strip().lower()
+        backend = requested_backend if requested_backend in ("mlx", "torch") else ("mlx" if sys.platform == "darwin" else "torch")
         try:
             plan = finetune_hf.build_hf_finetune_plan(
                 spec,

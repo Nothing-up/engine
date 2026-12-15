@@ -879,6 +879,48 @@ class TeachSpec(SpecModel):
         return self
 
 
+class ModalitiesSpec(SpecModel):
+    """Multimodal input declaration and tower trainability policy (`RunSpec.modalities`).
+
+    Unset on text-only runs so existing canonical hashes and `run_id` values remain byte-identical.
+    """
+
+    inputs: list[Literal["text", "image", "audio"]] = spec_field(
+        default_factory=lambda: ["text"],
+        tier=TIER_BEGINNER,
+        description="Modalities supplied by the dataset (text, image, audio).",
+    )
+    train_scope: Literal["decoder_only", "decoder_and_projector", "all_towers"] | None = spec_field(
+        None,
+        tier=TIER_INTERMEDIATE,
+        description="Which parameter groups train on a multimodal checkpoint.",
+    )
+    max_image_pixels: StrictInt | None = spec_field(
+        None,
+        ge=1024,
+        tier=TIER_INTERMEDIATE,
+        description="Maximum resized image pixel budget (width * height) per frame.",
+    )
+    audio_sample_rate: StrictInt | None = spec_field(
+        None,
+        ge=8000,
+        le=48000,
+        tier=TIER_INTERMEDIATE,
+        description="Target audio resampling rate in Hz (default 16000).",
+    )
+
+    @model_validator(mode="after")
+    def _validate_modalities(self) -> ModalitiesSpec:
+        if not self.inputs:
+            raise ValueError("modalities.inputs must include at least one modality (e.g. 'text')")
+        seen: list[Literal["text", "image", "audio"]] = []
+        for mod in self.inputs:
+            if mod not in seen:
+                seen.append(mod)
+        self.inputs = seen
+        return self
+
+
 # ---------------------------------------------------------------- Value-Level Backend Constraints
 
 
@@ -966,6 +1008,8 @@ class RunSpec(SpecModel):
     # Optional open Hugging Face Hub base model for fine-tuning (7 December): unset on Nothing Up base runs so
     # existing run_ids remain byte-identical.
     hf_base: dict[str, Any] | None = spec_field(None, backends=("mlx", "torch"), tier=TIER_BEGINNER)
+    # Optional multimodal inputs & tower-training policy: unset on text-only runs so existing run_ids never move.
+    modalities: ModalitiesSpec | None = spec_field(None, backends=("mlx", "torch"), tier=TIER_BEGINNER)
     # Raised from random weights rather than fitted out of a released base (2 December). A label, not a setting: her
     # model and data already say what she is, so it does not move the run id — but a leaderboard must be able to rank
     # scratch runs apart from fitted-out ones, because they are a harder task.
@@ -1106,6 +1150,11 @@ class RunSpec(SpecModel):
                 ext = {}  # the switches' own faults are the model's to raise; this asks only where mla is
             if components.uses_mla(ext):
                 problems.append("model.mixer: mla, multi-head latent attention (only supported on torch)")
+        if backend == "mlx" and self.modalities is not None:
+            if "audio" in self.modalities.inputs:
+                problems.append(
+                    "modalities.inputs: audio (only supported on torch; mlx supports text and image via mlx_vlm)"
+                )
         if backend == "torch" and self.model.family is not None:
             from nothingup.kernel.models import registry
 

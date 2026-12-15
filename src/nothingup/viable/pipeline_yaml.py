@@ -26,6 +26,7 @@ CONNECTOR_USES_TO_KIND: dict[str, str] = {
     "nothingup/github-docs@v1": "github_docs",
     "nothingup/url-feed@v1": "url_feed",
     "nothingup/uploads@v1": "upload",
+    "nothingup/media-uploads@v1": "media_upload",
 }
 KIND_TO_CONNECTOR_USES: dict[str, str] = {v: k for k, v in CONNECTOR_USES_TO_KIND.items()}
 
@@ -34,9 +35,13 @@ ALLOWED_STEP_USES: frozenset[str] = frozenset(
         "nothingup/pii-scrub@v1",
         "nothingup/decontaminate-8gram@v1",
         "nothingup/dedup-minhash@v1",
+        "nothingup/image-normalise@v1",
+        "nothingup/audio-normalise@v1",
         "nothingup/shard@v1",
     }
 )
+
+ALLOWED_MODALITIES: frozenset[str] = frozenset({"text", "image", "audio"})
 
 COMMERCIAL_CLEAN_RIGHTS: frozenset[str] = frozenset(
     {
@@ -123,6 +128,23 @@ def parse_pipeline_yaml(yaml_text: str) -> dict[str, Any]:
     destination = str(doc.get("destination") or "managed").strip()
     custom_hf_uri = None if destination == "managed" else destination
 
+    raw_modalities = doc.get("modalities")
+    modalities: list[str] = []
+    if raw_modalities is not None:
+        if not isinstance(raw_modalities, list) or not raw_modalities:
+            raise PipelineYamlError("`modalities` must be a non-empty list of `text`, `image`, or `audio`.", field="modalities")
+        for m in raw_modalities:
+            ms = str(m).strip().lower()
+            if ms not in ALLOWED_MODALITIES:
+                raise PipelineYamlError(
+                    f"Unsupported modality `{ms}` in `modalities`. Allowed: {', '.join(sorted(ALLOWED_MODALITIES))}.",
+                    field="modalities",
+                )
+            if ms not in modalities:
+                modalities.append(ms)
+    else:
+        modalities = ["text"]
+
     raw_sources = doc.get("sources")
     if not isinstance(raw_sources, list) or not raw_sources:
         raise PipelineYamlError("`sources` must be a non-empty list of `uses: nothingup/<connector>@v1` entries.", field="sources")
@@ -196,8 +218,28 @@ def parse_pipeline_yaml(yaml_text: str) -> dict[str, Any]:
             {"uses": "nothingup/shard@v1", "with": {"tokenisers": ["auto"]}},
         ]
 
+    # Infer additional modalities from declared media connectors/fields/steps when not explicitly listed
+    for s in sources:
+        if s.get("image_field") and "image" not in modalities:
+            modalities.append("image")
+        if s.get("audio_field") and "audio" not in modalities:
+            modalities.append("audio")
+        if s.get("kind") == "media_upload":
+            raw_m = s.get("modalities")
+            parts = raw_m if isinstance(raw_m, list) else str(raw_m or "image").split(",")
+            for part in parts:
+                ms = str(part).strip().lower()
+                if ms in ALLOWED_MODALITIES and ms not in modalities:
+                    modalities.append(ms)
+    for st in steps_out:
+        if st.get("uses") == "nothingup/image-normalise@v1" and "image" not in modalities:
+            modalities.append("image")
+        if st.get("uses") == "nothingup/audio-normalise@v1" and "audio" not in modalities:
+            modalities.append("audio")
+
     # Map `auto` to canonical + default 32k shard tag while preserving lazy HF tokeniser compatibility
     licence_id = str(doc.get("licence_id") or sources[0]["rights"])
+    is_multimodal = any(m != "text" for m in modalities)
     return {
         "name": name,
         "vertical": vertical,
@@ -209,7 +251,8 @@ def parse_pipeline_yaml(yaml_text: str) -> dict[str, Any]:
         "visibility": visibility,
         "custom_hf_uri": custom_hf_uri,
         "target_sizes": target_sizes,
-        "canonical_format": "jsonl",
+        "modalities": modalities,
+        "canonical_format": "multimodal-jsonl" if is_multimodal else "jsonl",
         "lazy_tokeniser_sharding": "auto" in target_sizes,
         "sources": sources,
         "steps": steps_out,
@@ -250,7 +293,10 @@ def pipeline_to_yaml(record: dict[str, Any]) -> str:
         "licence_posture": "commercial_clean" if record.get("commercial_allowed", True) else "research",
         "visibility": str(record.get("visibility") or "private"),
         "destination": str(record.get("custom_hf_uri") or "managed"),
-        "sources": sources_yaml,
-        "steps": steps_yaml,
     }
+    rec_modalities = record.get("modalities")
+    if isinstance(rec_modalities, list) and any(m != "text" for m in rec_modalities):
+        doc["modalities"] = [str(m) for m in rec_modalities]
+    doc["sources"] = sources_yaml
+    doc["steps"] = steps_yaml
     return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)

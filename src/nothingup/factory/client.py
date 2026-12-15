@@ -227,19 +227,29 @@ class FactoryClient:
         posture: str = "commercial",
         method: str = "lora",
         corpus_text: str = "Sample local fine-tune document.",
+        modalities: list[str] | None = None,
+        train_scope: str | None = None,
+        multimodal_samples: list[dict[str, Any]] | None = None,
+        backend: str | None = None,
         execute: bool = False,
     ) -> dict[str, Any]:
-        return self.post(
-            "/api/factory/local/hf-finetune",
-            {
-                "repo_id": repo_id,
-                "license_tag": license_tag,
-                "posture": posture,
-                "method": method,
-                "corpus_text": corpus_text,
-                "execute": execute,
-            },
-        )
+        payload: dict[str, Any] = {
+            "repo_id": repo_id,
+            "license_tag": license_tag,
+            "posture": posture,
+            "method": method,
+            "corpus_text": corpus_text,
+            "execute": execute,
+        }
+        if modalities:
+            payload["modalities"] = modalities
+        if train_scope:
+            payload["train_scope"] = train_scope
+        if multimodal_samples:
+            payload["multimodal_samples"] = multimodal_samples
+        if backend:
+            payload["backend"] = backend
+        return self.post("/api/factory/local/hf-finetune", payload)
 
     def list_runs(self) -> list[dict[str, Any]]:
         data = self.get("/api/factory/local/runs")

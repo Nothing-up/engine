@@ -182,10 +182,53 @@ def render_openshell_policy_yaml(model: str = "edith-70m", posture: str = "airga
         f"# openshell sandbox run --policy openshell-policy.yaml -- nothingup infer {model}\n"
     )
 
+MODALITIES: list[dict[str, Any]] = [
+    {
+        "id": "text",
+        "label": "Text",
+        "backends": ["mlx", "torch"],
+        "hf_finetune": True,
+        "scratch": True,
+    },
+    {
+        "id": "image",
+        "label": "Vision (Image + Text)",
+        "backends": ["mlx", "torch"],
+        "hf_finetune": True,
+        "scratch": False,
+        "mlx_runner": "mlx_vlm",
+    },
+    {
+        "id": "audio",
+        "label": "Audio (Speech/Sound + Text)",
+        "backends": ["torch"],
+        "hf_finetune": True,
+        "scratch": False,
+    },
+]
+
+MULTIMODAL_TRAIN_SCOPES: list[dict[str, Any]] = [
+    {
+        "id": "decoder_and_projector",
+        "label": "Text Decoder + Multimodal Projector (Recommended)",
+        "about": "Keeps vision/audio encoders frozen while adapting the multimodal connector and text decoder.",
+    },
+    {
+        "id": "decoder_only",
+        "label": "Text Decoder Only",
+        "about": "Freezes vision/audio encoders and projectors; lowest VRAM and safest for text-heavy adaptation.",
+    },
+    {
+        "id": "all_towers",
+        "label": "All Towers (Encoders + Projector + Decoder)",
+        "about": "Unfreezes vision/audio encoders alongside the decoder for specialized imagery or acoustic domains.",
+    },
+]
+
 FINETUNE_METHODS: list[dict[str, Any]] = [
-    {"id": "lora", "label": "LoRA (Low-Rank Adapter)", "local_supported": True, "hf_supported": True},
-    {"id": "full_sft", "label": "Full SFT (All Weights)", "local_supported": True, "hf_supported": True},
-    {"id": "rlvr", "label": "RLVR / GRPO (Verifiable Rewards)", "local_supported": False, "hf_supported": False},
+    {"id": "lora", "label": "LoRA (Low-Rank Adapter)", "local_supported": True, "hf_supported": True, "modalities": ["text", "image", "audio"]},
+    {"id": "full_sft", "label": "Full SFT (All Weights)", "local_supported": True, "hf_supported": True, "modalities": ["text", "image", "audio"]},
+    {"id": "rlvr", "label": "RLVR / GRPO (Verifiable Rewards)", "local_supported": False, "hf_supported": False, "modalities": ["text"]},
 ]
 
 FACTORY_CAPABILITIES: dict[str, Any] = {
@@ -200,6 +243,8 @@ FACTORY_CAPABILITIES: dict[str, Any] = {
     "ship_classes": SHIP_CLASSES,
     "experiment_axes": EXPERIMENT_AXES,
     "finetune_methods": FINETUNE_METHODS,
+    "modalities": MODALITIES,
+    "multimodal_train_scopes": MULTIMODAL_TRAIN_SCOPES,
     "openshell_postures": list(OPENSHELL_POSTURES.keys()),
 }
 

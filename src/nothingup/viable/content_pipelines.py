@@ -180,6 +180,8 @@ CONNECTOR_SCHEMAS: tuple[dict[str, Any], ...] = (
             {"key": "config", "label": "Subset / config", "placeholder": "default"},
             {"key": "split", "label": "Split", "placeholder": "train"},
             {"key": "text_field", "label": "Text column", "placeholder": "text"},
+            {"key": "image_field", "label": "Image column (optional)", "placeholder": "image"},
+            {"key": "audio_field", "label": "Audio column (optional)", "placeholder": "audio"},
             {"key": "max_records", "label": "Max rows", "placeholder": "500"},
         ],
     },
@@ -215,6 +217,17 @@ CONNECTOR_SCHEMAS: tuple[dict[str, Any], ...] = (
         "about": "Your own uploaded manuals, clinical protocols, CSV tables, JSONL corpora, or OpenAPI specs.",
         "fields": [
             {"key": "upload_id", "label": "Uploaded pack ID", "placeholder": "Uploaded via file picker"},
+        ],
+    },
+    {
+        "kind": "media_upload",
+        "label": "Multimodal Media + JSONL Bundle",
+        "badge": "Images · Audio · Multimodal JSONL",
+        "default_rights": "own",
+        "about": "Content-addressed image (.png/.jpg/.webp) or audio (.wav/.flac/.mp3) assets paired with multimodal messages JSONL.",
+        "fields": [
+            {"key": "upload_id", "label": "Uploaded bundle ID", "placeholder": "Uploaded via media bundle picker"},
+            {"key": "modalities", "label": "Modalities", "placeholder": "text,image or text,audio"},
         ],
     },
 )
@@ -1633,6 +1646,197 @@ def write_canonical_jsonl(
         "documents": count,
         "bytes": total_bytes,
         "sha256": corpus_sha,
+        "licence_id": licence_id,
+        "posture": posture,
+        "vertical": vertical,
+        "region": region,
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
+
+
+_ALLOWED_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_ALLOWED_AUDIO_EXTS: frozenset[str] = frozenset({".wav", ".flac", ".mp3", ".ogg", ".m4a"})
+MAX_MEDIA_ASSET_BYTES = 25_000_000
+
+
+def _stage_media_part(part: dict[str, Any], media_dir: Path) -> tuple[dict[str, Any], str, int]:
+    """Normalize and content-address a single image/audio content part under `media_dir`."""
+    import base64
+
+    ptype = str(part.get("type") or "").strip().lower()
+    if ptype not in ("image", "audio"):
+        raise ValueError(f"Unsupported media content part type: {ptype!r}")
+
+    allowed_exts = _ALLOWED_IMAGE_EXTS if ptype == "image" else _ALLOWED_AUDIO_EXTS
+    default_ext = ".png" if ptype == "image" else ".wav"
+
+    raw_bytes: bytes | None = None
+    ext = str(part.get("ext") or "").strip().lower()
+    if ext and not ext.startswith("."):
+        ext = f".{ext}"
+
+    if isinstance(part.get("data_bytes"), (bytes, bytearray)):
+        raw_bytes = bytes(part["data_bytes"])
+    elif isinstance(part.get("data_b64"), str) and part["data_b64"].strip():
+        raw_bytes = base64.b64decode(part["data_b64"].strip())
+    elif isinstance(part.get("source_path"), (str, Path)) and str(part["source_path"]).strip():
+        src = Path(str(part["source_path"]))
+        if not src.is_file():
+            raise ValueError(f"Media source file not found: {src}")
+        raw_bytes = src.read_bytes()
+        if not ext:
+            ext = src.suffix.lower()
+    elif isinstance(part.get("media_ref"), str) and part["media_ref"].strip():
+        rel = Path(part["media_ref"].strip())
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"Unsafe media_ref path: {rel}")
+        candidate = (media_dir.parent / rel).resolve()
+        if candidate.is_file() and media_dir.parent.resolve() in candidate.parents:
+            raw_bytes = candidate.read_bytes()
+            if not ext:
+                ext = candidate.suffix.lower()
+        else:
+            # Allow referencing a pre-declared relative path only when sha256 is already supplied
+            existing_sha = str(part.get("sha256") or "").strip()
+            if not existing_sha:
+                raise ValueError(f"Referenced media file not found: {rel}")
+            return (
+                {"type": ptype, "media_ref": rel.as_posix(), "sha256": existing_sha},
+                existing_sha,
+                int(part.get("bytes") or 0),
+            )
+    else:
+        raise ValueError(f"Media part of type {ptype!r} must include `data_bytes`, `data_b64`, `source_path`, or `media_ref`.")
+
+    if not raw_bytes:
+        raise ValueError(f"Media part of type {ptype!r} is empty.")
+    if len(raw_bytes) > MAX_MEDIA_ASSET_BYTES:
+        raise ValueError(f"Media asset exceeds {MAX_MEDIA_ASSET_BYTES} bytes limit.")
+
+    ext = ext if ext in allowed_exts else default_ext
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    media_dir.mkdir(parents=True, exist_ok=True)
+    dest = media_dir / f"{digest}{ext}"
+    if not dest.exists():
+        dest.write_bytes(raw_bytes)
+
+    rel_ref = f"media/{digest}{ext}"
+    return (
+        {
+            "type": ptype,
+            "media_ref": rel_ref,
+            "sha256": digest,
+            "bytes": len(raw_bytes),
+        },
+        digest,
+        len(raw_bytes),
+    )
+
+
+def write_canonical_multimodal_jsonl(
+    out_dir: Path,
+    samples: list[dict[str, Any]],
+    *,
+    licence_id: str,
+    posture: str,
+    vertical: str,
+    region: str,
+) -> dict[str, Any]:
+    """Stage A (multimodal): write canonical structured `messages` JSONL + content-addressed `media/` + `manifest.json`.
+
+    Supports mixed text, image, and audio turns in OpenAI/HF-compatible `messages` format while preserving
+    SPDX licence stamps and per-asset SHA-256 provenance digests.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    media_dir = out_dir / "media"
+    jsonl_path = out_dir / "canonical.jsonl"
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    count = 0
+    seen_modalities: list[str] = ["text"]
+    unique_media: dict[str, int] = {}
+
+    with jsonl_path.open("w", encoding="utf-8") as fh:
+        for idx, sample in enumerate(samples):
+            if not isinstance(sample, dict):
+                continue
+            raw_messages = sample.get("messages")
+            if not isinstance(raw_messages, list) or not raw_messages:
+                text_fallback = str(sample.get("text") or "").strip()
+                if not text_fallback:
+                    continue
+                raw_messages = [{"role": "user", "content": [{"type": "text", "text": text_fallback}]}]
+
+            clean_messages: list[dict[str, Any]] = []
+            row_media_digests: dict[str, str] = {}
+            row_modalities: list[str] = ["text"]
+
+            for msg in raw_messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role") or "user").strip().lower()
+                content = msg.get("content")
+                if isinstance(content, str):
+                    txt = content.strip()
+                    if txt:
+                        clean_messages.append({"role": role, "content": [{"type": "text", "text": txt}]})
+                elif isinstance(content, list):
+                    clean_parts: list[dict[str, Any]] = []
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        ptype = str(part.get("type") or "text").strip().lower()
+                        if ptype == "text":
+                            txt = str(part.get("text") or "").strip()
+                            if txt:
+                                clean_parts.append({"type": "text", "text": txt})
+                        elif ptype in ("image", "audio"):
+                            staged, digest, nbytes = _stage_media_part(part, media_dir)
+                            clean_parts.append(staged)
+                            row_media_digests[staged["media_ref"]] = digest
+                            unique_media[digest] = nbytes
+                            if ptype not in row_modalities:
+                                row_modalities.append(ptype)
+                            if ptype not in seen_modalities:
+                                seen_modalities.append(ptype)
+                    if clean_parts:
+                        clean_messages.append({"role": role, "content": clean_parts})
+
+            if not clean_messages:
+                continue
+
+            row_payload = json.dumps(clean_messages, sort_keys=True, ensure_ascii=False)
+            row_sha = hashlib.sha256(row_payload.encode("utf-8")).hexdigest()
+            row = {
+                "id": f"mm-{idx + 1:06d}",
+                "messages": clean_messages,
+                "modalities": row_modalities,
+                "media_digests": row_media_digests,
+                "licence_id": licence_id,
+                "posture": posture,
+                "vertical": vertical,
+                "region": region,
+                "sha256": row_sha,
+            }
+            line = json.dumps(row, ensure_ascii=False) + "\n"
+            raw = line.encode("utf-8")
+            hasher.update(raw)
+            total_bytes += len(raw)
+            count += 1
+            fh.write(line)
+
+    corpus_sha = hasher.hexdigest()
+    manifest = {
+        "format": "canonical-multimodal-jsonl-v2",
+        "path": str(jsonl_path),
+        "documents": count,
+        "bytes": total_bytes,
+        "sha256": corpus_sha,
+        "modalities": seen_modalities,
+        "media_assets": len(unique_media),
+        "media_bytes": sum(unique_media.values()),
         "licence_id": licence_id,
         "posture": posture,
         "vertical": vertical,
