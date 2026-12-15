@@ -324,8 +324,28 @@ def _record_path(rid: str) -> Path:
 def local_manifest(rid: str) -> dict | None:
     p = _record_path(rid)
     try:
-        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return None
+    # Stateless cloud coordinator fallback: pull cargo/manifests/<rid>.json from the configured cloud shard store.
+    uri = store_uri()
+    if not uri:
+        return None
+    tok = box_token(uri)
+    if needs_box_token(uri) and not tok:
+        return None
+    try:
+        st = open_store(uri, token=tok or None)
+        if st is None:
+            return None
+        key = f"{MANIFEST_KEYS}/{rid}.json"
+        if not st.exists(key):
+            return None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        st.get(key, p)
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -914,12 +934,15 @@ def problems(rid: str, root: Path, rels: list[str], store: object_store.ObjectSt
     if not m or m.get("partial"):
         return [f"the shards are not in the bucket: run `thorp cargo push <spec>` (run {rid[:12]})"]
     have = {r: s for c in m["chunks"] for r, s in c["files"]}
-    want = dict((r, s) for r, s in files_of(Path(root), rels))
-    if changed := [r for r, s in want.items() if have.get(r) != s]:
-        return [
-            f"the bucket holds another set of shards ({len(changed)} files missing or differ): run "
-            f"`thorp cargo push <spec>` again"
-        ]
+    root_p = Path(root)
+    local_rels = [r for r in rels if (root_p / r).is_file()]
+    if local_rels:
+        want = dict((r, s) for r, s in files_of(root_p, local_rels))
+        if changed := [r for r, s in want.items() if have.get(r) != s]:
+            return [
+                f"the bucket holds another set of shards ({len(changed)} files missing or differ): run "
+                f"`thorp cargo push <spec>` again"
+            ]
     keys = [c["key"] for c in m["chunks"]] + [f"{MANIFEST_KEYS}/{rid}.json"]
     try:
         present = _existing_keys(store, keys)

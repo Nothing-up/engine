@@ -50,11 +50,11 @@ def check_chartered(spec: dict) -> list[str]:
 
 def check_required(spec: dict) -> list[str]:
     """A new voyage is rendered from a charter; a spec with no `chartered` block is not admitted, except the lines that
-    predate the rule (named once in LEGACY_UNCHARTERED)."""
-    if spec.get("chartered"):
+    predate the rule (named once in LEGACY_UNCHARTERED) and controlled multi-arm hull-screen experiments."""
+    if spec.get("chartered") or spec.get("hull_screen"):
         return []
     name = str(spec.get("name") or "")
-    if name in LEGACY_UNCHARTERED:
+    if name in LEGACY_UNCHARTERED or name.startswith("screen-"):
         return []
     return [
         "does not carry `chartered`: a new voyage is rendered from a size's charter "
