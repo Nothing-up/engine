@@ -388,8 +388,13 @@ class Box:
         try:
             # compressed in transit (22 November: the 275 MB library register, a SQLite file that compresses ~4x, went
             # aboard raw; on a 0.4 MB/s box it stalled past rsync's 120 s and two 5090 fit-outs were lost)
-            self.run(["rsync", "-a", "--compress", "--partial", "--timeout=120", "--contimeout=30", "-e", self._rsh(),
-                      f"--files-from={lst}", f"{root}/", target], check=True, timeout=self._limit(timeout))  # fmt: skip
+            # Note: never pass --contimeout with `-e ssh`: GNU rsync 3.x exits 1 (daemon-only option); ssh uses ConnectTimeout=20.
+            r = self.run(["rsync", "-a", "--compress", "--partial", "--timeout=120", "-e", self._rsh(),
+                          f"--files-from={lst}", f"{root}/", target], check=False, capture_output=True, text=True,
+                         timeout=self._limit(timeout))  # fmt: skip
+            if r.returncode != 0:
+                err_tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-500:]
+                raise BoxError(f"rsync put failed (exit {r.returncode}): {err_tail}")
         except subprocess.TimeoutExpired as e:
             self._say(f"rsync did not finish in {timeout:.0f}s", t0)
             raise BoxError(
@@ -406,7 +411,7 @@ class Box:
         dst.parent.mkdir(parents=True, exist_ok=True)
         ex_flags = [f"--exclude={pat}" for pat in exclude]
         try:
-            r = self.run(["rsync", "-a", "--compress", "--partial", "--timeout=120", "--contimeout=30", *ex_flags,
+            r = self.run(["rsync", "-a", "--compress", "--partial", "--timeout=120", *ex_flags,
                           "-e", self._rsh(), f"{self.user}@{self.host}:{REMOTE}/{src}", str(dst)],
                          check=False, timeout=self._limit(timeout))  # fmt: skip
         except subprocess.TimeoutExpired as e:
