@@ -159,14 +159,14 @@ def download_stream(url: str, dest: Path, *, max_bytes: int = MAX_ONE_DOWNLOAD) 
         return False
 
 
-def extract_pdf_text(pdf_bytes: bytes) -> str:
+def extract_pdf_text(pdf_bytes: bytes, *, max_pages: int = 250) -> str:
     """Extract plain text from PDF bytes using pypdf (if installed)."""
     try:
         from pypdf import PdfReader
     except ImportError as exc:
         raise RuntimeError("pypdf is required to extract PDF text (`uv run --with pypdf ...`)") from exc
     reader = PdfReader(io.BytesIO(pdf_bytes))
-    pages = [(page.extract_text() or "").strip() for page in reader.pages]
+    pages = [(page.extract_text() or "").strip() for page in reader.pages[:max_pages]]
     return "\n\n".join(p for p in pages if p)
 
 
@@ -487,11 +487,11 @@ def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
                 if not pdf_url.lower().endswith(".pdf") or "nvlpubs.nist.gov" not in pdf_url.lower():
                     continue
                 time.sleep(0.5)
-                pdf_bytes = http_get(pdf_url, max_bytes=30_000_000)
+                pdf_bytes = http_get(pdf_url, max_bytes=12_000_000, timeout=25, tries=2)
                 if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
                     continue
                 try:
-                    text = extract_pdf_text(pdf_bytes)
+                    text = extract_pdf_text(pdf_bytes, max_pages=150)
                 except Exception:  # noqa: BLE001
                     continue
                 if len(text) < 400:
