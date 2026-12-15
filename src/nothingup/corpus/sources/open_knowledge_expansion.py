@@ -445,6 +445,8 @@ _NASA_PD_TYPES: frozenset[str] = frozenset(
     {
         "NO_COPYRIGHT",
         "PUBLIC_DOMAIN",
+        "PUBLIC_USE_PERMITTED",
+        "GOV_PUBLIC_USE_PERMITTED",
         "GOVERNMENT_WORK",
         "US_GOV_WORK",
         "NO_COPYRIGHT_WORK_OF_US_GOV",

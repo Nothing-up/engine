@@ -314,6 +314,20 @@ def fetch_oeis(root: Path) -> None:
 # ============================================================================================================
 
 
+_NASA_QUERIES: tuple[str, ...] = (
+    "systems engineering",
+    "aerodynamics",
+    "propulsion",
+    "robotics",
+    "spacecraft",
+    "orbital mechanics",
+    "materials science",
+    "earth science",
+    "astrophysics",
+    "software engineering",
+)
+
+
 def fetch_nasa_ntrs(root: Path, *, limit: int = 200) -> None:
     out_dir = root / "nasa-ntrs"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -321,87 +335,102 @@ def fetch_nasa_ntrs(root: Path, *, limit: int = 200) -> None:
     seen = _load_seen_ids(out_jsonl)
     got = skipped = 0
     page_size = 25
-    start = 0
 
     with out_jsonl.open("a", encoding="utf-8") as fh:
-        while got < limit:
-            url = (
-                "https://ntrs.nasa.gov/api/citations/search?"
-                + urllib.parse.urlencode(
+        for query in _NASA_QUERIES:
+            if got >= limit:
+                break
+            start = 0
+            while got < limit and start < 250:
+                url = "https://ntrs.nasa.gov/api/citations/search?" + urllib.parse.urlencode(
                     {
-                        "stiType": "TECHNICAL_MEMORANDUM,TECHNICAL_REPORT,SPECIAL_PUBLICATION,HANDBOOK",
+                        "q": query,
                         "distribution": "PUBLIC",
                         "page.size": page_size,
                         "page.from": start,
                     }
                 )
-            )
-            raw = http_get(url)
-            if not raw:
-                break
-            payload = json.loads(raw.decode("utf-8", errors="replace"))
-            results = payload.get("results") or []
-            if not results:
-                break
-            for item in results:
-                if got >= limit:
+                raw = http_get(url)
+                if not raw:
                     break
-                cid = str(item.get("id") or "")
-                if not cid or cid in seen:
-                    continue
-                cright = item.get("copyright") or {}
-                ctype = str(cright.get("determinationType") or "").upper()
-                cnotice = str(cright.get("statement") or cright.get("licenseType") or "")
-                probe = {
-                    "copyright_type": ctype,
-                    "copyright_notice": cnotice,
-                    "copyright_restricted": bool(cright.get("thirdPartyContentCondition")),
-                }
-                if not exp.is_nasa_ntrs_public_domain(probe):
-                    skipped += 1
-                    continue
-                # Prefer full-text PDF download from NTRS downloads if available, else rich abstract/description
-                title = str(item.get("title") or "").strip()
-                abstract = str(item.get("abstract") or "").strip()
-                full_text = abstract
-                for dl in item.get("downloads") or []:
-                    links = dl.get("links") or {}
-                    pdf_rel = links.get("fulltext") or links.get("pdf") or ""
-                    if pdf_rel:
-                        pdf_url = pdf_rel if pdf_rel.startswith("http") else f"https://ntrs.nasa.gov{pdf_rel}"
-                        time.sleep(1.0)
-                        pdf_bytes = http_get(pdf_url, max_bytes=30_000_000)
-                        if pdf_bytes and pdf_bytes[:4] == b"%PDF":
-                            try:
-                                extracted = extract_pdf_text(pdf_bytes)
-                                if len(extracted) > len(full_text):
-                                    full_text = extracted
-                            except Exception:  # noqa: BLE001
-                                pass
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+                results = payload.get("results") or []
+                if not results:
+                    break
+                for item in results:
+                    if got >= limit:
                         break
-                if len(full_text) < 250:
-                    continue
-                pub_year = ""
-                for d in item.get("publications") or []:
-                    if d.get("publicationDate"):
-                        pub_year = str(d["publicationDate"])[:4]
-                        break
-                rec = {
-                    "id": cid,
-                    "title": title,
-                    "year": pub_year,
-                    "copyright_type": ctype,
-                    "copyright_notice": cnotice or "US Government Work (Public Domain)",
-                    "licence": "Public Domain (17 U.S.C. § 105)",
-                    "url": f"https://ntrs.nasa.gov/citations/{cid}",
-                    "text": full_text,
-                }
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                fh.flush()
-                seen.add(cid)
-                got += 1
-            start += page_size
-            time.sleep(1.5)
+                    cid = str(item.get("id") or "")
+                    if not cid or cid in seen:
+                        continue
+                    cright = item.get("copyright") or {}
+                    ctype = str(cright.get("determinationType") or "").upper()
+                    cnotice = str(cright.get("statement") or cright.get("licenseType") or "")
+                    tp_cond = str(cright.get("thirdPartyContentCondition") or "").upper()
+                    restricted = (
+                        bool(cright.get("containsThirdPartyMaterial"))
+                        or bool(cright.get("belongsToPublisher"))
+                        or (bool(tp_cond) and tp_cond not in ("NOT_SET", "NONE"))
+                    )
+                    probe = {
+                        "copyright_type": ctype,
+                        "copyright_notice": cnotice,
+                        "copyright_restricted": restricted,
+                    }
+                    if not exp.is_nasa_ntrs_public_domain(probe):
+                        skipped += 1
+                        continue
+                    title = str(item.get("title") or "").strip()
+                    abstract = str(item.get("abstract") or "").strip()
+                    full_text = abstract
+                    for dl in item.get("downloads") or []:
+                        links = dl.get("links") or {}
+                        txt_rel = links.get("fulltext") or ""
+                        pdf_rel = links.get("pdf") or ""
+                        if txt_rel:
+                            txt_url = txt_rel if txt_rel.startswith("http") else f"https://ntrs.nasa.gov{txt_rel}"
+                            time.sleep(0.5)
+                            txt_bytes = http_get(txt_url, max_bytes=15_000_000)
+                            if txt_bytes:
+                                decoded = txt_bytes.decode("utf-8", errors="replace").strip()
+                                if len(decoded) > len(full_text):
+                                    full_text = decoded
+                            break
+                        if pdf_rel:
+                            pdf_url = pdf_rel if pdf_rel.startswith("http") else f"https://ntrs.nasa.gov{pdf_rel}"
+                            time.sleep(0.8)
+                            pdf_bytes = http_get(pdf_url, max_bytes=30_000_000)
+                            if pdf_bytes and pdf_bytes[:4] == b"%PDF":
+                                try:
+                                    extracted = extract_pdf_text(pdf_bytes)
+                                    if len(extracted) > len(full_text):
+                                        full_text = extracted
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            break
+                    if len(full_text) < 250:
+                        continue
+                    pub_year = ""
+                    for d in item.get("publications") or []:
+                        if d.get("publicationDate"):
+                            pub_year = str(d["publicationDate"])[:4]
+                            break
+                    rec = {
+                        "id": cid,
+                        "title": title,
+                        "year": pub_year,
+                        "copyright_type": ctype,
+                        "copyright_notice": cnotice or "US Government Work (Public Domain)",
+                        "licence": "Public Domain (17 U.S.C. § 105)",
+                        "url": f"https://ntrs.nasa.gov/citations/{cid}",
+                        "text": full_text,
+                    }
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    seen.add(cid)
+                    got += 1
+                start += page_size
+                time.sleep(1.0)
 
     save_note(
         root,
@@ -416,7 +445,7 @@ def fetch_nasa_ntrs(root: Path, *, limit: int = 200) -> None:
 
 
 # ============================================================================================================
-# 5. NIST Special Publications & FIPS (US Gov Public Domain)
+# 5. NIST Special Publications & Technical Reports via Crossref 10.6028 + nvlpubs.nist.gov (US Gov PD)
 # ============================================================================================================
 
 
@@ -426,163 +455,157 @@ def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
     out_jsonl = out_dir / "nist_pubs.jsonl"
     seen = _load_seen_ids(out_jsonl)
 
-    # Official NIST CSRC publications index JSON
-    index_url = "https://csrc.nist.gov/csrc/media/feeds/metanorma/csrc-publications.json"
-    raw = http_get(index_url, timeout=60)
-    if not raw:
-        # Fallback: NIST CSRC Atom/JSON catalog endpoint
-        index_url = "https://csrc.nist.gov/publications/sp"
-        raw = http_get(index_url, timeout=60)
-        if not raw:
-            print("  [warn] could not fetch NIST CSRC index", flush=True)
-            return
-
+    cursor = "*"
     got = 0
-    if index_url.endswith(".json"):
-        entries = json.loads(raw.decode("utf-8", errors="replace"))
-        if isinstance(entries, dict):
-            entries = entries.get("publications") or entries.get("items") or []
-    else:
-        # Extract nvlpubs.nist.gov PDF links from HTML listing
-        pdfs = sorted(set(re.findall(r"https://nvlpubs\.nist\.gov/nistpubs/[^\"'\s>]+\.pdf", raw.decode("utf-8", errors="replace"))))
-        entries = [{"doc_id": Path(u).stem, "title": Path(u).stem, "pdf_url": u} for u in pdfs]
+    base_api = "https://api.crossref.org/prefixes/10.6028/works"
 
     with out_jsonl.open("a", encoding="utf-8") as fh:
-        for item in entries:
-            if got >= limit:
+        while got < limit:
+            url = base_api + "?" + urllib.parse.urlencode(
+                {
+                    "rows": 50,
+                    "filter": "type:report",
+                    "sort": "published",
+                    "order": "desc",
+                    "cursor": cursor,
+                }
+            )
+            raw = http_get(url, timeout=45)
+            if not raw:
                 break
-            doc_id = str(item.get("doc_id") or item.get("docidentifier") or item.get("id") or "").strip()
-            pdf_url = str(item.get("pdf_url") or item.get("url") or "").strip()
-            if not doc_id or doc_id in seen or not pdf_url.endswith(".pdf"):
-                continue
-            time.sleep(1.5)
-            pdf_bytes = http_get(pdf_url, max_bytes=30_000_000)
-            if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
-                continue
-            try:
-                text = extract_pdf_text(pdf_bytes)
-            except Exception:  # noqa: BLE001
-                continue
-            if len(text) < 400:
-                continue
-            rec = {
-                "id": doc_id,
-                "title": str(item.get("title") or doc_id).strip(),
-                "year": str(item.get("published") or item.get("year") or "")[:4],
-                "licence": "Public Domain (17 U.S.C. § 105)",
-                "url": pdf_url,
-                "text": text,
-            }
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            fh.flush()
-            seen.add(doc_id)
-            got += 1
+            msg = (json.loads(raw.decode("utf-8", errors="replace")) or {}).get("message") or {}
+            items = msg.get("items") or []
+            if not items:
+                break
+            next_cursor = msg.get("next-cursor")
+            for item in items:
+                if got >= limit:
+                    break
+                doi = str(item.get("DOI") or "").strip()
+                if not doi or doi in seen:
+                    continue
+                pdf_url = str(((item.get("resource") or {}).get("primary") or {}).get("URL") or "").strip()
+                if not pdf_url.lower().endswith(".pdf") or "nvlpubs.nist.gov" not in pdf_url.lower():
+                    continue
+                time.sleep(0.8)
+                pdf_bytes = http_get(pdf_url, max_bytes=30_000_000)
+                if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
+                    continue
+                try:
+                    text = extract_pdf_text(pdf_bytes)
+                except Exception:  # noqa: BLE001
+                    continue
+                if len(text) < 400:
+                    continue
+                titles = item.get("title") or [doi]
+                title = str(titles[0] if isinstance(titles, list) and titles else doi).strip()
+                pub = (item.get("published") or {}).get("date-parts") or [[]]
+                year = str(pub[0][0]) if pub and pub[0] else ""
+                rec = {
+                    "id": doi,
+                    "title": title,
+                    "year": year,
+                    "licence": "Public Domain (17 U.S.C. § 105)",
+                    "url": pdf_url,
+                    "text": text,
+                }
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fh.flush()
+                seen.add(doi)
+                got += 1
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+            time.sleep(1.0)
 
-    save_note(root, "sci-nist-pubs", status="admitted", licence="public-domain-us-gov", fetched=got, url=index_url)
+    save_note(root, "sci-nist-pubs", status="admitted", licence="public-domain-us-gov", fetched=got, url=base_api)
     print(f"  [ok] sci-nist-pubs: +{got} NIST publications fetched", flush=True)
 
 
 # ============================================================================================================
-# 6. New Zealand Legislation Bulk XML (public-domain-nz — Copyright Act 1994, s 27)
+# 6. New Zealand Legislation Bulk XML via sitemap.xml + .xml endpoint (Copyright Act 1994, s 27)
 # ============================================================================================================
 
 
 def fetch_nz_legislation(root: Path, *, limit: int = 200) -> None:
-    """Walk the official PCO `legislation.govt.nz/subscribe/act/public/` XML directory politely."""
+    """Walk `legislation.govt.nz/sitemap.xml` for `/act/public/` entries and fetch each Act's `.xml`."""
     out_dir = root / "nz-legislation" / "xml"
     out_dir.mkdir(parents=True, exist_ok=True)
-    base_url = "https://www.legislation.govt.nz/subscribe/act/public/"
-    index_bytes = http_get(base_url)
-    if not index_bytes:
-        print("  [warn] could not fetch legislation.govt.nz subscribe index", flush=True)
+    sitemap_url = "https://www.legislation.govt.nz/sitemap.xml"
+    sm_bytes = http_get(sitemap_url, timeout=60)
+    if not sm_bytes:
+        print("  [warn] could not fetch legislation.govt.nz/sitemap.xml", flush=True)
         return
-    years = sorted(
-        set(re.findall(r'href="((?:19|20)\d{2}/)"', index_bytes.decode("utf-8", errors="replace"))),
-        reverse=True,
-    )
+    locs = re.findall(r"<loc>(https://www\.legislation\.govt\.nz/act/public/\d{4}/\d+/en/latest/?)</loc>", sm_bytes.decode("utf-8", errors="replace"))
+    # Prefer modern Acts first (most recent year descending)
+    locs.sort(key=lambda u: tuple(int(x) for x in re.findall(r"/(\d+)/", u)[:2]), reverse=True)
     got = 0
-    for yr in years:
+    for act_url in locs:
         if got >= limit:
             break
-        yr_bytes = http_get(base_url + yr)
-        if not yr_bytes:
+        m = re.search(r"/act/public/(\d{4})/(\d+)/", act_url)
+        if not m:
             continue
-        act_dirs = re.findall(r'href="(\d{4}/)"', yr_bytes.decode("utf-8", errors="replace"))
-        for adir in act_dirs:
-            if got >= limit:
-                break
-            dest = out_dir / f"nz-{yr.strip('/')}-{adir.strip('/')}.xml"
-            if dest.exists():
-                continue
-            ver_url = f"{base_url}{yr}{adir}"
-            ver_bytes = http_get(ver_url)
-            if not ver_bytes:
-                continue
-            versions = sorted(re.findall(r'href="(\d+\.\d+/)"', ver_bytes.decode("utf-8", errors="replace")))
-            if not versions:
-                continue
-            latest_url = ver_url + versions[-1]
-            latest_bytes = http_get(latest_url)
-            if not latest_bytes:
-                continue
-            xml_files = re.findall(r'href="([^"]+\.xml)"', latest_bytes.decode("utf-8", errors="replace"))
-            if not xml_files:
-                continue
-            time.sleep(1.0)
-            xml_bytes = http_get(latest_url + xml_files[0])
-            if xml_bytes:
-                dest.write_bytes(xml_bytes)
-                got += 1
+        dest = out_dir / f"nz-{m.group(1)}-{m.group(2)}.xml"
+        if dest.exists():
+            continue
+        xml_url = act_url.rstrip("/") + ".xml"
+        time.sleep(0.5)
+        xml_bytes = http_get(xml_url, max_bytes=20_000_000)
+        if xml_bytes and b"<act" in xml_bytes[:1024]:
+            dest.write_bytes(xml_bytes)
+            got += 1
 
-    save_note(root, "gov-nz-legislation", status="admitted", licence="public-domain-nz", fetched=got, url=base_url)
+    save_note(root, "gov-nz-legislation", status="admitted", licence="public-domain-nz", fetched=got, url=sitemap_url)
     print(f"  [ok] gov-nz-legislation: +{got} NZ Acts XML downloaded", flush=True)
 
 
 # ============================================================================================================
-# 7. Australian Productivity Commission Final Reports (CC BY 4.0)
+# 7. Australian Productivity Commission Final Reports via sitemap.xml + assets.pc.gov.au (CC BY 4.0)
 # ============================================================================================================
 
 
 def fetch_au_pc_reports(root: Path, *, limit: int = 50) -> None:
-    """Fetch completed Productivity Commission final inquiry reports (excluding third-party submissions)."""
+    """Fetch Productivity Commission inquiry & research report PDFs from pc.gov.au/sitemap.xml (excluding submissions)."""
     out_dir = root / "au-pc-reports"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_jsonl = out_dir / "pc_reports.jsonl"
     seen = _load_seen_ids(out_jsonl)
 
-    index_url = "https://www.pc.gov.au/inquiries/completed"
-    raw = http_get(index_url)
+    sitemap_url = "https://www.pc.gov.au/sitemap.xml"
+    raw = http_get(sitemap_url, timeout=60)
     if not raw:
-        print("  [warn] could not fetch pc.gov.au completed inquiries index", flush=True)
+        print("  [warn] could not fetch pc.gov.au/sitemap.xml", flush=True)
         return
-    slugs = sorted(
-        set(re.findall(r'href="(/inquiries/completed/[a-z0-9-]+)"', raw.decode("utf-8", errors="replace")))
-    )
+    pages = [
+        u
+        for u in re.findall(r"<loc>(https://www\.pc\.gov\.au/inquiries-research/[^<]+)</loc>", raw.decode("utf-8", errors="replace"))
+        if not any(skip in u.lower() for skip in ("submission", "hearing", "terms-of-reference", "transcript", "media-release"))
+    ]
+    # Prefer report/final pages first
+    pages.sort(key=lambda u: (0 if "report" in u.lower() else 1, u), reverse=False)
     got = 0
     with out_jsonl.open("a", encoding="utf-8") as fh:
-        for slug in slugs:
+        for page_url in pages:
             if got >= limit:
                 break
-            report_url = f"https://www.pc.gov.au{slug}/report"
-            time.sleep(2.0)
-            page = http_get(report_url)
+            time.sleep(1.0)
+            page = http_get(page_url)
             if not page:
                 continue
             html_str = page.decode("utf-8", errors="replace")
-            # Only fetch official report PDFs (never /submissions/ which carry third-party copyright)
             pdfs = [
                 u
-                for u in sorted(set(re.findall(r'href="([^"]+\.pdf)"', html_str, re.I)))
-                if "submission" not in u.lower()
+                for u in sorted(set(re.findall(r"https://assets\.pc\.gov\.au/[^\"'\s<>\\]+\.pdf", html_str, re.I)))
+                if not any(bad in u.lower() for bad in ("submission", "transcript", "data-manual", "tables"))
             ]
-            for rel_pdf in pdfs[:3]:
+            for pdf_url in pdfs[:2]:
                 if got >= limit:
                     break
-                pdf_url = rel_pdf if rel_pdf.startswith("http") else f"https://www.pc.gov.au{rel_pdf}"
-                rid = f"{slug.strip('/')}/{Path(urllib.parse.urlparse(pdf_url).path).stem}"
+                rid = Path(urllib.parse.urlparse(pdf_url).path).stem
                 if rid in seen:
                     continue
-                time.sleep(2.0)
+                time.sleep(1.0)
                 pdf_bytes = http_get(pdf_url, max_bytes=40_000_000)
                 if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
                     continue
@@ -592,9 +615,10 @@ def fetch_au_pc_reports(root: Path, *, limit: int = 50) -> None:
                     continue
                 if len(text) < 500:
                     continue
+                title_slug = Path(urllib.parse.urlparse(page_url).path).name.replace("-", " ").title()
                 rec = {
                     "id": rid,
-                    "title": f"Productivity Commission Report: {slug.split('/')[-1].replace('-', ' ').title()}",
+                    "title": f"Productivity Commission Report: {title_slug} ({rid})",
                     "licence": "CC BY 4.0 (Commonwealth of Australia, Productivity Commission)",
                     "url": pdf_url,
                     "text": text,
@@ -604,7 +628,7 @@ def fetch_au_pc_reports(root: Path, *, limit: int = 50) -> None:
                 seen.add(rid)
                 got += 1
 
-    save_note(root, "gov-au-pc-reports", status="admitted", licence="cc-by-4.0", fetched=got, url=index_url)
+    save_note(root, "gov-au-pc-reports", status="admitted", licence="cc-by-4.0", fetched=got, url=sitemap_url)
     print(f"  [ok] gov-au-pc-reports: +{got} Productivity Commission reports fetched", flush=True)
 
 

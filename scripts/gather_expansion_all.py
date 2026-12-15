@@ -83,9 +83,16 @@ def make_logger(log_path: Path):
     return log
 
 
-def run_direct_track(fetch_limit: int, *, commercial_only: bool, log) -> None:
+def run_direct_track(
+    fetch_limit: int,
+    *,
+    commercial_only: bool,
+    log,
+    only_keys: tuple[str, ...] | None = None,
+) -> None:
     fetcher = _REPO_ROOT / "scripts" / "expansion_fetch.py"
-    keys = [k for k in DIRECT_ORDER if not (commercial_only and exp.SOURCES[k]["wall"])]
+    base = only_keys if only_keys else DIRECT_ORDER
+    keys = [k for k in base if not (commercial_only and exp.SOURCES[k]["wall"])]
     for key in keys:
         log(f"[direct] fetching {key} (limit={fetch_limit})...")
         try:
@@ -244,8 +251,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of concurrent Common Pile worker threads (default: 4)",
     )
     ap.add_argument("--commercial-only", action="store_true", help="Skip research-only sources (kno-mit-ocw)")
+    ap.add_argument(
+        "--direct-keys",
+        default="",
+        help="Optional comma-separated subset of direct source keys to fetch & gather",
+    )
     args = ap.parse_args(argv)
     cp_limit = None if args.cp_limit == 0 else args.cp_limit
+    only_direct = tuple(k.strip() for k in args.direct_keys.split(",") if k.strip()) or None
 
     # Allow all 21 expansion sources to gather independently without contending on the global intake lock.
     existing = os.environ.get("NOTHINGUP_GATHER_UNLOCKED", "").strip()
@@ -275,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             threading.Thread(
                 target=run_direct_track,
                 args=(args.fetch_limit,),
-                kwargs={"commercial_only": args.commercial_only, "log": log},
+                kwargs={"commercial_only": args.commercial_only, "log": log, "only_keys": only_direct},
                 name="direct-track",
             )
         )
