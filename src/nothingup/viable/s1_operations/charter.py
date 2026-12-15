@@ -564,7 +564,9 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             raise RehearsalFailed("; ".join(bad))
         log(f"charter: the shards are in {shard_bucket.voyage_uri(rid)}; the box will pull them")
     if resolver is None:  # the cargo packed while nothing is hired (21 November); a test's resolver has no library to pack
-        packed(paths.data_dir(), data_cargo(spec, q0["prep"], rid, rec), log)
+        aboard_pre = data_cargo(spec, q0["prep"], rid, rec)
+        if aboard_pre:
+            packed(paths.data_dir(), aboard_pre, log)
     commit = train.git_commit()
     avoid = set(q0.get("avoid") or ())
     never_boarded, gone, preemptions = 0, 0, 0

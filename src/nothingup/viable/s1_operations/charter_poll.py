@@ -126,7 +126,8 @@ def _remote_checkpoint_plan(box, rid: str) -> tuple[list[str], str | None] | Non
         "print(json.dumps({'plateau': plat, 'latest': steps[-1].name if steps else None}))"
     )
     try:
-        r = box.sh(f"cd {REMOTE} && backend/.venv/bin/python -c {shlex.quote(inner)}", check=False, timeout=60, quiet=True)
+        py = "$([ -x .venv/bin/python ] && echo .venv/bin/python || echo backend/.venv/bin/python)"
+        r = box.sh(f"cd {REMOTE} && {py} -c {shlex.quote(inner)}", check=False, timeout=60, quiet=True)
         if r.returncode != 0 or not (r.stdout or "").strip():
             return None
         data = __import__("json").loads((r.stdout or "").strip().splitlines()[-1])
@@ -191,7 +192,8 @@ def bring_home(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, 
             "import sqlite3; s=sqlite3.connect('ledger.sqlite'); "
             f"d=sqlite3.connect('{snap_rel}'); s.backup(d); d.close(); s.close()"
         )
-        box.sh(f"cd {REMOTE} && backend/.venv/bin/python -c {shlex.quote(inner)}", timeout=300)
+        py = "$([ -x .venv/bin/python ] && echo .venv/bin/python || echo backend/.venv/bin/python)"
+        box.sh(f"cd {REMOTE} && {py} -c {shlex.quote(inner)}", timeout=300)
         made = box.get(snap_rel, snap)
         box.sh(f"rm -f {snap_rel}", check=False, timeout=60, quiet=True)
     if made:

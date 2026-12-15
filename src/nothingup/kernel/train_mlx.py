@@ -424,22 +424,48 @@ def prepare(
     if d.get("megashards"):
         tokeniser_bpe = protocols.require_hook("tokeniser_bpe_mod")()
 
-        pack_dir = paths.resolve(d["megashards"])
+        pack_ref = str(d["megashards"])
+        if pack_ref.startswith(("az://", "hf://", "s3://")):
+            slug = pack_ref.rstrip("/").rsplit("/", 1)[-1]
+            pack_dir = paths.data_dir() / "megashards" / slug
+        else:
+            pack_dir = paths.resolve(pack_ref)
         mf_path = pack_dir / "manifest.json"
-        if not mf_path.is_file():
-            # If NOTHINGUP_OBJECT_STORE is configured, pull the megashard pack automatically
+        manifest_only = os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY") == "1"
+        need_bins = (not manifest_only) and (not mf_path.is_file() or not any(pack_dir.glob("shard-*.bin")))
+        if not mf_path.is_file() or need_bins:
             from nothingup.kernel import object_store
 
             st = object_store.open_store()
+            if st is None:
+                from nothingup.viable.s1_operations import shard_bucket
+
+                s_uri = shard_bucket.store_uri()
+                if s_uri:
+                    st = shard_bucket.open_store(s_uri, token=shard_bucket.box_token(s_uri) or None)
             if st is not None:
                 prefix = str(d.get("megashards_prefix") or f"megashards/{pack_dir.name}")
-                log(f"megashards: syncing {prefix} from {st.uri} -> {pack_dir}")
-                st.sync_down(prefix, pack_dir)
+                pack_dir.mkdir(parents=True, exist_ok=True)
+                if manifest_only:
+                    log(f"megashards: fetching manifest & tokenizer from {st.uri}/{prefix} -> {pack_dir}")
+                    st.download_file(f"{prefix}/manifest.json", mf_path)
+                    for tf in ("tokenizer/tokenizer.json", "tokenizer/settings.json"):
+                        if st.exists(f"{prefix}/{tf}"):
+                            st.download_file(f"{prefix}/{tf}", pack_dir / tf)
+                else:
+                    log(f"megashards: syncing {prefix} from {st.uri} -> {pack_dir}")
+                    st.sync_down(prefix, pack_dir)
         mf = json.loads(mf_path.read_text(encoding="utf-8"))
         t = spec["tokeniser"]
         tok_id = str(t.get("id") or mf.get("tokeniser_id") or "")
         if t.get("kind") == "byte-bpe":
-            tok_dir = paths.resolve(t["path"]) if t.get("path") else (paths.tokenisers_dir() / tok_id)
+            pack_tok = pack_dir / "tokenizer"
+            if (pack_tok / "tokenizer.json").is_file():
+                tok_dir = pack_tok
+            elif t.get("path"):
+                tok_dir = paths.resolve(t["path"])
+            else:
+                tok_dir = paths.tokenisers_dir() / tok_id
             tok = tokeniser_bpe.load_byte_bpe(tok_dir)
         else:
             tok = tokmod.load(tok_id)

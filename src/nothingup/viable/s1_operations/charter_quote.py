@@ -214,7 +214,16 @@ def quote(spec_path: str, gpu: str | None = None, vast=None, resolver=None, log=
     if resolver is None or heldout_leak.report_path(train.run_id(spec)).exists():
         heldout_leak.ensure_clean(spec, auto_scan=(resolver is None), log=log)
     t = s5.terms()
-    prep = train.prepare(spec, **({"resolver": resolver} if resolver else {}), log=log)
+    prev_mo = os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY")
+    if resolver is None and (spec.get("data") or {}).get("megashards"):
+        os.environ["NOTHINGUP_MEGASHARD_MANIFEST_ONLY"] = "1"
+    try:
+        prep = train.prepare(spec, **({"resolver": resolver} if resolver else {}), log=log)
+    finally:
+        if prev_mo is None:
+            os.environ.pop("NOTHINGUP_MEGASHARD_MANIFEST_ONLY", None)
+        else:
+            os.environ["NOTHINGUP_MEGASHARD_MANIFEST_ONLY"] = prev_mo
     p = plan(spec, prep)
     market_read = "market"
     if vast is None:
@@ -605,8 +614,11 @@ def rehearse(spec: dict, prep, p: dict, quotes: list[dict], rec, log=print, code
     if REHEARSE_TAR:
         code = code if code is not None else code_carried(spec)
         problems += tar_problems(paths.ROOT, code, need=voyage_lists(spec))
-    with contextlib.suppress(Exception):  # the cargo's books; a library that cannot be read is said, not raised
-        problems += book_problems(prep, carried_data(prep.tokeniser.id, voyage_books(prep)))
+    from nothingup.viable.s1_operations import cargo as _cargo
+
+    if not _cargo.uses_cloud_megashards_only(spec):
+        with contextlib.suppress(Exception):  # the cargo's books; a library that cannot be read is said, not raised
+            problems += book_problems(prep, carried_data(prep.tokeniser.id, voyage_books(prep)))
     chosen = quotes[0] if quotes else None
     over = overflowed(spec, rec)
     if over and quotes:

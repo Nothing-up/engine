@@ -507,19 +507,33 @@ def voyage_lists(spec: dict) -> list[str]:
 
 
 def code_carried(spec: dict | None = None, run=subprocess.run) -> list[str]:
-    """The code the box sails with: what git tracks under backend/ and ships/, what it does not yet track there
-    (a module written today and not committed is still imported by the files that are), and the voyage's own
-    lists whether git keeps them or not. 12 November: the first voyage to reach the sea on the trimmed cargo
-    died in its first second, `FileNotFoundError: ships/lists/ogden-v0.1.4.csv`: the list every v0.0.6 voyage
-    reads is in .gitignore, and only tracked files were carried."""
-    def ls(*flags: str) -> list[str]:
-        r = run(["git", "ls-files", *flags, "backend", "ships"], cwd=paths.ROOT, capture_output=True, text=True, check=True)
-        return [f for f in r.stdout.split("\n") if f]
+    """The code the box sails with: either legacy monorepo (`backend/` + `ships/`) via git, or split `nothingup-engine`
+    (`src/`, `pyproject.toml`, `LICENSE`, `README.md`, `alembic.ini`, `migrations/`, optional `ships/`) even inside a
+    stateless container image without `.git`."""
+    files: list[str] = []
+    if (paths.ROOT / "backend").is_dir() and (paths.ROOT / ".git").exists():
+        def ls(*flags: str) -> list[str]:
+            r = run(["git", "ls-files", *flags, "backend", "ships"], cwd=paths.ROOT, capture_output=True, text=True, check=True)
+            return [f for f in r.stdout.split("\n") if f]
 
-    files = ls()
-    with contextlib.suppress(Exception):  # untracked and not ignored: new source, never a secret or a build
-        files += [f for f in ls("--others", "--exclude-standard") if f not in files]
-    files = [f for f in files if (paths.ROOT / f).is_file()]  # tracked but deleted in the working tree: nothing to carry
+        files = ls()
+        with contextlib.suppress(Exception):
+            files += [f for f in ls("--others", "--exclude-standard") if f not in files]
+        files = [f for f in files if (paths.ROOT / f).is_file()]
+    else:
+        for top_file in ("pyproject.toml", "LICENSE", "README.md", "alembic.ini"):
+            if (paths.ROOT / top_file).is_file():
+                files.append(top_file)
+        for top_dir in ("src", "migrations"):
+            base = paths.ROOT / top_dir
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*")):
+                if not p.is_file():
+                    continue
+                if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo"):
+                    continue
+                files.append(str(p.relative_to(paths.ROOT)))
     for f in voyage_lists(spec or {}) + book_carried():
         if f not in files:
             files.append(f)

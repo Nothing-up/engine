@@ -67,6 +67,8 @@ def box_store_env_payload() -> str | None:
             hf_tok = hf_file.read_text(encoding="utf-8").strip()
     if hf_tok:
         lines_out.append(f"export HF_TOKEN={hf_tok!r}")
+    if sas_url := (os.environ.get("NOTHINGUP_BOX_AZURE_SAS_URL") or "").strip():
+        lines_out.append(f"export NOTHINGUP_BOX_AZURE_SAS_URL={sas_url!r}")
     if shard_store := os.environ.get("NOTHINGUP_SHARD_STORE", "").strip():
         lines_out.append(f"export NOTHINGUP_SHARD_STORE={shard_store!r}")
 
@@ -457,10 +459,11 @@ class Box:
         # GitHub 504 while fetching that wheel must not hold a GPU (it did before 9 November).
         inner = (
             f"cd {REMOTE} && UV=$(command -v uv || echo ~/.local/bin/uv) && "
-            f'"$UV" sync --project backend {group_flags(self.groups)} --inexact > {log} 2>&1; echo $? > {done}'
+            f'PROJ=$([ -f backend/pyproject.toml ] && echo "--project backend" || echo "") && '
+            f'"$UV" sync $PROJ {group_flags(self.groups)} --inexact > {log} 2>&1; echo $? > {done}'
         )
         self.sh(f"rm -f {done}; nohup sh -c {shlex.quote(inner)} > /dev/null 2>&1 < /dev/null &", timeout=120, quiet=True)
-        probe = (f"cat {done} 2>/dev/null; echo '|'; du -sm ~/.cache/uv {REMOTE}/backend/.venv 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}';"
+        probe = (f"cat {done} 2>/dev/null; echo '|'; du -sm ~/.cache/uv {REMOTE}/.venv {REMOTE}/backend/.venv 2>/dev/null | awk '{{s+=$1}} END {{print s+0}}';"
                  " echo '|'; awk 'NR>2 && $1 !~ /^lo:/ {s+=$2} END {print s+0}' /proc/net/dev; echo '|';"
                  f" tail -c 2000 {log} 2>/dev/null | tr '\\r' '\\n' | grep -v '^ *$' | tail -n 1")
         last_net, last_mb, moved_at, first_net = None, None, clock(), None
@@ -528,8 +531,12 @@ class Box:
         if self.deadline is not None:
             self.deadline = max(self.deadline, time.time() + minutes * 60)
         limit = self._limit(minutes * 60)
-        cmd = (f"cd {REMOTE} && ~/.local/bin/uv run --project backend {group_flags(self.groups)} python -m nothingup.viable.s1_operations.shard_bucket pull "
-               f"{shlex.quote(rid)} {shlex.quote(uri)}")  # fmt: skip
+        cmd = (
+            f"cd {REMOTE} && UV=$(command -v uv || echo ~/.local/bin/uv) && "
+            f'PROJ=$([ -f backend/pyproject.toml ] && echo "--project backend" || echo "") && '
+            f'"$UV" run $PROJ {group_flags(self.groups)} python -m nothingup.viable.s1_operations.shard_bucket pull '
+            f"{shlex.quote(rid)} {shlex.quote(uri)}"
+        )
         t0 = time.time()
         self._say(f"shards: pulling from {uri}")
         try:
@@ -550,20 +557,23 @@ class Box:
         wheels (`flash-attn`, `liger-kernel`, `azure-storage-blob`). Omits bare `NOTHINGUP_DEVICE=cuda` on multi-GPU
         hires so each rank binds to `cuda:{LOCAL_RANK}` cleanly."""
         n = max(1, int(num_gpus))
-        venv_bin = f"{REMOTE}/backend/.venv/bin"
         if n > 1:
             cmd = (
-                f"if [ -x {venv_bin}/torchrun ]; then "
-                f"{venv_bin}/torchrun --standalone --nproc_per_node={n} -m thorp run data/charter/{rid}.yaml; "
-                f"else ~/.local/bin/uv run --no-sync --project backend {group_flags(self.groups)} "
-                f"torchrun --standalone --nproc_per_node={n} -m thorp run data/charter/{rid}.yaml; fi"
+                f"if [ -x {REMOTE}/.venv/bin/torchrun ]; then "
+                f"{REMOTE}/.venv/bin/torchrun --standalone --nproc_per_node={n} -m nothingup.cli train data/charter/{rid}.yaml; "
+                f"elif [ -x {REMOTE}/backend/.venv/bin/torchrun ]; then "
+                f"{REMOTE}/backend/.venv/bin/torchrun --standalone --nproc_per_node={n} -m thorp run data/charter/{rid}.yaml; "
+                f"else UV=$(command -v uv || echo ~/.local/bin/uv); \"$UV\" run --no-sync {group_flags(self.groups)} "
+                f"torchrun --standalone --nproc_per_node={n} -m nothingup.cli train data/charter/{rid}.yaml; fi"
             )
         else:
             cmd = (
-                f"if [ -x {venv_bin}/thorp ]; then "
-                f"{venv_bin}/thorp run data/charter/{rid}.yaml; "
-                f"else ~/.local/bin/uv run --no-sync --project backend {group_flags(self.groups)} "
-                f"thorp run data/charter/{rid}.yaml; fi"
+                f"if [ -x {REMOTE}/.venv/bin/python ]; then "
+                f"{REMOTE}/.venv/bin/python -m nothingup.cli train data/charter/{rid}.yaml; "
+                f"elif [ -x {REMOTE}/backend/.venv/bin/thorp ]; then "
+                f"{REMOTE}/backend/.venv/bin/thorp run data/charter/{rid}.yaml; "
+                f"else UV=$(command -v uv || echo ~/.local/bin/uv); \"$UV\" run --no-sync {group_flags(self.groups)} "
+                f"python -m nothingup.cli train data/charter/{rid}.yaml; fi"
             )
         store_env = remote_store_env_path(rid)
         papers = f"{REMOTE}/data/charter/{rid}.papers.json"

@@ -622,9 +622,8 @@ def _build_custom_screen_arm_spec(
     seed: int,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build a valid RunSpec for a UI-submitted hull-screen arm (including 100M MCP Pre-Flight)."""
-    from nothingup.corpus import cleaning, marks
+    from nothingup.corpus import cleaning, marks, tokeniser_bpe
     from nothingup.eval import hull_eval
-    from nothingup.viable.scratch_planner import control_tokens_for
 
     is_100m = "100m" in ship.lower()
     width = 512 if is_100m else 512
@@ -686,31 +685,50 @@ def _build_custom_screen_arm_spec(
     spec: dict[str, Any] = {
         "name": f"{screen_id}-{slug_clean}",
         "seed": seed,
-        "data": {
-            "passes": 1,
-            "mix": "rows",
-            "clean": cleaning.CURRENT,
-            "turns": "marks",
-            "licence": "commercial" if is_100m else "research",
-            "refuse": ["lists/hole-cards.csv", "lists/hole-cards-v2.csv", *hull_eval.HELD_OUT_SETS],
-            "stages": [
-                {"name": "english_probe", "passes": 3, "recipe": "lists/50m-probe-v1.csv"},
-                {"name": "knowledge_edu", "passes": 2, "recipe": "lists/library-v1/70m/open-education-web.csv"},
-                {"name": "skills_code", "passes": 2, "recipe": "lists/50m-stack-edu-v1.csv"},
-                {"name": "skills_tools", "passes": 2, "recipe": "lists/fc-xlam-v1.csv"},
-                {"name": "skills_reasoning", "passes": 2, "recipe": "lists/50m-reasoning-pack3-au-v1.csv"},
-                {"name": "conversation_chat", "passes": 1, "recipe": "lists/70m-chat-open-au-v1.csv"},
-                {"name": "character_safety", "passes": 2, "recipe": "lists/70m-safety-open-au-v1.csv"},
-            ],
-        },
-        "tokeniser": {
-            "kind": "byte-bpe" if is_100m else "spm-bpe",
-            "vocab": 32768 if is_100m else 16384,
-            "byte_fallback": True,
-            "symbols": control_tokens_for("nothingup-qwen3", tool_calling=True, reasoning=True)
+        "data": (
+            {
+                "passes": 1,
+                "mix": "rows",
+                "clean": "unwrap-v2",
+                "licence": "commercial",
+                "megashards": "az://thorp-shards/megashards/mcp-100m-preflight-v1",
+                "megashards_prefix": "megashards/mcp-100m-preflight-v1",
+            }
             if is_100m
-            else list(marks.CONTROL_TOKENS),
-        },
+            else {
+                "passes": 1,
+                "mix": "rows",
+                "clean": cleaning.CURRENT,
+                "turns": "marks",
+                "licence": "research",
+                "refuse": ["lists/hole-cards.csv", "lists/hole-cards-v2.csv", *hull_eval.HELD_OUT_SETS],
+                "stages": [
+                    {"name": "english_probe", "passes": 3, "recipe": "lists/50m-probe-v1.csv"},
+                    {"name": "knowledge_edu", "passes": 2, "recipe": "lists/library-v1/70m/open-education-web.csv"},
+                    {"name": "skills_code", "passes": 2, "recipe": "lists/50m-stack-edu-v1.csv"},
+                    {"name": "skills_tools", "passes": 2, "recipe": "lists/fc-xlam-v1.csv"},
+                    {"name": "skills_reasoning", "passes": 2, "recipe": "lists/50m-reasoning-pack3-au-v1.csv"},
+                    {"name": "conversation_chat", "passes": 1, "recipe": "lists/70m-chat-open-au-v1.csv"},
+                    {"name": "character_safety", "passes": 2, "recipe": "lists/70m-safety-open-au-v1.csv"},
+                ],
+            }
+        ),
+        "tokeniser": (
+            {
+                "id": "7bb89e5bf4d4c107e4de297e140df0d9f6d9e735",
+                "kind": "byte-bpe",
+                "vocab": 32768,
+                "byte_fallback": True,
+                "symbols": [s for s in tokeniser_bpe.DEFAULT_SPECIALS if s != "<unk>"],
+            }
+            if is_100m
+            else {
+                "kind": "spm-bpe",
+                "vocab": 16384,
+                "byte_fallback": True,
+                "symbols": list(marks.CONTROL_TOKENS),
+            }
+        ),
         "model": m_cfg,
         "optim": {
             "name": "adamw+muon" if is_100m else "adamw",
@@ -732,16 +750,22 @@ def _build_custom_screen_arm_spec(
                 "fp8": "auto",
                 "max_span_tokens": 2048,
                 "atomic_pack": True,
-                "mix_weights": {
-                    "english": 0.25 if is_100m else 0.50,
-                    "knowledge": 0.20 if is_100m else 0.25,
-                    "skills": 0.45 if is_100m else 0.20,
-                    "conversation": 0.08 if is_100m else 0.03,
-                    "character": 0.02,
-                },
+                **({} if is_100m else {
+                    "mix_weights": {
+                        "english": 0.50,
+                        "knowledge": 0.25,
+                        "skills": 0.20,
+                        "conversation": 0.03,
+                        "character": 0.02,
+                    },
+                }),
             }
         ],
-        "eval": hull_eval.hull_screen_eval_block(eval_every=2500, train_context=2048),
+        "eval": (
+            {"sets": [], "evaluators": [], "every_steps": 2500}
+            if is_100m
+            else hull_eval.hull_screen_eval_block(eval_every=2500, train_context=2048)
+        ),
         "execution": {
             "kernels": "auto",
             "dist_strategy": "auto",

@@ -137,7 +137,7 @@ def store_check(box, rid: str, log=lambda *a: None) -> None:
         f"cd /root/thorp && "
         f"if [ -f {shlex.quote(env_path)} ]; then . {shlex.quote(env_path)}; fi && "
         f"NOTHINGUP_OBJECT_STORE={shlex.quote(store_url)} "
-        f"backend/.venv/bin/python -c {shlex.quote(probe_py)}"
+        f"$([ -x .venv/bin/python ] && echo .venv/bin/python || echo backend/.venv/bin/python) -c {shlex.quote(probe_py)}"
     )
     r = box.sh(cmd, check=False, timeout=90)
     if r.returncode != 0:
@@ -658,8 +658,12 @@ def kernel_check(box, rid: str, spec: dict, log=print) -> str:
     has_fla = components.uses_mamba(mspec) or components.uses_deltanet(mspec)
     if not has_fla or ("mamba" not in groups and "cuda" not in groups) or not hasattr(box, "sh") or os.environ.get("NOTHINGUP_KERNEL_CHECK", "1") == "0":
         return ""
-    cmd = (f"cd {REMOTE}; NOTHINGUP_DEVICE=cuda {env_words({k: v for k, v in (getattr(box, 'env', None) or {}).items() if k != 'NOTHINGUP_KERNELS'})}"
-           f"~/.local/bin/uv run --project backend {group_flags(groups)} python -m nothingup.kernel.kernel_check data/charter/{rid}.yaml")  # fmt: skip
+    cmd = (
+        f"cd {REMOTE}; UV=$(command -v uv || echo ~/.local/bin/uv); "
+        f'PROJ=$([ -f backend/pyproject.toml ] && echo "--project backend" || echo ""); '
+        f"NOTHINGUP_DEVICE=cuda {env_words({k: v for k, v in (getattr(box, 'env', None) or {}).items() if k != 'NOTHINGUP_KERNELS'})}"
+        f'"$UV" run $PROJ {group_flags(groups)} python -m nothingup.kernel.kernel_check data/charter/{rid}.yaml'
+    )
     got = None
     try:
         r = box.sh(cmd, check=False, timeout=900, quiet=True)
@@ -777,8 +781,12 @@ def _run_pass_trial(box, rid: str, spec: dict, log=print) -> dict | None:
         return None
     from nothingup.viable.s1_operations.charter import env_words, group_flags
 
-    cmd = (f"cd {REMOTE}; NOTHINGUP_DEVICE=cuda {env_words(getattr(box, 'env', None))}~/.local/bin/uv run --project backend "
-           f"{group_flags(getattr(box, 'groups', None))} python -m nothingup.kernel.pass_trial data/charter/{rid}.yaml")  # fmt: skip
+    cmd = (
+        f"cd {REMOTE}; UV=$(command -v uv || echo ~/.local/bin/uv); "
+        f'PROJ=$([ -f backend/pyproject.toml ] && echo "--project backend" || echo ""); '
+        f"NOTHINGUP_DEVICE=cuda {env_words(getattr(box, 'env', None))}"
+        f'"$UV" run $PROJ {group_flags(getattr(box, "groups", None))} python -m nothingup.kernel.pass_trial data/charter/{rid}.yaml'
+    )
     try:
         r = box.sh(cmd, check=False, timeout=1200, quiet=True)
     except Exception as e:  # noqa: BLE001 - the voyage sails at the spec's passes

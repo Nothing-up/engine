@@ -72,6 +72,9 @@ def _cmd_spec_check(args: argparse.Namespace) -> int:
 
 def _cmd_train(args: argparse.Namespace) -> int:
     """Run a local pretraining spec using MLX on macOS or PyTorch on Windows/Linux."""
+    import nothingup.corpus  # noqa: F401 - register corpus hooks on kernel.protocols
+    import nothingup.eval  # noqa: F401 - register eval hooks on kernel.protocols
+    import nothingup.viable  # noqa: F401 - register viable hooks on kernel.protocols
     from nothingup.kernel import spec as spec_mod
 
     p = Path(args.spec)
@@ -446,6 +449,9 @@ def _materialize_vast_ssh_keys() -> None:
 def _cmd_charter(args: argparse.Namespace) -> int:
     """Hire, quote, attach, or audit Vast.ai GPU charters."""
     _materialize_vast_ssh_keys()
+    import nothingup.corpus  # noqa: F401 - register corpus hooks on kernel.protocols
+    import nothingup.eval  # noqa: F401 - register eval hooks on kernel.protocols
+    import nothingup.viable  # noqa: F401 - register viable hooks on kernel.protocols
     from nothingup.viable.s1_operations import charter
 
     action = args.charter_cmd
@@ -478,6 +484,8 @@ def _cmd_charter(args: argparse.Namespace) -> int:
 def _cmd_coordinator(args: argparse.Namespace) -> int:
     """Run the S2 lane coordinator loop against Postgres (container or local daemon)."""
     _materialize_vast_ssh_keys()
+    import nothingup.corpus  # noqa: F401
+    import nothingup.eval  # noqa: F401
     from nothingup.viable import store
     from nothingup.viable.s2_coordination import lanes
     from nothingup.viable.s2_coordination.notifier import alert
@@ -767,3 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     return int(args.fn(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
