@@ -14,6 +14,10 @@ from nothingup.kernel import paths
 from nothingup.viable import coordinated
 
 COORDINATOR_LOCK = "lanes.lock"  # in data/: the one coordinator's lock, and (since 15 November) its record
+COORDINATOR_PG_LOCK_KEY = "nothingup.s2.coordinator"
+COORDINATOR_PG_LOCK_RETRY_S = 3.0
+COORDINATOR_PG_LOCK_TIMEOUT_S = 120.0
+_PG_LEADER_LOCK_HELD = False
 
 
 class AlreadyRunning(RuntimeError):
@@ -350,3 +354,82 @@ def one_coordinator(lock_path: Path | None = None):
                 f.truncate()
                 f.flush()
         f.close()
+
+
+def _open_leader_connection():
+    """Open a dedicated AUTOCOMMIT Postgres connection with TCP keepalives for the session-level leader lock."""
+    import psycopg
+
+    from nothingup.viable import store
+
+    return psycopg.connect(
+        store.url(),
+        autocommit=True,
+        application_name="nothingup-coordinator-leader",
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+
+
+@contextlib.contextmanager
+def coordinator_leader_lock(
+    *,
+    retry_s: float = COORDINATOR_PG_LOCK_RETRY_S,
+    timeout_s: float = COORDINATOR_PG_LOCK_TIMEOUT_S,
+    log=None,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    conn_factory=None,
+):
+    """Acquire a cluster-wide Postgres session-level advisory lock (`nothingup.s2.coordinator`) so two Container App
+    revisions during a rolling deploy never adopt `s2_at_sea` or hire GPUs concurrently.
+
+    If held by a draining previous revision, waits and retries every `retry_s` seconds (up to `timeout_s`) before
+    raising `AlreadyRunning`. Releases cleanly on exit/SIGTERM.
+    """
+    global _PG_LEADER_LOCK_HELD
+    if _PG_LEADER_LOCK_HELD:
+        yield
+        return
+
+    say = log or (lambda m: print(m, flush=True))
+    open_conn = conn_factory or _open_leader_connection
+    conn = open_conn()
+    acquired = False
+    waited_logged = False
+    deadline = clock() + max(0.0, float(timeout_s))
+    try:
+        while True:
+            cur = conn.execute(
+                "SELECT pg_try_advisory_lock(hashtext(%s))",
+                (COORDINATOR_PG_LOCK_KEY,),
+            )
+            row = cur.fetchone()
+            if row and bool(row[0]):
+                acquired = True
+                break
+            if not waited_logged:
+                say("[coordinator] waiting for previous coordinator revision to release leader lock...")
+                waited_logged = True
+            if clock() >= deadline:
+                raise AlreadyRunning(
+                    f"previous coordinator revision still holds Postgres leader lock "
+                    f"{COORDINATOR_PG_LOCK_KEY!r} after {timeout_s:.0f}s"
+                )
+            sleep(retry_s)
+        _PG_LEADER_LOCK_HELD = True
+        if waited_logged:
+            say("[coordinator] acquired Postgres leader lock; proceeding with startup")
+        yield
+    finally:
+        if acquired:
+            _PG_LEADER_LOCK_HELD = False
+            with contextlib.suppress(Exception):
+                conn.execute(
+                    "SELECT pg_advisory_unlock(hashtext(%s))",
+                    (COORDINATOR_PG_LOCK_KEY,),
+                )
+        with contextlib.suppress(Exception):
+            conn.close()

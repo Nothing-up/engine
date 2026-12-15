@@ -54,12 +54,11 @@ DEFAULTS: dict = {
     # resumed on a new hire takes the setting in force then.
     "box_env": {"NOTHINGUP_TORCH_COMPILE_MODE": "max-autotune-no-cudagraphs"},
     "image": "pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime",
-    # the prebuilt box image (backend/box/Dockerfile, built on GitHub when the lock changes): the charter hires
-    # `<this>:lock-<the lock's hash>` when it is published, so a box arrives with torch aboard; else `image` above
-    # and the whole environment synced on the box. Empty turns it off. It is published under the repository's owner
-    # (.github/workflows/box-image.yml), demitonapp while the repository is there (19 November: the name had moved to
-    # ghcr.io/nothingup ahead of the repository, and no image could be published).
-    "box_image": "ghcr.io/demitonapp/thorp-box",
+    # the prebuilt box image (Dockerfile.cuda, published public-read to GHCR): the charter hires
+    # `<this>:cu128` / `<this>:cuda-<hash>` / `<this>:lock-<hash>` when published, so a box arrives
+    # with torch/triton/torchao/fla-core/liger-kernel/cloud wheels already baked in `/root/thorp/.venv`;
+    # otherwise falls back to `image` above and syncs on the box. Empty turns it off.
+    "box_image": "ghcr.io/nothing-up/nothingup-cuda",
     # the money: the week's spend (Monday to Sunday, Brisbane) and the credit kept in hand. One voyage has no ceiling of its
     # own (20 November, Justin: "i don't care about per voyage limits we should only weekly limits for now"): None,
     # so a voyage may spend what is left of the week. A number here would cap a voyage again (`voyage_cap`).

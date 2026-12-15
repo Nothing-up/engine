@@ -28,8 +28,22 @@ import time
 # worth a voyage lost to an out-of-memory at its first reading
 HEADROOM = 0.5
 HEADROOM_DEFERRED_LARGE = 0.62  # >=30 GB cards (RTX 5090 / H100) when slow generative evals run off-box (leaves room for AdamW+Muon & Inductor autotune)
+HEADROOM_EAGER_LARGE = 0.58  # conservative headroom in eager VRAM probe mode to leave margin for torch.compile + AdamW/Muon buffers
 KEEP_WITHIN = 0.03  # the spec's own pass size is kept unless another is more than 3% faster
 STEPS, WARM = 6, 2
+EAGER_STEPS, EAGER_WARM = 2, 1
+
+
+def eager_mode_enabled() -> bool:
+    """Whether pass_trial runs in fast eager VRAM sizing mode (default on: ~15s vs 6-9 min compiled)."""
+    raw = os.environ.get("NOTHINGUP_PASS_TRIAL_EAGER", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def compile_timing_requested() -> bool:
+    """Whether to additionally time the winning micro-batch under torch.compile."""
+    raw = os.environ.get("NOTHINGUP_PASS_TRIAL_COMPILE", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def candidates(spec: dict, cards: int = 1) -> list[int]:
@@ -72,15 +86,24 @@ def step_rate(results: list[dict], choice: int | None, batch_tokens: int) -> flo
     return round(batch_tokens * 1000.0 / r["ms"], 1) if r else None
 
 
+def headroom_for(card_gb: float, *, defer_generative_evals: bool = False, eager: bool = False) -> float:
+    """VRAM fraction ceiling for a pass size on `card_gb`. Eager mode uses a stricter cap for large cards
+    (`HEADROOM_EAGER_LARGE = 0.58`) to leave room for `torch.compile` + AdamW/Muon optimizer buffers."""
+    if eager:
+        return HEADROOM_EAGER_LARGE if (defer_generative_evals and card_gb >= 30.0) else HEADROOM
+    return HEADROOM_DEFERRED_LARGE if (defer_generative_evals and card_gb >= 30.0) else HEADROOM
+
+
 def choose(
     results: list[dict],
     spec_tokens: int | None,
     card_gb: float,
     *,
     defer_generative_evals: bool = False,
+    eager: bool = False,
 ) -> int | None:
     """The fastest pass size that fits under HEADROOM of the card; the spec's own when none is KEEP_WITHIN faster."""
-    cap = HEADROOM_DEFERRED_LARGE if (defer_generative_evals and card_gb >= 30.0) else HEADROOM
+    cap = headroom_for(card_gb, defer_generative_evals=defer_generative_evals, eager=eager)
     fits = [r for r in results if r.get("ms") and r["peak_gb"] <= card_gb * cap]
     if not fits:
         ok = [r for r in results if r.get("ms")]
@@ -94,12 +117,26 @@ def choose(
     return fastest["tokens"]
 
 
-def time_pass(spec: dict, tokens: int, cards: int = 1, steps: int = STEPS, warm: int = WARM) -> dict:
-    """One card's forward and backward over its share of a step at `tokens` a pass: the median ms and the peak GB."""
+def time_pass(
+    spec: dict,
+    tokens: int,
+    cards: int = 1,
+    steps: int | None = None,
+    warm: int | None = None,
+    *,
+    eager: bool = False,
+) -> dict:
+    """One card's forward and backward over its share of a step at `tokens` a pass: the median ms and the peak GB.
+    When `eager=True`, skips `torch.compile` and uses short sizing steps (`EAGER_STEPS=2, EAGER_WARM=1`)."""
     import numpy as np
     import torch
 
     from nothingup.kernel import distributed, execution, train_torch
+
+    if steps is None:
+        steps = EAGER_STEPS if eager else STEPS
+    if warm is None:
+        warm = EAGER_WARM if eager else WARM
 
     m, o = spec["model"], spec["optim"]
     dev = distributed.device_for(distributed.DistContext())
@@ -126,7 +163,10 @@ def time_pass(spec: dict, tokens: int, cards: int = 1, steps: int = STEPS, warm:
             elif fp8_req != "auto":
                 quant_train.enable_fp8(model, recipe=req_name)
         compile_env = os.environ.get("NOTHINGUP_TORCH_COMPILE")
-        want = (compile_env == "1") if compile_env is not None else (dev.type == "cuda")
+        if eager:
+            want = False
+        else:
+            want = (compile_env == "1") if compile_env is not None else (dev.type == "cuda")
         fwd = torch.compile(model, mode=os.environ.get("NOTHINGUP_TORCH_COMPILE_MODE") or "default") if want else model
         z = float(o.get("z_loss") or 0.0)
         scale = model.logits_scale() if hasattr(model, "logits_scale") else 1.0
@@ -229,24 +269,27 @@ def main(argv: list[str]) -> int:
     from nothingup.kernel import train_mlx as train
 
     spec = train.load_spec(argv[0])
-    from nothingup.kernel import compile_cache
+    eager = eager_mode_enabled()
+    want_compile_timing = compile_timing_requested()
+    if not eager or want_compile_timing:
+        from nothingup.kernel import compile_cache
 
-    compile_cache.load(lambda *_a: None)  # the last box's graphs (NOTHINGUP_COMPILE_CACHE): the spec's own pass size compiles once
+        compile_cache.load(lambda *_a: None)  # the last box's graphs (NOTHINGUP_COMPILE_CACHE): the spec's own pass size compiles once
     cards = max(1, int(spec.get("cards") or 1))
     from nothingup.kernel import execution
 
     defer_gen = execution.resolve_execution_profile(spec, world_size=cards).defer_generative_evals
     cgb = card_gb()
-    cap = HEADROOM_DEFERRED_LARGE if (defer_gen and cgb >= 30.0) else HEADROOM
+    cap = headroom_for(cgb, defer_generative_evals=defer_gen, eager=eager)
     timed = sizes(spec, cards)
-    results = [time_pass(spec, n, cards) for n in timed]
+    results = [time_pass(spec, n, cards, eager=eager) for n in timed]
     # When the spec omitted micro_batch (so timed == [per_card_batch_tokens]) and 1-pass OOM'd or exceeded VRAM
     # headroom, step down by halves until a micro-batch fits cleanly with room for optimiser states and autotune.
     if not (spec.get("optim") or {}).get("micro_batch") and len(timed) == 1:
         r0 = results[0]
         if not r0.get("ms") or float(r0.get("peak_gb") or 0.0) > cgb * cap:
             for smaller in step_down_sizes(spec, timed[0], cards):
-                res = time_pass(spec, smaller, cards)
+                res = time_pass(spec, smaller, cards, eager=eager)
                 results.append(res)
                 if res.get("ms") and float(res.get("peak_gb") or 0.0) <= cgb * cap:
                     break
@@ -255,9 +298,42 @@ def main(argv: list[str]) -> int:
         (spec.get("optim") or {}).get("micro_batch") or (timed[0] if timed else None),
         cgb,
         defer_generative_evals=defer_gen,
+        eager=eager,
     )
-    tps = step_rate(results, choice, int((spec.get("optim") or {}).get("batch_tokens") or 0))
-    print(json.dumps({"choice": choice, "card_gb": round(cgb, 1), "tokens_per_s": tps, "results": results}))
+    batch_tokens = int((spec.get("optim") or {}).get("batch_tokens") or 0)
+    if eager and not want_compile_timing:
+        eager_tps = step_rate(results, choice, batch_tokens)
+        print(
+            json.dumps(
+                {
+                    "choice": choice,
+                    "card_gb": round(cgb, 1),
+                    "eager": True,
+                    "tokens_per_s": None,
+                    "eager_tokens_per_s": eager_tps,
+                    "results": results,
+                }
+            )
+        )
+        return 0
+    if eager and want_compile_timing and choice is not None:
+        compiled = time_pass(spec, int(choice), cards, eager=False)
+        tps = step_rate([compiled], choice, batch_tokens)
+        print(
+            json.dumps(
+                {
+                    "choice": choice,
+                    "card_gb": round(cgb, 1),
+                    "eager": True,
+                    "compiled_choice": compiled,
+                    "tokens_per_s": tps,
+                    "results": results,
+                }
+            )
+        )
+        return 0
+    tps = step_rate(results, choice, batch_tokens)
+    print(json.dumps({"choice": choice, "card_gb": round(cgb, 1), "eager": False, "tokens_per_s": tps, "results": results}))
     return 0
 
 

@@ -659,10 +659,13 @@ def kernel_check(box, rid: str, spec: dict, log=print) -> str:
     if not has_fla or ("mamba" not in groups and "cuda" not in groups) or not hasattr(box, "sh") or os.environ.get("NOTHINGUP_KERNEL_CHECK", "1") == "0":
         return ""
     cmd = (
-        f"cd {REMOTE}; UV=$(command -v uv || echo ~/.local/bin/uv); "
-        f'PROJ=$([ -f backend/pyproject.toml ] && echo "--project backend" || echo ""); '
+        f"cd {REMOTE}; "
         f"NOTHINGUP_DEVICE=cuda {env_words({k: v for k, v in (getattr(box, 'env', None) or {}).items() if k != 'NOTHINGUP_KERNELS'})}"
-        f'"$UV" run $PROJ {group_flags(groups)} python -m nothingup.kernel.kernel_check data/charter/{rid}.yaml'
+        f"if [ -x {REMOTE}/.venv/bin/python ]; then "
+        f"{REMOTE}/.venv/bin/python -m nothingup.kernel.kernel_check data/charter/{rid}.yaml; "
+        f"else UV=$(command -v uv || echo ~/.local/bin/uv); "
+        f'PROJ=$([ -f backend/pyproject.toml ] && echo "--project backend" || echo ""); '
+        f'"$UV" run --no-sync $PROJ {group_flags(groups)} python -m nothingup.kernel.kernel_check data/charter/{rid}.yaml; fi'
     )
     got = None
     try:
@@ -788,11 +791,15 @@ def _run_pass_trial(box, rid: str, spec: dict, log=print) -> dict | None:
         return None
     from nothingup.viable.s1_operations.charter import env_words, group_flags
 
+    eager_env = "NOTHINGUP_PASS_TRIAL_EAGER=1 " if "NOTHINGUP_PASS_TRIAL_EAGER" not in (getattr(box, "env", None) or {}) else ""
     cmd = (
-        f"cd {REMOTE}; UV=$(command -v uv || echo ~/.local/bin/uv); "
+        f"cd {REMOTE}; "
+        f"NOTHINGUP_DEVICE=cuda {eager_env}{env_words(getattr(box, 'env', None))}"
+        f"if [ -x {REMOTE}/.venv/bin/python ]; then "
+        f"{REMOTE}/.venv/bin/python -m nothingup.kernel.pass_trial data/charter/{rid}.yaml; "
+        f"else UV=$(command -v uv || echo ~/.local/bin/uv); "
         f'PROJ=$([ -f backend/pyproject.toml ] && echo "--project backend" || echo ""); '
-        f"NOTHINGUP_DEVICE=cuda {env_words(getattr(box, 'env', None))}"
-        f'"$UV" run $PROJ {group_flags(getattr(box, "groups", None))} python -m nothingup.kernel.pass_trial data/charter/{rid}.yaml'
+        f'"$UV" run --no-sync $PROJ {group_flags(getattr(box, "groups", None))} python -m nothingup.kernel.pass_trial data/charter/{rid}.yaml; fi'
     )
     try:
         r = box.sh(cmd, check=False, timeout=1200, quiet=True)

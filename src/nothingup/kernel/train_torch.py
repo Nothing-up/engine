@@ -353,9 +353,9 @@ def _train_body(
     # the tokens one pass reads on this box (26 November): NOTHINGUP_MICRO_BATCH, set by the charter's pass trial on the box,
     # in place of `optim.micro_batch`. A machine setting, not the voyage's: the batch, the steps and the schedule are
     # the spec's, and with the micro-steps summed in float32 (drain_grads) the gradient is the same whatever the passes.
-    o_pass = o
+    o_pass = dict(o)
     if os.environ.get("NOTHINGUP_MICRO_BATCH"):
-        o_pass = {**o, "micro_batch": int(os.environ["NOTHINGUP_MICRO_BATCH"])}
+        o_pass["micro_batch"] = int(os.environ["NOTHINGUP_MICRO_BATCH"])
     rows_here = max(1, stream.tokens_per_step // int(m["context"])) // dist_ctx.world_size
     if dist_ctx.is_distributed and (stream.tokens_per_step // int(m["context"])) % dist_ctx.world_size:
         raise UnsupportedSpec(f"{stream.tokens_per_step // int(m['context'])} windows a step do not share evenly over "
@@ -1181,12 +1181,10 @@ def _train_body(
                 else None
             )
             cur_o_step = active_o_pass[0]
-            if cur_o_step.get("micro_batch") and int(cur_o_step["micro_batch"]) > x.size(0) * x.size(1):
-                cur_o_step = {**cur_o_step, "micro_batch": x.size(0) * x.size(1)}
-            mr = T.micro_rows(cur_o_step, x.size(1), x.size(0))
-            for p in params.values():
-                p.grad = None
-            acc_grads: dict = {}  # the step's gradient, summed over its micro-steps in float32 (drain_grads)
+            step_tokens_here = int(x.size(0) * x.size(1))
+            if cur_o_step.get("micro_batch") and int(cur_o_step["micro_batch"]) > step_tokens_here:
+                cur_o_step = {**cur_o_step, "micro_batch": step_tokens_here}
+            cur_mb_initial = int(cur_o_step.get("micro_batch") or step_tokens_here)
             idle = T.pull_idle(step, total, sc, probing=probing, aligned=aligner is not None)
             if aligner is not None and adapt is not None and adapt.method == "meta" and rb.get("align") is not None and step % adapt.every == 0:
                 at_, ai_, aw_ = rb["align"][:3]
@@ -1211,76 +1209,135 @@ def _train_body(
                 and distributed.zero1_overlap_wanted()
                 and not split
             )
-            g_pull: dict[str, torch.Tensor] = {}
-            if split:
-                dm_split = doc_meta[0] if isinstance(doc_meta, list) else (doc_meta if mr >= x.shape[0] else None)
-                loss_mean, per_window, sl, g_pull = backward_split(
-                    partial(
-                        loss_fn,
-                        sw=sw,
-                        hw=hw,
-                        rb=rb,
-                        on=on,
-                        pull=not idle,
-                        split=True,
-                        lmask=lmask,
-                        tk=tk_batch,
-                        doc_meta=dm_split,
-                    ),
-                    x,
-                    y,
-                    mr,
-                    params,
-                )
-            else:
-                if tk_batch is None and (doc_meta is None or (not isinstance(doc_meta, list) and mr >= x.shape[0])):
-                    _before_last = (
-                        partial(overlap.arm, acc_grads)
-                        if overlap is not None
-                        else (
-                            partial(zero1_opt.arm_backward_hooks, local_weight=local_w)
-                            if (use_zero1_overlap and zero1_opt is not None)
-                            else None
-                        )
-                    )
-                    loss_mean, per_window, sl = backward_accumulated(
-                        partial(loss_fn, sw=sw, hw=hw, rb=rb, on=on, pull=not idle, doc_meta=doc_meta),
+            allow_oom_backoff = bool(
+                step == start
+                or step in boundary_steps
+                or (stretch_cfg is not None and step == stretch_cfg["at_step"])
+            )
+            cpu_rng_before = torch.get_rng_state() if allow_oom_backoff else None
+            cuda_rng_before = (
+                torch.cuda.get_rng_state(dev) if (allow_oom_backoff and dev.type == "cuda") else None
+            )
+
+            def _oom_reset() -> None:
+                import gc
+
+                raw_model.zero_grad(set_to_none=True)
+                for p in params.values():
+                    p.grad = None
+                aux_last.clear()
+                mtp_last.clear()
+                decision_last.clear()
+                if cpu_rng_before is not None:
+                    torch.set_rng_state(cpu_rng_before)
+                if cuda_rng_before is not None and dev.type == "cuda":
+                    torch.cuda.set_rng_state(cuda_rng_before, dev)
+                gc.collect()
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                if want_compile:
+                    torch._dynamo.reset()
+
+            def _oom_update_mb(next_mb: int) -> None:
+                active_o_pass[0] = {**active_o_pass[0], "micro_batch": int(next_mb)}
+                o_pass["micro_batch"] = int(next_mb)
+
+            def _forward_backward_attempt(mb_tokens: int):
+                mr_try = T.micro_rows({**cur_o_step, "micro_batch": mb_tokens}, x.size(1), x.size(0))
+                for p in params.values():
+                    p.grad = None
+                acc_grads_try: dict = {}  # the step's gradient, summed over its micro-steps in float32 (drain_grads)
+                g_pull_try: dict[str, torch.Tensor] = {}
+                n_micro_try = max(1, x.shape[0] // mr_try)
+                dm_active = doc_meta
+                if isinstance(dm_active, list) and len(dm_active) != n_micro_try:
+                    dm_active = None
+                if split:
+                    dm_split = dm_active[0] if isinstance(dm_active, list) else (dm_active if mr_try >= x.shape[0] else None)
+                    lm_t, pw_t, sl_t, g_pull_try = backward_split(
+                        partial(
+                            loss_fn,
+                            sw=sw,
+                            hw=hw,
+                            rb=rb,
+                            on=on,
+                            pull=not idle,
+                            split=True,
+                            lmask=lmask,
+                            tk=tk_batch,
+                            doc_meta=dm_split,
+                        ),
                         x,
                         y,
-                        mr,
-                        params=None if use_zero1_overlap else params,
-                        into=None if use_zero1_overlap else acc_grads,
-                        before_last=_before_last,
+                        mr_try,
+                        params,
                     )
                 else:
-                    # Micro-batch slice (x, y), optional top-K teacher targets, and per-micro-batch pre-split doc_meta
-                    rows = x.shape[0]
-                    n_micro = max(1, rows // mr)
-                    tot_l, pws, sls = 0.0, [], []
-                    for j in range(n_micro):
-                        s = slice(j * mr, (j + 1) * mr) if n_micro > 1 else slice(None)
-                        tk_j = (tk_batch[0][s], tk_batch[1][s]) if tk_batch is not None else None
-                        if isinstance(doc_meta, list) and j < len(doc_meta):
-                            dm_j = doc_meta[j]
-                        elif doc_meta is not None and n_micro == 1:
-                            dm_j = doc_meta
-                        elif doc_meta is not None and not isinstance(doc_meta, list):
-                            dm_j = (None, None, doc_meta[2][s], doc_meta[3][s])
-                        else:
-                            dm_j = None
-                        if use_zero1_overlap and zero1_opt is not None and j == n_micro - 1:
-                            zero1_opt.arm_backward_hooks(local_weight=local_w)
-                        l_j, pw_j, sl_j = cast(
-                            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-                            loss_fn(x[s], y[s], sw=sw, hw=hw, rb=rb, on=on, pull=not idle, tk=tk_j, doc_meta=dm_j),
+                    if tk_batch is None and (dm_active is None or (not isinstance(dm_active, list) and mr_try >= x.shape[0])):
+                        _before_last = (
+                            partial(overlap.arm, acc_grads_try)
+                            if overlap is not None
+                            else (
+                                partial(zero1_opt.arm_backward_hooks, local_weight=local_w)
+                                if (use_zero1_overlap and zero1_opt is not None)
+                                else None
+                            )
                         )
-                        (l_j / n_micro).backward()
-                        if not use_zero1_overlap:
-                            drain_grads(params, acc_grads)
-                        tot_l = tot_l + l_j.detach()
-                        pws.append(pw_j.detach())
-                        sls.append(sl_j.detach())
-                    loss_mean, per_window, sl = cast(torch.Tensor, tot_l / n_micro), torch.cat(pws), torch.stack(sls).mean(dim=0)
+                        lm_t, pw_t, sl_t = backward_accumulated(
+                            partial(loss_fn, sw=sw, hw=hw, rb=rb, on=on, pull=not idle, doc_meta=dm_active),
+                            x,
+                            y,
+                            mr_try,
+                            params=None if use_zero1_overlap else params,
+                            into=None if use_zero1_overlap else acc_grads_try,
+                            before_last=_before_last,
+                        )
+                    else:
+                        # Micro-batch slice (x, y), optional top-K teacher targets, and per-micro-batch pre-split doc_meta
+                        rows = x.shape[0]
+                        n_micro = max(1, rows // mr_try)
+                        tot_l, pws, sls = 0.0, [], []
+                        for j in range(n_micro):
+                            s = slice(j * mr_try, (j + 1) * mr_try) if n_micro > 1 else slice(None)
+                            tk_j = (tk_batch[0][s], tk_batch[1][s]) if tk_batch is not None else None
+                            if isinstance(dm_active, list) and j < len(dm_active):
+                                dm_j = dm_active[j]
+                            elif dm_active is not None and n_micro == 1:
+                                dm_j = dm_active
+                            elif dm_active is not None and not isinstance(dm_active, list):
+                                dm_j = (None, None, dm_active[2][s], dm_active[3][s])
+                            else:
+                                dm_j = None
+                            if use_zero1_overlap and zero1_opt is not None and j == n_micro - 1:
+                                zero1_opt.arm_backward_hooks(local_weight=local_w)
+                            l_j, pw_j, sl_j = cast(
+                                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                                loss_fn(x[s], y[s], sw=sw, hw=hw, rb=rb, on=on, pull=not idle, tk=tk_j, doc_meta=dm_j),
+                            )
+                            (l_j / n_micro).backward()
+                            if not use_zero1_overlap:
+                                drain_grads(params, acc_grads_try)
+                            tot_l = tot_l + l_j.detach()
+                            pws.append(pw_j.detach())
+                            sls.append(sl_j.detach())
+                        lm_t, pw_t, sl_t = cast(torch.Tensor, tot_l / n_micro), torch.cat(pws), torch.stack(sls).mean(dim=0)
+                return lm_t, pw_t, sl_t, acc_grads_try, g_pull_try
+
+            from nothingup.kernel.train_helpers import run_with_oom_backoff
+
+            loss_mean, per_window, sl, acc_grads, g_pull = run_with_oom_backoff(
+                _forward_backward_attempt,
+                cur_mb=cur_mb_initial,
+                cur_ctx=int(x.size(1)),
+                total_step_tokens=step_tokens_here,
+                step=step,
+                allow_backoff=allow_oom_backoff,
+                oom_types=(torch.OutOfMemoryError,),
+                on_oom_reset=_oom_reset,
+                on_update_mb=_oom_update_mb,
+                log=log,
+                max_halvings=4,
+            )
             overlapped = overlap is not None and overlap.into is not None
             if overlapped and overlap is not None:
                 overlap.finish()  # every bucket summed across the cards and divided, written back into acc_grads

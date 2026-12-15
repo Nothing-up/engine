@@ -16,6 +16,31 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uvx ruff check src tests
 
+  container-ci:
+    name: Linux Container CI (512 MiB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production Linux image
+        run: docker build -t nothingup-ci .
+      - name: Build test runner layer on top of production image
+        run: |
+          docker build -t nothingup-ci-test -f - . <<'EOF'
+          FROM nothingup-ci
+          RUN uv pip install --system --no-cache pytest ruff
+          COPY tests ./tests
+          EOF
+      - name: Run ruff, CLI smoke checks, and pytest under 512 MiB container cap
+        run: |
+          docker run --rm --memory=512m nothingup-ci-test sh -c "
+            set -e
+            ruff check src tests
+            nothingup train --help >/dev/null
+            nothingup charter --help >/dev/null
+            nothingup smoke-vast --help >/dev/null
+            pytest -q
+          "
+
   test:
     strategy:
       fail-fast: false

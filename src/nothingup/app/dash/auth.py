@@ -393,6 +393,8 @@ def required_api_key_scope(method: str, path: str) -> str:
 
 def is_api_key_builder_route(method: str, path: str) -> bool:
     """True when a valid scoped `nu_...` API key from a builder/partner may access `path` in internet mode."""
+    if path.startswith("/api/factory/lanes/") or path == "/api/factory/jobs/retry":
+        return False
     if is_account_route(method, path):
         return True
     return path in ("/v1/models", "/v1/chat/completions", "/api/chat/stream") or path.startswith("/api/factory/")

@@ -201,13 +201,28 @@ FITOUT_MINUTES = 30.0
 TAR_MINUTES = 30.0
 
 
+def _default_lock_path() -> Path:
+    root_lock = paths.ROOT / "uv.lock"
+    return root_lock if root_lock.exists() else (paths.ROOT / "backend" / "uv.lock")
+
+
+def _default_pyproject_path() -> Path:
+    root_py = paths.ROOT / "pyproject.toml"
+    return root_py if root_py.exists() else (paths.ROOT / "backend" / "pyproject.toml")
+
+
+def _default_cuda_dockerfile_path() -> Path:
+    root_df = paths.ROOT / "Dockerfile.cuda"
+    return root_df if root_df.exists() else (paths.ROOT / "backend" / "box" / "Dockerfile")
+
+
 def lock_tag(lock: Path | None = None) -> str | None:
-    """The box image's tag for this lock: `lock-` and the first 12 hex of backend/uv.lock's sha256, as the workflow
-    that builds it (.github/workflows/box-image.yml) names it. None when the lock cannot be read."""
+    """The box image's tag for this lock: `lock-` and the first 12 hex of uv.lock's sha256, as the workflow
+    that builds it (.github/workflows/cuda-image.yml) names it. None when the lock cannot be read."""
     import hashlib
 
     try:
-        return "lock-" + hashlib.sha256((lock or paths.ROOT / "backend" / "uv.lock").read_bytes()).hexdigest()[:12]
+        return "lock-" + hashlib.sha256((lock or _default_lock_path()).read_bytes()).hexdigest()[:12]
     except OSError:
         return None
 
@@ -232,9 +247,9 @@ def cuda_lock_tag(
     import hashlib
     import tomllib
 
-    py_path = pyproject or (paths.ROOT / "backend" / "pyproject.toml")
-    lk_path = lock or (paths.ROOT / "backend" / "uv.lock")
-    df_path = dockerfile or (paths.ROOT / "backend" / "box" / "Dockerfile")
+    py_path = pyproject or _default_pyproject_path()
+    lk_path = lock or _default_lock_path()
+    df_path = dockerfile or _default_cuda_dockerfile_path()
     try:
         py = tomllib.loads(py_path.read_text(encoding="utf-8"))
         lk = tomllib.loads(lk_path.read_text(encoding="utf-8"))
@@ -319,10 +334,11 @@ def image_exists(ref: str, get=None) -> bool:
 
 def box_image(t: dict, exists=image_exists) -> tuple[str, str]:
     """The image a hire sails with, and why:
-    1. `ghcr.io/.../thorp-box:cuda-<hash12>` (CUDA-subgraph hash, immune to web/corpus edits),
-    2. `ghcr.io/.../thorp-box:lock-<hash12>` (legacy full-lock tag if published),
-    3. `ghcr.io/.../thorp-box:latest` (fast delta `uv sync --frozen --group cuda --group cloud`, <5s),
-    4. stock CUDA runtime (`t["image"]`) only if GHCR is unreachable.
+    1. `<box_image>:cuda-<hash12>` (CUDA-subgraph hash, immune to web/corpus edits),
+    2. `<box_image>:lock-<hash12>` (exact full-lock tag if published),
+    3. `<box_image>:cu128` (pre-baked CUDA 12.8 image with baked `.venv`),
+    4. `<box_image>:latest` (fast delta `uv sync --frozen --group cuda --group cloud`, <5s),
+    5. stock CUDA runtime (`t["image"]`) only if GHCR is unreachable.
     """
     repo = str(t.get("box_image") or "")
     if not repo:
@@ -337,6 +353,9 @@ def box_image(t: dict, exists=image_exists) -> tuple[str, str]:
         lref = f"{repo}:{ltag}"
         if exists(lref):
             return lref, "prebuilt for this lock: torch is already aboard"
+    cu128_ref = f"{repo}:cu128"
+    if exists(cu128_ref):
+        return cu128_ref, "prebuilt CUDA 12.8 image (baked .venv fast path)"
     latest_ref = f"{repo}:latest"
     if exists(latest_ref):
         return latest_ref, "latest prebuilt box image (delta uv sync --frozen --group cuda --group cloud)"
@@ -462,10 +481,16 @@ from nothingup.viable.s1_operations.charter_poll import (  # noqa: E402, F401
     _watch,
     attach,
     bring_home,
+    capture_remote_error_tail,
     checkpoints_carried,
+    format_step_phase_detail,
     hired,
+    parse_latest_step_telemetry,
     passport_at_home,
     pull_checkpoints,
+    sanitize_log_tail,
+    update_at_sea_phase,
+    update_run_live_progress,
 )
 from nothingup.viable.s1_operations.charter_quote import (  # noqa: E402, F401
     EVAL_SHARE_MAX,
@@ -794,8 +819,16 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
     hire = {"instance": instance, "run_id": rid, "name": spec.get("name"), "gpu": q["gpu"], "dph": q["dph"],
             "started": float(warm["started"]) if warm else time.time(), "preset": spec["model"]["preset"],
             "start_step": p["start"]}  # fmt: skip
-    status, counts, error, failure = "lost", {}, None, None
+    status, counts, error, failure, error_tail = "lost", {}, None, None, None
     rival_hire = None
+    update_at_sea_phase(
+        rid,
+        "hiring",
+        f"Provisioning {q['gpu']} (${q['dph']:.3f}/h, instance {instance})",
+        instance_id=instance,
+        gpu=q["gpu"],
+        dph=q["dph"],
+    )
     with _recallable(log) as guard:
         try:
             src = warm or q  # a warm box keeps the offer, host and disk rate it was hired on
@@ -842,10 +875,26 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 pass
             log(f"charter: instance {instance} is up ({inst.get('ssh_host')}:{inst.get('ssh_port')}); waiting for its ssh")
             _phase(instance, "ssh")
+            update_at_sea_phase(
+                rid,
+                "ssh",
+                f"Waiting for SSH on {q['gpu']} (instance {instance})",
+                instance_id=instance,
+                gpu=q["gpu"],
+                dph=hire["dph"],
+            )
             tries = box.wait_ssh(timeout_s=BOARD_SSH_S, sleep=sleep, refresh=lambda: vast.show(instance),
                                  on_denied=(lambda: vast.attach_ssh(instance, key)) if key else None)  # fmt: skip
             log(f"charter: ssh answered (try {tries}); fitting out")
             _phase(instance, "code")
+            update_at_sea_phase(
+                rid,
+                "sync_code",
+                "Bootstrapping box & syncing code",
+                instance_id=instance,
+                gpu=q["gpu"],
+                dph=hire["dph"],
+            )
             if warm and warm.get("from_run") and hasattr(box, "sh"):  # the last voyage is home: its weights free the disk
                 prev = shlex.quote(str(warm["from_run"]))
                 box.sh(f"cd {REMOTE} && rm -rf data/checkpoints/{prev} data/charter/{prev}.*", check=False, timeout=300, quiet=True)
@@ -873,7 +922,22 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 _carry_compile_cache(box, spec, q, log)  # the last box's compiled graphs, before the trial compiles
                 _carry_box_env(box, t, log)  # S5's box settings (NOTHINGUP_GRAD_OVERLAP), before the trial runs
             _phase(instance, "env")
-            box.sync_env()
+            update_at_sea_phase(
+                rid,
+                "sync_env",
+                "Checking baked CUDA venv / syncing dependencies",
+                instance_id=instance,
+                gpu=q["gpu"],
+                dph=hire["dph"],
+            )
+            try:
+                box.sync_env(
+                    on_progress=lambda d: update_at_sea_phase(
+                        rid, "sync_env", d, instance_id=instance, gpu=q["gpu"], dph=hire["dph"]
+                    )
+                )
+            except TypeError:  # test FakeBox with zero-arg sync_env()
+                box.sync_env()
             cards = sea_trial.cards_of(spec)
             if cards > 1:
                 mg = sea_trial.multi_gpu_check(box, cards, log)
@@ -881,7 +945,23 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                     box.env.update(mg["env"])
             sea_trial.node_check(box, rid, spec, log)  # the js sandbox's Node, for a voyage that reads browser_tools aboard
             _phase(instance, "trial")
+            update_at_sea_phase(
+                rid,
+                "kernel_check",
+                "Verifying CUDA / Triton / fla-core kernels",
+                instance_id=instance,
+                gpu=q["gpu"],
+                dph=hire["dph"],
+            )
             sea_trial.kernel_check(box, rid, spec, log)  # a Triton kernel only where it is held to the PyTorch path here
+            update_at_sea_phase(
+                rid,
+                "pass_trial",
+                "Running eager VRAM sizing pass trial",
+                instance_id=instance,
+                gpu=q["gpu"],
+                dph=hire["dph"],
+            )
             micro = sea_trial.box_trial(box, rid, spec, q, rec, hire=hire, refuse_slow=refuse_slow, log=log)
             with _uplink_lock(log):
                 with contextlib.suppress(Exception):
@@ -923,6 +1003,14 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             with contextlib.suppress(Exception):
                 box.deadline = None
             _phase(instance, "train")
+            update_at_sea_phase(
+                rid,
+                "training",
+                f"Launched on {q['gpu']} (micro_batch={micro or (spec.get('optim') or {}).get('micro_batch') or 'auto'})",
+                instance_id=instance,
+                gpu=q["gpu"],
+                dph=hire["dph"],
+            )
             log(f"charter: {spec.get('name')} is at sea on instance {instance}")
             deadline = time.time() + q["hours"] * float(t["overrun"]) * 3600
             with contextlib.suppress(Exception):  # the deadline on record, for an `attach`; never worth the voyage
@@ -931,13 +1019,19 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             status, counts = _watch(
                 box, rid, p["start"], rec, hire, commit, deadline, log, sleep, poll_s,
                 trial=trial, vast=vast, offer_type=str(t.get("offer_type") or "on-demand"),
+                batch_tokens=int((spec.get("optim") or {}).get("batch_tokens") or 0) or None,
             )
             if status.startswith("preempted"):
                 raise Preempted(status, offer_id=q.get("offer_id"), machine_id=q.get("machine_id"))
             if status == "slow host":
                 raise SlowHost(f"its sea trial read {trial.tps:,.0f} tokens/s, under {sea_trial.slow_at():.0%} of "
                                f"{trial.best[0]:,.0f} ({trial.best[1]})")  # fmt: skip
+            if status.startswith("failed"):
+                error_tail = capture_remote_error_tail(box, rid, fallback=status)
+                update_at_sea_phase(rid, "failed", error_tail or status, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
             _phase(instance, "home")
+            if not status.startswith("failed"):
+                update_at_sea_phase(rid, "pulling_home", "Pulling checkpoints and ledger home", instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
             counts = _last_pull(box, rid, p["start"], rec, hire, commit, log, sleep)
             _register_home(rec, rid, log)
             if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
@@ -946,12 +1040,18 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 _drop_queued_home(hire, log)
         except Preempted as e:
             error, failure = f"preempted: {e}", e
+            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
+            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
             log(f"charter: instance {instance} was preempted by the market, releasing for re-hire: {e}")
         except SlowHost as e:
             error, failure = f"slow host: {e}", e
+            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
+            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
             log(f"charter: instance {instance} is a slow host, released: {e}")
         except NeverBoarded as e:
             error, failure = f"never boarded: {e}", e
+            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
+            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
             log(f"charter: instance {instance} never boarded, released: {e}")
         except Recalled as e:
             status, error = f"recalled ({e})", f"recalled ({e})"
@@ -959,6 +1059,8 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             raise
         except Exception as e:
             error = f"{type(e).__name__}: {e}"
+            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
+            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
             log(f"charter: {spec.get('name')} failed on instance {instance}, releasing it: {error[-600:]}")
             raise
         finally:
@@ -979,7 +1081,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 except Exception as e:  # noqa: BLE001 - a warm spell that cannot be recorded is released instead
                     log(f"charter: instance {instance} could not be kept warm ({e!r}); releasing it")
                     hire.pop("release", None)
-                    ended, _ = _release(vast, hire, status, rec, log)
+                    ended, _ = _release(vast, hire, status, rec, log, error_tail=error_tail)
             else:
-                ended, _ = _release(vast, hire, status, rec, log, error=error)
+                ended, _ = _release(vast, hire, status, rec, log, error=error, error_tail=error_tail)
     return hire, status, ended, counts, failure

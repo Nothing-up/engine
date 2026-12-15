@@ -307,6 +307,7 @@ class QueueHistory(Base):
     run: Mapped[str | None] = mapped_column(Text)
     ship: Mapped[str | None] = mapped_column(Text)  # the ship it built, carried from its at-sea row
     goal_id: Mapped[str | None] = mapped_column(Text)  # optional provenance, carried from its at-sea row
+    error_tail: Mapped[str | None] = mapped_column(Text)  # sanitized last 30 lines / 2 KB on failure
 
 
 class AtSea(Base):
@@ -337,6 +338,13 @@ class AtSea(Base):
     # optional provenance, carried from its queue_lines row (12 November: until this column the goal was lost the
     # moment a line sailed); never required, never checked against an expedition (16 November)
     goal_id: Mapped[str | None] = mapped_column(Text)
+    # live voyage telemetry (15 December): phase progression, step/loss/tok/s detail, Vast instance & pricing
+    phase: Mapped[str | None] = mapped_column(Text)
+    phase_detail: Mapped[str | None] = mapped_column(Text)
+    instance_id: Mapped[int | None] = mapped_column(BigInteger)
+    gpu_name: Mapped[str | None] = mapped_column(Text)
+    dph: Mapped[float | None] = mapped_column(Float)
+    phase_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class QueueAlert(Base):
@@ -797,7 +805,25 @@ def take(text: str) -> bool:
 
 # ---------------------------------------------------------------- what is at sea (11 November)
 
-_SEA_FIELDS = ("lane", "seat", "kind", "name", "run_id", "pid", "started", "started_ts", "coordinator", "ship", "goal_id")
+_SEA_FIELDS = (
+    "lane",
+    "seat",
+    "kind",
+    "name",
+    "run_id",
+    "pid",
+    "started",
+    "started_ts",
+    "coordinator",
+    "ship",
+    "goal_id",
+    "phase",
+    "phase_detail",
+    "instance_id",
+    "gpu_name",
+    "dph",
+    "phase_updated_at",
+)
 
 
 def _sea_row(line: str, fields: dict) -> AtSea:
@@ -877,7 +903,52 @@ def at_sea() -> list[dict]:
         ]
 
 
-def record(line: str, started: str, status: str, at_sea: int | None = None) -> None:
+def update_at_sea_phase(
+    run_id: str,
+    phase: str,
+    detail: str | None = None,
+    *,
+    instance_id: int | None = None,
+    gpu: str | None = None,
+    dph: float | None = None,
+) -> bool:
+    """Update live phase telemetry on `metasystem.s2_at_sea` for `run_id`. Never raises."""
+    if not run_id or not enabled():
+        return False
+    from datetime import UTC
+
+    from nothingup.viable import store
+
+    try:
+        with store.session() as s:
+            sets = ["phase = :phase", "phase_updated_at = :now"]
+            params: dict = {
+                "rid": str(run_id),
+                "phase": str(phase),
+                "now": datetime.now(UTC),
+            }
+            if detail is not None:
+                sets.append("phase_detail = :detail")
+                params["detail"] = str(detail)[:2048]
+            if instance_id is not None:
+                sets.append("instance_id = :iid")
+                params["iid"] = int(instance_id)
+            if gpu is not None:
+                sets.append("gpu_name = :gpu")
+                params["gpu"] = str(gpu)
+            if dph is not None:
+                sets.append("dph = :dph")
+                params["dph"] = float(dph)
+            r = s.execute(
+                text(f"update metasystem.s2_at_sea set {', '.join(sets)} where run_id = :rid"),
+                params,
+            )
+            return bool(r.rowcount)
+    except Exception:  # noqa: BLE001 - live telemetry must never interrupt a voyage
+        return False
+
+
+def record(line: str, started: str, status: str, at_sea: int | None = None, error_tail: str | None = None) -> None:
     """Write a line that ended to queue_history (the queue-done.txt row, in the store). `at_sea` is the id of
     the line's at-sea row, deleted in the same transaction: the line leaves the sea as it enters the history."""
     from nothingup.viable import store
@@ -885,6 +956,7 @@ def record(line: str, started: str, status: str, at_sea: int | None = None) -> N
     # `line`, not `text`: a parameter named `text` shadowed sqlalchemy.text below and made every
     # record fail with "'str' object is not callable" (10 November, after the sequence resync).
     line = line.strip()
+    status_str = str(status)
     with store.session() as s:
         # one record at a time, serialized with the queue's other editors (24 November, the audit): two
         # records that resynced the sequence together drew the same id and one died on queue_history_pkey
@@ -893,15 +965,32 @@ def record(line: str, started: str, status: str, at_sea: int | None = None) -> N
         # trusts nextval (10 November's stale sequence came from the backfill, which now resyncs).
         _lock(s)
         sea = s.get(AtSea, int(at_sea)) if at_sea is not None else None
+        tail = error_tail
+        if tail is None and sea is not None and status_str not in ("0", "home", "already-finished", "released"):
+            if sea.run_id:
+                with contextlib.suppress(Exception):
+                    row_tail = s.execute(
+                        text(
+                            "select detail->>'error_tail' from metasystem.s3_spend_events "
+                            "where run_id = :rid and detail ? 'error_tail' "
+                            "order by id desc limit 1"
+                        ),
+                        {"rid": sea.run_id},
+                    ).scalar()
+                    if row_tail:
+                        tail = str(row_tail)[:2048]
+            if not tail and sea.phase == "failed" and sea.phase_detail:
+                tail = str(sea.phase_detail)[:2048]
         s.add(
             QueueHistory(
                 text=line,
                 lane=parse_line(line)["lane"],
                 started=started,
-                status=str(status),
-                run=None,
+                status=status_str,
+                run=(sea.run_id if sea is not None else None),
                 ship=(sea.ship if sea is not None else None) or ship_of_line(line),
                 goal_id=sea.goal_id if sea is not None else None,
+                error_tail=tail[:2048] if tail else None,
             )
         )
         if at_sea is not None:

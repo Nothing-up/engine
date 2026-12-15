@@ -10,7 +10,14 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from nothingup.app.dash.routes._router import build_router, caller
+from nothingup.app.dash.routes._router import (
+    _CALLER,
+    _RUNTIME,
+    _json,
+    build_router,
+    caller,
+    operation_id,
+)
 from nothingup.eval import heldout_leak
 from nothingup.factory.hull_screen_service import api_factory_hull_screen_status
 from nothingup.factory.hull_screen_service import (
@@ -208,6 +215,68 @@ def post_factory_jobs_cancel(body: dict[str, Any]) -> dict[str, Any]:
         return jobs.cancel(job_id, who)
     except store.StoreDown as exc:
         return {"cancelled": False, "error": f"queue store is down: {exc}"}
+
+
+def post_factory_jobs_retry(body: dict[str, Any]) -> dict[str, Any]:
+    """Operator-gated: re-enqueue a failed `run_id` / `spec_id` / queue line cleanly onto its lane."""
+    from nothingup.app.dash import auth
+    from nothingup.viable import jobs
+
+    claim = _register_profile()
+    if not claim.get("ok"):
+        return {"retried": False, "error": claim["error"], **({"login": True} if claim.get("login") else {})}
+    who, role = str(claim["username"]), str(claim["role"])
+    if not auth.is_operator_role(role):
+        return {
+            "retried": False,
+            "error": f"permission denied: the {role} role cannot retry jobs (operator/sovereign required)",
+        }
+    run_id = str(body.get("run_id") or "").strip() or None
+    spec_id = str(body.get("spec_id") or "").strip() or None
+    text_line = str(body.get("text") or "").strip() or None
+    lane = str(body.get("lane") or "").strip() or None
+    if not (run_id or spec_id or text_line):
+        return {"retried": False, "error": "run_id, spec_id, or text is required"}
+    try:
+        return jobs.retry_failed(owner=who, run_id=run_id, spec_id=spec_id, text_line=text_line, lane=lane)
+    except LookupError as exc:
+        return {"retried": False, "error": str(exc)}
+    except store.StoreDown as exc:
+        return {"retried": False, "error": f"queue store is down: {exc}"}
+
+
+def post_factory_lane_open(lane: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Operator-gated: re-open a paused S2 lane and reset its breaker failure counters."""
+    from nothingup.app.dash import auth
+    from nothingup.viable.s2_coordination import lanes
+
+    claim = _register_profile()
+    if not claim.get("ok"):
+        return {"opened": False, "error": claim["error"], **({"login": True} if claim.get("login") else {})}
+    who, role = str(claim["username"]), str(claim["role"])
+    if not auth.is_operator_role(role):
+        return {
+            "opened": False,
+            "error": f"permission denied: the {role} role cannot re-open lanes (operator/sovereign required)",
+        }
+    clean_lane = str(lane or "").strip()
+    if not clean_lane or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", clean_lane):
+        return {"opened": False, "error": f"invalid lane name {lane!r}"}
+    why = str((body or {}).get("why") or "re-opened via Factory UI").strip()
+    by = f"justin: operator {who} re-opened lane {clean_lane} ({why})"
+    try:
+        ok = lanes.set_lane(clean_lane, True, why=why, by=by)
+        if not ok:
+            return {"opened": False, "lane": clean_lane, "error": f"unknown lane {clean_lane!r}"}
+        lanes._save_breaker_state(
+            clean_lane,
+            {"box_failures": 0, "slow_failures": 0, "mac_failures": 0, "paused_reason": None},
+        )
+        return {"opened": True, "lane": clean_lane, "by": who, "why": why}
+    except store.StoreDown as exc:
+        return {"opened": False, "lane": clean_lane, "error": f"queue store is down: {exc}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"opened": False, "lane": clean_lane, "error": str(exc)}
 
 
 def api_factory_repairs() -> dict[str, Any]:
@@ -763,6 +832,7 @@ router = build_router(
         "/api/factory/register": post_factory_register,
         "/api/factory/compose": post_factory_compose,
         "/api/factory/jobs/cancel": post_factory_jobs_cancel,
+        "/api/factory/jobs/retry": post_factory_jobs_retry,
         "/api/factory/hull-screen/launch": post_factory_hull_screen_launch,
         "/api/factory/teaching/seeds": post_factory_teaching_seeds,
         "/api/factory/teaching/preview": post_factory_teaching_preview,
@@ -778,3 +848,28 @@ router = build_router(
         "/api/factory/hpc/script": post_factory_hpc_script,
     },
 )
+
+
+from fastapi import Request as _FastAPIRequest  # noqa: E402
+
+
+@router.post(
+    "/api/factory/lanes/{lane}/open",
+    name="/api/factory/lanes/{lane}/open",
+    operation_id=operation_id("post", "/api/factory/lanes/{lane}/open"),
+)
+async def _route_post_factory_lane_open(lane: str, request: _FastAPIRequest):
+    raw = await _RUNTIME["read_body"](request, _RUNTIME["body_limit"])
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError as e:
+        return _json(400, {"error": str(e)})
+    token = _CALLER.set(_RUNTIME["caller_fn"](request))
+    try:
+        return await _RUNTIME["answered"](
+            lambda: post_factory_lane_open(lane, body if isinstance(body, dict) else {}),
+            post=True,
+            rid=request.state.rid,
+        )
+    finally:
+        _CALLER.reset(token)

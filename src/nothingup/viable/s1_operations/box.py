@@ -18,6 +18,11 @@ FITOUT_MINUTES = 30.0
 REFRESH_EVERY = 4
 ENV_POLL_S = 15.0
 ENV_STALL_S = 300.0
+ENV_MAX_S = 180.0
+ENV_MIN_RATE_AFTER_S = 45.0
+ENV_MIN_RATE_MB_S = 5.0
+BAKED_GROUPS = frozenset({"cuda", "cloud", "torch"})
+BAKED_LOCK_MARKER = f"{REMOTE}/.venv/.baked-uv-lock.sha256"
 TAR = ["tar", "--no-mac-metadata", "--no-xattrs"] if sys.platform == "darwin" else ["tar"]
 LINE_CHECK_MB = 8
 LINE_FLOOR_MB_S = 0.2
@@ -464,16 +469,62 @@ class Box:
         self._say(f"line: {rate:.1f} MB/s to the box ({mb} MB)", t0)
         return rate
 
-    def sync_env(self, sleep=time.sleep, every_s: float = ENV_POLL_S, stall_s: float = ENV_STALL_S, clock=time.time) -> None:
-        """`uv sync --group torch` on the box, watched (12 November, Justin: "is there any way we can have some form
-        of visibility into the environment sync if it gets stuck?"). It runs in the background on the box, writing
-        uv's own lines to data/charter/env.log; every `every_s` the charter reads how many megabytes uv's cache and
-        the venv hold, how many the box's network has taken in, and uv's last line, and logs them as
-        `[box] env: ...`, so the Vast page shows what it is doing. A sync whose network and cache have not moved
-        for `stall_s` is stopped as stalled, not waited on until the fit-out deadline; one that is slow but moving
-        runs on. The fit-out deadline still bounds the whole."""
-        self._say(f"syncing the box's environment (uv sync {group_flags(self.groups)}): this is the step that stalled on 8 November")
+    def _try_baked_fast_path(self, t0: float, clock=time.time) -> bool:
+        """If the box image pre-baked `/root/thorp/.venv` for the exact same `uv.lock` SHA-256 and covers all
+        requested dependency groups, perform an editable-only install (<2s) instead of running full `uv sync`."""
+        req_groups = set(self.groups or ("cuda", "cloud"))
+        if not req_groups.issubset(BAKED_GROUPS):
+            return False
+        check_cmd = (
+            f"cd {REMOTE} && [ -f {BAKED_LOCK_MARKER} ] && [ -x {REMOTE}/.venv/bin/python ] && [ -f uv.lock ] && "
+            f"BAKED=$(awk '{{print $1}}' {BAKED_LOCK_MARKER}) && "
+            "CUR=$(sha256sum uv.lock 2>/dev/null | awk '{print $1}') && "
+            '[ -n "$BAKED" ] && [ "$BAKED" = "$CUR" ] && echo MATCH || echo DRIFT'
+        )
+        r = self.sh(check_cmd, check=False, timeout=30, quiet=True)
+        verdict = ((r.stdout or "").strip().splitlines() or [""])[-1].strip()
+        if r.returncode != 0 or verdict != "MATCH":
+            return False
+        inst_cmd = (
+            f"cd {REMOTE} && UV=$(command -v uv || echo ~/.local/bin/uv) && "
+            f'"$UV" pip install --python {REMOTE}/.venv/bin/python --no-deps -e {REMOTE}'
+        )
+        r2 = self.sh(inst_cmd, check=False, timeout=60, quiet=True)
+        if r2.returncode != 0:
+            self._say(f"env: baked fast-path editable install failed (exit {r2.returncode}); falling back to uv sync")
+            return False
+        took = max(0.0, clock() - t0)
+        self._say(f"environment synced via baked-image fast path ({took:.1f}s, editable --no-deps)")
+        self.sync_tagger()
+        return True
+
+    def sync_env(
+        self,
+        sleep=time.sleep,
+        every_s: float = ENV_POLL_S,
+        stall_s: float = ENV_STALL_S,
+        clock=time.time,
+        max_s: float | None = None,
+        min_rate_after_s: float = ENV_MIN_RATE_AFTER_S,
+        min_rate_mb_s: float = ENV_MIN_RATE_MB_S,
+        on_progress=None,
+    ) -> None:
+        """`uv sync` on the box, with a <2s baked-image fast path when `uv.lock` matches `.venv/.baked-uv-lock.sha256`,
+        plus hard wall-clock (`NOTHINGUP_ENV_MAX_S`, default 180s) and minimum download throughput (5 MB/s after 45s)
+        gates that raise `SlowLine` so sluggish hosts are evicted without tripping the `box_failures` breaker."""
         t0 = clock()
+        if self._try_baked_fast_path(t0, clock=clock):
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress(f"env: baked image ready ({clock() - t0:.1f}s)")
+            return
+        if max_s is None:
+            raw_max = os.environ.get("NOTHINGUP_ENV_MAX_S")
+            try:
+                max_s = float(raw_max) if raw_max is not None else ENV_MAX_S
+            except ValueError:
+                max_s = ENV_MAX_S
+        self._say(f"syncing the box's environment (uv sync {group_flags(self.groups)}): cap {max_s:.0f}s")
         log, done = f"{REMOTE}/data/charter/env.log", f"{REMOTE}/data/charter/env.exit"
         # --inexact keeps the tagger group a pre-built image carries: the shapes evaluator needs it, but a
         # GitHub 504 while fetching that wheel must not hold a GPU (it did before 9 November).
@@ -489,9 +540,15 @@ class Box:
         last_net, last_mb, moved_at, first_net = None, None, clock(), None
         while True:
             sleep(every_s)
+            elapsed = clock() - t0
             r = self.sh(probe, check=False, timeout=60, quiet=True)
             parts = [x.strip() for x in (r.stdout or "").split("|")]
             if r.returncode != 0 or len(parts) < 4:
+                if max_s > 0 and elapsed > max_s:
+                    self.sh("pkill -f 'uv sync' || true", check=False, timeout=60, quiet=True)
+                    raise SlowLine(
+                        f"slow line during uv sync: exceeded wall-clock cap ({elapsed:.0f}s > {max_s:.0f}s; ssh exit {r.returncode})"
+                    )
                 if clock() - moved_at > stall_s:
                     raise BoxError(f"the environment sync could not be watched for {stall_s:.0f} s (ssh exit {r.returncode}): the box stopped answering")
                 continue
@@ -503,17 +560,47 @@ class Box:
                     self._say(f"env: uv sync failed (exit {code}): {tail.strip()[-600:]}")
                     raise BoxError(f"uv sync on the box failed (exit {code}): {tail.strip()[-300:]}")
                 self._say(f"environment synced ({took:.0f}s, {mb:,.0f} MB)")
+                if on_progress is not None:
+                    with contextlib.suppress(Exception):
+                        on_progress(f"env: {mb:,.0f} MB synced ({took:.0f}s)")
                 self.sync_tagger()
                 return
             first_net = net if first_net is None else first_net
+            net_mb = max(0.0, (net - first_net) / 1e6)
             rate = (net - last_net) / 1e6 / every_s if last_net is not None and net >= last_net else None
+            avg_rate = net_mb / max(elapsed, 1e-6)
             if last_net is None or net != last_net or mb != last_mb:
                 moved_at = clock()
             still = clock() - moved_at
-            self._say(f"env: {mb:,.0f} MB in uv's cache and venv, {(net - first_net) / 1e6:,.0f} MB taken in"
+            detail = (
+                f"env: {mb:,.0f} MB synced ({elapsed:.0f}s)"
+                + (f" · {avg_rate:.1f} MB/s avg" if elapsed > 0 else "")
+            )
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress(detail)
+            self._say(f"env: {mb:,.0f} MB in uv's cache and venv, {net_mb:,.0f} MB taken in"
                       + (f" at {rate:.1f} MB/s" if rate is not None else "")
                       + (f"; NOTHING MOVED FOR {still:.0f}s" if still >= every_s * 2 else "")
                       + (f"; uv: {line}" if line else ""))  # fmt: skip
+            if max_s > 0 and elapsed > max_s:
+                self.sh("pkill -f 'uv sync' || true", check=False, timeout=60, quiet=True)
+                raise SlowLine(
+                    f"slow line during uv sync: exceeded wall-clock cap ({elapsed:.0f}s > {max_s:.0f}s; "
+                    f"{mb:,.0f} MB in cache, {avg_rate:.1f} MB/s avg; uv: {line or 'none'})"
+                )
+            if (
+                min_rate_after_s > 0
+                and min_rate_mb_s > 0
+                and elapsed >= min_rate_after_s
+                and avg_rate < min_rate_mb_s
+                and not any(tok in line.lower() for tok in ("building", "installed", "prepared"))
+            ):
+                self.sh("pkill -f 'uv sync' || true", check=False, timeout=60, quiet=True)
+                raise SlowLine(
+                    f"slow line during uv sync: average download {avg_rate:.2f} MB/s after {elapsed:.0f}s "
+                    f"(< {min_rate_mb_s:.1f} MB/s floor; {mb:,.0f} MB in cache; uv: {line or 'none'})"
+                )
             if still > stall_s:
                 self.sh("pkill -f 'uv sync' || true", check=False, timeout=60, quiet=True)
                 raise BoxError(f"the environment sync stalled: nothing came in for {still:.0f} s ({mb:,.0f} MB in the cache; uv's last line: {line or 'none'})")

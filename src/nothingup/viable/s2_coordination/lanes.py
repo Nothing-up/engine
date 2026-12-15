@@ -83,6 +83,7 @@ from nothingup.viable.s2_coordination.supervisor import (  # noqa: F401
     _stop,
     _write_procs,
     coordinator,
+    coordinator_leader_lock,
     one_coordinator,
 )
 
@@ -1287,13 +1288,19 @@ def how_it_ended(ln: Line, since_ts: float, log: list[dict] | None = None) -> st
             return 0.0
 
     mine = [r for r in (s3.log() if log is None else log) if r.get("run_id") == ln.run_id and at(r) >= since_ts - 5]
+    gone = [r for r in mine if r["event"] == "released"]
+    if gone and all(
+        str(r.get("status") or "").startswith(("recalled (", "reconciled:"))
+        or str(r.get("status") or "") == "recalled (SIGTERM)"
+        for r in gone
+    ):
+        return "recalled"
     seas = [r for r in mine if r["event"] == "at sea"]
     if seas:
-        ends = [float(r.get("ended") or at(r)) for r in mine if r["event"] == "released"]
+        ends = [float(r.get("ended") or at(r)) for r in gone]
         if ends and max(ends) - at(seas[-1]) < SANK_S:
             return "sank-at-once"
         return "voyage-failed"
-    gone = [r for r in mine if r["event"] == "released"]
     if gone and all("slow line" in str(r.get("error") or "") for r in gone):
         return "slow-line"  # every box it hired was turned away by the line check, in seconds, for nothing
     return "fitout-failed" if any(r["event"] == "hired" for r in mine) else "not-hired"
@@ -1377,6 +1384,10 @@ def _charter_ended(lane: str, seat: dict, code: int, failures: dict[str, int], s
     from nothingup.viable.s2_coordination import queue_store
 
     ln = seat["line"]
+    code_s = str(code or "")
+    if code in (143, -15) or code_s == "recalled (SIGTERM)" or code_s.startswith(("recalled (", "reconciled:")):
+        say(f"[{lane}] {ln.text}: neutral recall/reconcile ({code}); breaker count unchanged")
+        return
     if code == 0 or code == "adopted:finished":  # a charter adopted across a restart has no exit code: its run's
         failures[lane] = 0  # status on the ledger says it came home (it was counted a failure before 12 November)
         failures.pop(f"{lane}:slow", None)
@@ -1388,6 +1399,9 @@ def _charter_ended(lane: str, seat: dict, code: int, failures: dict[str, int], s
     except Exception as e:  # noqa: BLE001 - the spend log cannot be read: the old rule
         say(f"[{lane}] {ln.text}: how it ended could not be read ({e}); it comes home")
         how = "voyage-failed"
+    if how == "recalled":
+        say(f"[{lane}] {ln.text}: recalled/reconciled during operator action or deploy; breaker count unchanged")
+        return
     if how == "slow-line":
         slow = failures.get(f"{lane}:slow", 0) + 1
         failures[f"{lane}:slow"] = slow

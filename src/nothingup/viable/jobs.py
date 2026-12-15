@@ -106,8 +106,8 @@ def coordinator_status(*, stale_after_s: int = 180) -> dict:
         lane_rows = (
             s.execute(
                 text(
-                    "select d.lane, d.kind, d.enabled, coalesce(l.seats, d.seats) as seats, "
-                    "l.line, l.since, l.updated_at "
+                    "select d.lane, d.kind, d.enabled, d.note, d.breaker_state, "
+                    "coalesce(l.seats, d.seats) as seats, l.line, l.since, l.updated_at "
                     "from metasystem.s2_lane_defs d "
                     "left join metasystem.s2_lanes l on l.lane = d.lane "
                     "order by d.lane"
@@ -125,11 +125,26 @@ def coordinator_status(*, stale_after_s: int = 180) -> dict:
                 upd = upd.replace(tzinfo=UTC)
             if latest_dt is None or upd > latest_dt:
                 latest_dt = upd
+        enabled = bool(r["enabled"])
+        note = str(r.get("note") or "")
+        raw_bs = r.get("breaker_state")
+        bs = dict(raw_bs) if isinstance(raw_bs, dict) else {}
+        paused_reason = bs.get("paused_reason")
+        if not paused_reason and "| paused " in note:
+            paused_reason = note.split("| paused ", 1)[1].strip()
+        breaker_out = {
+            **bs,
+            "box_failures": int(bs.get("box_failures") or 0),
+            "paused_reason": paused_reason,
+        }
         lanes_out.append(
             {
                 "lane": r["lane"],
                 "kind": r["kind"],
-                "enabled": bool(r["enabled"]),
+                "enabled": enabled,
+                "paused": not enabled,
+                "note": note,
+                "breaker_state": breaker_out,
                 "seats": int(r["seats"]) if r["seats"] is not None else 1,
                 "line": r["line"],
                 "since": r["since"],
@@ -148,7 +163,7 @@ def coordinator_status(*, stale_after_s: int = 180) -> dict:
 
 
 def active_and_recent(*, include_all: bool = False, recent_limit: int = 10) -> tuple[list[dict], list[dict]]:
-    """Return currently running `s2_at_sea` voyages (enriched with `fleet.runs` progress) and recent history."""
+    """Return currently running `s2_at_sea` voyages (enriched with `fleet.runs` progress + live phase) and recent history."""
     if not include_all:
         return [], []
     with store.session() as s:
@@ -156,6 +171,7 @@ def active_and_recent(*, include_all: bool = False, recent_limit: int = 10) -> t
             s.execute(
                 text(
                     "select a.id, a.text, a.lane, a.seat, a.kind, a.name, a.run_id, a.started, a.started_ts, a.ship, "
+                    "a.phase, a.phase_detail, a.instance_id, a.gpu_name, a.dph, a.phase_updated_at, "
                     "r.status as run_status, r.tokens_seen, r.wall_minutes, r.hardware "
                     "from metasystem.s2_at_sea a "
                     "left join fleet.runs r on r.run_id = a.run_id "
@@ -168,7 +184,7 @@ def active_and_recent(*, include_all: bool = False, recent_limit: int = 10) -> t
         hist_rows = (
             s.execute(
                 text(
-                    "select id, text, lane, started, status, run, ship "
+                    "select id, text, lane, started, status, run, ship, error_tail "
                     "from metasystem.s2_queue_history "
                     "order by id desc limit :n"
                 ),
@@ -177,7 +193,87 @@ def active_and_recent(*, include_all: bool = False, recent_limit: int = 10) -> t
             .mappings()
             .all()
         )
-    return [dict(r) for r in sea_rows], [dict(r) for r in hist_rows]
+    sea_out = []
+    for r in sea_rows:
+        d = dict(r)
+        if d.get("phase_updated_at") is not None and hasattr(d["phase_updated_at"], "isoformat"):
+            d["phase_updated_at"] = d["phase_updated_at"].isoformat()
+        sea_out.append(d)
+    return sea_out, [dict(r) for r in hist_rows]
+
+
+def retry_failed(
+    *,
+    owner: str,
+    run_id: str | None = None,
+    spec_id: str | None = None,
+    text_line: str | None = None,
+    lane: str | None = None,
+) -> dict:
+    """Re-enqueue a failed voyage cleanly onto its lane without manual DB surgery."""
+    from nothingup.viable.s2_coordination import queue_store
+
+    rid = (run_id or spec_id or "").strip() or None
+    line_txt = (text_line or "").strip() or None
+    chosen_lane = (lane or "").strip() or None
+    payload = ""
+    with store.session() as s:
+        if not line_txt and rid:
+            hrow = (
+                s.execute(
+                    text(
+                        "select text, lane from metasystem.s2_queue_history "
+                        "where run = :rid order by id desc limit 1"
+                    ),
+                    {"rid": rid},
+                )
+                .mappings()
+                .first()
+            )
+            if hrow:
+                line_txt = str(hrow["text"])
+                chosen_lane = chosen_lane or str(hrow.get("lane") or "")
+        if not line_txt and rid:
+            rrow = (
+                s.execute(
+                    text("select name from fleet.runs where run_id = :rid limit 1"),
+                    {"rid": rid},
+                )
+                .mappings()
+                .first()
+            )
+            if rrow and rrow.get("name"):
+                name = str(rrow["name"])
+                chosen_lane = chosen_lane or "vast"
+                line_txt = f"{chosen_lane}: {name}" if chosen_lane != "mac" else name
+        if not line_txt:
+            raise LookupError("could not resolve a queue line for retry (pass run_id, spec_id, or text)")
+        parsed = queue_store.parse_line(line_txt)
+        chosen_lane = chosen_lane or parsed["lane"]
+        payload = parsed["payload"]
+        # Avoid duplicate re-enqueue if already pending or at sea
+        exists_q = s.execute(
+            text("select job_id from metasystem.s2_queue_lines where text = :t limit 1"),
+            {"t": line_txt},
+        ).scalar()
+        if exists_q:
+            return {"retried": False, "already_queued": True, "job_id": str(exists_q), "text": line_txt, "lane": chosen_lane}
+        exists_sea = s.execute(
+            text("select id from metasystem.s2_at_sea where text = :t limit 1"),
+            {"t": line_txt},
+        ).scalar()
+        if exists_sea:
+            return {"retried": False, "already_at_sea": True, "text": line_txt, "lane": chosen_lane}
+    enq = enqueue(
+        owner=owner,
+        text_line=line_txt,
+        lane=chosen_lane,
+        spec_id=rid,
+        kind=parsed["kind"],
+        payload=payload,
+        visibility="private",
+    )
+    return {"retried": True, **enq}
 
 
 def get(job_id: str) -> dict | None:

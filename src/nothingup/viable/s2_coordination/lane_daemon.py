@@ -41,6 +41,52 @@ def _run_loop(done: Path | None = None, root: Path | None = None,
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
         (log or (lambda m: print(m, flush=True)))(line)
 
+    custom = launch is not None
+    # Acquire cluster-wide Postgres session advisory lock BEFORE adopting s2_at_sea or hiring GPUs so
+    # rolling Container App deploys hand off cleanly without duplicate hires or false "lost" sweeps.
+    leader_cm = (
+        _L.coordinator_leader_lock(log=say)
+        if (not custom and not store.aboard())
+        else contextlib.nullcontext()
+    )
+    with leader_cm:
+        _run_loop_body(
+            done=done,
+            root=root,
+            specs=specs,
+            poll_s=poll_s,
+            key=key,
+            outside=outside,
+            launch=launch,
+            say=say,
+            until_empty=until_empty,
+            hired=hired,
+            steward=steward,
+            orphans=orphans,
+            gate_check=gate_check,
+            local_busy=local_busy,
+        )
+
+
+def _run_loop_body(
+    *,
+    done: Path,
+    root: Path,
+    specs: Path,
+    poll_s: float,
+    key,
+    outside,
+    launch,
+    say,
+    until_empty: bool,
+    hired,
+    steward,
+    orphans,
+    gate_check,
+    local_busy,
+) -> None:
+    from nothingup.viable.s2_coordination import lanes as _L
+
     def default_launch(ln: Line, slot: int = 0):
         out = None
         if ln.kind == "spec":

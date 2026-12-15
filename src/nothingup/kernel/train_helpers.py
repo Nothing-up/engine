@@ -57,3 +57,65 @@ def compute_curriculum_segments(
             if int(ph.end_step) > start and int(ph.start_step) < total
         ]
     return [(start, total)] if start < total else []
+
+
+def next_oom_micro_batch(cur_mb: int, *, cur_ctx: int, total_step_tokens: int) -> int | None:
+    """Compute the next valid halved micro-batch (tokens) after a CUDA OOM, down to `cur_ctx`.
+
+    Guarantees exact divisibility of `total_step_tokens` and `cur_ctx` so gradient accumulation stays
+    mathematically equivalent to the original step without changing `batch_tokens` or `run_id`.
+    """
+    if cur_ctx <= 0 or cur_mb <= cur_ctx or total_step_tokens <= 0:
+        return None
+    cand = cur_mb // 2
+    while cand >= cur_ctx:
+        if cand % cur_ctx == 0 and total_step_tokens % cand == 0:
+            return cand
+        if cand % 2 != 0:
+            break
+        cand //= 2
+    return None
+
+
+def run_with_oom_backoff(
+    fn,
+    *,
+    cur_mb: int,
+    cur_ctx: int,
+    total_step_tokens: int,
+    step: int,
+    allow_backoff: bool,
+    oom_types: tuple[type[BaseException], ...],
+    on_oom_reset=None,
+    on_update_mb=None,
+    log=None,
+    max_halvings: int = 4,
+):
+    """Run `fn(micro_batch_tokens)` with in-process CUDA OOM auto-backoff on step 0 or context transitions.
+
+    On catching `oom_types`, clears gradients/cache via `on_oom_reset()`, halves `micro_batch` up to
+    `max_halvings` times (down to `cur_ctx`), updates caller micro-batch state via `on_update_mb(next_mb)`,
+    and retries the exact same step in-process.
+    """
+    halvings = 0
+    mb = int(cur_mb)
+    while True:
+        try:
+            return fn(mb)
+        except oom_types:
+            if not allow_backoff or halvings >= max_halvings:
+                raise
+            nxt = next_oom_micro_batch(mb, cur_ctx=cur_ctx, total_step_tokens=total_step_tokens)
+            if nxt is None:
+                raise
+            halvings += 1
+            if log is not None:
+                log(
+                    f"step {step} CUDA OOM at micro_batch={mb}; clearing cache and halving "
+                    f"micro_batch -> {nxt} (in-process recovery {halvings}/{max_halvings})"
+                )
+            if on_oom_reset is not None:
+                on_oom_reset()
+            mb = nxt
+            if on_update_mb is not None:
+                on_update_mb(mb)

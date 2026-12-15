@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shlex
 import signal
 import sqlite3
@@ -25,6 +26,148 @@ from nothingup.viable.s5_policy import charter as s5
 REMOTE = "/root/thorp"
 LABEL = "thorp:"
 PULL_EVERY_MIN = 20
+TELEMETRY_EVERY_S = 30.0
+
+_STEP_TELEMETRY_RE = re.compile(
+    r"step\s+(\d+)/(\d+)\s+loss\s+([0-9.eE+-]+)"
+    r"(?:\s+mtp\s+[0-9.eE+-]+)?"
+    r"\s+lr\s+\S+\s+(\d+(?:\.\d+)?)\s+tok/s"
+    r"(?:\s+mem\s+([0-9.]+)\s+GB)?"
+)
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Query parameters (Azure SAS sig/sv/se/sp/sr/sk, tokens, API keys)
+    (re.compile(r"([?&](?:sig|sv|se|sp|sr|sk|sas|token|key|api_key|access_token|password)=)[^&\s'\"`]+", re.IGNORECASE), r"\1[REDACTED]"),
+    # Postgres / HTTP basic-auth credentials in URIs
+    (re.compile(r"(postgres(?:ql)?://[^:\s/@]+:)[^@\s/]+(@)", re.IGNORECASE), r"\1[REDACTED]\2"),
+    (re.compile(r"(https?://[^:\s/@]+:)[^@\s/]+(@)", re.IGNORECASE), r"\1[REDACTED]\2"),
+    # Bearer tokens & known token prefixes
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/-]+=*", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:hf_[A-Za-z0-9]{10,}|nu_live_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,})"), "[REDACTED_TOKEN]"),
+    # Secret environment assignments
+    (
+        re.compile(
+            r"((?:THORP_PG|NOTHINGUP_PG|VAST_API_KEY|HF_TOKEN|NOTHINGUP_BOX_HF_TOKEN|"
+            r"AZURE_STORAGE_SAS_TOKEN|NOTHINGUP_AZURE_SAS|NOTHINGUP_BOX_AZURE_SAS_URL|"
+            r"AWS_SECRET_ACCESS_KEY|NOTHINGUP_S3_CREDENTIALS|VAST_SSH_PRIVATE_KEY)\s*=\s*)[^\s;]+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Private key blocks
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+)
+
+
+def sanitize_log_tail(raw: str | None, *, max_lines: int = 30, max_bytes: int = 2048) -> str:
+    """Keep the last `max_lines` lines / `max_bytes` bytes of a log snippet with all credentials & SAS params scrubbed."""
+    if not raw:
+        return ""
+    lines = [ln.rstrip() for ln in str(raw).replace("\r\n", "\n").replace("\r", "\n").splitlines()]
+    lines = [ln for ln in lines if ln.strip()][-max(1, int(max_lines)) :]
+    text = "\n".join(lines)
+    for pat, repl in _SECRET_PATTERNS:
+        text = pat.sub(repl, text)
+    encoded = text.encode("utf-8", errors="ignore")
+    if len(encoded) > max_bytes:
+        text = encoded[-max_bytes:].decode("utf-8", errors="ignore").lstrip()
+    return text.strip()
+
+
+def parse_latest_step_telemetry(log_text: str) -> dict | None:
+    """Parse the most recent `step N/T loss X ... tok/s mem Y GB` line from a remote run log."""
+    matches = _STEP_TELEMETRY_RE.findall(log_text or "")
+    if not matches:
+        return None
+    step_s, total_s, loss_s, tps_s, mem_s = matches[-1]
+    return {
+        "step": int(step_s),
+        "total": int(total_s),
+        "loss": float(loss_s),
+        "tokens_per_s": float(tps_s),
+        "mem_gb": float(mem_s) if mem_s else None,
+    }
+
+
+def format_step_phase_detail(info: dict) -> str:
+    """Format parsed step telemetry into a compact UI string."""
+    step = int(info["step"])
+    total = int(info["total"])
+    loss = float(info["loss"])
+    tps = float(info["tokens_per_s"])
+    tps_str = f"{tps / 1000.0:.0f}k tok/s" if tps >= 1000.0 else f"{tps:.0f} tok/s"
+    parts = [f"step {step:,} / {total:,}", f"loss {loss:.2f}", tps_str]
+    if info.get("mem_gb") is not None:
+        parts.append(f"{float(info['mem_gb']):.1f} GB VRAM")
+    return " · ".join(parts)
+
+
+def update_at_sea_phase(
+    run_id: str | None,
+    phase: str,
+    detail: str | None = None,
+    *,
+    instance_id: int | None = None,
+    gpu: str | None = None,
+    dph: float | None = None,
+) -> bool:
+    """Persist live voyage phase telemetry to `metasystem.s2_at_sea`. Never raises."""
+    if not run_id:
+        return False
+    with contextlib.suppress(Exception):
+        from nothingup.viable.s2_coordination import queue_store
+
+        safe_detail = sanitize_log_tail(detail, max_lines=30, max_bytes=2048) if detail is not None else None
+        return queue_store.update_at_sea_phase(
+            run_id,
+            phase,
+            safe_detail,
+            instance_id=instance_id,
+            gpu=gpu,
+            dph=dph,
+        )
+    return False
+
+
+def update_run_live_progress(
+    rid: str,
+    *,
+    tokens_seen: int | None = None,
+    wall_minutes: float | None = None,
+    status: str = "sailing",
+) -> None:
+    """Update `fleet.runs` live progress columns during a voyage (never overwrites a finished run)."""
+    if not rid or store.aboard():
+        return
+    with contextlib.suppress(Exception):
+        from sqlalchemy import text as sa_text
+
+        sets = ["status = case when status = 'finished' then status else :status end"]
+        params: dict = {"rid": str(rid), "status": str(status)}
+        if tokens_seen is not None and int(tokens_seen) >= 0:
+            sets.append("tokens_seen = greatest(coalesce(tokens_seen, 0), :tok)")
+            params["tok"] = int(tokens_seen)
+        if wall_minutes is not None and float(wall_minutes) >= 0:
+            sets.append("wall_minutes = :wm")
+            params["wm"] = round(float(wall_minutes), 2)
+        with store.session() as s:
+            s.execute(sa_text(f"update fleet.runs set {', '.join(sets)} where run_id = :rid"), params)
+
+
+def capture_remote_error_tail(box, rid: str, fallback: str | None = None) -> str | None:
+    """Read and sanitize the last 30 lines of the remote run/charter/env log on failure."""
+    raw = ""
+    if box is not None and hasattr(box, "sh"):
+        cmd = (
+            f"for f in {REMOTE}/data/runs/{rid}.log {REMOTE}/data/charter/{rid}.out {REMOTE}/data/charter/env.log; do "
+            'if [ -s "$f" ]; then tail -n 30 "$f"; break; fi; done'
+        )
+        with contextlib.suppress(Exception):
+            r = box.sh(cmd, check=False, timeout=30, quiet=True)
+            raw = (r.stdout or "").strip()
+    if not raw and fallback:
+        raw = str(fallback)
+    cleaned = sanitize_log_tail(raw, max_lines=30, max_bytes=2048)
+    return cleaned or None
 
 
 class Recalled(BaseException):
@@ -322,7 +465,7 @@ def _recallable(log):
 
 
 def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, deadline: float, log, sleep, poll_s: float,
-           trial=None, vast=None, offer_type: str = "on-demand") -> tuple[str, dict]:  # fmt: skip
+           trial=None, vast=None, offer_type: str = "on-demand", batch_tokens: int | None = None) -> tuple[str, dict]:  # fmt: skip
     """A voyage at sea on its box, watched to its end: asked every `poll_s` whether it is in, its rows pulled
     home every PULL_EVERY_MIN. Returns (how it ended, the last mid-run pull's counts): "home", "failed (exit
     N)", or "overran" at the deadline.
@@ -332,9 +475,12 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
     proxy is then a gap in the log, not the end of a voyage that was sailing all along."""
     counts: dict = {}
     last_pull = time.time()
+    last_telemetry = 0.0
     misses, silent_since = 0, 0.0
     restarts = 0
     until = time.strftime("%d %b %H:%M", time.localtime(deadline))
+    if batch_tokens is None and trial is not None:
+        batch_tokens = int(((getattr(trial, "spec", None) or {}).get("optim") or {}).get("batch_tokens") or 0) or None
     while True:
         use_poll_status = (
             hasattr(box, "poll_status")
@@ -384,12 +530,33 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             hours = (deadline - float(hire["started"])) / 3600
             log(f"charter: past its deadline, {hours:.1f} h after the hire (the quote times the overrun): bringing it home")
             return "overran", counts
+        box_log_text: str | None = None
+        now_ts = time.time()
+        if not misses and (trial is not None or now_ts - last_telemetry >= TELEMETRY_EVERY_S):
+            with contextlib.suppress(Exception):
+                box_log_text = sea_trial.box_log(box, rid)
+        if box_log_text and now_ts - last_telemetry >= TELEMETRY_EVERY_S:
+            last_telemetry = now_ts
+            telem = parse_latest_step_telemetry(box_log_text)
+            if telem is not None:
+                detail = format_step_phase_detail(telem)
+                update_at_sea_phase(
+                    rid,
+                    "training",
+                    detail,
+                    instance_id=hire.get("instance"),
+                    gpu=hire.get("gpu"),
+                    dph=hire.get("dph"),
+                )
+                est_tokens = (telem["step"] * int(batch_tokens)) if batch_tokens else None
+                wall_min = (now_ts - float(hire.get("started") or now_ts)) / 60.0
+                update_run_live_progress(rid, tokens_seen=est_tokens, wall_minutes=wall_min, status="sailing")
         if trial is not None and not misses:
             # the sea trial (26 November): the voyage's own first steps say how fast this box is; a slow host is
             # given back, a voyage the budget cannot finish at this speed comes home, and the deadline follows the speed
             said = None
             with contextlib.suppress(Exception):
-                said = trial.feed(sea_trial.box_log(box, rid), time.time())
+                said = trial.feed(box_log_text if box_log_text is not None else sea_trial.box_log(box, rid), now_ts)
             if said in ("slow", "over budget"):
                 return ("slow host" if said == "slow" else "stopped: too slow for the budget"), counts
             if said == "ok" and trial.deadline:
@@ -423,11 +590,12 @@ def _last_pull(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, 
 
 
 
-def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None = None) -> tuple[float, bool]:
+def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None = None, error_tail: str | None = None) -> tuple[float, bool]:
     """Release the ship and log it, with what it cost, the rate it made and, for a hire that failed, why
     (`error`: until 12 November a lost hire's release said only "lost", and the reason was in a traceback in
     the line's own .out file, overwritten by the next try). Returns (when, whether Vast.ai took the release)."""
     instance, rid, ended = hire["instance"], hire["run_id"], time.time()
+    safe_tail = sanitize_log_tail(error_tail, max_lines=30, max_bytes=2048) if error_tail else None
     if os.environ.get("NOTHINGUP_KEEP_BOX"):  # 19 November: a failure is diagnosable only if the box survives it
         mins = keep_box_limit()
         log(f"charter: KEEPING instance {instance} ({status}): NOTHINGUP_KEEP_BOX is set, so its log and traceback can "
@@ -461,7 +629,9 @@ def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None 
         rate = _measured_rate(rec, rid, int(hire.get("start_step") or 0))
         s3.record("released", instance=instance, run_id=rid, gpu=hire.get("gpu"), dph=hire["dph"], preset=hire.get("preset"),
                   started=hire["started"], ended=ended, cost=s3.cost_of(hire, ended), status=status, tokens_per_s=rate,
-                  name=hire.get("name"), **timing, **({"error": error[:600]} if error else {}))  # fmt: skip
+                  name=hire.get("name"), **timing,
+                  **({"error": error[:600]} if error else {}),
+                  **({"error_tail": safe_tail} if safe_tail else {}))  # fmt: skip
     s2.note(rid, event="released" if released else "release failed", instance=instance, status=status,
             **({"error": error[:600]} if error else {}))  # fmt: skip
     return ended, released

@@ -49,3 +49,23 @@ def test_micro_of_with_explicit_spec_micro_batch():
     spec = {"cards": 1, "optim": {"batch_tokens": 131072, "micro_batch": 32768}}
     assert sea_trial._micro_of({"choice": 32768}, spec) is None
     assert sea_trial._micro_of({"choice": 65536}, spec) == 65536
+
+
+def test_eager_mode_defaults_on_and_applies_conservative_headroom(monkeypatch):
+    monkeypatch.delenv("NOTHINGUP_PASS_TRIAL_EAGER", raising=False)
+    monkeypatch.delenv("NOTHINGUP_PASS_TRIAL_COMPILE", raising=False)
+    assert pass_trial.eager_mode_enabled() is True
+    assert pass_trial.compile_timing_requested() is False
+
+    # On 32 GB RTX 5090: compiled deferred cap is 0.62 (19.84 GB), eager cap is 0.58 (18.56 GB)
+    results = [
+        {"tokens": 131072, "ms": 380.0, "peak_gb": 19.2},
+        {"tokens": 65536, "ms": 400.0, "peak_gb": 14.1},
+    ]
+    assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=True, eager=False) == 131072
+    assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=True, eager=True) == 65536
+
+    monkeypatch.setenv("NOTHINGUP_PASS_TRIAL_EAGER", "0")
+    assert pass_trial.eager_mode_enabled() is False
+    monkeypatch.setenv("NOTHINGUP_PASS_TRIAL_COMPILE", "1")
+    assert pass_trial.compile_timing_requested() is True

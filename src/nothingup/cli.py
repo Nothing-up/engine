@@ -55,6 +55,27 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_smoke_vast(args: argparse.Namespace) -> int:
+    """Run the 10-step end-to-end Vast.ai cloud canary (~$0.02-$0.04)."""
+    _materialize_vast_ssh_keys()
+    import nothingup.corpus  # noqa: F401
+    import nothingup.eval  # noqa: F401
+    import nothingup.viable  # noqa: F401
+    from nothingup.viable.s1_operations import smoke as vast_smoke
+
+    res = vast_smoke.run_smoke_vast(
+        spec_path=args.spec or None,
+        gpu=args.gpu or None,
+        micro_batch=args.micro_batch,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        print(res["summary"])
+    return 0 if res.get("ok") else 1
+
+
 def _cmd_capabilities(_args: argparse.Namespace) -> int:
     print(json.dumps(get_capabilities(local_mode=True), indent=2))
     return 0
@@ -479,6 +500,8 @@ def _cmd_charter(args: argparse.Namespace) -> int:
 
 def _cmd_coordinator(args: argparse.Namespace) -> int:
     """Run the S2 lane coordinator loop against Postgres (container or local daemon)."""
+    import signal
+
     _materialize_vast_ssh_keys()
     import nothingup.corpus  # noqa: F401
     import nothingup.eval  # noqa: F401
@@ -490,6 +513,12 @@ def _cmd_coordinator(args: argparse.Namespace) -> int:
     if why:
         print(f"[coordinator] Postgres is not answering: {why}", flush=True)
         return 1
+
+    def _on_term(_signum, _frame):
+        print("[coordinator] received SIGTERM; releasing leader lock and exiting cleanly", flush=True)
+        raise SystemExit(0)
+
+    old_term = signal.signal(signal.SIGTERM, _on_term)
     try:
         with lanes.one_coordinator():
             alert(f"coordinator up (pid {os.getpid()}{', --keep' if args.keep else ''})", notify=False)
@@ -497,6 +526,10 @@ def _cmd_coordinator(args: argparse.Namespace) -> int:
     except lanes.AlreadyRunning as exc:
         print(f"[coordinator] {exc}", flush=True)
         return 1
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
     return 0
 
 
@@ -531,10 +564,25 @@ def build_parser() -> argparse.ArgumentParser:
     s_smoke.add_argument("--json", action="store_true")
     s_smoke.set_defaults(fn=_cmd_smoke)
 
+    s_smoke_vast = sub.add_parser(
+        "smoke-vast",
+        help="Run a 10-step end-to-end Vast.ai cloud canary (~$0.02-$0.04) exercising hire, sync, pass_trial, and megashards",
+    )
+    s_smoke_vast.add_argument("--spec", default="", help="Optional RunSpec YAML/JSON path (defaults to 100M GDN 25L 10-step canary)")
+    s_smoke_vast.add_argument("--gpu", default="RTX 5090", help="Target GPU class (default: RTX 5090)")
+    s_smoke_vast.add_argument("--micro-batch", type=int, default=None, help="Optional NOTHINGUP_MICRO_BATCH override (e.g. 131072 to test step-0 OOM backoff)")
+    s_smoke_vast.add_argument("--dry-run", action="store_true", help="Print resolved canary spec & run_id without hiring a GPU")
+    s_smoke_vast.add_argument("--json", action="store_true")
+    s_smoke_vast.set_defaults(fn=_cmd_smoke_vast)
+
     s_caps = sub.add_parser("capabilities", help="Print the Factory capability contract JSON")
     s_caps.set_defaults(fn=_cmd_capabilities)
 
-    s_spec = sub.add_parser("spec", help="Validate a RunSpec JSON/YAML and print its content-addressed run_id")
+    s_spec = sub.add_parser(
+        "spec",
+        aliases=["spec-check"],
+        help="Validate a RunSpec JSON/YAML and print its content-addressed run_id",
+    )
     s_spec.add_argument("spec")
     s_spec.set_defaults(fn=_cmd_spec_check)
 

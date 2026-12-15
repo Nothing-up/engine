@@ -430,6 +430,7 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
     managedEnvironmentId: env.id
     workloadProfileName: 'Consumption'
     configuration: {
+      activeRevisionsMode: 'Single'
       registries: [
         {
           server: '${acrName}.azurecr.io'
@@ -463,7 +464,7 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
       ] : [])
     }
     template: {
-      terminationGracePeriodSeconds: 120
+      terminationGracePeriodSeconds: 60
       containers: [
         {
           name: 'coordinator'
