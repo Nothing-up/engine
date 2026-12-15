@@ -140,7 +140,7 @@ class SLV:
 
 def _title(pid: str) -> str:
     try:
-        r = httpx.get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
+        r = http_get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60)
         d = r.json()
         label = (d.get("label") or "")
         return label if isinstance(label, str) else ""

@@ -297,7 +297,7 @@ def scrub(piece: str, min_chars: int = 200) -> tuple[str, int]:
     paras = piece.split("\n\n")
     kept: list[str] = []
     dropped = 0
-    for idx, p in enumerate(paras):
+    for _idx, p in enumerate(paras):
         if e.hit(p):
             dropped += 1
             continue

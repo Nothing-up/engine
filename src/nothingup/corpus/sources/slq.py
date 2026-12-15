@@ -167,7 +167,7 @@ class SLQ:
             text = f"{title}{sep}{desc}".strip(" .\n")
             if len(text) < 40:
                 continue
-            rid = row.get("id") or row.get("Record ID") or hashlib.sha1(f"{title}\0{desc}".encode("utf-8")).hexdigest()[:16]
+            rid = row.get("id") or row.get("Record ID") or hashlib.sha1(f"{title}\0{desc}".encode()).hexdigest()[:16]
             yield BulkBook(ident=safe_id(f"picq-{rid}"), title=title,
                            authors="", language="en", published=None,
                            origin="https://www.data.qld.gov.au/dataset/picture-queensland", text=text,

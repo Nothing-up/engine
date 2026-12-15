@@ -53,7 +53,6 @@ from nothingup.corpus.sources import (
     wikipedia,
 )
 
-
 # ---------------------------------------------------------------- 1. Catalog & Registry Contracts
 
 

@@ -34,7 +34,6 @@ def test_newly_mapped_catalogue_sources_have_rules():
         ("tool-python-docs", "skills/code/python"),
         ("tool-mdn", "skills/tools-and-the-web/how-the-web-works"),
         ("tool-mlx", "skills/tools-and-the-web/linux-and-small-boxes"),
-        ("physics-arxiv-cc-by", "knowledge/science-and-health/physics-and-chemistry"),
         ("maths-mathlib4", "skills/mathematics/maths-on-the-web"),
         ("maths-openstax", "skills/mathematics/maths-textbooks"),
         ("taught-health", "knowledge/science-and-health/medicine-and-health"),
@@ -45,6 +44,12 @@ def test_newly_mapped_catalogue_sources_have_rules():
         puts = library_tree.SOURCE_RULES[src]
         assert puts[0].bookcase == expected_bc
         assert puts[0].primary is True
+
+    # physics-arxiv-* routes via title rules (astro-ph -> earth-and-space, default -> physics-and-chemistry)
+    assert "physics-arxiv-cc-by" in library_tree.PHYSICS_ARXIV_SOURCES
+    default_physics = dict(library_tree.PHYSICS_ARXIV_TITLES)["%"]
+    assert default_physics[0].bookcase == "knowledge/science-and-health/physics-and-chemistry"
+    assert default_physics[0].primary is True
 
 
 def test_subject_classifier_places_textbooks_and_local_lessons():

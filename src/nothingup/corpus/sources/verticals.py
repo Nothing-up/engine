@@ -519,7 +519,10 @@ def _repo_text_pieces(repos: list[Path], exts: tuple[str, ...]) -> Iterator[str]
 def _jsonl_pieces(jsonl_path: Path, *, commercial_only: bool = False) -> Iterator[str]:
     if not jsonl_path.exists():
         return
-    from nothingup.corpus.sources.licence_gates import DISALLOWED_COMMERCIAL_RE, is_commercial_licence_allowed
+    from nothingup.corpus.sources.licence_gates import (
+        DISALLOWED_COMMERCIAL_RE,
+        is_commercial_licence_allowed,
+    )
 
     with jsonl_path.open(encoding="utf-8") as fh:
         for line in fh:
@@ -651,7 +654,7 @@ def _fhir_pieces(zip_path: Path) -> Iterator[str]:
                             for inc in ((res.get("compose") or {}).get("include") or []):
                                 concepts.extend(inc.get("concept") or [])
                             if not concepts:
-                                concepts.extend(((res.get("expansion") or {}).get("contains") or []))
+                                concepts.extend((res.get("expansion") or {}).get("contains") or [])
                             concepts = concepts[:60]
                         else:
                             concepts = (res.get("concept") or [])[:60]
