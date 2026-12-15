@@ -445,8 +445,22 @@ def fetch_nasa_ntrs(root: Path, *, limit: int = 200) -> None:
 
 
 # ============================================================================================================
-# 5. NIST Special Publications & Technical Reports via Crossref 10.6028 + nvlpubs.nist.gov (US Gov PD)
+# 5. NIST Special Publications & Standards via official usnistgov/oscal-content + data.nist.gov/rmm (US Gov PD)
 # ============================================================================================================
+
+
+def _oscal_parts_text(parts: list[dict[str, Any]], depth: int = 0) -> list[str]:
+    out: list[str] = []
+    for p in parts or []:
+        name = str(p.get("name") or "").strip()
+        prose = str(p.get("prose") or "").strip()
+        if prose:
+            prefix = f"{'  ' * depth}- " if depth else ""
+            label = f"[{name}] " if name and name not in ("item", "statement") else ""
+            out.append(f"{prefix}{label}{prose}")
+        if p.get("parts"):
+            out.extend(_oscal_parts_text(p["parts"], depth + 1))
+    return out
 
 
 def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
@@ -454,69 +468,121 @@ def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_jsonl = out_dir / "nist_pubs.jsonl"
     seen = _load_seen_ids(out_jsonl)
-
-    offset = 0
     got = 0
-    base_api = "https://api.crossref.org/prefixes/10.6028/works"
+
+    # 1. Official NIST SP 800-53 / SP 800-171 OSCAL catalogs (usnistgov/oscal-content, US Gov PD)
+    oscal_dir = out_dir / "oscal-content"
+    oscal_url = "https://github.com/usnistgov/oscal-content.git"
+    if (oscal_dir / ".git").exists():
+        subprocess.run(["git", "-C", str(oscal_dir), "pull", "--ff-only", "--depth", "1"], check=False, timeout=120)
+    else:
+        subprocess.run(
+            ["git", "-c", "core.symlinks=false", "clone", "--depth", "1", oscal_url, str(oscal_dir)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
 
     with out_jsonl.open("a", encoding="utf-8") as fh:
-        while got < limit and offset < 5000:
-            url = base_api + "?" + urllib.parse.urlencode(
-                {
-                    "rows": 50,
-                    "offset": offset,
-                    "filter": "type:report",
-                    "sort": "published",
-                    "order": "desc",
-                }
-            )
-            raw = http_get(url, timeout=45)
-            if not raw:
-                break
-            msg = (json.loads(raw.decode("utf-8", errors="replace")) or {}).get("message") or {}
-            items = msg.get("items") or []
-            if not items:
-                break
-            for item in items:
+        if oscal_dir.exists():
+            for jp in sorted(oscal_dir.rglob("*catalog.json")):
                 if got >= limit:
                     break
-                doi = str(item.get("DOI") or "").strip()
-                if not doi or doi in seen:
-                    continue
-                pdf_url = str(((item.get("resource") or {}).get("primary") or {}).get("URL") or "").strip()
-                if not pdf_url.lower().endswith(".pdf") or "nvlpubs.nist.gov" not in pdf_url.lower():
-                    continue
-                time.sleep(0.5)
-                pdf_bytes = http_get(pdf_url, max_bytes=12_000_000, timeout=25, tries=2)
-                if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
-                    continue
                 try:
-                    text = extract_pdf_text(pdf_bytes, max_pages=150)
+                    doc = json.loads(jp.read_text(encoding="utf-8"))
                 except Exception:  # noqa: BLE001
                     continue
-                if len(text) < 400:
+                cat = doc.get("catalog")
+                if not isinstance(cat, dict):
                     continue
-                titles = item.get("title") or [doi]
-                title = str(titles[0] if isinstance(titles, list) and titles else doi).strip()
-                pub = (item.get("published") or {}).get("date-parts") or [[]]
-                year = str(pub[0][0]) if pub and pub[0] else ""
+                cat_title = str((cat.get("metadata") or {}).get("title") or jp.stem).strip()
+                cat_ver = str((cat.get("metadata") or {}).get("version") or "").strip()
+                for grp in cat.get("groups") or []:
+                    if got >= limit:
+                        break
+                    gid = str(grp.get("id") or grp.get("title") or "").strip()
+                    rid = f"oscal:{jp.stem}:{gid}"
+                    if not gid or rid in seen:
+                        continue
+                    gtitle = str(grp.get("title") or gid).strip()
+                    sections: list[str] = [f"# {cat_title} ({cat_ver}) — {gtitle}"]
+                    for ctrl in grp.get("controls") or []:
+                        cid = str(ctrl.get("id") or "").upper()
+                        ctitle = str(ctrl.get("title") or "").strip()
+                        body = _oscal_parts_text(ctrl.get("parts") or [])
+                        if body:
+                            sections.append(f"## {cid}: {ctitle}\n\n" + "\n".join(body))
+                        for enh in ctrl.get("controls") or []:
+                            eid = str(enh.get("id") or "").upper()
+                            etitle = str(enh.get("title") or "").strip()
+                            ebody = _oscal_parts_text(enh.get("parts") or [])
+                            if ebody:
+                                sections.append(f"### {eid}: {etitle}\n\n" + "\n".join(ebody))
+                    full = "\n\n".join(sections).strip()
+                    if len(full) < 400:
+                        continue
+                    rec = {
+                        "id": rid,
+                        "title": f"{cat_title} — {gtitle}",
+                        "year": str((cat.get("metadata") or {}).get("last-modified") or "2025")[:4],
+                        "licence": "Public Domain (17 U.S.C. § 105)",
+                        "url": oscal_url,
+                        "text": full,
+                    }
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    seen.add(rid)
+                    got += 1
+
+        # 2. Official NIST Public Data Repository RMM REST API (data.nist.gov/rmm/records, US Gov PD)
+        page = 1
+        rmm_api = "https://data.nist.gov/rmm/records"
+        while got < limit and page <= 30:
+            url = f"{rmm_api}?page={page}&size=50"
+            raw = http_get(url, timeout=30)
+            if not raw:
+                break
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            rows = data.get("ResultData") or []
+            if not rows:
+                break
+            for item in rows:
+                if got >= limit:
+                    break
+                ediid = str(item.get("ediid") or item.get("@id") or "").strip()
+                if not ediid or ediid in seen:
+                    continue
+                title = str(item.get("title") or "").strip()
+                desc = item.get("description") or []
+                desc_text = "\n\n".join(str(x).strip() for x in (desc if isinstance(desc, list) else [desc]) if str(x).strip())
+                topics = [str(t.get("tag") or "").strip() for t in (item.get("topic") or []) if isinstance(t, dict)]
+                kws = [str(k).strip() for k in (item.get("keyword") or []) if str(k).strip()]
+                parts = [desc_text]
+                if topics:
+                    parts.append("Topics: " + ", ".join(t for t in topics if t))
+                if kws:
+                    parts.append("Keywords: " + ", ".join(kws[:20]))
+                full = "\n\n".join(p for p in parts if p).strip()
+                if not title or len(full) < 280:
+                    continue
                 rec = {
-                    "id": doi,
+                    "id": ediid,
                     "title": title,
-                    "year": year,
+                    "year": str(item.get("issued") or item.get("modified") or "")[:4],
                     "licence": "Public Domain (17 U.S.C. § 105)",
-                    "url": pdf_url,
-                    "text": text,
+                    "url": str(item.get("landingPage") or f"https://data.nist.gov/od/id/{ediid}"),
+                    "text": full,
                 }
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 fh.flush()
-                seen.add(doi)
+                seen.add(ediid)
                 got += 1
-            offset += 50
-            time.sleep(0.8)
+            page += 1
+            time.sleep(0.5)
 
-    save_note(root, "sci-nist-pubs", status="admitted", licence="public-domain-us-gov", fetched=got, url=base_api)
-    print(f"  [ok] sci-nist-pubs: +{got} NIST publications fetched", flush=True)
+    save_note(root, "sci-nist-pubs", status="admitted", licence="public-domain-us-gov", fetched=got, url="https://data.nist.gov/")
+    print(f"  [ok] sci-nist-pubs: +{got} NIST standards & technical records fetched", flush=True)
 
 
 # ============================================================================================================
