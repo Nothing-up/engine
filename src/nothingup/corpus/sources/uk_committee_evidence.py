@@ -17,5 +17,6 @@ UkCommitteeEvidence = VolumeDirSource(
     default_author="UK select committee oral evidence",
     author_field="committee",
     extra_fields=("date", "committee", "hc"),
+    pack=True,
 )
 register_bulk(UkCommitteeEvidence)

@@ -26,22 +26,19 @@ MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
 _META = re.compile(rf"^({MONTHS})\s+(\d{{4}})\s+(.*?)\s+\[[^\]]+\]\s+\w+\s*$")
 _YEAR = re.compile(r"\((\d{4})\)")
 _HTML = re.compile(r"<[^>]+>")
-_HEAD = re.compile(r"^.{0,400}?\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG.*?\*\*\*", re.I | re.S)
+_HEAD = re.compile(r"^.{0,4000}?\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG.*?\*\*\*", re.I | re.S)
 _TAIL = re.compile(r"\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG.*$", re.I | re.S)
 
 
 def _entries() -> list[dict]:
     """Every indexed book: title, author, the .txt URL (or .html), and the posted year."""
-    import httpx
-
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
+    from nothingup.corpus.sources.base import atomic_write_bytes, http_get
 
     cache = paths.catalogue_dir() / "pga-index.txt"
-    cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.exists():
-        r = httpx.get(INDEX_URL, headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
+        r = http_get(INDEX_URL, timeout=120)
         r.raise_for_status()
-        cache.write_bytes(r.content)
+        atomic_write_bytes(cache, r.content)
     lines = cache.read_text(encoding="utf-8", errors="replace").splitlines()
     out: list[dict] = []
     pending: dict | None = None
@@ -70,11 +67,9 @@ def _entries() -> list[dict]:
 
 
 def _text(url: str) -> str:
-    import httpx
+    from nothingup.corpus.sources.base import http_get
 
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
-
-    r = httpx.get(url, headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
+    r = http_get(url, timeout=120)
     r.raise_for_status()
     t = r.text
     if url.endswith((".html", ".htm")) or "<html" in t[:500].lower():
@@ -94,7 +89,7 @@ class ProjectGutenbergAustralia:
     unsigned = False
 
     def books(self, *, limit: int | None = None, offset: int = 0, path: str = "", **_):
-        if path:
+        if path or (limit is not None and limit <= 0):
             return
         entries = _entries()
         seen = yielded = 0
@@ -110,7 +105,12 @@ class ProjectGutenbergAustralia:
                 continue
             if len(text) < 2000:
                 continue
-            ident = safe_id(txt.rsplit("/", 1)[-1].split(".")[0])
+            slug = txt.rstrip("/").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            if slug.lower() in ("index", "default", "book", ""):
+                # Disambiguate .../ebooks01/0100011h/index.html using parent folder
+                parts = [p for p in txt.split("/") if p]
+                slug = f"{parts[-2]}-{slug}" if len(parts) >= 2 else slug
+            ident = safe_id(slug)
             yield BulkBook(
                 ident=ident,
                 title=e["title"],

@@ -147,7 +147,7 @@ SOURCES: dict[str, dict] = {
         "by": "© FAO.", "licences": "by",
     },
     "land-fao-nc": {
-        "family": "fao", "prefix": "land-fao-", "name": "FAO publications (CC BY-NC-SA 3.0 IGO)", "authors": "FAO",
+        "family": "fao", "prefix": "land-fao-nc-", "name": "FAO publications (CC BY-NC-SA 3.0 IGO)", "authors": "FAO",
         "rights": "cc-by-nc-sa-3.0-igo", "publisher": "Food and Agriculture Organization of the United Nations (FAO)",
         "licence": "CC BY-NC-SA 3.0 IGO: non-commercial, share-alike (lab use only)",
         "licence_url": "https://creativecommons.org/licenses/by-nc-sa/3.0/igo/", "by": "© FAO.", "licences": "nc",
@@ -158,7 +158,8 @@ SOURCES: dict[str, dict] = {
 LISTS = {
     "lists/land-au-gov-v1.csv": ["land-daff", "land-ga", "land-qld"],
     "lists/land-usda-v1.csv": ["land-usda"],
-    "lists/land-fao-v1.csv": ["land-fao-by", "land-fao-nc"],
+    "lists/land-fao-by-v1.csv": ["land-fao-by"],
+    "lists/land-fao-nc-v1.csv": ["land-fao-nc"],
     "lists/land-common-corpus-v1.csv": ["common-corpus-english:cce-books-land-", "common-corpus-english:cce-us-books-land-",
                                         "common-corpus-english:cce-loc-books-land-"],
 }
@@ -173,7 +174,7 @@ class Polite:
         import httpx
 
         self.ua = ua
-        self.s = httpx.Client(headers={"User-Agent": ua}, follow_redirects=True)
+        self.s = httpx.Client(headers={"User-Agent": ua}, follow_redirects=False)
         self.delay = delay
         self.robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
         self.last: dict[str, float] = {}
@@ -208,30 +209,57 @@ class Polite:
         if dt < gap:
             time.sleep(gap - dt)
 
-    def get(self, url: str, *, stream_max: int | None = None):
-        """(status, content type, bytes, final url), or None when robots.txt disallows the url."""
-        if not self.allowed(url):
-            return None
-        host = urlparse(url).netloc
-        self.wait(host)
-        try:
-            body = b""
-            if stream_max:
-                with self.s.stream("GET", url, timeout=120) as r:
-                    n = int(r.headers.get("Content-Length") or 0)
-                    if n > stream_max:
-                        return (413, r.headers.get("Content-Type", ""), b"", str(r.url))
-                    for chunk in r.iter_bytes(1 << 16):
-                        body += chunk
-                        if len(body) > stream_max:
-                            return (413, r.headers.get("Content-Type", ""), b"", str(r.url))
-                    return (r.status_code, r.headers.get("Content-Type", ""), body, str(r.url))
-            r = self.s.get(url, timeout=120)
-            return (r.status_code, r.headers.get("Content-Type", ""), r.content, str(r.url))
-        except Exception as e:  # noqa: BLE001
-            return (0, str(e)[:200], b"", url)
-        finally:
-            self.last[host] = time.time()
+    def close(self) -> None:
+        self.s.close()
+
+    def get(self, url: str, *, stream_max: int | None = None, retries: int = 3):
+        """(status, content type, bytes, final url), or None when robots.txt disallows the url (including redirects)."""
+        cur = url
+        for _redir in range(6):
+            if not self.allowed(cur):
+                return None
+            host = urlparse(cur).netloc
+            resp_tuple = None
+            for attempt in range(max(1, retries)):
+                self.wait(host)
+                try:
+                    if stream_max:
+                        buf = bytearray()
+                        with self.s.stream("GET", cur, timeout=120) as r:
+                            if r.is_redirect and r.headers.get("location"):
+                                cur = urljoin(cur, r.headers["location"])
+                                resp_tuple = "redirect"
+                                break
+                            if r.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                                time.sleep(min(30.0, 2.0 * (2**attempt)))
+                                continue
+                            n = int(r.headers.get("Content-Length") or 0)
+                            if n > stream_max:
+                                return (413, r.headers.get("Content-Type", ""), b"", str(r.url))
+                            for chunk in r.iter_bytes(1 << 16):
+                                buf.extend(chunk)
+                                if len(buf) > stream_max:
+                                    return (413, r.headers.get("Content-Type", ""), b"", str(r.url))
+                            return (r.status_code, r.headers.get("Content-Type", ""), bytes(buf), str(r.url))
+                    r = self.s.get(cur, timeout=120)
+                    if r.is_redirect and r.headers.get("location"):
+                        cur = urljoin(cur, r.headers["location"])
+                        resp_tuple = "redirect"
+                        break
+                    if r.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                        time.sleep(min(30.0, 2.0 * (2**attempt)))
+                        continue
+                    return (r.status_code, r.headers.get("Content-Type", ""), r.content, str(r.url))
+                except Exception as e:  # noqa: BLE001
+                    if attempt < retries - 1:
+                        time.sleep(min(30.0, 2.0 * (2**attempt)))
+                        continue
+                    return (0, str(e)[:200], b"", cur)
+                finally:
+                    self.last[host] = time.time()
+            if resp_tuple != "redirect":
+                break
+        return (0, "too many redirects", b"", cur)
 
 
 # ------------------------------------------------------------------------------------------------ HTML to text
@@ -255,7 +283,7 @@ THIRD_PARTY = re.compile(r"\b(reproduced with (the )?permission|used with (the )
 
 
 def _page_parser():
-    from nothingup.corpus.sources import tool_corpus
+    from nothingup.corpus.sources import tool_corpus, tool_corpus_markup
 
     class PageText(tool_corpus._HTMLText):
         """tool_corpus's converter, less a government page's furniture: header, footer, menus, forms, feedback."""
@@ -266,7 +294,7 @@ def _page_parser():
                 marks = f"{a.get('class') or ''} {a.get('id') or ''}"
                 if (tag in ("header", "footer", "aside", "form", "nav") or a.get("role") in _DROP_ROLES
                         or a.get("aria-hidden") == "true" or _DROP_CLASS.search(marks)):  # fmt: skip
-                    if tag not in tool_corpus._VOID:
+                    if tag not in tool_corpus_markup._VOID:
                         self.skip = [tag, 1]
                     return
             super().handle_starttag(tag, attrs)
@@ -319,7 +347,7 @@ def links(raw: str, base: str) -> list[str]:
 
 # ------------------------------------------------------------------------------------------------ PDF to text
 
-_PAGE_NO = re.compile(r"^\s*(page\s*)?[\divxlc]{1,5}(\s*(of|/)\s*\d+)?\s*$", re.I)
+_PAGE_NO = re.compile(r"^\s*(?:page\s*)?(?:\d{1,5}|[ivxlc]{1,5})(\s*(of|/)\s*\d+)?\s*$", re.I)
 _CC_BY = re.compile(r"(creative commons attribution(?! ?-? ?(non ?commercial|no ?deriv))[^.]{0,40}(4\.0|3\.0|licen[cs]e)|"
                     r"creativecommons\.org/licenses/by/)", re.I)  # fmt: skip
 

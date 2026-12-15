@@ -17,5 +17,7 @@ PcHearings = VolumeDirSource(
     extra_fields=("type", "inquiry", "date"),
     extra_static={"commission": "Productivity Commission"},
     bool_fields=("sensitive",),
+    skip_sensitive=True,
+    pack=True,
 )
 register_bulk(PcHearings)

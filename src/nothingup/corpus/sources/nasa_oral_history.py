@@ -15,7 +15,8 @@ NasaOralHistory = VolumeDirSource(
     licence="pending-legal-read",
     default_author="NASA JSC Oral History Project",
     author_field="interviewee",
-    unsigned=False,
+    unsigned=True,
     extra_fields=("rights_note",),
+    pack=True,
 )
 register_bulk(NasaOralHistory)

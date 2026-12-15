@@ -108,6 +108,18 @@ def plain(wikitext: str) -> str:
         if nxt == t:
             break
         t = nxt
+    # Strip nested [[File:...[[Link]]...]] blocks before normal wikilinks
+    for _ in range(4):
+        nxt = re.sub(
+            r"\[\[(?:file|image|media|category|special|help|wikipedia|template|portal|draft|module)\s*:"
+            r"(?:[^\[\]]|\[\[[^\[\]]*\]\])*\]\]",
+            "",
+            t,
+            flags=re.I,
+        )
+        if nxt == t:
+            break
+        t = nxt
     t = _MEDIA.sub("", t)
     t = _LINK.sub(r"\2", t)
     t = _LINK_BARE.sub(r"\1", t)
@@ -116,9 +128,9 @@ def plain(wikitext: str) -> str:
     t = t.replace("'''", "").replace("''", "")
     t = _HEADING.sub(r"\1", t)
     t = _LIST.sub("", t)
+    t = html.unescape(t)
     t = _TAG.sub("", t)
     t = _MAGIC.sub("", t)
-    t = html.unescape(t)
     t = re.sub(r"[ \t]+", " ", t)
     t = re.sub(r"\n[ \t]+", "\n", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
@@ -174,11 +186,18 @@ def _page(elem: ET.Element) -> tuple[int, str, str, int] | None:
 def articles(dump: Path) -> Iterator[tuple[int, str, str, int]]:
     """Every article in the dump, one at a time (the XML is read streaming, page by page)."""
     with bz2.open(dump, "rb") as f:
-        for _, elem in ET.iterparse(f, events=("end",)):
+        root = None
+        for event, elem in ET.iterparse(f, events=("start", "end")):
+            if event == "start":
+                if root is None:
+                    root = elem
+                continue
             if _local(elem.tag) != "page":
                 continue
             rec = _page(elem)
             elem.clear()
+            if root is not None:
+                root.clear()
             if rec is not None:
                 yield rec
 
@@ -349,7 +368,7 @@ class EnglishWikipedia:
                 text="\n\n".join(buffers),
                 extra={"articles": len(buffers), "chars": size},
             )
-            if seen >= offset:
+            if seen >= offset and (limit is None or yielded < limit):
                 yield vol
 
 
@@ -359,10 +378,15 @@ EN_UA = "ThorpBooks/0.1 (https://github.com/Nothing-up/engine; book intake)"
 
 def _article(title: str) -> tuple[str, str]:
     """One article's plain text and its canonical title, from the MediaWiki API (TextExtracts), or ("", title)."""
-    import httpx
+    from nothingup.corpus.sources.base import http_get
 
-    r = httpx.get(EN_API, follow_redirects=True, params={"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1,
-                                     "titles": title, "format": "json"}, headers={"User-Agent": EN_UA}, timeout=60)
+    r = http_get(
+        EN_API,
+        params={"action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1, "titles": title, "format": "json"},
+        headers={"User-Agent": EN_UA},
+        timeout=60,
+        interval=1.0,
+    )
     r.raise_for_status()
     for page in (((r.json() or {}).get("query") or {}).get("pages") or {}).values():
         if page.get("extract"):
@@ -374,16 +398,22 @@ def _named_articles(path: str, limit: int | None, offset: int):
     """The articles a titles file names, one book each (the dump's volumes group thousands; a wing wants each
     article on its own shelf). The same source and licence as the dump, CC BY-SA 4.0, read through the API."""
     import time
+    from urllib.parse import quote
 
-    for title, _author, _year in read_titles(path)[offset : offset + limit if limit else None]:
-        text, canonical = _article(title)
-        time.sleep(1.0)  # one request a second: Wikimedia's etiquette for an unauthenticated client
+    if limit is not None and limit <= 0:
+        return
+    for title, _author, _year in read_titles(path)[offset : offset + limit if limit is not None else None]:
+        try:
+            text, canonical = _article(title)
+        except Exception:  # noqa: BLE001
+            continue
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         if len(text) < MIN_ARTICLE_CHARS:
             continue
         yield BulkBook(
             ident=safe_id(f"article-{canonical}"), title=canonical, authors="Wikipedia contributors", language="en",
-            published=time.gmtime().tm_year, origin=f"https://en.wikipedia.org/wiki/{canonical.replace(' ', '_')}",
+            published=time.gmtime().tm_year,
+            origin=f"https://en.wikipedia.org/wiki/{quote(canonical.replace(' ', '_'), safe=':/()')}",
             text=f"== {canonical} ==\n\n{text}", extra={"article": canonical},
         )
 

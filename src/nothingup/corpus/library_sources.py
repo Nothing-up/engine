@@ -185,6 +185,26 @@ PUBLISHERS: dict[str, tuple[str, str]] = {
     **{s.key: (s.publisher, "") for s in common_pile_open.EXPANSION_SOURCES},
     # Open knowledge, formal proof, standards & ANZ sovereign expansion (15 December, sources/open_knowledge_expansion.py)
     **{k: (s["publisher"], "") for k, s in open_knowledge_expansion.SOURCES.items()},
+    # Character wing expansion — Levers 2-5 + South African TRC (15 December)
+    "char-au-inquiries": ("Commonwealth & State Inquiries (Australia)", ""),
+    "char-us-tribunals-oversight": ("Library of Congress / US Federal Government", ""),
+    "char-uk-inquiries": ("UK Statutory Public Inquiries (OGL v3)", ""),
+    "char-intl-human-rights": ("United Nations / International Law Commission / ICRC", ""),
+    "char-za-trc-report": ("Truth and Reconciliation Commission of South Africa (DoJ)", ""),
+    "char-za-trc-hearings": ("Truth and Reconciliation Commission of South Africa (DoJ)", ""),
+    "char-za-trc-decisions": ("TRC Amnesty Committee / Parliament of South Africa", ""),
+    "char-oa-ethics-philosophy": ("Open-Access Philosophy & Ethics Journals (EuropePMC / OpenAlex / arXiv)", ""),
+    "char-open-philosophy-books": ("OpenStax / Rebus Community / Open Book Publishers", ""),
+    "char-wikisource-character": ("Wikisource (English)", ""),
+    "char-se-character-forums": ("Stack Exchange (Parenting, Interpersonal, Workplace, Academia)", ""),
+    "char-safety-wildjailbreak": ("Allen Institute for AI (WildJailbreak)", ""),
+    "char-safety-aegis": ("NVIDIA (Aegis Content Safety 2.0)", ""),
+    "char-safety-pku-nc": ("PKU-Alignment (SafeRLHF)", ""),
+    "char-who-she-is-synth": ("Nothing Up", ""),
+    "char-traits-dialogues": ("Nothing Up (deterministic code-written)", ""),
+    "char-ratings-synth": ("Nothing Up (deterministic code-written)", ""),
+    "char-authors-explained": ("Nothing Up (Apache-2.0 grounded commentaries)", ""),
+    "char-moral-reasoning": ("Nothing Up (Apache-2.0 grounded moral reasoning)", ""),
 }
 
 # Dolma 3's cool-down sets with the 37 industry tests' items taken out (11 December, decision 607,
@@ -220,6 +240,17 @@ CATALOG_PROVENANCE: dict[str, dict] = {
         "origin_kind": "teaching",
         "teacher_model_id": "inkling-2-mini",
         "grader_model_id": "olmo-3.1-32b-instruct",
+    },
+    "char-who-she-is-synth": {"origin_kind": "internal"},
+    "char-traits-dialogues": {"origin_kind": "internal"},
+    "char-ratings-synth": {"origin_kind": "internal"},
+    "char-authors-explained": {
+        "origin_kind": "teaching",
+        "teacher_model_id": "olmo-3.1-32b-instruct",
+    },
+    "char-moral-reasoning": {
+        "origin_kind": "teaching",
+        "teacher_model_id": "qwen3-32b",
     },
     "reasoning-traces": {
         "origin_kind": "distillation",

@@ -769,18 +769,18 @@ _SPDX = re.compile(r"SPDX-License-Identifier:\s*(.+)")
 
 def man_licence(src: str) -> str:
     m = _SPDX.search(src[:4000])
-    return m.group(1).strip() if m else ""
+    if not m:
+        return ""
+    raw = re.sub(r"/\*.*?\*/", "", m.group(1))
+    raw = re.sub(r"\s*(?:#|//|\*/).*$", "", raw)
+    return raw.strip()
 
 
 def man_permissive(spdx: str) -> bool:
-    """Every licence in an SPDX expression permissive (an OR is permissive when one of its sides is)."""
-    if not spdx:
-        return False
-    for alt in re.split(r"\s+OR\s+", spdx.strip("() ")):
-        ids = [x.strip("() ") for x in re.split(r"\s+AND\s+", alt)]
-        if all(x in MAN_PERMISSIVE and not MAN_COPYLEFT.match(x) for x in ids):
-            return True
-    return False
+    """Every licence in an SPDX expression permissive (honors parentheses and AND > OR precedence)."""
+    from nothingup.corpus.sources.licence_gates import spdx_is_permissive
+
+    return spdx_is_permissive(spdx, MAN_PERMISSIVE, MAN_COPYLEFT)
 
 
 def man_text(path: Path) -> str:

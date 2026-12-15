@@ -744,33 +744,79 @@ _GH_OFF = {"ghes", "ghec", "ghae", "ghe", "enterprise-server", "enterprise-cloud
 
 def gh_condition(cond: str) -> bool:
     toks = re.findall(r"[<>=!]=?|\(|\)|[^\s()<>=!]+", cond)
-    out, i = [], 0
+    out: list[str] = []
+    i = 0
     while i < len(toks):
         t = toks[i]
         if t in ("and", "or", "not", "(", ")"):
             out.append(t)
-        elif i + 2 < len(toks) + 1 and i + 1 < len(toks) and toks[i + 1] in ("<", ">", "<=", ">=", "==", "!="):
+        elif i + 2 < len(toks) and toks[i + 1] in ("<", ">", "<=", ">=", "==", "!="):
             out.append("False")  # a GHES release comparison: not the default version
             i += 2
         else:
             out.append("False" if t.split("@")[0] in _GH_OFF else "True")
         i += 1
-    expr = " ".join(out)
-    if not re.fullmatch(r"(?:\s|True|False|and|or|not|\(|\))*", expr):
-        return False
+    pos = 0
+
+    def _or() -> bool:
+        nonlocal pos
+        v = _and()
+        while pos < len(out) and out[pos] == "or":
+            pos += 1
+            v = v or _and()
+        return v
+
+    def _and() -> bool:
+        nonlocal pos
+        v = _not()
+        while pos < len(out) and out[pos] == "and":
+            pos += 1
+            v = v and _not()
+        return v
+
+    def _not() -> bool:
+        nonlocal pos
+        if pos < len(out) and out[pos] == "not":
+            pos += 1
+            return not _not()
+        return _atom()
+
+    def _atom() -> bool:
+        nonlocal pos
+        if pos >= len(out):
+            raise ValueError("eof")
+        tok = out[pos]
+        if tok == "(":
+            pos += 1
+            v = _or()
+            if pos >= len(out) or out[pos] != ")":
+                raise ValueError("unclosed")
+            pos += 1
+            return v
+        if tok in ("True", "False"):
+            pos += 1
+            return tok == "True"
+        raise ValueError(tok)
+
     try:
-        return bool(eval(expr, {"__builtins__": {}}))  # noqa: S307 - only True, False, and, or, not and brackets
-    except SyntaxError:
+        res = _or()
+    except ValueError:
         return False
+    return res if pos == len(out) else False
 
 
-_IF = re.compile(r"\{%-?\s*(ifversion|if|unless)\s+(.*?)\s*-?%\}((?:(?!\{%-?\s*(?:ifversion|if|unless)\s).)*?)"
-                 r"\{%-?\s*endif\s*-?%\}", re.S)  # fmt: skip
+_IF = re.compile(
+    r"\{%-?\s*(ifversion|if)\s+(.*?)\s*-?%\}((?:(?!\{%-?\s*(?:ifversion|if|unless)\s).)*?)\{%-?\s*endif\s*-?%\}"
+    r"|\{%-?\s*(unless)\s+(.*?)\s*-?%\}((?:(?!\{%-?\s*(?:ifversion|if|unless)\s).)*?)\{%-?\s*endunless\s*-?%\}",
+    re.S,
+)
 _BRANCH = re.compile(r"\{%-?\s*(elsif|else)\s*(.*?)\s*-?%\}", re.S)
 
 
 def _gh_if(m: re.Match) -> str:
-    kind, cond, body = m.group(1), m.group(2), m.group(3)
+    kind = m.group(1) or m.group(4)
+    cond = m.group(2) if m.group(1) else m.group(5)
+    body = m.group(3) if m.group(1) else m.group(6)
     branches, last, c = [], 0, cond
     for b in _BRANCH.finditer(body):
         branches.append((c, body[last : b.start()]))

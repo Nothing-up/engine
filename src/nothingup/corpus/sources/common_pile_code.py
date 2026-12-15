@@ -36,27 +36,52 @@ LANGS = {  # our key -> (Stack's language, comment mark, name)
 
 def shard_languages() -> dict[str, str]:
     """Each shard's first file's language, cached beside the HF file list (data/catalogue/stackv2-edu-languages.json)."""
+    from nothingup.corpus.sources.base import atomic_write_text
+
     cache = hf_home().parent / "stackv2-edu-languages.json"
     known = json.loads(cache.read_text(encoding="utf-8")) if cache.exists() else {}
     files = [f for f in hf_files(REPO) if f.endswith(".json.gz")]
+    dirty = False
     for f in files:
         if f not in known:
-            with gzip.open(hf_download(REPO, f), "rt", encoding="utf-8", errors="replace") as g:
-                known[f] = json.loads(g.readline())["metadata"]["language"]
-            cache.write_text(json.dumps(known, indent=1), encoding="utf-8")
+            try:
+                with gzip.open(hf_download(REPO, f), "rt", encoding="utf-8", errors="replace") as g:
+                    first_line = g.readline()
+                    known[f] = json.loads(first_line)["metadata"]["language"] if first_line.strip() else ""
+            except (OSError, json.JSONDecodeError, KeyError):
+                known[f] = ""
+            dirty = True
+    if dirty:
+        atomic_write_text(cache, json.dumps(known, indent=1))
     return {f: known[f] for f in files}
 
 
 def shards_for(language: str) -> list[str]:
     firsts = shard_languages()
     files = list(firsts)
-    return [f for i, f in enumerate(files) if language in (firsts[f], firsts[files[i + 1]] if i + 1 < len(files) else None)]
+    matched = [f for i, f in enumerate(files) if language in (firsts[f], firsts[files[i + 1]] if i + 1 < len(files) else None)]
+    # Fallback: if a small language is wholly contained mid-shard (never appears as record 0), scan all shards.
+    return matched if matched else files
+
+
+def _is_truthy_flag(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("true", "1", "yes")
 
 
 def readable(md: dict, language: str) -> bool:
-    return (md.get("language") == language and md.get("license_type") == "permissive"
-            and md.get("is_generated") != "True" and md.get("is_vendor") != "True"
-            and 0 < int(float(md.get("length_bytes") or 0)) <= MAX_BYTES)  # fmt: skip
+    try:
+        length = int(float(md.get("length_bytes") or 0))
+    except (TypeError, ValueError):
+        return False
+    return (
+        md.get("language") == language
+        and md.get("license_type") == "permissive"
+        and not _is_truthy_flag(md.get("is_generated"))
+        and not _is_truthy_flag(md.get("is_vendor"))
+        and 0 < length <= MAX_BYTES
+    )
 
 
 class CommonPileCode:
@@ -74,14 +99,20 @@ class CommonPileCode:
         for f in shards_for(self.language):
             with gzip.open(hf_download(REPO, f), "rt", encoding="utf-8", errors="replace") as g:
                 for line in g:
-                    r = json.loads(line)
+                    try:
+                        r = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
                     md = r.get("metadata") or {}
                     code = (r.get("text") or "").strip("\n")
                     if not code.strip() or not readable(md, self.language):
                         continue
                     if clean is not None and not clean(code):
                         continue
-                    head = f"{self.comment} {md.get('repo_name')}{md.get('path')} · {md.get('license') or 'permissive'}"
+                    repo_name = md.get("repo_name") or ""
+                    rel_path = md.get("path") or ""
+                    sep = "" if (not repo_name or not rel_path or rel_path.startswith("/")) else "/"
+                    head = f"{self.comment} {repo_name}{sep}{rel_path} · {md.get('license') or 'permissive'}"
                     day = str(md.get("committer_date") or "")[:10]
                     yield f"{head}\n{code}", (day if day[:2] in ("19", "20") else None)
 

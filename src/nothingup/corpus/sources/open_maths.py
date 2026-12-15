@@ -380,7 +380,16 @@ def cnxml_text(src: str) -> str:
                 buf.append(el.tail)
             return
         block = tag in _CNX_BLOCKS
-        mine: list[str] = [] if block else buf
+        if block:
+            # Flush any preceding parent inline text before emitting nested block so order is preserved
+            if buf:
+                pre = "\n".join(" ".join(x.split()) for x in "".join(buf).split("\x01")).strip(" |\n")
+                if pre:
+                    out.append(pre)
+                buf.clear()
+            mine: list[str] = []
+        else:
+            mine = buf
         if tag == "newline":
             mine.append("\x01")  # the source's own line break, kept through the whitespace fold
         if el.text:
@@ -394,10 +403,10 @@ def cnxml_text(src: str) -> str:
             if text:
                 out.append(("- " if tag == "item" else "") + text)
         if el.tail:
-            (buf if not block else buf).append(el.tail)
+            buf.append(el.tail)
 
     walk(root_el, [])
-    return "\n\n".join(dict.fromkeys(out)) + "\n"  # a block nested in another is written once
+    return "\n\n".join(out) + "\n"
 
 
 def openstax_series() -> list[tuple[str, str, str, str, list[str]]]:

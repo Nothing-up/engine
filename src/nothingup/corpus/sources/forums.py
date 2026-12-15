@@ -494,11 +494,12 @@ def _se_dir_pieces(se_dir: Path) -> Iterator[str]:
 
 # ------------------------------------------------------------------------------------------------ 2. Open Peer Review (JATS XML)
 
-_ND_RE = re.compile(r"no\s*-?\s*deriv|\bby-nc-nd\b|\bby-nd\b|/by-nc-nd/|/by-nd/", re.I)
-_NC_RE = re.compile(r"non\s*-?\s*commercial|\bby-nc\b|/by-nc", re.I)
+_ND_RE = re.compile(r"no\s*-?\s*deriv|\bby[\s_-]*nc[\s_-]*nd\b|\bby[\s_-]*nd\b|/by-nc-nd/|/by-nd/", re.I)
+_NC_RE = re.compile(r"non\s*-?\s*commercial|\bby[\s_-]*nc\b|/by-nc", re.I)
+_SA_RE = re.compile(r"share\s*-?\s*alike|\bby[\s_-]*sa\b|/by-sa", re.I)
 _CC0_RE = re.compile(r"\bcc0\b|publicdomain/zero|public\s+domain", re.I)
 _CCBY_RE = re.compile(
-    r"creativecommons\.org/licenses/by|\bcc[\s-]?by\b|creative\s+commons\s+attribution",
+    r"creativecommons\.org/licenses/by(?:/|\b(?!-))|\bcc[\s_-]?by\b(?!\s*[-_\s]?(?:sa|nc|nd)\b)|creative\s+commons\s+attribution(?!\s*[-–—]?\s*share)",
     re.I,
 )
 
@@ -531,15 +532,15 @@ def classify_open_peer_review_licence(xml_text: str) -> str | None:
     if not xml_text or "statpearls" in xml_text[:60_000].lower():
         return None
     lic_blocks = re.findall(
-        r"<permissions\b.*?</permissions>|<license\b.*?</license>",
+        r"<permissions\b.*?</permissions>|<license\b.*?</license>|<license\b[^>]*/>",
         xml_text,
         flags=re.S | re.I,
     )
     if not lic_blocks:
         return None
     blob = "\n".join(lic_blocks)
-    # Hard reject if ANY licence/permissions block anywhere in the article or sub-articles mentions ND or NC.
-    if _ND_RE.search(blob) or _NC_RE.search(blob):
+    # Hard reject if ANY licence/permissions block anywhere in the article or sub-articles mentions ND, NC, or SA.
+    if _ND_RE.search(blob) or _NC_RE.search(blob) or _SA_RE.search(blob):
         return None
     if _CC0_RE.search(blob):
         return "cc0"
@@ -678,9 +679,11 @@ def _open_peer_review_pieces(opr_dir: Path) -> Iterator[str]:
                     rec = json.loads(line)
                 except Exception:  # noqa: BLE001
                     continue
-                # Double-check commercial licence posture on read
-                lic = str(rec.get("licence") or "")
-                if _ND_RE.search(lic) or _NC_RE.search(lic):
+                # Strict allowlist commercial licence check on read (CC BY / CC0 only; no NC/ND/SA/unlicensed)
+                lic = str(rec.get("licence") or rec.get("license") or "").strip()
+                if not lic or _ND_RE.search(lic) or _NC_RE.search(lic) or _SA_RE.search(lic):
+                    continue
+                if not (_CC0_RE.search(lic) or _CCBY_RE.search(lic)):
                     continue
                 doi = str(rec.get("doi") or "").strip().lower()
                 if doi:
@@ -700,6 +703,11 @@ def _open_peer_review_pieces(opr_dir: Path) -> Iterator[str]:
             continue
         parsed = parse_jats_peer_review(xml_text)
         if parsed is not None:
+            doi = str(parsed.get("doi") or "").strip().lower()
+            if doi:
+                if doi in seen_dois:
+                    continue
+                seen_dois.add(doi)
             yield parsed["text"]
 
 
@@ -877,9 +885,10 @@ _ORIG_MSG_RE = re.compile(
     re.I,
 )
 _LIST_FOOTER_RE = re.compile(
-    r"^(___{10,}|---{10,}|Unsubscribe:|To unsubscribe|Mailing list:|"
+    r"^(?:Unsubscribe:|To unsubscribe|Mailing list:|"
     r"https?://mail\.python\.org/mailman|https?://www\.ietf\.org/mailman|"
-    r"https?://lists\.w3\.org/)",
+    r"https?://lists\.w3\.org/|"
+    r"_{40,}$)",
     re.I,
 )
 _GIT_TRAILER_RE = re.compile(
@@ -1206,8 +1215,9 @@ def _ml_dir_pieces(ml_dir: Path, *, strip_patches: bool = False) -> Iterator[str
         return
     # Group mbox/mail/mbox.gz files by immediate list subdirectory so cross-month threads stitch together.
     subdirs = [p for p in sorted(ml_dir.iterdir()) if p.is_dir()]
-    if subdirs:
-        for list_dir in subdirs:
+    dirs_to_scan = subdirs if subdirs else [ml_dir]
+    if dirs_to_scan:
+        for list_dir in dirs_to_scan:
             all_msgs: list[MailMessage] = []
             for p in sorted(list_dir.iterdir()):
                 if p.is_file() and (p.suffix in (".mbox", ".mail") or p.name.endswith(".mbox.gz")):
@@ -1291,6 +1301,8 @@ class ForumSource:
         self.name = meta["name"]
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_: Any) -> Iterator[BulkBook]:
+        if limit is not None and limit <= 0:
+            return
         seen = 0
         for idx, book in enumerate(_pack_volumes(self.key, _pieces_for_key(self.key)), 1):
             if idx <= offset:

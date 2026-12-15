@@ -53,15 +53,29 @@ def _ensure(repo: str, directory: str) -> Path:
     return root
 
 
+_SKIP_TEI = {f"{TEI}{t}" for t in ("note", "bibl", "fw", "del", "orig", "teiHeader")}
+
+
 def _body_text(body: ET.Element) -> str:
     out: list[str] = []
-    for el in body.iter():
+
+    def _walk(el: ET.Element) -> None:
+        if el.tag in _SKIP_TEI:
+            if el.tail:
+                out.append(el.tail)
+            return
         if el.tag in BLOCKS:
             out.append("\n")
         if el.text:
             out.append(el.text)
+        for child in el:
+            _walk(child)
+        if el.tag in BLOCKS:
+            out.append("\n")
         if el.tail:
             out.append(el.tail)
+
+    _walk(body)
     text = re.sub(r"[ \t]+", " ", "".join(out))
     text = re.sub(r"\n\s*\n+", "\n\n", text)
     return text.strip()

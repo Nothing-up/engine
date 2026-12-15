@@ -403,12 +403,19 @@ def note_edition(book: manifest.Book) -> None:
 
 
 def _same_edition(c: Candidate) -> list[str]:
+    """Check whether another edition with the same normalised title + first author exists without loading all 1M+ rows."""
     if not c.title or not c.authors:
         return []
     k = _edition_key(c.title, c.authors)
     if k is None:
         return []
-    other = _edition_index().get(k)
+    other = _EDITION.get(k)
+    if other is None:
+        # Targeted indexed lookup (`documents_lower_title` in Postgres) instead of scanning all 1M+ rows into RAM.
+        found = manifest.ids_by_title([(c.title, c.authors)])
+        other = found.get(((c.title or "").lower(), (c.authors or "").lower()))
+        if other:
+            _EDITION[k] = other
     return [f"the same title and author is already in the library as {other}"] if other and other != c.book_id else []
 
 

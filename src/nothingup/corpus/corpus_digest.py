@@ -212,6 +212,26 @@ RIGHTS_BY_SOURCE = {
     "tool-mcp-extensions": "apache-2.0",
     "tool-mcp-sdks": "permissive-per-file",
     "for-mcp-discussions": "permissive-per-file",
+    # Character wing expansion — Levers 2-5 + South African TRC (15 December)
+    "char-au-inquiries": "cc-by-4.0",
+    "char-us-tribunals-oversight": "public-domain-us-gov",
+    "char-uk-inquiries": "ogl-3.0",
+    "char-intl-human-rights": "public-domain",
+    "char-za-trc-report": "pending-legal-read",
+    "char-za-trc-hearings": "pending-legal-read",
+    "char-za-trc-decisions": "pending-legal-read",
+    "char-oa-ethics-philosophy": "cc-by",
+    "char-open-philosophy-books": "cc-by-4.0",
+    "char-wikisource-character": "cc-by-sa-4.0",
+    "char-se-character-forums": "cc-by-sa",
+    "char-safety-wildjailbreak": "odc-by-1.0",
+    "char-safety-aegis": "cc-by-4.0",
+    "char-safety-pku-nc": "cc-by-nc-4.0",
+    "char-who-she-is-synth": "own",
+    "char-traits-dialogues": "thorp-code-written",
+    "char-ratings-synth": "thorp-code-written",
+    "char-authors-explained": "apache-2.0",
+    "char-moral-reasoning": "apache-2.0",
     # Common Pile v0.1 expansion (15 December, sources/common_pile_open.py)
     "common-pile-arxiv": "cc-by-sa",
     "common-pile-pubmed": "cc-by",
@@ -251,6 +271,13 @@ RIGHTS_BY_SOURCE = {
 # sources/dolma3_clean.py): each `<parent>-c37` copies its parent's row
 for _p in ("dolma3-nemotron-qa", "dolma3-cranemath", "dolma3-wiki-rcqa", "dolma3-qwq-traces", "dolma3-math-books", "dolma3-cranecode"):
     RIGHTS_BY_SOURCE[_p + "-c37"] = RIGHTS_BY_SOURCE[_p]
+
+# Keep RIGHTS_BY_SOURCE aligned with canonical licences.SOURCE_DEFAULT_LICENCE so new/existing adapters never drift.
+from nothingup.corpus import licences as _licences  # noqa: E402
+
+for _src_key, _lic_id in _licences.SOURCE_DEFAULT_LICENCE.items():
+    RIGHTS_BY_SOURCE.setdefault(_src_key, _lic_id)
+del _src_key, _lic_id
 
 #: The value a missing field is written as, so a line is always five fields and two registers differ only where they
 #: differ (a hole is visible as a hole, not as a shifted column).

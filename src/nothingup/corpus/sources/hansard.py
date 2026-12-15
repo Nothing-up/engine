@@ -51,10 +51,53 @@ def _dir() -> Path:
 
 
 def _text(path: Path) -> str:
+    """Strip XML markup into clean paragraph lines, dropping structural metadata tags and unescaping entities."""
+    import html
+    import xml.etree.ElementTree as ET
+
     raw = path.read_text(encoding="utf-8", errors="replace")
+    skip_tags = {
+        "session.header", "name.id", "electorate", "party", "in.gov", "first.speech",
+        "page.no", "time.stamp", "role", "type", "sub.debate.info", "debateinfo",
+    }
+    try:
+        root = ET.fromstring(raw)
+        lines: list[str] = []
+
+        def _walk(el: ET.Element) -> None:
+            tag = el.tag.rsplit("}", 1)[-1].lower()
+            if tag in skip_tags:
+                return
+            if tag in ("para", "p", "talk.text", "interjection", "speech", "heading", "title") and not list(el):
+                txt = " ".join("".join(el.itertext()).split())
+                if txt:
+                    lines.append(html.unescape(txt))
+                return
+            if tag in ("para", "p"):
+                parts: list[str] = []
+                if el.text:
+                    parts.append(el.text)
+                for child in el:
+                    ctag = child.tag.rsplit("}", 1)[-1].lower()
+                    if ctag not in skip_tags:
+                        parts.append("".join(child.itertext()))
+                    if child.tail:
+                        parts.append(child.tail)
+                txt = " ".join("".join(parts).split())
+                if txt:
+                    lines.append(html.unescape(txt))
+                return
+            for child in el:
+                _walk(child)
+
+        _walk(root)
+        if lines:
+            return "\n".join(lines)
+    except ET.ParseError:
+        pass
     body = _TAG.sub("\n", raw)
     body = re.sub(r"\n{2,}", "\n", body)
-    return body.strip()
+    return "\n".join(" ".join(html.unescape(ln).split()) for ln in body.splitlines() if ln.strip())
 
 
 class Hansard:
@@ -65,7 +108,10 @@ class Hansard:
     research_only = True
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_):
-        files = sorted(_dir().rglob("*.xml"))[offset : offset + limit if limit else None]
+        if limit is not None and limit <= 0:
+            return
+        root = _dir()
+        files = sorted(root.rglob("*.xml"))[offset : offset + limit if limit is not None else None]
         for f in files:
             text = _text(f)
             if len(text) < 500:
@@ -74,13 +120,16 @@ class Hansard:
             m = re.search(r"(1[89]\d{2}|20\d{2})", f.stem)
             if m:
                 year = int(m.group(1))
+            rel = f.relative_to(root)
+            # Include relative path (e.g. hofreps/2020/2020-02-04 vs senate/2020/2020-02-04) to prevent collisions.
+            ident_raw = str(rel.with_suffix("")).replace("/", "-")
             yield BulkBook(
-                ident=safe_id(f.stem),
-                title=f.stem,
+                ident=safe_id(ident_raw),
+                title=f"{rel.parts[0]} {f.stem}" if len(rel.parts) > 1 else f.stem,
                 authors="",  # a sitting day has many speakers; the record, not an author
                 language="en",
                 published=year,
-                origin=f"https://parlinfo.aph.gov.au/ (harvest: {f.relative_to(_dir())}; research-only, CC BY-NC-ND)",
+                origin=f"https://parlinfo.aph.gov.au/ (harvest: {rel}; research-only, CC BY-NC-ND)",
                 text=text,
                 extra={"source": KEY, "research_only": True, "licence": "CC BY-NC-ND"},
             )

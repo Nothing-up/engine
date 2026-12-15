@@ -292,6 +292,33 @@ def ids_by_title(pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], str]
     return out
 
 
+def source_ids(source: str) -> set[str]:
+    """All registered book ids for one source (avoids N+1 `get()` calls during `gather`)."""
+    if _pg():
+        manifest_store = _protocols.get_hook("manifest_store_mod")()
+
+        return manifest_store.source_ids(source)
+    try:
+        with _connect() as con:
+            return {r[0] for r in con.execute("select id from books where source=?", (source,))}
+    except FileNotFoundError:
+        return set()
+
+
+def source_stats() -> dict[str, dict[str, int]]:
+    """Per-source `{books, bytes}` aggregates in a single query (replaces 254× `all_books()` scans)."""
+    if _pg():
+        manifest_store = _protocols.get_hook("manifest_store_mod")()
+
+        return manifest_store.source_stats()
+    try:
+        with _connect() as con:
+            rows = con.execute("select source, count(*), coalesce(sum(bytes), 0) from books group by source").fetchall()
+        return {r[0]: {"books": int(r[1]), "bytes": int(r[2] or 0)} for r in rows}
+    except FileNotFoundError:
+        return {}
+
+
 def all_books() -> list[Book]:
     if _pg():
         manifest_store = _protocols.get_hook("manifest_store_mod")()

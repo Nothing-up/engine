@@ -106,12 +106,12 @@ def shelf_of(title: str) -> str | None:
     """The shelf a book's title puts it on: 'english', 'history' or None (neither). Australia and the Pacific go to
     English whatever else the title says, unless it is a history."""
     t = title or ""
-    if _SHELF_RX["history"].search(t) and not _SHELF_RX["out"].search(t):
+    if _SHELF_RX["out"].search(t):
+        return None
+    if _SHELF_RX["history"].search(t):
         return "history"
     if _SHELF_RX["pacific"].search(t):
         return "english"
-    if _SHELF_RX["out"].search(t):
-        return None
     return "english" if _SHELF_RX["english"].search(t) else None
 _FILE = re.compile(r"common_corpus_(\d+)__subset_(\d+)_(\d+)\.parquet$")
 
@@ -261,7 +261,10 @@ class CommonCorpusEnglish:
                     continue
                 docs = []
                 for row, year in v["rows"]:
-                    t = repair_long_s(texts[row].as_py(), year).strip()
+                    raw_val = texts[row].as_py()
+                    if not raw_val:
+                        continue
+                    t = (repair_long_s(str(raw_val), year) or "").strip()
                     if t and not deck_text(t):
                         docs.append(t)
                 if not docs:

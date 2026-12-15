@@ -30,11 +30,16 @@ SITEMAP = "https://www.esafety.gov.au/sitemap.xml"
 UA = "ThorpBooks/0.1 (book intake; CC BY 4.0 pages only)"
 POLITE = 2.0
 # the licence's exceptions, and robots.txt's disallowed paths that a sitemap could still name
-LEFT_OUT = ("/key-topics/esafety-guide", "/about-us", "/search/", "/downloads/", "/user/", "/admin/", "/node/add",
+LEFT_OUT = ("/key-topics/esafety-guide", "/about-us", "/search", "/downloads", "/user", "/admin", "/node/add",
             "/form-outage", "/educators/training-for-professionals/teachers-professional-learning-program/quiz")
+THIRD_PARTY = re.compile(
+    r"(?:©|copyright\s+\d{4}|reproduced\s+with\s+permission|third[\s-]?party\s+copyright|all\s+rights\s+reserved)",
+    re.I,
+)
+_NON_HTML_EXT = (".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".zip", ".mp4", ".mp3", ".png", ".jpg", ".jpeg")
 MIN_CHARS = 400
 _MAIN = re.compile(r"<main\b.*?</main>", re.S | re.I)
-_DROP = re.compile(r"<(script|style|noscript|svg|nav|header|footer|form|figure|video|iframe)\b.*?</\1>", re.S | re.I)
+_DROP = re.compile(r"<(script|style|noscript|svg|nav|header|footer|aside|button|form|figure|video|iframe)\b.*?</\1>", re.S | re.I)
 _BLOCK = re.compile(r"</?(p|div|li|h[1-6]|tr|br|section|article|ul|ol|table|blockquote)\b[^>]*>", re.I)
 _TAG = re.compile(r"<[^>]+>")
 _H1 = re.compile(r"<h1\b[^>]*>(.*?)</h1>", re.S | re.I)
@@ -42,9 +47,9 @@ _UPDATED = re.compile(r"Last updated:\s*(\d{1,2})/(\d{1,2})/(\d{4})")
 
 
 def _get(url: str) -> str:
-    import httpx
+    from nothingup.corpus.sources.base import http_get
 
-    r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
+    r = http_get(url, headers={"User-Agent": UA}, timeout=60, interval=POLITE)
     r.raise_for_status()
     return r.text
 
@@ -56,7 +61,9 @@ def urls() -> list[str]:
     for u in got:
         u = html.unescape(u.strip())
         path = re.sub(r"^https?://(www\.)?esafety\.gov\.au", "", u) or "/"
-        if any(path.startswith(x) for x in LEFT_OUT) or path in seen:
+        if any(path == x or path.startswith(x.rstrip("/") + "/") for x in LEFT_OUT) or path in seen:
+            continue
+        if path.lower().split("?", 1)[0].endswith(_NON_HTML_EXT):
             continue
         seen.add(path)
         out.append(u)
@@ -82,7 +89,7 @@ def page_text(raw: str) -> tuple[str, str, int | None]:
     # a page whose section menu sits inside its content opens with it: a run of four or more short lines (link
     # titles, none ending like a sentence) before the first sentence is dropped
     first = next((i for i, ln in enumerate(lines) if len(ln.split()) >= 8 and ln.rstrip()[-1:] in ".?!:"), 0)
-    if first >= 4 and all(len(ln.split()) <= 14 and ln.rstrip()[-1:] not in ".!:" for ln in lines[:first]):
+    if first >= 4 and all(len(ln.split()) <= 14 and ln.rstrip()[-1:] not in ".?!:" for ln in lines[:first]):
         lines = lines[first:]
     text = "\n".join(lines)
     up = _UPDATED.search(text)
@@ -106,8 +113,7 @@ class ESafety:
                 time.sleep(POLITE)
                 continue
             title, text, year = page_text(raw)
-            time.sleep(POLITE)
-            if len(text) < MIN_CHARS:
+            if len(text) < MIN_CHARS or THIRD_PARTY.search(text):
                 continue
             path = re.sub(r"^https?://(www\.)?esafety\.gov\.au/", "", u).strip("/") or "home"
             made += 1

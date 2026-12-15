@@ -93,6 +93,13 @@ SOURCE_LAND: dict[str, str] = {
             "vert-mining-ga-au",
             "kno-acara",
             "gov-au-pc-reports",
+            # Character wing expansion (Australian)
+            "char-au-inquiries",
+            "char-who-she-is-synth",
+            "char-traits-dialogues",
+            "char-ratings-synth",
+            "char-authors-explained",
+            "char-moral-reasoning",
         )
     },  # fmt: skip
     **{
@@ -105,12 +112,17 @@ SOURCE_LAND: dict[str, str] = {
             "ni-assembly",
             "blbooks",
             "common-pile-pdr",
+            "char-uk-inquiries",
         )
     },  # fmt: skip
     **{
         k: "commonwealth-other"
         for k in (
             "gov-nz-legislation",
+            # South African Truth and Reconciliation Commission
+            "char-za-trc-report",
+            "char-za-trc-hearings",
+            "char-za-trc-decisions",
         )
     },  # fmt: skip
     **{
@@ -137,6 +149,7 @@ SOURCE_LAND: dict[str, str] = {
             "sci-nasa-ntrs",
             "sci-nist-pubs",
             "kno-mit-ocw",
+            "char-us-tribunals-oversight",
         )
     },  # fmt: skip
     **{k: "elsewhere" for k in ("perseus-greek", "perseus-latin", "cdli", "etcsl", "incunabula")},
@@ -169,6 +182,15 @@ SOURCE_LAND: dict[str, str] = {
             "tool-mcp-extensions",
             "tool-mcp-sdks",
             "for-mcp-discussions",
+            # Character wing expansion (international / mixed)
+            "char-intl-human-rights",
+            "char-oa-ethics-philosophy",
+            "char-open-philosophy-books",
+            "char-wikisource-character",
+            "char-se-character-forums",
+            "char-safety-wildjailbreak",
+            "char-safety-aegis",
+            "char-safety-pku-nc",
             # Common Pile v0.1 high-value expansion & open knowledge expansion
             "common-pile-arxiv",
             "common-pile-pubmed",

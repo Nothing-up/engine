@@ -14,5 +14,6 @@ Fomc = VolumeDirSource(
     name=NAME,
     licence="public-domain-us-gov",
     default_author="Federal Open Market Committee",
+    pack=True,
 )
 register_bulk(Fomc)

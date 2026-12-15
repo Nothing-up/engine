@@ -40,8 +40,9 @@ _WORD = re.compile(r"[a-z]+")
 _EN = frozenset("the of and to in is that for are as with be by this on it from or which an not".split())
 
 _DISALLOWED_LICENCE_RE = re.compile(
-    r"non[\s-]?commercial|\bby-nc\b|\bnc-sa\b|\bnc-nd\b|no[\s-]?deriv|\bby-nd\b|"
-    r"all\s+rights\s+reserved|nonexclusive[\s-]?distrib|\bgpl\b|\bagpl\b|\blgpl\b|\bsspl\b|\bgfdl\b",
+    r"non[\s-]?commercial|\bby[\s_-]*nc\b|\bnc[\s_-]*sa\b|\bnc[\s_-]*nd\b|no[\s-]?deriv|\bby[\s_-]*nd\b|"
+    r"all\s+rights\s+reserved|proprietary|nonexclusive[\s-]?distrib|"
+    r"\ba?gpl(?:v?\d+(?:\.\d+)?)?\b|\blgpl(?:v?\d+(?:\.\d+)?)?\b|\bsspl\b|\bgfdl\b|\bmpl(?:[\s-]?2(?:\.0)?)?\b",
     re.I,
 )
 _ALLOWED_LICENCE_RE = re.compile(
@@ -143,12 +144,9 @@ def _iter_shard_lines(path: Path) -> Iterator[str]:
 
 def _forget_cached(path: Path) -> None:
     """Remove a downloaded Hugging Face shard from the cache once consumed to keep disk usage bounded."""
-    blob = path.resolve()
-    for p in (blob, path):
-        try:
-            p.unlink()
-        except FileNotFoundError:
-            pass
+    from nothingup.corpus.sources.bulk import hf_evict
+
+    hf_evict(path)
 
 
 class CommonPileOpen:
@@ -218,9 +216,10 @@ class CommonPileOpen:
         valid_day = day if day and day[:2] in ("17", "18", "19", "20") else None
         return full, valid_day
 
-    def records(self, *, prune_cache: bool = False) -> Iterator[tuple[str, str | None]]:
+    def records(self, *, prune_cache: bool = True) -> Iterator[tuple[str, str | None]]:
         for file in self._shard_files():
             path = hf_download(self.repo, file)
+            completed = False
             try:
                 for line in _iter_shard_lines(path):
                     try:
@@ -230,13 +229,17 @@ class CommonPileOpen:
                     got = self.process_row(r)
                     if got is not None:
                         yield got
+                completed = True
+            except OSError:
+                continue
             finally:
-                if prune_cache:
+                # Only evict when the shard was read to EOF (not on early generator close from `--limit`).
+                if prune_cache and completed:
                     _forget_cached(path)
 
-    def books(self, *, limit: int | None = None, offset: int = 0, prune_cache: bool = False, **_):
+    def books(self, *, limit: int | None = None, offset: int = 0, prune_cache: bool = True, dry_run: bool = False, **_):
         yield from pack(
-            self.records(prune_cache=prune_cache),
+            self.records(prune_cache=prune_cache and not dry_run),
             key=self.key,
             prefix=self.prefix,
             name=self.name,

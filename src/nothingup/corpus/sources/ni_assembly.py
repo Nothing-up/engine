@@ -17,5 +17,6 @@ NiAssembly = VolumeDirSource(
     default_author="Northern Ireland Assembly Official Report",
     author_field="body",
     extra_fields=("date",),
+    pack=True,
 )
 register_bulk(NiAssembly)

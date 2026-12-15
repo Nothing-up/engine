@@ -445,7 +445,6 @@ _NASA_PD_TYPES: frozenset[str] = frozenset(
     {
         "NO_COPYRIGHT",
         "PUBLIC_DOMAIN",
-        "GOVT_USE",
         "GOVERNMENT_WORK",
         "US_GOV_WORK",
         "NO_COPYRIGHT_WORK_OF_US_GOV",
@@ -578,8 +577,8 @@ def _nz_legislation_pieces(base: Path) -> Iterator[str]:
 # ------------------------------------------------------------------------------------------------ 6. Australian PC Reports
 
 
-_CC_BY_OK_RE = re.compile(r"cc[\s-]?by|creative\s+commons\s+attribution", re.I)
-_NC_OR_ND_RE = re.compile(r"non[\s-]?commercial|by-nc|no[\s-]?deriv|by-nd|all\s+rights\s+reserved", re.I)
+_CC_BY_OK_RE = re.compile(r"cc[\s-]?by\b(?!\s*[-_\s]?(?:sa|nc|nd)\b)|creative\s+commons\s+attribution\b(?!.*share[\s-]?alike)", re.I)
+_NC_OR_ND_RE = re.compile(r"non[\s-]?commercial|\bby[\s_-]*nc\b|no[\s-]?deriv|\bby[\s_-]*nd\b|\bby[\s_-]*sa\b|share[\s-]?alike|all\s+rights\s+reserved", re.I)
 
 
 def is_au_cc_by_record(rec: dict[str, Any]) -> bool:
@@ -587,6 +586,16 @@ def is_au_cc_by_record(rec: dict[str, Any]) -> bool:
     if _NC_OR_ND_RE.search(lic):
         return False
     return bool(_CC_BY_OK_RE.search(lic))
+
+
+def is_nist_public_domain(rec: dict[str, Any]) -> bool:
+    """US Gov public-domain gate for NIST publications (rejects explicit third-party copyright/NC/ND)."""
+    if rec.get("copyright_restricted") is True:
+        return False
+    lic = str(rec.get("licence") or rec.get("license") or rec.get("copyright_notice") or "").strip()
+    if _NASA_COPYRIGHT_BLOCK_RE.search(lic):
+        return False
+    return True
 
 
 # ------------------------------------------------------------------------------------------------ 7. Wiktionary XML Dump
@@ -724,7 +733,7 @@ def _pieces_for_key(key: str) -> Iterator[str]:
     if key == "sci-nasa-ntrs":
         return _jsonl_document_pieces(base, gate=is_nasa_ntrs_public_domain, label="NASA NTRS")
     if key == "sci-nist-pubs":
-        return _jsonl_document_pieces(base, label="NIST Publications")
+        return _jsonl_document_pieces(base, gate=is_nist_public_domain, label="NIST Publications")
     if key == "gov-nz-legislation":
         return _nz_legislation_pieces(base)
     if key == "gov-au-pc-reports":
@@ -746,6 +755,8 @@ class ExpansionSource:
         self.name = s["name"]
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_) -> Iterator[BulkBook]:
+        if limit is not None and limit <= 0:
+            return
         seen = 0
         for i, book in enumerate(_pack_volumes(self.key, _pieces_for_key(self.key))):
             if i < offset:

@@ -29,6 +29,8 @@ def pack(
     limit: int | None = None,
     target: int = TARGET_CHARS,
 ) -> Iterator[BulkBook]:
+    if limit is not None and limit <= 0:
+        return
     n = seen = 0
     docs: list[str] = []
     chars = 0
@@ -64,7 +66,7 @@ def pack(
             if limit is not None and seen >= limit:
                 return
         docs, chars, lo, hi = [], 0, None, None
-    if docs:
+    if docs and (limit is None or seen < limit):
         n += 1
         if n > offset:
             yield volume()
@@ -75,7 +77,7 @@ def registered_ids(source: str) -> set[str]:
     document at a time can be packed from where it stopped without taking a record twice."""
     from sqlalchemy import text
 
-    from nothingup.corpus import _protocols
+    from nothingup.kernel import protocols as _protocols
 
     with _protocols.get_hook("store_mod")().session() as s:
         return {r[0] for r in s.execute(text("SELECT id FROM library.documents WHERE source = :s"), {"s": source})}

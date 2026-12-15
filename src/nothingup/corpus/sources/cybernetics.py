@@ -152,6 +152,8 @@ def settle_licence(openalex: str, text: str) -> tuple[str | None, str]:
     sa = found["sa"] or openalex.endswith("-sa")
     if openalex in ("cc0", "public-domain") and found["zero"] and not (nc or sa):
         return "cc0", "public domain or CC0, by OpenAlex and the paper"
+    if not (found["by"] or found["zero"]):
+        return None, "the paper's text does not name CC BY or CC0 (e.g. generic public-domain mention)"
     fam = "cc-by-nc-sa" if nc and sa else "cc-by-nc" if nc else "cc-by-sa" if sa else "cc-by"
     return fam, f"OpenAlex {openalex}; the paper's text agrees or is stricter"
 
@@ -424,7 +426,13 @@ def fetch_papers(cap: int = CAP_BYTES, limit: int | None = None, log=print) -> d
             break
         if "family" not in rec:
             rec["left_out"] = why
-        p.write_text(json.dumps(rec), encoding="utf-8")
+            # Don't permanently blacklist papers whose only failure was a transient network/429/5xx error.
+            if any(tok in (why or "").lower() for tok in ("http 429", "http 500", "http 502", "http 503", "http 504", "timeout", "timed out", "connect")):
+                counts["transient"] = counts.get("transient", 0) + 1
+                continue
+        from nothingup.corpus.sources.base import atomic_write_text
+
+        atomic_write_text(p, json.dumps(rec))
         k = rec.get("family") or "left out"
         counts[k] = counts.get(k, 0) + 1
         got += "family" in rec
@@ -683,11 +691,16 @@ def count() -> dict:
             "papers_kept": dict(Counter(r["family"] for r in papers()))}  # fmt: skip
 
 
-LISTS = {"lists/cybernetics-open-v1.csv": "papers", "lists/cybernetics-arxiv-v1.csv": "arxiv"}
+LISTS = {
+    "lists/cybernetics-open-commercial-v1.csv": ("papers", False),
+    "lists/cybernetics-open-nc-v1.csv": ("papers", True),
+    "lists/cybernetics-arxiv-commercial-v1.csv": ("arxiv", False),
+    "lists/cybernetics-arxiv-nc-v1.csv": ("arxiv", True),
+}
 
 
 def write_lists(log=print) -> dict[str, int]:
-    """The house CSVs of the books the gate registered: the open papers with the Ashby edition, and arXiv's."""
+    """The house CSVs of the books the gate registered, strictly split into commercial vs NC (lab-only)."""
     import csv
 
     from nothingup.corpus import manifest
@@ -696,8 +709,13 @@ def write_lists(log=print) -> dict[str, int]:
     books = sorted((b for b in manifest.all_books() if b.source in FAMILIES),
                    key=lambda b: (order.index(b.source), b.id))  # fmt: skip
     out = {}
-    for path, kind in LISTS.items():
-        rows = [b for b in books if FAMILIES[b.source]["kind"] in ((kind, "edition") if kind == "papers" else (kind,))]
+    for path, (kind, is_nc) in LISTS.items():
+        kinds = (kind, "edition") if kind == "papers" else (kind,)
+        rows = [
+            b
+            for b in books
+            if FAMILIES[b.source]["kind"] in kinds and bool(FAMILIES[b.source].get("nc")) == is_nc
+        ]
         if not rows:
             continue
         with paths.resolve(path).open("w", newline="", encoding="utf-8") as f:

@@ -17,5 +17,7 @@ RcHearings = VolumeDirSource(
     author_field="commission",
     extra_fields=("type", "commission", "date"),
     bool_fields=("sensitive",),
+    skip_sensitive=True,
+    pack=True,
 )
 register_bulk(RcHearings)

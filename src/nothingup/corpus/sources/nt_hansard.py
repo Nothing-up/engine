@@ -17,5 +17,6 @@ NtHansard = VolumeDirSource(
     volumes_glob="volumes*.json",
     sort_by_date=True,
     extra_fields=("type", "assembly", "date"),
+    pack=True,
 )
 register_bulk(NtHansard)

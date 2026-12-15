@@ -28,30 +28,26 @@ UA = "ThorpBooks/0.1 (https://github.com/Nothing-up/engine; book intake)"
 
 
 def _get(params: dict) -> dict:
-    """One API call, spaced and patient: Wikisource answers 429 to a client that asks faster than about one request
-    every two seconds (21 November), so a 429 waits and asks again rather than ending the gather."""
-    import time
+    """One API call via shared `base.http_get` with per-host pacing, 429/5xx retries, and backoff."""
+    from nothingup.corpus.sources.base import http_get
 
-    import httpx
-
-    for attempt in range(6):
-        time.sleep(2.0)
-        r = httpx.get(API, params={**params, "format": "json"}, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
-        if r.status_code != 429:
-            break
-        time.sleep(15 * (attempt + 1))
+    r = http_get(API, params={**params, "format": "json"}, headers={"User-Agent": UA}, timeout=60, interval=2.0, retries=6)
     r.raise_for_status()
     return r.json() or {}
 
 
 def _members(category: str, limit: int | None, offset: int) -> tuple[list[str], list[str]]:
-    """One category's pages and its subcategories (one level), keyless."""
+    """One category's mainspace (ns=0) pages and its subcategories (ns=14, one level), keyless."""
     pages, subs, cont = [], [], {}
     while True:
-        data = _get({"action": "query", "list": "categorymembers", "cmtitle": category, "cmlimit": 50, **cont})
+        data = _get({"action": "query", "list": "categorymembers", "cmtitle": category, "cmlimit": 250, **cont})
         for m in ((data.get("query") or {}).get("categorymembers") or []):
-            (subs if m.get("ns") == 14 else pages).append(m["title"])
-        if "continue" not in data or (limit and len(pages) >= offset + limit):
+            ns = m.get("ns")
+            if ns == 14:
+                subs.append(m["title"])
+            elif ns == 0:
+                pages.append(m["title"])
+        if "continue" not in data or (limit is not None and len(pages) >= offset + limit):
             break
         cont = data["continue"]
     return pages, subs
@@ -59,6 +55,8 @@ def _members(category: str, limit: int | None, offset: int) -> tuple[list[str], 
 
 def _category_pages(limit: int | None, offset: int) -> list[str]:
     """The pages under the portal's categories (one subcategory level), in order."""
+    if limit is not None and limit <= 0:
+        return []
     out: list[str] = []
     for category in CATEGORIES:
         pages, subs = _members(category, limit, offset)
@@ -66,16 +64,16 @@ def _category_pages(limit: int | None, offset: int) -> list[str]:
         for sub in subs:
             subpages, _ = _members(sub, limit, offset)
             out += subpages
-            if limit and len(out) >= offset + limit:
+            if limit is not None and len(out) >= offset + limit:
                 break
-        if limit and len(out) >= offset + limit:
+        if limit is not None and len(out) >= offset + limit:
             break
     seen, unique = set(), []
     for t in out:
         if t not in seen:
             seen.add(t)
             unique.append(t)
-    return unique[offset : offset + limit if limit else None]
+    return unique[offset : offset + limit if limit is not None else None]
 
 
 def _extract(title: str) -> str:
@@ -116,11 +114,20 @@ class Wikisource:
     unsigned = False
 
     def books(self, *, limit: int | None = None, offset: int = 0, titles: str = "", **_):
+        from urllib.parse import quote
+
+        if limit is not None and limit <= 0:
+            return
         if titles:  # named pages (21 November: the Library's wings), not the Australian portal's walk
             yield from self._named(titles, limit, offset)
             return
         for title in _category_pages(limit, offset):
-            text = _clean(_extract(title))
+            try:
+                text = _clean(_extract(title))
+                if len(text) < 2000:
+                    text = _clean(_parsed(title))
+            except Exception:  # noqa: BLE001
+                continue
             if len(text) < 500:
                 continue
             m = re.search(r"\b(1[5-9]\d{2})\b", title)
@@ -130,24 +137,31 @@ class Wikisource:
                 authors="",  # the page's metadata carries it; the gate's title check still applies
                 language="en",
                 published=int(m.group(1)) if m else None,
-                origin=f"https://en.wikisource.org/wiki/{title.replace(' ', '_')}",
+                origin=f"https://en.wikisource.org/wiki/{quote(title.replace(' ', '_'), safe=':/()')}",
                 text=text,
                 extra={"source": KEY, "page": title},
             )
 
 
     def _named(self, path: str, limit: int | None, offset: int):
+        from urllib.parse import quote
+
         from nothingup.corpus.sources.bulk import read_titles
 
-        for title, author, year in read_titles(path)[offset : offset + limit if limit else None]:
-            text = _clean(_extract(title))
-            if len(text) < 2000:  # a header over transcluded scans: read the rendered page instead
-                text = _clean(_parsed(title))
+        if limit is not None and limit <= 0:
+            return
+        for title, author, year in read_titles(path)[offset : offset + limit if limit is not None else None]:
+            try:
+                text = _clean(_extract(title))
+                if len(text) < 2000:  # a header over transcluded scans: read the rendered page instead
+                    text = _clean(_parsed(title))
+            except Exception:  # noqa: BLE001
+                continue
             if len(text) < 500:
                 continue
             yield BulkBook(
                 ident=safe_id(title), title=title, authors=author, language="en", published=year,
-                origin=f"https://en.wikisource.org/wiki/{title.replace(' ', '_')}", text=text,
+                origin=f"https://en.wikisource.org/wiki/{quote(title.replace(' ', '_'), safe=':/()')}", text=text,
                 extra={"source": KEY, "page": title},
             )
 

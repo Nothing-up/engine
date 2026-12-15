@@ -90,7 +90,7 @@ def _year(meta: dict) -> int | None:
         v = meta.get(k)
         if isinstance(v, list):
             v = v[0] if v else None
-        m = re.search(r"(?<!\d)(1[0-9]{3})(?!\d)", str(v or ""))
+        m = re.search(r"(?<!\d)(1[0-9]{3}|20[0-9]{2})(?!\d)", str(v or ""))
         if m:
             year = int(m.group(1))
             if 1000 <= year <= 2100:
@@ -99,7 +99,8 @@ def _year(meta: dict) -> int | None:
 
 
 def _one(v) -> str:
-    return (v[0] if isinstance(v, list) and v else v) or ""
+    val = (v[0] if isinstance(v, list) and v else v)
+    return "" if val is None else str(val)
 
 
 class ArchiveSource:
@@ -107,27 +108,32 @@ class ArchiveSource:
     prefix = "ia-"
 
     def fetch(self, ident: str) -> Fetched:
+        from urllib.parse import quote
+
+        from nothingup.corpus.sources.bulk import iso_language
+
         r = http_get(f"https://archive.org/metadata/{ident}")
         r.raise_for_status()
         md = r.json()
         meta = md.get("metadata", {})
         files = [f["name"] for f in md.get("files", [])]
         txt = next((f for f in files if f.endswith("_djvu.txt")), None) or next(
-            (f for f in files if f.endswith(".txt")), None
+            (f for f in files if f.endswith(".txt") and not f.endswith("_meta.txt")), None
         )
         if txt is None:
             raise LookupError(f"archive item {ident} has no text file")
-        body = http_get(f"https://archive.org/download/{ident}/{txt}")
+        body = http_get(f"https://archive.org/download/{ident}/{quote(txt, safe='/')}")
         body.raise_for_status()
-        lang = _one(meta.get("language")).lower()
+        lang_raw = _one(meta.get("language")).lower()
+        lang = iso_language(lang_raw) or "en"
         text = clean(body.content.decode("utf-8", errors="replace"))
         year = _year(meta)
-        if year is not None and year < 1800:
+        if year is not None and year < 1800 and lang == "en":
             text = fix_long_s(text, lexicon())
         return Fetched(
             title=_one(meta.get("title")),
             author=_one(meta.get("creator")),
-            language="en" if lang in ("", "eng", "english", "en") else lang,
+            language=lang,
             text=text,
             published=year,
             origin=f"https://archive.org/details/{ident}",

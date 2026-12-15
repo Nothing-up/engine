@@ -20,6 +20,9 @@ request every two seconds per host.
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +37,36 @@ from nothingup.kernel.errors import NotFound
 
 REQUEST_INTERVAL_S = 2.0
 _last: dict[str, float] = {}
+_last_lock = threading.Lock()
+
+
+def atomic_write_bytes(dest: Path, data: bytes) -> Path:
+    """Write `data` to `dest` atomically via a same-directory temp file + replace."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".part", dir=str(dest.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def atomic_write_text(dest: Path, text: str, encoding: str = "utf-8") -> Path:
+    return atomic_write_bytes(dest, text.encode(encoding))
+
+
+def _retry_delay(resp: httpx.Response | None, attempt: int, interval: float) -> float:
+    if resp is not None:
+        ra = (resp.headers.get("Retry-After") or "").strip() if hasattr(resp, "headers") and resp.headers else ""
+        if ra.isdigit():
+            return min(120.0, float(int(ra)))
+    if interval <= 0:
+        return 0.0
+    return min(60.0, max(interval, 1.0) * (2**attempt))
 
 
 def http_get(
@@ -45,17 +78,19 @@ def http_get(
     interval: float = REQUEST_INTERVAL_S,
     retries: int = 4,
 ) -> httpx.Response:
-    """GET with the project's User-Agent, per-host rate limiting, and retries on transport errors and 5xx."""
+    """GET with project User-Agent, thread-safe per-host pacing, and retries on transport errors, 429, and 5xx."""
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
     req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
     host = urlparse(url).netloc
     r: httpx.Response | None = None
     for attempt in range(max(1, retries)):
-        wait = interval - (time.monotonic() - _last.get(host, 0.0))
-        if wait > 0:
-            time.sleep(wait)
-        _last[host] = time.monotonic()
+        if interval > 0:
+            with _last_lock:
+                wait = interval - (time.monotonic() - _last.get(host, 0.0))
+                if wait > 0:
+                    time.sleep(wait)
+                _last[host] = time.monotonic()
         try:
             r = httpx.get(
                 url,
@@ -67,9 +102,16 @@ def http_get(
         except httpx.TransportError:
             if attempt == retries - 1:
                 raise
+            delay = _retry_delay(None, attempt, interval)
+            if delay > 0:
+                time.sleep(delay)
             continue
-        if r.status_code < 500 or attempt == retries - 1:
-            return r
+        if (r.status_code == 429 or r.status_code >= 500) and attempt < retries - 1:
+            delay = _retry_delay(r, attempt, interval)
+            if delay > 0:
+                time.sleep(delay)
+            continue
+        return r
     assert r is not None
     return r
 
@@ -82,22 +124,37 @@ def http_stream_to_file(
     timeout: float = 600,
     atomic: bool = True,
     chunk_size: int = 1 << 20,
+    retries: int = 3,
 ) -> Path:
-    """Stream a large corpus archive to `dest` with `httpx`, optionally writing atomically via `.part`."""
+    """Stream a large corpus archive to `dest` with `httpx`, retries on transient errors, and atomic `.part` cleanup."""
     from nothingup.corpus.sources.gutenberg import USER_AGENT
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
     target = dest.with_suffix(dest.suffix + ".part") if atomic else dest
-    with httpx.stream(
-        "GET", url, headers=req_headers, timeout=timeout, follow_redirects=True
-    ) as r:
-        r.raise_for_status()
-        with target.open("wb") as f:
-            for chunk in r.iter_bytes(chunk_size):
-                f.write(chunk)
-    if atomic:
-        target.replace(dest)
+    for attempt in range(max(1, retries)):
+        try:
+            with httpx.stream(
+                "GET", url, headers=req_headers, timeout=timeout, follow_redirects=True
+            ) as r:
+                if (r.status_code == 429 or r.status_code >= 500) and attempt < retries - 1:
+                    delay = _retry_delay(r, attempt, 1.0)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                r.raise_for_status()
+                with target.open("wb") as f:
+                    for chunk in r.iter_bytes(chunk_size):
+                        f.write(chunk)
+            if atomic:
+                target.replace(dest)
+            return dest
+        except Exception:
+            if atomic:
+                target.unlink(missing_ok=True)
+            if attempt == retries - 1:
+                raise
+            time.sleep(min(30.0, 2.0 * (2**attempt)))
     return dest
 
 
@@ -290,15 +347,16 @@ def register_text(
     set_name: str = "recipe",
     observe: bool = True,
     how: str = "thorp fetch",
+    known_new: bool | None = None,
 ) -> manifest.Book:
     """The one writer of a fetched book: its text in data/texts/<source>/, its row in the manifest.
     `register_fetched` is this for an item fetcher; a bulk source (thorp/sources/bulk.py) names its own
     book id because its identifier is not a `<source>:<identifier>` ref."""
-    new = manifest.get(book_id) is None
+    new = known_new if known_new is not None else (manifest.get(book_id) is None)
     path = paths.texts_dir(key) / f"{book_id}.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f.text, encoding="utf-8")
     data = f.text.encode("utf-8")
+    path.write_bytes(data)
     book = manifest.Book(
         id=book_id,
         source=key,
@@ -310,6 +368,7 @@ def register_text(
         chars=len(f.text),
         bytes=len(data),
         sha1=hashlib.sha1(data).hexdigest(),
+        sha256=hashlib.sha256(data).hexdigest(),
         fetched_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
         set=set_name,
     )

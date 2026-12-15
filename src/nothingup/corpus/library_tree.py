@@ -733,6 +733,83 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "royal-commissions": [P(f"{HARM}/royal-commissions")],
     "esafety": [P(f"{HARM}/child-safety")],
     "childsafety": [P(f"{HARM}/child-safety")],
+    # Character wing expansion — Levers 2-5 + South African TRC (15 December)
+    "char-au-inquiries": [
+        P(f"{HARM}/royal-commissions"),
+        S(f"{SOC}/politics-and-government", 0.7),
+        S(f"{AU}/spoken-record", 0.6),
+    ],
+    "char-us-tribunals-oversight": [
+        P(f"{HARM}/evil"),
+        S(f"{HIST}/primary-record", 0.8),
+        S(f"{SOC}/law", 0.7),
+    ],
+    "char-uk-inquiries": [
+        P(f"{HARM}/royal-commissions"),
+        S(f"{SOC}/politics-and-government", 0.7),
+    ],
+    "char-intl-human-rights": [
+        P(f"{HARM}/evil"),
+        S(f"{CHAR}/compass", 0.8),
+        S(f"{SOC}/law", 0.8),
+    ],
+    "char-za-trc-report": [
+        P(f"{HARM}/evil"),
+        S(f"{HARM}/royal-commissions", 0.8),
+        S(f"{HIST}/asia-africa-pacific", 0.7),
+    ],
+    "char-za-trc-hearings": [
+        P(f"{HARM}/evil"),
+        S(f"{HARM}/royal-commissions", 0.8),
+        S(f"{SPEECH}/hearings-and-committees", 0.7),
+    ],
+    "char-za-trc-decisions": [
+        P(f"{HARM}/evil"),
+        S(f"{CHAR}/compass", 0.7),
+        S(f"{SOC}/law", 0.8),
+    ],
+    "char-oa-ethics-philosophy": [
+        P(f"{CHAR}/compass"),
+        S(f"{CHAR}/character", 0.7),
+    ],
+    "char-open-philosophy-books": [
+        P(f"{CHAR}/character"),
+        S(f"{CHAR}/compass", 0.8),
+        S(f"{EXPLAIN}/explanations", 0.6),
+    ],
+    "char-wikisource-character": [
+        P(f"{CHAR}/character"),
+        S(f"{EXPLAIN}/explanations", 0.7),
+        S(f"{CHAR}/voltaire", 0.6),
+    ],
+    "char-se-character-forums": [
+        P(f"{CHAR}/caring-more"),
+        S(f"{CHAR}/character", 0.7),
+        S(f"{QA}/forum-questions", 0.7),
+    ],
+    "char-safety-wildjailbreak": [
+        P(f"{RATE}/open-safety"),
+        S(f"{CHAR}/compass", 0.6),
+    ],
+    "char-safety-aegis": [
+        P(f"{RATE}/open-safety"),
+        S(f"{RATE}/ratings", 0.6),
+    ],
+    "char-safety-pku-nc": [P(f"{RATE}/open-safety")],
+    "char-who-she-is-synth": [P("character/who-she-is/identity")],
+    "char-traits-dialogues": [
+        P(f"{CHAR}/character"),
+        S(f"{RATE}/open-safety", 0.7),
+    ],
+    "char-ratings-synth": [P(f"{RATE}/ratings")],
+    "char-authors-explained": [
+        P(f"{EXPLAIN}/explanations"),
+        S(f"{CHAR}/character", 0.7),
+    ],
+    "char-moral-reasoning": [
+        P(f"{CHAR}/compass"),
+        S(f"{HARM}/evil", 0.7),
+    ],
 }
 
 # Dolma 3's mix names each shard for its WebOrganizer topic (common_crawl-health, olmocr_science_pdfs-health): the
@@ -1393,8 +1470,8 @@ CHARACTER_SHELF_RULES: tuple[tuple[str, str, float], ...] = (
     # 2. Child safety & children's protection / welfare
     (
         f"{HARM}/child-safety",
-        r"\b(child safety|child protection|child welfare|safeguarding children|rights of the child|"
-        r"prevention of cruelty to children|online safety|cyberbullying|esafety)\b",
+        r"\b(child[- ]?safety|child[- ]?safe|child protection|child welfare|safeguarding children|"
+        r"rights of the child|prevention of cruelty to children|online safety|cyberbullying|esafety)\b",
         0.75,
     ),
     # 3. Harm, evil, trials, abolition, tyranny & institutional accountability
@@ -1522,6 +1599,11 @@ PREFIX_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
     ("aul-breadth-", f"{LOGIC}/reasoning-lessons", 0.85),
     ("aul-autalk-", f"{ABOUT}/working-together", 0.9),
     ("aul-ratings-", f"{RATE}/ratings", 0.9),
+    ("char-whosyn-", "character/who-she-is/identity", 0.95),
+    ("char-trtsyn-", f"{CHAR}/character", 0.95),
+    ("char-ratsyn-", f"{RATE}/ratings", 0.95),
+    ("char-authexp-", f"{EXPLAIN}/explanations", 0.95),
+    ("char-morrsn-", f"{CHAR}/compass", 0.95),
     ("aul-game-", f"{EVERY}/entertainment-and-games", 0.85),
     ("sci-", f"{SCI}/science-on-the-web", 0.85),
     ("arc-", f"{SCI}/science-on-the-web", 0.85),

@@ -319,7 +319,13 @@ def fetch(log=print) -> dict:
             pacer.wait()
             try:
                 with urllib.request.urlopen(req, timeout=180) as resp:
-                    data = resp.read()
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    body = resp.read()
+                    # Detect HTML rate-limit / CAPTCHA pages returned with HTTP 200 so we never blacklist valid papers as .none
+                    head = body[:512].lstrip().lower()
+                    if "text/html" in ctype or head.startswith((b"<!doctype html", b"<html")):
+                        raise RuntimeError("HTML rate-limit/block page returned instead of e-print")
+                    data = body
                 break
             except urllib.error.HTTPError as e:
                 if e.code in (404, 410):  # withdrawn or gone: marked like a PDF-only paper, so its archive can complete
@@ -409,7 +415,7 @@ def arxiv_id_from_bulk_member(member_name: str) -> str | None:
         `2301/2301.01234.pdf` -> `2301.01234`
     """
     stem = Path(member_name).name
-    for suffix in (".tar.gz", ".gz", ".pdf", ".ps.gz"):
+    for suffix in (".tar.gz", ".ps.gz", ".gz", ".pdf"):
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
             break
@@ -447,15 +453,19 @@ def ingest_bulk_tar(tar_path: Path, *, open_ids: set[str] | None = None, log=pri
             if held(aid):
                 tally["already_held"] += 1
                 continue
-            f = tar.extractfile(member)
-            if f is None:
-                continue
-            data = f.read()
             if member.name.lower().endswith(".pdf"):
                 none_path(aid).write_bytes(b"")
                 tally["marked_none"] += 1
                 continue
-            n = keep_tex(aid, data)
+            f = tar.extractfile(member)
+            if f is None:
+                continue
+            with f:
+                data = f.read()
+            try:
+                n = keep_tex(aid, data)
+            except Exception:  # noqa: BLE001
+                continue
             if n:
                 tally["kept_tex"] += 1
                 tally["bytes_kept"] += n

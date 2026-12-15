@@ -142,10 +142,13 @@ def keep_text(row: dict) -> str | None:
 
 
 def shard_tag(file: str) -> str:
-    """A shard's short name for its volumes' idents: the folder and file stem, e.g.
-    `data/cranemath/shard_00000154-withid.jsonl.zst` -> `cranemath.shard_00000154-withid`."""
+    """A shard's short name for its volumes' idents: collision-safe even when long paths truncate past 100 chars."""
     folder, name = file.split("/")[-2:]
-    return safe_id(f"{folder}.{name.removesuffix('.jsonl.zst')}", limit=100)
+    raw = safe_id(f"{folder}.{name.removesuffix('.jsonl.zst')}", limit=250)
+    if len(raw) <= 100 and len(file.split("/")) <= 3:
+        return raw
+    h = hashlib.sha1(file.encode("utf-8")).hexdigest()[:8]
+    return f"{raw[:91]}-{h}"
 
 
 class Dolma3:
@@ -178,16 +181,24 @@ class Dolma3:
             extra={"source": self.key, "rows": len(docs), "shard": tag},
         )
 
-    def books(self, *, limit: int | None = None, offset: int = 0, keep_cache: bool = False, **_) -> Iterator[BulkBook]:
-        """Volumes, shard by shard, skipping the shards in the ledger. `limit` counts volumes and is checked at a
-        shard's edge, so a shard is always finished (a gather takes a little more than `limit`). A gather killed inside
-        a shard leaves it out of the ledger: the next one reads it again and counts its volumes as known. `offset`
-        skips that many volumes first."""
+    def books(
+        self,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        keep_cache: bool = False,
+        dry_run: bool = False,
+        **_,
+    ) -> Iterator[BulkBook]:
+        """Volumes, shard by shard, skipping completed shards in the ledger. Respects `limit` per volume and
+        never mutates the ledger or deletes HF cache during `--dry-run` or partial shard exits."""
+        from nothingup.corpus.sources.bulk import hf_evict
+
+        if limit is not None and limit <= 0:
+            return
         done = done_shards(self.key)
         seen = skipped = 0
         files = self.shards()
-        # a second runner on the same source reads from the far end (Justin, 10 December: "add a second Mix runner"):
-        # the two meet in the middle, where at most a shard is read twice and its volumes come back "already here"
         if os.environ.get("NOTHINGUP_SHARDS_REVERSE") == "1":
             files = files[::-1]
         for file in files:
@@ -198,14 +209,14 @@ class Dolma3:
                 return
             path = hf_download(self.repo, file)
             n, docs, chars, kept = 0, [], 0, set()
+            shard_skipped_any = False
+            shard_complete = True
             for row in read_rows(path):
                 if self.row_ok is not None and not self.row_ok(row):
                     continue
                 t = keep_text(row)
                 if not t:
                     continue
-                # Ai2 upsamples its best pages (the Mix repeats some up to 6 times in one shard): the Library keeps
-                # one copy, and a voyage's mixer decides how often it is read (the passes cap, 26 November)
                 h = hashlib.sha1(t.encode("utf-8")).digest()
                 if h in kept:
                     continue
@@ -217,21 +228,28 @@ class Dolma3:
                 n += 1
                 if skipped < offset:
                     skipped += 1
+                    shard_skipped_any = True
                 else:
                     yield self._volume(tag, n, docs)
                     seen += 1
+                    if limit is not None and seen >= limit:
+                        shard_complete = False
+                        docs, chars = [], 0
+                        break
                 docs, chars = [], 0
-            if docs:
+            if shard_complete and docs:
                 n += 1
                 if skipped < offset:
                     skipped += 1
+                    shard_skipped_any = True
                 else:
                     yield self._volume(tag, n, docs)
                     seen += 1
-            # the gather has taken every volume of this shard (the generator only resumes after the last one)
-            _mark_done(self.key, tag, n)
-            if not keep_cache:
-                _forget(path)
+            # Only mark done and evict when the whole shard was consumed in a real (non-dry-run) gather.
+            if shard_complete and not dry_run and not shard_skipped_any:
+                _mark_done(self.key, tag, n)
+                if not keep_cache:
+                    hf_evict(path)
 
 
 SOURCES = (

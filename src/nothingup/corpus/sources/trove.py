@@ -72,14 +72,18 @@ def _sleep() -> None:
 def _get(url: str, params: dict) -> dict:
     import httpx
 
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
+    from nothingup.corpus.sources.base import http_get
 
     # the key travels in the X-API-KEY header, which Trove's v3 API accepts as well as the `key` parameter: a
     # query string is logged by proxies and printed in exception text (18 November, audit 2.5)
     key = _key()
     params = {"encoding": "json", **params}
     try:
-        r = httpx.get(url, params=params, headers={"User-Agent": USER_AGENT, "X-API-KEY": key}, timeout=120, follow_redirects=True)
+        interval = max(0.0, float(os.environ.get(SLEEP_ENV, "0.25")))
+    except ValueError:
+        interval = 0.25
+    try:
+        r = http_get(url, params=params, headers={"X-API-KEY": key}, timeout=120, interval=interval, retries=5)
         r.raise_for_status()
     except httpx.HTTPError as e:
         raise httpx.HTTPError(str(e).replace(key, "***")) from None  # never the key in an exception, whichever way it got there
@@ -129,15 +133,19 @@ def _find_text(value) -> str:
 
 
 def _text(article: dict) -> str:
+    from nothingup.corpus.sources.webtext import html_to_text
+
     text = article.get("articleText") or article.get("text") or ""
-    if isinstance(text, str) and text.strip():
-        return text.strip()
-    article_id = str(article.get("id") or "").strip()
-    if not article_id:
-        return ""
-    _sleep()
-    detail = _get(f"{API}/newspaper/{article_id}", {"include": "articletext"})
-    return _find_text(detail).strip()
+    if not (isinstance(text, str) and text.strip()):
+        article_id = str(article.get("id") or "").strip()
+        if not article_id:
+            return ""
+        detail = _get(f"{API}/newspaper/{article_id}", {"include": "articletext"})
+        text = _find_text(detail)
+    text = text.strip()
+    if "<" in text and ">" in text:
+        text = html_to_text(text)
+    return text.strip()
 
 
 class Trove:
@@ -147,55 +155,90 @@ class Trove:
     unsigned = True  # a masthead, not an author
     research_only = True  # full-text rights are the content owners'; the API terms cover metadata
 
-    def books(self, *, limit: int | None = None, offset: int = 0, **_):
+    def books(self, *, limit: int | None = None, offset: int = 0, packed: bool = True, **_):
+        from nothingup.corpus.sources.packing import pack
+
+        if limit is not None and limit <= 0:
+            return
         query = _query()
-        seen = 0
-        yielded = 0
-        start: str | None = "*"
-        while start is not None:
-            _sleep()
-            payload = _get(
-                f"{API}/result",
-                {
-                    "category": "newspaper",
-                    "q": query,
-                    "n": PAGE,
-                    "s": start,
-                    "bulkHarvest": "true",
-                    "include": "articletext",
-                },
-            )
-            for article in _article_list(payload):
-                seen += 1
-                if seen <= offset:
-                    continue
-                if limit is not None and yielded >= limit:
-                    return
-                status = str(article.get("status") or "").lower()
-                if status in ("coming soon", "withdrawn"):
-                    continue
-                text = _text(article)
-                if len(text) < MIN_TEXT:
-                    continue
-                date = str(article.get("date") or "")
-                year = int(date[:4]) if date[:4].isdigit() else None
-                ident = str(article.get("id") or "").strip()
-                if not ident:
-                    continue
-                title = str(article.get("heading") or article.get("title") or "Untitled article").strip()
-                origin = str(article.get("troveUrl") or f"https://trove.nla.gov.au/ndp/del/article/{ident}")
-                yield BulkBook(
-                    ident=safe_id(ident),
-                    title=title,
-                    authors="",
-                    language="en",
-                    published=year,
-                    origin=f"{origin} (Trove; check the article's rights)",
-                    text=text,
-                    extra={"source": KEY, "research_only": True, "licence": "Trove API Terms"},
+
+        def _iter_articles():
+            start: str | None = "*"
+            seen_cursors: set[str] = set()
+            while start is not None and start not in seen_cursors:
+                seen_cursors.add(start)
+                payload = _get(
+                    f"{API}/result",
+                    {
+                        "category": "newspaper",
+                        "q": query,
+                        "n": PAGE,
+                        "s": start,
+                        "bulkHarvest": "true",
+                        "include": "articletext",
+                    },
                 )
-                yielded += 1
-            start = _next_start(payload)
+                arts = _article_list(payload)
+                if not arts:
+                    break
+                for article in arts:
+                    status = str(article.get("status") or "").lower()
+                    if status in ("coming soon", "withdrawn"):
+                        continue
+                    try:
+                        text = _text(article)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if len(text) < MIN_TEXT:
+                        continue
+                    yield article, text
+                start = _next_start(payload)
+
+        if packed:
+            def _records():
+                for article, text in _iter_articles():
+                    title = str(article.get("heading") or article.get("title") or "Untitled article").strip()
+                    date = str(article.get("date") or "")[:10] or None
+                    yield f"== {title} ==\n\n{text}", date
+
+            yield from pack(
+                _records(),
+                key=KEY,
+                prefix="",
+                name=NAME,
+                authors="National Library of Australia (Trove newspapers)",
+                origin="https://trove.nla.gov.au/",
+                licence="Trove API Terms",
+                offset=offset,
+                limit=limit,
+            )
+            return
+
+        seen = yielded = 0
+        for article, text in _iter_articles():
+            seen += 1
+            if seen <= offset:
+                continue
+            date = str(article.get("date") or "")
+            year = int(date[:4]) if date[:4].isdigit() else None
+            ident = str(article.get("id") or "").strip()
+            if not ident:
+                continue
+            title = str(article.get("heading") or article.get("title") or "Untitled article").strip()
+            origin = str(article.get("troveUrl") or f"https://trove.nla.gov.au/ndp/del/article/{ident}")
+            yield BulkBook(
+                ident=safe_id(ident),
+                title=title,
+                authors="",
+                language="en",
+                published=year,
+                origin=origin,
+                text=text,
+                extra={"source": KEY, "research_only": True, "licence": "Trove API Terms"},
+            )
+            yielded += 1
+            if limit is not None and yielded >= limit:
+                return
 
 
 register_bulk(Trove())

@@ -17,5 +17,6 @@ PmTranscripts = VolumeDirSource(
     author_field="prime_minister",
     title_fallback="PM transcript {id}",
     extra_fields=("type", "date", "prime_minister"),
+    pack=True,
 )
 register_bulk(PmTranscripts)

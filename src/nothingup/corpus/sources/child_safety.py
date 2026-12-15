@@ -61,9 +61,9 @@ _CHROME = {"Print page", "Print", "Share", "You are here", "Home", "On this page
 
 
 def _get(url: str) -> str:
-    import httpx
+    from nothingup.corpus.sources.base import http_get
 
-    r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
+    r = http_get(url, headers={"User-Agent": UA}, timeout=60, interval=POLITE)
     r.raise_for_status()
     return r.text
 

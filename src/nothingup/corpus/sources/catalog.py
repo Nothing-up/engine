@@ -705,6 +705,63 @@ SOURCES += [
 ]
 
 
+# Character wing expansion — Levers 2-5 + South African TRC (15 December 2026)
+_CHAR_RULE = (
+    "the modern shelf: Character wing expansion across public inquiries & tribunals, South African TRC "
+    "(held pending legal read), open-access ethics/philosophy/Wikisource, commercial safety & trait "
+    "calibration, and Apache-2.0 grounded author commentaries; non-commercial and pending-legal-read "
+    "sources are strictly walled out of Commercial builds"
+)
+
+
+def _character_catalog_entries() -> list[dict]:
+    from nothingup.corpus.sources import (
+        character_distill,
+        character_humanities,
+        character_inquiries,
+        character_safety,
+    )
+
+    out: list[dict] = []
+    families = (
+        ("inquiries", character_inquiries.SOURCES, "scripts/character_fetch.py --source {k}"),
+        ("humanities", character_humanities.SOURCES, "scripts/character_fetch.py --source {k}"),
+        ("safety", character_safety.SOURCES, "scripts/character_fetch.py --source {k}"),
+        ("distill", character_distill.SOURCES, "scripts/character_distill.py --target {k}"),
+    )
+    for fam, tbl, cmd_tpl in families:
+        for k, s in tbl.items():
+            wall = s.get("wall", "")
+            rule = _CHAR_RULE + (f"; {wall}" if wall else "")
+            if k in ("char-who-she-is-synth", "char-traits-dialogues", "char-ratings-synth"):
+                access = f"deterministic first-party synthesizer ({k})"
+            else:
+                access = f"on the drive: data/sources/character/{fam}/{s['group']} ({cmd_tpl.format(k=k)})"
+            out.append(
+                {
+                    "key": k,
+                    "name": s["name"],
+                    "holds": s["holds"],
+                    "after_rule": rule,
+                    "licence": s["licence"],
+                    "access": access,
+                    "status": "admitted",
+                    "kind": "bulk",
+                    "adapter": k,
+                    "unsigned": True,
+                    "tokens": None,
+                    "books": None,
+                    "url": s["url"],
+                    "wall": wall,
+                    "how": f"uv run thorp gather {k} --set modern --allow-unsigned",
+                }
+            )
+    return out
+
+
+SOURCES += _character_catalog_entries()
+
+
 # Common Pile v0.1 high-value expansion (15 December 2026): strictly commercial-eligible `_filtered` subsets
 _CP_EXPANSION_RULE = (
     "the modern shelf: commercial-permissive Common Pile v0.1 `_filtered` subsets (arXiv all categories, "

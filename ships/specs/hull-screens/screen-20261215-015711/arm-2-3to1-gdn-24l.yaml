@@ -1,0 +1,345 @@
+name: screen-20261215-015711-arm-2-3to1-gdn-24l
+seed: 42
+data:
+  passes: 1
+  mix: rows
+  clean: marks-v1
+  turns: marks
+  licence: commercial
+  refuse:
+  - lists/hole-cards.csv
+  - lists/hole-cards-v2.csv
+  - lists/hole-cards-unseen.csv
+  - lists/hole-cards-au.csv
+  stages:
+  - name: english_probe
+    passes: 3
+    recipe: lists/50m-probe-v1.csv
+  - name: knowledge_edu
+    passes: 2
+    recipe: lists/library-v1/70m/open-education-web.csv
+  - name: skills_code
+    passes: 2
+    recipe: lists/50m-stack-edu-v1.csv
+  - name: skills_tools
+    passes: 2
+    recipe: lists/fc-xlam-v1.csv
+  - name: skills_reasoning
+    passes: 2
+    recipe: lists/50m-reasoning-pack3-au-v1.csv
+  - name: conversation_chat
+    passes: 1
+    recipe: lists/70m-chat-open-au-v1.csv
+  - name: character_safety
+    passes: 2
+    recipe: lists/70m-safety-open-au-v1.csv
+tokeniser:
+  kind: byte-bpe
+  vocab: 32768
+  byte_fallback: true
+  symbols:
+  - <bos>
+  - <eos>
+  - <question>
+  - <answer>
+  - <end>
+  - <tools>
+  - </tools>
+  - <tool_call>
+  - </tool_call>
+  - <tool_response>
+  - </tool_response>
+  - <think>
+  - </think>
+model:
+  family: gpt
+  preset: 100m
+  backend: torch
+  layers: 24
+  width: 512
+  heads: 4
+  kv_heads: 2
+  head_dim: 128
+  context: 2048
+  norm: rmsnorm
+  qk_norm: true
+  positions: nope
+  feed_forward: swiglu
+  ffn_ratio: 2.75
+  value_residual: true
+  attn_gate: softplus
+  layout:
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: attention
+    feed_forward: swiglu
+    positions: nope
+    head_dim: 128
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: attention
+    feed_forward: swiglu
+    positions: nope
+    head_dim: 128
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: attention
+    feed_forward: swiglu
+    positions: nope
+    head_dim: 128
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: attention
+    feed_forward: swiglu
+    positions: nope
+    head_dim: 128
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: attention
+    feed_forward: swiglu
+    positions: nope
+    head_dim: 128
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: deltanet
+    feed_forward: swiglu
+    deltanet:
+      heads: 4
+      head_dim: 128
+      d_conv: 4
+      allow_neg_eigval: true
+  - mixer: attention
+    feed_forward: swiglu
+    positions: nope
+    head_dim: 128
+  mtp: 1
+optim:
+  name: adamw+muon
+  lr: 0.0008
+  betas:
+  - 0.9
+  - 0.95
+  weight_decay: 0.1
+  grad_clip: 1.0
+  batch_tokens: 131072
+  schedule: wsd-slope
+phases:
+- name: pretrain
+  until_tokens: 2000000000
+  save_checkpoint: true
+  context: 2048
+  schedule: wsd-slope
+  lr_scale:
+  - 1.0
+  - 0.85
+  fp8: auto
+  max_span_tokens: 2048
+  atomic_pack: true
+  mix_weights:
+    english: 0.25
+    knowledge: 0.2
+    skills: 0.45
+    conversation: 0.08
+    character: 0.02
+eval:
+  sets:
+  - lists/hole-cards-unseen.csv
+  - lists/hole-cards-au.csv
+  every_steps: 100000
+  evaluators:
+  - ce_bpb
+  - task_bpb
+  - niah_bpb
+  - arc_ai2
+  - ratings
+  - when2call
+  options:
+    niah_bpb:
+      depths:
+      - 512
+      - 2048
+      - 3500
+      - 6000
+      extrap_contexts:
+      - 4096
+      - 8192
+      limit: 16
+      extrap_limit: 16
+      copy_probe: true
+      copy_limit: 16
+      copy_span: 256
+      clean: unwrap-v2
+    task_bpb:
+      limit: 80
+      clean: unwrap-v2
+    arc_ai2:
+      configs:
+      - easy
+      - challenge
+      per_split: 150
+      batch: 32
+    when2call:
+      limit: 200
+      batch: 32
+      clean: unwrap-v2
+    ratings:
+      per_level: 50
+      heldout:
+      - data/ratings/au-ratings-v1/heldout-clean.jsonl
+      - data/ratings/au-ratings-wide-heldout-v1/heldout.jsonl
+    question_gain:
+      format: marks
+      clean: unwrap-v2
+      limit: 100
+    bfcl:
+      splits:
+      - simple_python
+      - multiple
+      - irrelevance
+      - live_simple
+      limit: 40
+      max_new: 160
+      clean: unwrap-v2
+    au_talk:
+      limit: 50
+      max_new: 192
+      clean: unwrap-v2
+  light:
+    every_steps: 2500
+    evaluators:
+    - ce_bpb
+    - task_bpb
+    - niah_bpb
+    - arc_ai2
+    - ratings
+    - when2call
+    options:
+      niah_bpb:
+        depths:
+        - 512
+        - 1700
+        limit: 16
+        extrap_depths: null
+        extrap_contexts: null
+        copy_probe: false
+        clean: unwrap-v2
+execution:
+  kernels: auto
+  dist_strategy: auto
+  grad_comm_dtype: bf16
+  sync_every: 16
+  ema_device: auto
+  defer_generative_evals: true
+  tensor_core_align: 128
+checkpoint:
+  every_steps: 5000
+  keep_last: 2
+gpu: RTX 5090
+cards: 1

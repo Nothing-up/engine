@@ -19,12 +19,15 @@ Regional Development, Communications and the Arts on classification.gov.au).
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import re
 import time
 
 import httpx
 
+from nothingup.corpus.sources.base import atomic_write_text
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
+from nothingup.corpus.sources.packing import pack
 
 KEY = "ratings-ncd"
 PREFIX = "ncd-"
@@ -41,8 +44,8 @@ MARKS = {"G": "G", "PG": "PG", "M": "M", "MA": "MA15+", "MA15": "MA15+", "R18": 
          "X18": "X18+", "X": "X18+", "RC": "RC"}  # CTC (check the classification) and E (exempt) are not ratings
 
 
-def _text(html: str) -> str:
-    return " ".join(re.sub(r"<[^>]+>", " ", html).replace("&#039;", "'").replace("&amp;", "&").split())
+def _text(raw_html: str) -> str:
+    return " ".join(_html.unescape(re.sub(r"<[^>]+>", " ", raw_html)).split())
 
 
 def _field(a: str, name: str) -> str:
@@ -63,73 +66,107 @@ def _parse(a: str) -> dict | None:
             "medium": _field(a, "field-category-detail"), "advice": advice}
 
 
-def _fetch(n: int) -> list[dict]:
-    r = httpx.get(f"{LISTING}?page={n}", headers={"User-Agent": UA, "Accept": "text/html"}, timeout=60, follow_redirects=True)
+def _fetch(n: int, client: httpx.Client | None = None) -> tuple[list[dict], bool]:
+    """Return `(parsed_rows, has_articles)` so a page with articles lacking consumer advice doesn't abort the crawl."""
+    getter = client.get if client is not None else httpx.get
+    r = getter(f"{LISTING}?page={n}", headers={"User-Agent": UA, "Accept": "text/html"}, timeout=60, follow_redirects=True)
     r.raise_for_status()
     arts = re.findall(r"<article[^>]*>(.*?)</article>", r.text, re.S)
-    return [f for f in (_parse(a) for a in arts) if f] if arts else []
+    if not arts:
+        return [], False
+    return [f for f in (_parse(a) for a in arts) if f], True
 
 
 class RatingsNCD:
     key = KEY
     prefix = PREFIX
     name = NAME
-    unsigned = False  # the Commonwealth's own published record, like Hansard
+    unsigned = True  # the Commonwealth's own published record, like Hansard
 
-    """The decisions database: each admitted book is one decision's own wording."""
+    """The decisions database: packed into ~4M-char volumes by default to avoid 1s/doc Postgres overhead."""
 
-    def books(self, limit: int | None, offset: int, **_: object):
-        """Each decision as it is read, so the gather registers it at once (26 November: the full listing is 212,458
-        pages, ~4 days; the first version held every row until the end, so a crash lost them all). The page reached
-        is saved after each page (data/catalogue/ncd-progress.json) and a gather with no --offset resumes from it; a
-        403 from the site's firewall is waited out (5 minutes, then doubling, up to an hour) rather than ending the
-        crawl."""
+    def books(self, *, limit: int | None = None, offset: int = 0, dry_run: bool = False, packed: bool = True, **_: object):
         import json
 
         from nothingup.kernel import paths
 
+        if limit is not None and limit <= 0:
+            return
+
         state = paths.data_dir() / "catalogue" / "ncd-progress.json"
-        page = offset // PAGE
-        if not offset and state.exists():
-            page = int(json.loads(state.read_text()).get("next_page", 0))
-        seen: set[str] = set()
-        made, wait = 0, 300.0
-        while limit is None or made < limit:
-            try:
-                rows = _fetch(page)
-            except httpx.HTTPStatusError as e:
-                if getattr(e.response, "status_code", None) in (403, 429, 502, 503, 504) and wait <= 3600:
-                    time.sleep(wait)  # the firewall, or the site busy: wait it out and try the same page again
-                    wait *= 2
-                    continue
-                raise
-            except (httpx.TransportError, httpx.TimeoutException):
-                if wait > 3600:
-                    raise
-                time.sleep(wait)
-                wait *= 2
-                continue
-            wait = 300.0
-            if not rows and page > 0:
-                break  # past the last page
-            for f in rows:
-                # v2 ids (25 November): the rating is in the hash, so these never collide with the label-less v1 rows
-                ident = safe_id("v2-" + hashlib.sha1(f"{f['title']}|{f['date']}|{f['rating']}|{f['advice']}".encode()).hexdigest()[:16])
-                if ident in seen:
-                    continue
-                seen.add(ident)
-                year = re.search(r"\d{4}", f["date"])
-                text = (f"{f['medium']}. '{f['title']}' ({year.group() if year else f['date']}), classified "
-                        f"{f['rating']}. Consumer advice: {f['advice']}.")
-                made += 1
-                yield BulkBook(ident=ident, title=f"{f['title']} — {f['rating']} ({f['date']})",
-                               authors="", language="en", published=None, origin="AU",
-                               text=text, extra={"rating": f["rating"], "decision_date": f["date"],
-                                                 "medium": f["medium"], "url": f"{LISTING}?page={page}"})
-            page += 1
-            state.parent.mkdir(parents=True, exist_ok=True)
-            state.write_text(json.dumps({"next_page": page, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}))
-            time.sleep(POLITE)
+
+        def _iter_decisions():
+            page = offset // PAGE if not packed else 0
+            if not offset and state.exists():
+                try:
+                    page = int(json.loads(state.read_text(encoding="utf-8")).get("next_page", 0))
+                except Exception:  # noqa: BLE001
+                    page = 0
+            seen: set[str] = set()
+            wait = 60.0
+            with httpx.Client(headers={"User-Agent": UA, "Accept": "text/html"}, follow_redirects=True) as client:
+                while True:
+                    try:
+                        rows, has_arts = _fetch(page, client=client)
+                    except httpx.HTTPStatusError as e:
+                        if getattr(e.response, "status_code", None) in (403, 429, 502, 503, 504) and wait <= 3600:
+                            time.sleep(wait)
+                            wait *= 2
+                            continue
+                        raise
+                    except (httpx.TransportError, httpx.TimeoutException):
+                        if wait > 3600:
+                            raise
+                        time.sleep(wait)
+                        wait *= 2
+                        continue
+                    wait = 60.0
+                    if not has_arts and page > 0:
+                        break  # truly past the last page (no <article> rows at all)
+                    for f in rows:
+                        ident = safe_id("v2-" + hashlib.sha1(f"{f['title']}|{f['date']}|{f['rating']}|{f['advice']}".encode()).hexdigest()[:16])
+                        if ident in seen:
+                            continue
+                        seen.add(ident)
+                        year_m = re.search(r"\d{4}", f["date"])
+                        year_int = int(year_m.group()) if year_m else None
+                        text = (f"{f['medium']}. '{f['title']}' ({year_m.group() if year_m else f['date']}), classified "
+                                f"{f['rating']}. Consumer advice: {f['advice']}.")
+                        yield ident, f, year_int, text, f"{LISTING}?page={page}"
+                    page += 1
+                    if not dry_run:
+                        atomic_write_text(state, json.dumps({"next_page": page, "at": time.strftime("%Y-%m-%dT%H:%M:%S")}))
+                    time.sleep(POLITE)
+
+        if packed:
+            yield from pack(
+                ((text, str(year_int) if year_int else None) for _id, _f, year_int, text, _u in _iter_decisions()),
+                key=KEY,
+                prefix="",
+                name=NAME,
+                authors="Classification Board (Commonwealth of Australia)",
+                origin=LISTING,
+                licence="CC BY-NC 4.0",
+                offset=offset,
+                limit=limit,
+            )
+            return
+
+        made = 0
+        for ident, f, year_int, text, page_url in _iter_decisions():
+            if limit is not None and made >= limit:
+                return
+            made += 1
+            yield BulkBook(
+                ident=ident,
+                title=f"{f['title']} — {f['rating']} ({f['date']})",
+                authors="",
+                language="en",
+                published=year_int,
+                origin=page_url,
+                text=text,
+                extra={"rating": f["rating"], "decision_date": f["date"], "medium": f["medium"], "url": page_url},
+            )
 
 
 register_bulk(RatingsNCD())

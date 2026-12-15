@@ -23,9 +23,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-import httpx
-
 from nothingup.corpus import ocr
+from nothingup.corpus.sources.base import http_get
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
 
 KEY = "slv"
@@ -37,6 +36,8 @@ UA = "ThorpBooks/0.1 (https://github.com/Nothing-up/engine; book intake)"
 
 
 def _pids(limit: int | None, offset: int) -> list[str]:
+    if limit is not None and limit <= 0:
+        return []
     url = (os.environ.get(SEARCH_ENV) or "").strip()
     if not url:
         raise RuntimeError(
@@ -44,13 +45,13 @@ def _pids(limit: int | None, offset: int) -> list[str]:
             "that answers with item PIDs, or a local file of one PID a line (the out-of-copyright pool)."
         )
     if Path(url).exists():  # a PID list
-        pids = [ln.strip() for ln in Path(url).read_text().splitlines() if ln.strip()]
+        pids = [ln.strip() for ln in Path(url).read_text(encoding="utf-8").splitlines() if ln.strip()]
     else:
-        r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
+        r = http_get(url, headers={"User-Agent": UA}, timeout=60)
         r.raise_for_status()
         d = r.json()
         pids = [str(x) for x in _find_pids(d)]
-    return pids[offset : offset + limit] if limit else pids[offset:]
+    return pids[offset : offset + limit] if limit is not None else pids[offset:]
 
 
 def _find_pids(d) -> list:
@@ -71,23 +72,33 @@ def _find_pids(d) -> list:
     return []
 
 
-def _pages(pid: str) -> list[tuple[int, str]]:
-    """(order, image URL) of the manifest's pages, in the manifest's own sequence."""
-    r = httpx.get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
+def _pages_and_title(pid: str) -> tuple[list[tuple[int, str]], str]:
+    """((order, image URL) list, manifest title) in a single IIIF manifest fetch."""
+    r = http_get(MANIFEST.format(pid=pid), headers={"User-Agent": UA}, timeout=60)
     r.raise_for_status()
     d = r.json()
+    label = d.get("label") or ""
+    title = label if isinstance(label, str) else ""
     out = []
-    for i, c in enumerate(d.get("sequences", [{}])[0].get("canvases", [])):
+    seqs = d.get("sequences") or []
+    canvases = seqs[0].get("canvases", []) if seqs and isinstance(seqs[0], dict) else []
+    for i, c in enumerate(canvases):
         for img in c.get("images", []):
             res = img.get("resource") or {}
-            service = (res.get("service") or {})
+            service = res.get("service") or {}
+            if isinstance(service, list):
+                service = service[0] if service else {}
             base = res.get("@id") or (service.get("@id") or "")
             if not base:
                 continue
-            # full-size IIIF image: the manifest's resource id usually is the size we want; else the info.json route
             url = base if "/full/" in base else base.rstrip("/") + "/full/full/0/default.jpg"
             out.append((i, url))
-    return out
+    return out, title
+
+
+def _pages(pid: str) -> list[tuple[int, str]]:
+    """(order, image URL) of the manifest's pages, in the manifest's own sequence."""
+    return _pages_and_title(pid)[0]
 
 
 class SLV:
@@ -99,21 +110,22 @@ class SLV:
     def books(self, *, limit: int | None = None, offset: int = 0, **_):
         for pid in _pids(limit, offset):
             try:
-                pages = _pages(pid)
+                pages, manifest_title = _pages_and_title(pid)
             except Exception:  # noqa: BLE001  one bad manifest does not stop a gather
                 continue
             text, done = "", 0
             for _order, url in pages:
                 try:
-                    img = httpx.get(url, headers={"User-Agent": UA}, timeout=120, follow_redirects=True).content
-                    text += ocr.read(img) + "\n\n"
+                    resp = http_get(url, headers={"User-Agent": UA}, timeout=120)
+                    resp.raise_for_status()
+                    text += ocr.read(resp.content) + "\n\n"
                     done += 1
                 except Exception:  # noqa: BLE001  a page that will not download is skipped and counted
                     continue
             text = text.strip()
             if len(text) < 200:
                 continue
-            title = _title(pid) or f"SLV {pid}"
+            title = manifest_title or f"SLV {pid}"
             yield BulkBook(
                 ident=safe_id(pid),
                 title=title,
@@ -122,7 +134,7 @@ class SLV:
                 published=None,
                 origin=MANIFEST.format(pid=pid),
                 text=text,
-                extra={"source": KEY, "pages": done, "ocr": ocr.VERSION},
+                extra={"source": KEY, "pages": done, "ocr": ocr.version()},
             )
 
 

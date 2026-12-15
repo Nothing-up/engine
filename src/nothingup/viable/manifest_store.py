@@ -440,16 +440,22 @@ def ensure_source(
         s.execute(stmt.on_conflict_do_nothing(index_elements=["id"]))
 
 
+_ENSURED_SOURCES: set[str] = set()
+
+
 def put_book(s, book: dict) -> None:
     """Upsert one document (`library.documents`), ensuring its source row exists in `library.sources`."""
     values = _book_values(book)
-    ensure_source(
-        s,
-        values["source"],
-        licence_id=values["licence_id"],
-        wing=values["wing"],
-        nation=values["nation"],
-    )
+    src_key = values["source"]
+    if src_key not in _ENSURED_SOURCES:
+        ensure_source(
+            s,
+            src_key,
+            licence_id=values["licence_id"],
+            wing=values["wing"],
+            nation=values["nation"],
+        )
+        _ENSURED_SOURCES.add(src_key)
     stmt = insert(Document).values(**values)
     # stmt.excluded is keyed by column names, so `set` is "set" (not the attribute name `book_set`)
     updates = {c: getattr(stmt.excluded, c) for c in BOOK_COLUMNS if c != "id"}
@@ -695,6 +701,29 @@ def get_document(document_id: str) -> dict | None:
     for extra in DOCUMENT_EXTRA_COLUMNS:
         base[extra] = getattr(r, extra)
     return base
+
+
+def source_ids(source: str) -> set[str]:
+    """Every document id registered for one source (single indexed query; avoids N+1 `get_book` calls)."""
+    from nothingup.viable import store
+
+    with store.session() as s:
+        return set(s.scalars(select(Document.id).where(Document.source == source)).all())
+
+
+def source_stats() -> dict[str, dict[str, int]]:
+    """Per-source `{books, bytes}` aggregate in a single GROUP BY query (avoids loading all rows)."""
+    from nothingup.viable import store
+
+    with store.session() as s:
+        rows = s.execute(
+            select(
+                Document.source,
+                func.count(Document.id),
+                func.coalesce(func.sum(Document.bytes), 0),
+            ).group_by(Document.source)
+        ).all()
+    return {src: {"books": int(cnt), "bytes": int(nbytes or 0)} for src, cnt, nbytes in rows}
 
 
 def all_books() -> list[dict]:

@@ -68,6 +68,8 @@ class VolumeDirSource:
     """Data-driven BulkSource for corpora stored as `data/<dir_name>/volumes.json` + `text/<id>.txt`.
 
     Replaces repeated boilerplate adapter classes across `corpus/sources/*.py`.
+    Supports optional `pack=True` (~4M-char volumes via `packing.pack`) and `skip_sensitive=True`
+    to exclude sensitive hearing transcripts before admission.
     """
 
     key: str
@@ -86,45 +88,116 @@ class VolumeDirSource:
     sort_by_date: bool = False
     title_fallback: str | None = None
     title_template: str | None = None
+    skip_sensitive: bool = True
+    pack: bool = False
+    origin_url: str = ""
 
-    def books(self, *, limit: int | None = None, offset: int = 0, **_) -> Iterator[BulkBook]:
-        root = paths.data_dir() / (self.dir_name or self.key)
+    def _load_volumes(self, root: Path) -> list[dict]:
         if self.volumes_glob:
             by_id: dict[str, dict] = {}
             for vp in sorted(root.glob(self.volumes_glob)):
                 for v in json.loads(vp.read_text(encoding="utf-8")):
-                    by_id[v["id"]] = v
+                    vid = v.get("id")
+                    if vid is not None:
+                        by_id[str(vid)] = v
             vols = list(by_id.values())
         else:
-            vols = json.loads((root / "volumes.json").read_text(encoding="utf-8"))
+            vpath = root / "volumes.json"
+            if not vpath.exists():
+                return []
+            vols = json.loads(vpath.read_text(encoding="utf-8"))
         if self.sort_by_date:
-            vols = sorted(vols, key=lambda v: (v.get("date", ""), v["id"]))
-        for i, v in enumerate(vols[offset:]):
-            if limit is not None and i >= limit:
-                return
-            text = (root / "text" / f"{v['id']}.txt").read_text(encoding="utf-8")
+            vols = sorted(vols, key=lambda v: (str(v.get("date") or ""), str(v.get("id") or "")))
+        return vols
+
+    def _title_for(self, v: dict) -> str:
+        vid = str(v.get("id") or "")
+        if self.title_template:
+            try:
+                return self.title_template.format(**v)
+            except KeyError:
+                return str(v.get("title") or vid)
+        return str(v.get("title") or (self.title_fallback.format(id=vid) if self.title_fallback else ""))
+
+    def books(self, *, limit: int | None = None, offset: int = 0, packed: bool | None = None, **_) -> Iterator[BulkBook]:
+        if limit is not None and limit <= 0:
+            return
+        root = paths.data_dir() / (self.dir_name or self.key)
+        vols = self._load_volumes(root)
+        use_pack = self.pack if packed is None else packed
+        if use_pack:
+            from nothingup.corpus.sources.packing import pack as _pack
+
+            def _records() -> Iterator[tuple[str, str | None]]:
+                for v in vols:
+                    if self.skip_sensitive and v.get("sensitive"):
+                        continue
+                    vid = v.get("id")
+                    if not vid:
+                        continue
+                    fp = root / "text" / f"{vid}.txt"
+                    if not fp.exists():
+                        continue
+                    body = fp.read_text(encoding="utf-8", errors="replace").strip()
+                    if not body:
+                        continue
+                    title = self._title_for(v)
+                    day = str(v.get("date") or v.get("year") or "")[:10] or None
+                    head = f"== {title} ==" if title else ""
+                    yield (f"{head}\n\n{body}" if head else body), day
+
+            origin = self.origin_url or next((str(v.get("url") or "") for v in vols if v.get("url")), f"local:{self.key}")
+            yield from _pack(
+                _records(),
+                key=self.key,
+                prefix="",
+                name=self.name,
+                authors=self.default_author,
+                origin=origin,
+                licence=self.licence,
+                offset=offset,
+                limit=limit,
+            )
+            return
+
+        seen = skipped = 0
+        for v in vols:
+            if self.skip_sensitive and v.get("sensitive"):
+                continue
+            vid = v.get("id")
+            if not vid:
+                continue
+            fp = root / "text" / f"{vid}.txt"
+            if not fp.exists():
+                continue
+            text = fp.read_text(encoding="utf-8", errors="replace")
+            if not text.strip():
+                continue
+            if skipped < offset:
+                skipped += 1
+                continue
             author = (v.get(self.author_field) if self.author_field else None) or self.default_author
-            if self.title_template:
-                title = self.title_template.format(**v)
-            else:
-                title = v.get("title") or (self.title_fallback.format(id=v["id"]) if self.title_fallback else "")
-            year = v.get("year")
-            published = int(year) if year is not None else None
-            extra: dict = {"source": self.key, "licence": self.licence, "url": v["url"], **self.extra_static}
+            title = self._title_for(v)
+            published = year_of(v.get("year") or v.get("date"))
+            url = str(v.get("url") or self.origin_url or f"local:{self.key}/{vid}")
+            extra: dict = {"source": self.key, "licence": self.licence, "url": url, **self.extra_static}
             for k in self.extra_fields:
                 extra[k] = v.get(k, "")
             for k in self.bool_fields:
                 extra[k] = bool(v.get(k))
             yield BulkBook(
-                ident=safe_id(v["id"]),
+                ident=safe_id(str(vid)),
                 title=title,
-                authors=author,
+                authors=str(author),
                 language=self.language,
                 published=published,
-                origin=v["url"],
+                origin=url,
                 text=text,
                 extra=extra,
             )
+            seen += 1
+            if limit is not None and seen >= limit:
+                return
 
 
 BULK_SOURCES: dict[str, BulkSource] = {}
@@ -141,6 +214,10 @@ def bulk_sources() -> dict[str, BulkSource]:
         arc_corpus,
         arxiv_maths,
         arxiv_physics,
+        character_distill,
+        character_humanities,
+        character_inquiries,
+        character_safety,
         child_safety,
         chronicling_america,
         classics,
@@ -216,20 +293,46 @@ def _files_cache() -> Path:
     return paths.data_dir() / "catalogue" / "hf-files.json"
 
 
+_HF_FILES_LOCK = __import__("threading").Lock()
+
+
 def hf_files(repo: str, pattern: str = "*") -> list[str]:
-    """The dataset's files matching `pattern`, sorted. The list is cached in data/catalogue/hf-files.json,
+    """The dataset's files matching `pattern`, sorted. The list is cached atomically in data/catalogue/hf-files.json,
     so a second gather does not ask Hugging Face again."""
+    from nothingup.corpus.sources.base import atomic_write_text
+
     cache = _files_cache()
     cache.parent.mkdir(parents=True, exist_ok=True)
-    known: dict[str, list[str]] = {}
-    if cache.exists():
-        known = json.loads(cache.read_text(encoding="utf-8"))
-    if repo not in known:
-        from huggingface_hub import list_repo_files
+    with _HF_FILES_LOCK:
+        known: dict[str, list[str]] = {}
+        if cache.exists():
+            try:
+                known = json.loads(cache.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                known = {}
+        if repo not in known:
+            from huggingface_hub import list_repo_files
 
-        known[repo] = sorted(list_repo_files(repo, repo_type="dataset"))
-        cache.write_text(json.dumps(known, indent=1), encoding="utf-8")
-    return [f for f in known[repo] if fnmatch.fnmatch(f, pattern)]
+            known[repo] = sorted(list_repo_files(repo, repo_type="dataset"))
+            atomic_write_text(cache, json.dumps(known, indent=1))
+        files = known[repo]
+    return [f for f in files if fnmatch.fnmatch(f, pattern)]
+
+
+def hf_evict(path: Path) -> None:
+    """Safely remove a downloaded Hugging Face cache symlink and its blob inside `hf_home()` to bound disk usage."""
+    try:
+        home = hf_home().resolve()
+        blob = path.resolve()
+    except OSError:
+        return
+    for p in (blob, path):
+        try:
+            # Only unlink files residing inside our managed HF cache directory
+            if home in p.parents or p == home:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def hf_download(repo: str, path: str) -> Path:

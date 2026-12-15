@@ -61,16 +61,37 @@ AUTHORS = "Hugging Face (Stack-Edu); each file's own authors, named by its repos
 
 def permissive(r: dict) -> bool:
     """A file is read only when its licence was detected as a permissive one and it is short enough to be code."""
-    return r.get("license_type") == "permissive" and 0 < int(r.get("length_bytes") or 0) <= MAX_BYTES
-
-
-def fetch(blob_id: str, *, timeout: float = 30.0) -> bytes | None:
-    """One file from Software Heritage, ungzipped; None when it cannot be had (a missing blob is skipped)."""
     try:
-        with urllib.request.urlopen(SWH + blob_id, timeout=timeout) as resp:  # noqa: S310  (a fixed https host)
-            return gzip.decompress(resp.read())
-    except Exception:  # noqa: BLE001  a file that will not come is left out, never guessed at
-        return None
+        length = int(float(r.get("length_bytes") or 0))
+    except (TypeError, ValueError):
+        return False
+    return r.get("license_type") == "permissive" and 0 < length <= MAX_BYTES
+
+
+def fetch(blob_id: str, *, timeout: float = 30.0, client=None) -> bytes | None:
+    """One file from Software Heritage, ungzipped, with retries on transient errors; None when absent."""
+    import time
+
+    url = SWH + blob_id
+    for attempt in range(3):
+        try:
+            if client is not None:
+                resp = client.get(url, timeout=timeout)
+                if resp.status_code == 404:
+                    return None
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(0.5 * (2**attempt))
+                    continue
+                resp.raise_for_status()
+                return gzip.decompress(resp.content)
+            with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310  (a fixed https host)
+                return gzip.decompress(resp.read())
+        except Exception:  # noqa: BLE001
+            if attempt < 2:
+                time.sleep(0.5 * (2**attempt))
+                continue
+            return None
+    return None
 
 
 def render(r: dict, raw: bytes, comment: str) -> str | None:
@@ -83,7 +104,10 @@ def render(r: dict, raw: bytes, comment: str) -> str | None:
     if not code.strip():
         return None
     licences = ", ".join(r.get("detected_licenses") or []) or "permissive"
-    return f"{comment} {r['repo_name']}{r['path']} · {licences}\n{code}"
+    repo_name = r.get("repo_name") or ""
+    rel_path = r.get("path") or ""
+    sep = "" if (not repo_name or not rel_path or rel_path.startswith("/")) else "/"
+    return f"{comment} {repo_name}{sep}{rel_path} · {licences}\n{code}"
 
 
 def rows(src: dict) -> Iterator[dict]:
@@ -118,33 +142,43 @@ def clean(text: str, *, decon=None) -> bool:
     return not (decon or decontaminator()).check(text)
 
 
-def files(src: dict, docs: Iterator[dict], *, fetch_one=fetch, decon=None) -> Iterator[str]:
-    """The permissive files that share no run with HumanEval, fetched a batch at a time, in the dataset's order."""
-    batch: list[dict] = []
-    decon = decon or decontaminator()
+def files(src: dict, docs: Iterator[dict], *, fetch_one=None, decon=None) -> Iterator[str]:
+    """Permissive files that share no run with HumanEval, fetched with one pooled HTTP client & ThreadPoolExecutor."""
+    import httpx
 
-    def drain() -> Iterator[str]:
-        with ThreadPoolExecutor(WORKERS) as pool:
-            for r, raw in zip(batch, pool.map(lambda x: fetch_one(x["blob_id"]), batch), strict=False):
+    batch: list[dict] = []
+    # Only load Python HumanEval benchmark when gathering Python (or when explicitly supplied)
+    active_decon = decon if decon is not None else (decontaminator() if src.get("config") == "Python" else None)
+
+    with httpx.Client(
+        limits=httpx.Limits(max_connections=WORKERS * 2, max_keepalive_connections=WORKERS),
+        follow_redirects=True,
+    ) as client, ThreadPoolExecutor(WORKERS) as pool:
+        fetcher = fetch_one if fetch_one is not None else (lambda bid: fetch(bid, client=client))
+
+        def drain() -> Iterator[str]:
+            for r, raw in zip(batch, pool.map(lambda x: fetcher(x["blob_id"]), batch), strict=False):
                 t = render(r, raw, src["comment"]) if raw is not None else None
-                if t and not clean(t, decon=decon):
+                if t and active_decon is not None and not clean(t, decon=active_decon):
                     DROPPED["evals"] += 1
                     continue
                 if t:
                     yield t
 
-    for r in docs:
-        if not permissive(r):
-            continue
-        batch.append(r)
-        if len(batch) >= BATCH:
+        for r in docs:
+            if not permissive(r):
+                continue
+            batch.append(r)
+            if len(batch) >= BATCH:
+                yield from drain()
+                batch = []
+        if batch:
             yield from drain()
-            batch = []
-    if batch:
-        yield from drain()
 
 
 def volumes(src: dict, texts: Iterator[str], *, limit: int | None = None, offset: int = 0) -> Iterator[BulkBook]:
+    if limit is not None and limit <= 0:
+        return
     buf: list[str] = []
     size = n = seen = 0
     left_out = DROPPED["evals"]  # the files left out for HumanEval while this volume was filled
@@ -167,7 +201,7 @@ def volumes(src: dict, texts: Iterator[str], *, limit: int | None = None, offset
             if limit is not None and seen >= limit:
                 return
         buf, size, left_out = [], 0, DROPPED["evals"]
-    if buf:
+    if buf and (limit is None or seen < limit):
         n += 1
         if n > offset:
             yield vol()

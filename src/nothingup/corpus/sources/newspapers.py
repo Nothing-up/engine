@@ -93,11 +93,18 @@ def _meta(file: str) -> dict:
 
     try:
         pf = pq.ParquetFile(_RangeFile(_resolve(file)))
-        rg = pf.metadata.row_group(0)
-        for j in range(rg.num_columns):
-            c = rg.column(j)
-            if c.path_in_schema == "date" and c.statistics:
-                return {"file": file, "rows": pf.metadata.num_rows, "min": str(c.statistics.min), "max": str(c.statistics.max)}
+        lo: str | None = None
+        hi: str | None = None
+        for i in range(pf.metadata.num_row_groups):
+            rg = pf.metadata.row_group(i)
+            for j in range(rg.num_columns):
+                c = rg.column(j)
+                if c.path_in_schema == "date" and c.statistics:
+                    cmin, cmax = str(c.statistics.min), str(c.statistics.max)
+                    lo = cmin if lo is None else min(lo, cmin)
+                    hi = cmax if hi is None else max(hi, cmax)
+        if lo is not None and hi is not None:
+            return {"file": file, "rows": pf.metadata.num_rows, "min": lo, "max": hi}
     except Exception as e:  # noqa: BLE001  (one bad file must not stop the index)
         return {"file": file, "error": str(e)[:120]}
     return {"file": file, "error": "no date statistics"}
@@ -112,37 +119,43 @@ def ensure_index() -> list[dict]:
     p = index_path()
     if p.exists():
         try:
-            return json.loads(p.read_text())
+            return json.loads(p.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001  (a truncated index is rebuilt)
             pass
     with _INDEX_LOCK:
         if p.exists():
-            return json.loads(p.read_text())
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                pass
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         from huggingface_hub import HfApi
 
+        from nothingup.corpus.sources.base import atomic_write_text
+
         files = [
             f for f in HfApi().list_repo_files(REPO, repo_type="dataset") if f.endswith(".parquet")
         ]
-        out, done = [], 0
-        with ThreadPoolExecutor(max_workers=16) as ex:
+        out: list[dict] = []
+        with ThreadPoolExecutor(max_workers=8) as ex:
             futs = [ex.submit(_meta, f) for f in files]
             for fut in as_completed(futs):
-                out.append(fut.result())
-                done += 1
+                res = fut.result()
+                # Never permanently cache transient network/429 failures in the index
+                if not res.get("error"):
+                    out.append(res)
         out.sort(key=lambda x: x.get("min") or "")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(out, indent=0))
+        atomic_write_text(p, json.dumps(out, indent=0))
         return out
 
 
 def files_for(from_year: int = FROM_YEAR, to_year: int = TO_YEAR) -> list[str]:
-    lo, hi = f"{from_year:04d}-01-01", f"{to_year:04d}-12-31"
+    lo_y, hi_y = str(from_year), str(to_year)
     return [
         r["file"]
         for r in ensure_index()
-        if r.get("min") and r.get("max") and r["min"] <= hi and r["max"] >= lo
+        if r.get("min") and r.get("max") and str(r["min"])[:4] <= hi_y and str(r["max"])[:4] >= lo_y
     ]
 
 

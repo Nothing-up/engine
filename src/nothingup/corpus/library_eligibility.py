@@ -307,7 +307,7 @@ def missing_wings(shares: dict[str, float], licence: str | None = None) -> list[
         for col in w.get("collections") or []:
             src_map = col.get("sources") or {}
             chars = int(col.get("chars") or 0)
-            if (chars > 0 or src_map) and src_map and all(source_licence(str(sk))[0] in allowed_ids for sk in src_map):
+            if (chars > 0 or src_map) and src_map and any(source_licence(str(sk))[0] in allowed_ids for sk in src_map):
                 static_mixable.add(w_key)
                 break
     needed = [w for w, v in shares.items() if float(v or 0.0) > 0 and w not in static_mixable]
@@ -440,25 +440,37 @@ def evaluate(
 
             src_rows = {str(r["key"]): r for r in (col.get("source_rows") or [])}
             src_details: list[dict[str, str]] = []
+            allowed_details: list[dict[str, str]] = []
+            blocked_details: list[dict[str, str]] = []
             blocking: list[str] = []
             strictest = "commercial_clean"
+            strictest_allowed = "commercial_clean"
+            allowed_weight = 0.0
+            total_weight = 0.0
 
-            for skey in src_map:
+            for skey, raw_weight in src_map.items():
+                weight = float(raw_weight or 0.0)
+                total_weight += max(weight, 0.0)
                 lid, posture, lic_label = source_licence(str(skey))
                 if _POSTURE_RANK[posture] > _POSTURE_RANK[strictest]:
                     strictest = posture
                 sname = str((src_rows.get(str(skey)) or {}).get("name") or skey)
-                src_details.append(
-                    {
-                        "key": str(skey),
-                        "name": sname,
-                        "licence_id": lid,
-                        "posture": posture,
-                        "licence": lic_label,
-                    }
-                )
+                detail = {
+                    "key": str(skey),
+                    "name": sname,
+                    "licence_id": lid,
+                    "posture": posture,
+                    "licence": lic_label,
+                }
+                src_details.append(detail)
                 if lid not in allowed_ids:
                     blocking.append(f"{sname} ({lic_label})")
+                    blocked_details.append(detail)
+                else:
+                    allowed_details.append(detail)
+                    allowed_weight += max(weight, 0.0)
+                    if _POSTURE_RANK[posture] > _POSTURE_RANK[strictest_allowed]:
+                        strictest_allowed = posture
 
             licences_seen = list(dict.fromkeys(d["licence"] for d in src_details))
             licence_ids_seen = list(dict.fromkeys(d["licence_id"] for d in src_details))
@@ -480,6 +492,46 @@ def evaluate(
                 eligible_cols_count += 1
                 w_elig_chars += chars
                 w_elig_tokens += tokens
+            elif allowed_details and blocked_details and total_weight > 0.0 and allowed_weight > 0.0:
+                # Partial commercial/research split: keep strictly the licence-eligible share (e.g., 97.1% of `evil`)
+                # while walling out the non-commercial subset (`hansard-speech`) cleanly.
+                allowed_frac = min(1.0, max(0.0, allowed_weight / total_weight))
+                elig_c = int(round(chars * allowed_frac))
+                elig_t = int(round(tokens * allowed_frac))
+                blocked_c = max(0, chars - elig_c)
+                blocked_t = max(0, tokens - elig_t)
+                eligible_cols.append(
+                    {
+                        **entry_base,
+                        "chars": elig_c,
+                        "tokens": elig_t,
+                        "posture": strictest_allowed,
+                        "licences": list(dict.fromkeys(d["licence"] for d in allowed_details)),
+                        "licence_ids": list(dict.fromkeys(d["licence_id"] for d in allowed_details)),
+                        "sources": allowed_details,
+                        "partial_slice": True,
+                        "eligible_share": round(allowed_frac, 4),
+                        "excluded_sources": blocking,
+                    }
+                )
+                eligible_cols_count += 1
+                w_elig_chars += elig_c
+                w_elig_tokens += elig_t
+                excluded_cols.append(
+                    {
+                        **entry_base,
+                        "key": f"{ckey}-excluded-nc",
+                        "name": f"{col['name']} (excluded non-commercial subset)",
+                        "chars": blocked_c,
+                        "tokens": blocked_t,
+                        "licences": list(dict.fromkeys(d["licence"] for d in blocked_details)),
+                        "licence_ids": list(dict.fromkeys(d["licence_id"] for d in blocked_details)),
+                        "sources": blocked_details,
+                        "partial_slice": True,
+                        "reason": "; ".join(blocking),
+                    }
+                )
+                excluded_cols_count += 1
             else:
                 reason = "; ".join(blocking) if blocking else "No provenanced sources recorded"
                 excluded_cols.append({**entry_base, "reason": reason})

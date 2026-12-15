@@ -28,16 +28,22 @@ URL = "https://www.loc.gov/collections/chronicling-america/"
 FROM_YEAR, TO_YEAR = 1940, 1963
 TARGET_CHARS = 1_000_000  # about 200,000 words, a few dozen issues a volume
 MIN_ISSUE_CHARS = 500
-_YEAR = re.compile(r"/newspapers/[^/]+/[^/]+/(\d{4})/[^/]+\.parquet$")
+_YEAR = re.compile(r"(?:^|/)newspapers/[^/]+/[^/]+/(\d{4})/[^/]+\.parquet$")
+_FLAT_YEAR = re.compile(r"(?<!\d)(1[89]\d{2}|20\d{2})(?!\d)")
+
+
+def _year_from_path(file: str) -> int:
+    m = _YEAR.search(file) or _FLAT_YEAR.search(Path(file).name)
+    return int(m.group(1)) if m else 0
 
 
 def _files(from_year: int, to_year: int) -> list[str]:
-    from huggingface_hub import HfApi
+    from nothingup.corpus.sources.bulk import hf_files
 
     out = []
-    for f in HfApi().list_repo_files(REPO, repo_type="dataset"):
-        m = _YEAR.search(f)
-        if m and from_year <= int(m.group(1)) <= to_year:
+    for f in hf_files(REPO, "*.parquet"):
+        y = _year_from_path(f)
+        if from_year <= y <= to_year:
             out.append(f)
     return sorted(out)
 
@@ -47,9 +53,9 @@ def _issue_text(table, year: int) -> list[tuple[int, str, str]]:
     rows = table.to_pylist()
     if not rows:
         return []
-    rows.sort(key=lambda r: (r.get("date") or "", r.get("sequence") or 0))
+    rows.sort(key=lambda r: (str(r.get("date") or ""), int(r.get("sequence") or 0) if str(r.get("sequence") or "").isdigit() else 0))
     first = rows[0]
-    title = (first.get("newspaper_title") or first.get("title") or "newspaper").strip()
+    title = str(first.get("newspaper_title") or first.get("title") or "newspaper").strip()
     date = str(first.get("date") or "")
     pages = [str(r.get("text") or "").strip() for r in rows if (r.get("text") or "").strip()]
     text = "\n\n".join(pages).strip()
@@ -64,6 +70,8 @@ def _volumes(
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
 
+    if limit is not None and limit <= 0:
+        return
     buffers: dict[int, list[str]] = {}
     sizes: dict[int, int] = {}
     counts: dict[int, int] = {}
@@ -90,19 +98,35 @@ def _volumes(
     for file in files:
         if limit is not None and yielded >= limit:
             return
-        m = _YEAR.search(file)
-        year = int(m.group(1)) if m else 0
+        local = Path(file)
+        year = _year_from_path(file)
+        if not local.exists():
+            if not from_year <= year <= to_year:
+                continue
+            try:
+                local = Path(
+                    hf_hub_download(REPO, file, repo_type="dataset",
+                                    local_dir=str(paths.data_dir() / "newspapers" / "chronicling"))
+                )
+            except Exception:  # noqa: BLE001
+                continue
+        elif year and not from_year <= year <= to_year:
+            continue
+        try:
+            pf = pq.ParquetFile(local)
+            avail = set(pf.schema_arrow.names)
+            cols = [c for c in ("text", "title", "newspaper_title", "date", "sequence") if c in avail]
+            if "text" not in cols:
+                continue
+            table = pf.read(columns=cols)
+        except Exception:  # noqa: BLE001
+            continue
+        if not year and table.num_rows and "date" in table.column_names:
+            d0 = str(table["date"][0].as_py() or "")
+            if len(d0) >= 4 and d0[:4].isdigit():
+                year = int(d0[:4])
         if not from_year <= year <= to_year:
             continue
-        local = Path(file)
-        if not local.exists():
-            local = Path(
-                hf_hub_download(REPO, file, repo_type="dataset",
-                                local_dir=str(paths.data_dir() / "newspapers" / "chronicling"))
-            )
-        table = pq.read_table(
-            local, columns=["text", "title", "newspaper_title", "date", "sequence"]
-        )
         for _year, _date, chunk in _issue_text(table, year):
             buffers.setdefault(year, []).append(chunk)
             sizes[year] = sizes.get(year, 0) + len(chunk) + 2

@@ -111,13 +111,22 @@ def run(
         log(f"S2: {key} gathers without the intake lock (NOTHINGUP_GATHER_UNLOCKED)")
     with contextlib.nullcontext() if unlocked else acquisition._intake_lock(rec["id"], f"bulk:{key}", log):
         acquisition._write_intake(rec)
+        # Pre-load existing ids for this source in one query (eliminates N+1 WAN `manifest.get` per book).
+        known_ids = manifest.source_ids(key)
         try:
-            for b in src.books(limit=limit, offset=offset, **source_kw):
+            for b in src.books(limit=limit, offset=offset, dry_run=dry_run, **source_kw):
                 rec["counts"]["read"] += 1
-                _one(b, key, src, rec, dry_run, set_name, authority, log)
+                _one(b, key, src, rec, dry_run, set_name, authority, log, known_ids=known_ids)
                 if rec["counts"]["read"] % 25 == 0:
                     acquisition._write_intake(rec)
         finally:
+            if authority:
+                try:
+                    from nothingup.corpus.sources import authority as _auth
+
+                    _auth.flush()
+                except Exception:  # noqa: BLE001
+                    pass
             rec["status"] = "home"
             rec["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
             acquisition._write_intake(rec)
@@ -140,8 +149,12 @@ def _one(
     set_name: str,
     authority: bool,
     log,
+    *,
+    known_ids: set[str] | None = None,
 ) -> None:
-    book_id = f"{src.prefix}{bulk.safe_id(b.ident)}"
+    safe_ident = bulk.safe_id(b.ident)
+    # Prevent double-prefixing when a packer already includes `src.prefix` (e.g. `cplt-00001` -> not `cplt-cplt-00001`).
+    book_id = safe_ident if (src.prefix and safe_ident.startswith(src.prefix)) else f"{src.prefix}{safe_ident}"
     c = acquisition.Candidate(
         book_id=book_id,
         title=b.title,
@@ -157,7 +170,8 @@ def _one(
     )
     if authority:
         _resolve_dates(c)
-    if manifest.get(book_id) is not None:
+    already_known = (book_id in known_ids) if known_ids is not None else (manifest.get(book_id) is not None)
+    if already_known:
         rec["counts"]["known"] += 1
         acquisition._append_log(acquisition._entry(c, "known", None, rec["id"], "gather"))
         return
@@ -183,8 +197,10 @@ def _one(
             _refused(c, v, rec, log)
             return
         book = base.register_text(
-            key, book_id, f, set_name=set_name, observe=False, how="thorp gather"
+            key, book_id, f, set_name=set_name, observe=False, how="thorp gather", known_new=True
         )
+        if known_ids is not None:
+            known_ids.add(book_id)
     except Exception as e:  # noqa: BLE001  (one bad record must not stop a corpus)
         rec["counts"]["failed"] += 1
         acquisition._append_log(
@@ -246,24 +262,28 @@ def export_list(key: str, path: str) -> int:
     return len(books)
 
 
-def _in_library(source: str) -> dict:
-    bs = [b for b in manifest.all_books() if b.source == source]
+def _in_library(source: str, stats: dict[str, dict[str, int]] | None = None) -> dict:
+    row = (stats if stats is not None else manifest.source_stats()).get(source) or {"books": 0, "bytes": 0}
+    nbytes = int(row["bytes"])
     return {
-        "books": len(bs),
-        "bytes": sum(b.bytes or 0 for b in bs),
-        "tokens": int(sum(b.bytes or 0 for b in bs) / BYTES_PER_TOKEN),
+        "books": int(row["books"]),
+        "bytes": nbytes,
+        "tokens": int(nbytes / BYTES_PER_TOKEN),
     }
 
 
 def status() -> list[dict]:
     """Every source in S4's catalogue with what the pipeline can do with it now, and what is already
-    in the library."""
+    in the library (single aggregate query)."""
     adapters = bulk.bulk_sources()
+    item_adapters = base._sources()
+    stats = manifest.source_stats()
     out = []
     for s in catalog.SOURCES:
         row = dict(s)
-        row["adapter_ready"] = bool(s.get("adapter") and s["adapter"] in adapters)
-        row["in_library"] = _in_library(s["key"])
+        adp = s.get("adapter")
+        row["adapter_ready"] = bool(adp and (adp in adapters or adp in item_adapters))
+        row["in_library"] = _in_library(s["key"], stats)
         row["wall"] = s.get("wall", "")
         out.append(row)
     return out
@@ -294,15 +314,13 @@ def plan(limit: int | None = None) -> list[dict]:
 
 
 def summary() -> dict:
-    """For acquisition's own S1: what the gathers have brought in, by source."""
-    books = manifest.all_books()
-    by_source = {}
-    for b in books:
-        if b.source in ("gutenberg", "local"):
-            continue
-        g = by_source.setdefault(b.source, {"books": 0, "bytes": 0})
-        g["books"] += 1
-        g["bytes"] += b.bytes or 0
+    """For acquisition's own S1: what the gathers have brought in, by source (single aggregate query)."""
+    stats = manifest.source_stats()
+    by_source = {
+        src: {"books": row["books"], "bytes": row["bytes"]}
+        for src, row in stats.items()
+        if src not in ("gutenberg", "local")
+    }
     return {
         "sources": len(by_source),
         "books": sum(g["books"] for g in by_source.values()),

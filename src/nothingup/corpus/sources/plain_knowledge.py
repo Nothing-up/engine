@@ -237,10 +237,14 @@ def eval_texts() -> dict[str, list[str]]:
         for q, a in pairs:
             got += [q, f"{q} {a}"]
 
+    missing_local: list[str] = []
     for split in ("ARC-Easy", "ARC-Challenge"):
         for part in ("test", "validation"):
             p = paths.data_dir() / "arc-ai2" / split / f"{part}-00000-of-00001.jsonl"
-            rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()] if p.exists() else []
+            if not p.exists():
+                missing_local.append(str(p))
+                continue
+            rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
             qa(split.lower(), ((r["question"], _labelled(r.get("choices") or {}, r.get("answerKey", ""))) for r in rows))
     qa("sciq", ((r["question"], r.get("correct_answer") or "") for r in _bench("sciq/test.parquet", "allenai/sciq", "data/test-00000-of-00001.parquet")))  # fmt: skip
     qa("openbookqa", ((r["question_stem"], _labelled(r.get("choices") or {}, r.get("answerKey", "")))
@@ -258,10 +262,22 @@ def eval_texts() -> dict[str, list[str]]:
     if gpqa.exists():
         with gpqa.open(newline="", encoding="utf-8") as f:
             qa("gpqa-diamond", ((r.get("Question") or "", r.get("Correct Answer") or "") for r in csv.DictReader(f)))
+    else:
+        missing_local.append(str(gpqa))
     math500 = paths.resolve("lists/math500.csv")
     if math500.exists():
         with math500.open(newline="", encoding="utf-8") as f:
             qa("math500", ((r["problem"], r["answer"]) for r in csv.DictReader(f)))
+    else:
+        missing_local.append(str(math500))
+    if missing_local:
+        import os
+        import warnings
+
+        msg = f"Decontamination benchmark files missing ({len(missing_local)}): {', '.join(missing_local[:3])}"
+        if os.environ.get("NOTHINGUP_STRICT_DECONTAM", "").strip() in ("1", "true", "yes"):
+            raise FileNotFoundError(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     out["gsm8k-test"] = open_maths.gsm8k_test()
     return out
 
@@ -279,8 +295,17 @@ def scrub(piece: str, min_chars: int = 200) -> tuple[str, int]:
     with too little left is not kept."""
     e = evals()
     paras = piece.split("\n\n")
-    kept = [p for p in paras if not e.hit(p)]
-    dropped = len(paras) - len(kept)
+    kept: list[str] = []
+    dropped = 0
+    for idx, p in enumerate(paras):
+        if e.hit(p):
+            dropped += 1
+            continue
+        # Also catch 8-word benchmark spans crossing adjacent paragraph boundaries (e.g. Q + A)
+        if kept and e.hit(kept[-1] + " " + p):
+            dropped += 1
+            continue
+        kept.append(p)
     text = "\n\n".join(kept).strip()
     return (text if len(text) >= min_chars else ""), dropped
 
@@ -681,6 +706,8 @@ class PlainKnowledge:
         self.key, self.prefix, self.name = key, SOURCES[key]["prefix"], SOURCES[key]["name"]
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_) -> Iterator[BulkBook]:
+        if limit is not None and limit <= 0:
+            return
         seen = 0
         for i, b in enumerate(books_for(self.key)):
             if i < offset:

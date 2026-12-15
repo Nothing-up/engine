@@ -51,30 +51,43 @@ class _Cells(HTMLParser):
 
 def catalogue() -> list[tuple[str, str]]:
     """(composition id, title) from the complete catalogue, in catalogue order."""
-    t = http_get(CATALOGUE).text
+    r = http_get(CATALOGUE)
+    r.raise_for_status()
+    t = r.text
     out = []
     for mid, title in re.findall(r"<li><b>(\d+\.\d+\.\d+)</b>\s*([^<]+)", t):
         out.append((mid, unescape(title).strip()))
     return out
 
 
+_ETCSL_NAV_LINE = re.compile(
+    r"^(?:ETCSL(?:\s+homepage)?|Home|Catalogue|Search|transliteration\s*:|translation\s*:|.*cgi-bin.*)$",
+    re.I,
+)
+
+
 def _strip_navigation(rows: list[str]) -> list[str]:
-    bad = ("ETCSL", "transliteration :", "translation :", "cgi-bin", "Home", "Catalogue", "Search")
-    return [r for r in rows if len(r) > 10 and not any(b.lower() in r.lower() for b in bad)]
+    return [
+        r
+        for r in rows
+        if len(r) > 10 and not _ETCSL_NAV_LINE.match(r.strip()) and "etcsl.orinst.ox.ac.uk" not in r.lower()
+    ]
 
 
 def transliteration(mid: str) -> str:
-    t = http_get(f"{BASE}?text=c.{mid}&charenc=j").text
+    r = http_get(f"{BASE}?text=c.{mid}&charenc=j")
+    r.raise_for_status()
     p = _Cells("td")
-    p.feed(t)
+    p.feed(r.text)
     lines = [r for r in _strip_navigation(p.rows) if not re.fullmatch(r"\d+\.", r)]
     return "\n".join(lines).strip()
 
 
 def translation(mid: str) -> str:
-    t = http_get(f"{BASE}?text=t.{mid}&charenc=j").text
+    r = http_get(f"{BASE}?text=t.{mid}&charenc=j")
+    r.raise_for_status()
     p = _Cells("p")
-    p.feed(t)
+    p.feed(r.text)
     return "\n\n".join(_strip_navigation(p.rows)).strip()
 
 
@@ -142,7 +155,8 @@ def _records(path):
             if rec is None:
                 continue
             if line.startswith("#atf: lang"):
-                rec["lang"] = line.split("lang", 1)[1].strip().split()[0] if line.split() else ""
+                rest = line.split("lang", 1)[1].strip().split()
+                rec["lang"] = rest[0] if rest else ""
             elif line.startswith(("#", "@", "$", ">>")):
                 continue
             else:

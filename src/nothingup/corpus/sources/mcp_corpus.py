@@ -203,11 +203,17 @@ COMMERCIAL_SOURCES: tuple[str, ...] = tuple(k for k, v in SOURCES.items() if not
 # ------------------------------------------------------------------------------------------------ Licence Gate
 
 _DISALLOWED_LIC_RE = re.compile(
-    r"\b(?:non\s*-?\s*commercial|by-nc|no\s*-?\s*deriv|by-nd|"
-    r"gnu\s+general\s+public\s+license|gnu\s+affero|agpl|gplv?[23]|lgpl|"
+    r"\b(?:non\s*-?\s*commercial|by[\s_-]*nc|no\s*-?\s*deriv|by[\s_-]*nd|"
+    r"by[\s_-]*sa|share\s*-?\s*alike|"
+    r"gnu\s+general\s+public\s+license|gnu\s+affero|agpl(?:v?\d+(?:\.\d+)?)?|gpl(?:v?\d+(?:\.\d+)?)?|lgpl(?:v?\d+(?:\.\d+)?)?|"
+    r"gfdl|gnu\s+free\s+documentation|mpl(?:[\s-]?\d)?|epl(?:[\s-]?\d)?|"
     r"commons\s+clause|server\s+side\s+public\s+license|sspl|"
     r"business\s+source\s+license|bsl\s+1\.1|elastic\s+license|"
-    r"all\s+rights\s+reserved\s+and\s+no\s+license)\b",
+    r"proprietary|noassertion|all\s+rights\s+reserved)\b",
+    re.I,
+)
+_ALLOWED_SHORT_TAG_RE = re.compile(
+    r"^(?:apache[-_ ]?2(?:\.0)?|mit|bsd(?:[-_ ]?[023][-_ ]?clause)?|isc|0bsd|cc0(?:[-_ ]?1\.0)?|cc[-_ ]?by(?:[-_ ]?4\.0)?)(?:\+(?:apache[-_ ]?2(?:\.0)?|mit|bsd(?:[-_ ]?[023][-_ ]?clause)?|isc|cc0(?:[-_ ]?1\.0)?|cc[-_ ]?by(?:[-_ ]?4\.0)?))*$",
     re.I,
 )
 _APACHE_RE = re.compile(r"apache\s+license\s*,?\s*version\s+2\.0|apache-2\.0|apache\s+license\s*\n\s*version\s+2\.0", re.I)
@@ -467,7 +473,7 @@ def _should_skip_rel(rel: Path, *, skip_tests: bool = True) -> bool:
     if name_lower in _SKIP_FILE_NAMES or name_lower.endswith((".min.js", ".min.css", ".map", ".d.ts.map", ".lock")):
         return True
     if skip_tests:
-        if any(p in ("test", "tests", "__tests__", "spec", "specs_test") for p in parts_lower[:-1]):
+        if any(p in ("test", "tests", "__tests__", "specs_test") for p in parts_lower[:-1]):
             return True
         if any(
             name_lower.endswith(sfx)
@@ -772,7 +778,9 @@ def format_github_thread(rec: dict[str, Any], *, min_chars: int = 250) -> str | 
     created = str(rec.get("created_at") or "")[:10]
     category = str(rec.get("category") or "").strip()
     labels = [str(x).strip() for x in (rec.get("labels") or []) if str(x).strip()]
-    lic_tag = str(rec.get("repo_license") or "apache-2.0")
+    lic_tag = str(rec.get("repo_license") or "").strip()
+    if not lic_tag:
+        lic_tag = "unverified"
 
     if not title or is_bot_login(author):
         return None
@@ -842,9 +850,11 @@ def _iter_discussion_pieces(disc_dir: Path) -> Iterator[str]:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                # Verify repo licence recorded on the thread is commercial-permissive
-                lic_tag = str(rec.get("repo_license") or "")
+                # Verify repo licence recorded on the thread is strictly commercial-permissive (allowlist)
+                lic_tag = str(rec.get("repo_license") or "").strip()
                 if not lic_tag or _DISALLOWED_LIC_RE.search(lic_tag):
+                    continue
+                if not (_ALLOWED_SHORT_TAG_RE.match(lic_tag) or classify_license_text(lic_tag)):
                     continue
                 uid = f"{rec.get('repo')}:{rec.get('kind')}:{rec.get('number')}"
                 if uid in seen_ids:
@@ -881,6 +891,8 @@ class McpCorpusSource:
         self.name = meta["name"]
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_: Any) -> Iterator[BulkBook]:
+        if limit is not None and limit <= 0:
+            return
         seen = 0
         for idx, book in enumerate(_pack_volumes(self.key, _pieces_for_key(self.key)), 1):
             if idx <= offset:

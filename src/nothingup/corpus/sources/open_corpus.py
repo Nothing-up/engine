@@ -70,8 +70,10 @@ def chat_row(r: dict) -> str | None:
     out, i = [], 0
     while i + 1 < len(msgs):
         if msgs[i]["role"] == "user" and msgs[i + 1]["role"] == "assistant":
-            out.append(f"{marks.QUESTION_OPEN}{msgs[i]['content'].strip()}{marks.ANSWER_OPEN}"
-                       f"{msgs[i + 1]['content'].strip()}{marks.END}")  # fmt: skip
+            u_txt = str(msgs[i].get("content") or "").strip()
+            a_txt = str(msgs[i + 1].get("content") or "").strip()
+            if u_txt and a_txt:
+                out.append(f"{marks.QUESTION_OPEN}{u_txt}{marks.ANSWER_OPEN}{a_txt}{marks.END}")
             i += 2
         else:
             i += 1
@@ -97,7 +99,7 @@ def hermes_row(r: dict) -> str | None:
     standard's compact JSON), the tool's responses, and the reply."""
     conv = r.get("conversations") or []
     head = ""
-    sys_turn = next((c["value"] for c in conv if c.get("from") == "system"), "")
+    sys_turn = next((str(c.get("value") or "") for c in conv if c.get("from") == "system"), "")
     # the row's own `tools`, else the last non-empty <tools> block (the prompt names the tags once, empty, first)
     decl = _obj(r["tools"]) if isinstance(r.get("tools"), str) and r["tools"].strip() else None
     for body in reversed(_TOOLS.findall(sys_turn)):
@@ -117,7 +119,13 @@ def hermes_row(r: dict) -> str | None:
             calls = [_obj(b) for b in _BLOCK.findall(v)]
             calls = [x for x in calls if isinstance(x, dict) and x.get("name")]
             if calls:
-                parts.extend(marks.tool_call(x["name"], x.get("arguments") or {}) for x in calls)
+                for x in calls:
+                    args = x.get("arguments")
+                    if isinstance(args, str):
+                        args = _obj(args)
+                    if not isinstance(args, dict):
+                        args = {}
+                    parts.append(marks.tool_call(x["name"], args))
             else:
                 parts.append(f"{marks.ANSWER_OPEN}{v}{marks.END}")
         elif who == "tool":
@@ -155,13 +163,13 @@ SOURCES: list[dict] = [
     # licences at intake)
     {"key": "australian-web-1b", "repo": "JoeyLLM/australian-dataset-1b", "files": "*.parquet", "columns": ["text"],
      "row": text_row, "name": "Australian web text (1B)", "authors": "JoeyLLM; the pages' own authors",
-     "pages": ["url", "date", "dump"]},
+     "pages": ["url", "date", "dump"], "unsigned": True},
     {"key": "australian-web-5b", "repo": "JoeyLLM/australian-dataset-5b", "files": "*.parquet", "columns": ["text"],
      "row": text_row, "name": "Australian web text (5B)", "authors": "JoeyLLM; the pages' own authors",
-     "pages": ["url", "date", "dump"]},
+     "pages": ["url", "date", "dump"], "unsigned": True},
     {"key": "open-australian-legal", "repo": "isaacus/open-australian-legal-corpus", "files": "corpus.jsonl",
      "columns": ["text"], "row": text_row, "name": "Open Australian Legal Corpus",
-     "authors": "the courts and the parliaments (OALC)"},
+     "authors": "the courts and the parliaments (OALC)", "unsigned": True},
 ]  # fmt: skip
 
 
@@ -170,16 +178,21 @@ def rows(src: dict) -> Iterator[dict]:
         p = hf_download(src["repo"], f)
         if f.endswith((".json", ".jsonl")):
             if f.endswith(".jsonl"):
-                for line in p.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        yield json.loads(line)
+                with p.open(encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.strip():
+                            try:
+                                yield json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
                 continue
             yield from json.loads(p.read_text(encoding="utf-8"))
             continue
         import pyarrow.parquet as pq
 
-        cols = list(src["columns"]) + [c for c in src.get("pages") or [] if c not in src["columns"]]
-        for batch in pq.ParquetFile(p).iter_batches(batch_size=4096, columns=cols):
+        base_cols = list(src["columns"] or [])
+        cols = base_cols + [c for c in src.get("pages") or [] if c not in base_cols]
+        for batch in pq.ParquetFile(p).iter_batches(batch_size=4096, columns=cols or None):
             yield from batch.to_pylist()
 
 
@@ -357,15 +370,16 @@ def shown_starts(idx: dict) -> list[int]:
 
 
 class OpenCorpus:
-    unsigned = False
-
     def __init__(self, src: dict):
         self.src = src
         self.key = src["key"]
         self.prefix = f"{src['key']}-"
         self.name = src["name"]
+        self.unsigned = bool(src.get("unsigned", False))
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_):
+        if limit is not None and limit <= 0:
+            return
         yield from volumes(self.src, rows(self.src), self.src["row"], limit=limit, offset=offset)
 
 

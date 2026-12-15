@@ -144,13 +144,15 @@ def _braced(tex: str, command: str) -> list[str]:
 
 def sources_of(data: bytes) -> dict[str, str] | None:
     """An e-print's TeX files {name: text}, or None when it is a PDF or holds no TeX."""
+    import zlib
+
     if data[:4] == b"%PDF":
         return None
     raw = data
     if data[:2] == b"\x1f\x8b":
         try:
             raw = gzip.decompress(data)
-        except OSError:
+        except (OSError, EOFError, zlib.error):
             return None
     if raw[:4] == b"%PDF":
         return None
@@ -161,25 +163,32 @@ def sources_of(data: bytes) -> dict[str, str] | None:
                 if m.isfile() and m.name.lower().endswith((".tex", ".ltx")) and m.size < 5_000_000:
                     f = tar.extractfile(m)
                     if f:
-                        files[m.name] = f.read().decode("utf-8", errors="replace")
+                        with f:
+                            norm = m.name.lstrip("./") if m.name.startswith("./") else m.name
+                            files[norm] = f.read().decode("utf-8", errors="replace")
             return files or None
-    except tarfile.TarError:
+    except (tarfile.TarError, OSError, EOFError):
         text = raw.decode("utf-8", errors="replace")
         return {"main.tex": text} if "\\begin{document}" in text else None
 
 
 def paper_tex(files: dict[str, str]) -> str | None:
     """The paper's own words: its title and authors, then its body with every \\input in place, comments out."""
-    main = next((n for n, t in files.items() if "\\documentclass" in t and "\\begin{document}" in t), None)
+    norm_files = {(k[2:] if k.startswith("./") else k): v for k, v in files.items()}
+    main = next(
+        (n for n, t in norm_files.items() if ("\\documentclass" in t or "\\documentstyle" in t) and "\\begin{document}" in t),
+        None,
+    )
     if main is None:
         return None
     base = str(Path(main).parent)
 
     def resolve(name: str) -> str | None:
-        for cand in (name, f"{name}.tex"):
-            for key in (cand, str(Path(base) / cand) if base != "." else cand):
-                if key in files:
-                    return files[key]
+        clean_name = name[2:] if name.startswith("./") else name
+        for cand in (clean_name, f"{clean_name}.tex"):
+            for key in (cand, str(Path(base) / cand) if base not in ("", ".") else cand):
+                if key in norm_files:
+                    return norm_files[key]
         return None
 
     def inline(tex: str, depth: int = 0) -> str:
@@ -188,7 +197,7 @@ def paper_tex(files: dict[str, str]) -> str | None:
             return tex
         return _INPUT.sub(lambda m: inline(resolve(m.group(1).strip()) or "", depth + 1), tex)
 
-    full = inline(files[main])
+    full = inline(norm_files[main])
     start, end = full.find("\\begin{document}"), full.rfind("\\end{document}")
     if start < 0:
         return None

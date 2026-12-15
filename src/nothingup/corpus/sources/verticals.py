@@ -516,9 +516,11 @@ def _repo_text_pieces(repos: list[Path], exts: tuple[str, ...]) -> Iterator[str]
             yield f"## File: {repo_dir.name}/{rel}\n\n{txt}"
 
 
-def _jsonl_pieces(jsonl_path: Path) -> Iterator[str]:
+def _jsonl_pieces(jsonl_path: Path, *, commercial_only: bool = False) -> Iterator[str]:
     if not jsonl_path.exists():
         return
+    from nothingup.corpus.sources.licence_gates import DISALLOWED_COMMERCIAL_RE, is_commercial_licence_allowed
+
     with jsonl_path.open(encoding="utf-8") as fh:
         for line in fh:
             try:
@@ -527,7 +529,14 @@ def _jsonl_pieces(jsonl_path: Path) -> Iterator[str]:
                 continue
             title = str(rec.get("title") or rec.get("identifier") or rec.get("id") or "").strip()
             authors = str(rec.get("authors") or "").strip()
-            lic = str(rec.get("licence") or "").strip()
+            lic = str(rec.get("licence") or rec.get("license") or "").strip()
+            if commercial_only:
+                if not is_commercial_licence_allowed(lic, allow_sa=True):
+                    continue
+            elif lic and re.search(r"(?i)\bby[\s_-]*nd\b|no[\s-]*deriv|statpearls|all\s+rights\s+reserved", lic):
+                continue
+            elif DISALLOWED_COMMERCIAL_RE.search(lic) and not re.search(r"(?i)\bby[\s_-]*nc\b|non[\s-]*commercial", lic):
+                continue
             url = str(rec.get("url") or "").strip()
             body = str(rec.get("text") or "").strip()
             if len(body) < 400:
@@ -637,7 +646,15 @@ def _fhir_pieces(zip_path: Path) -> Iterator[str]:
                             lines.append(f"- `{epath}` ({emin}..{emax}{': ' + types if types else ''}): {eshort} {edef}".strip())
                         yield "\n\n".join(x for x in lines if x)
                     elif rtype in ("CodeSystem", "ValueSet") and name and desc:
-                        concepts = (res.get("concept") or [])[:60]
+                        if rtype == "ValueSet":
+                            concepts: list[dict[str, Any]] = []
+                            for inc in ((res.get("compose") or {}).get("include") or []):
+                                concepts.extend(inc.get("concept") or [])
+                            if not concepts:
+                                concepts.extend(((res.get("expansion") or {}).get("contains") or []))
+                            concepts = concepts[:60]
+                        else:
+                            concepts = (res.get("concept") or [])[:60]
                         clines = [f"# HL7 FHIR {rtype}: {name}", desc]
                         for c in concepts:
                             clines.append(f"- `{c.get('code', '')}` ({c.get('display', '')}): {c.get('definition', '')}")
@@ -672,14 +689,19 @@ def _arxiv_robotics_pieces(eprint_dir: Path, *, nc_only: bool) -> Iterator[str]:
     idx = eprint_dir / "papers.jsonl"
     if not idx.exists():
         return
+    from nothingup.corpus.sources.licence_gates import classify_arxiv_licence
+
     with idx.open(encoding="utf-8") as fh:
         for line in fh:
             try:
                 rec = json.loads(line)
             except Exception:  # noqa: BLE001
                 continue
-            lic = str(rec.get("license") or "")
-            is_nc = "/by-nc" in lic
+            lic = str(rec.get("license") or rec.get("licence") or "")
+            kind = classify_arxiv_licence(lic)
+            if kind is None:
+                continue
+            is_nc = kind in ("cc-by-nc", "cc-by-nc-sa")
             if is_nc != nc_only:
                 continue
             tar_path = eprint_dir / str(rec.get("tar") or "")
@@ -744,7 +766,7 @@ def _pieces_for_key(key: str) -> Iterator[str]:
     if key == "vert-ag-stackexchange":
         return _se_dir_pieces(vr / "agriculture" / "stackexchange")
     if key == "vert-ag-epmc-cc-by":
-        return _jsonl_pieces(vr / "agriculture" / "epmc" / "epmc_cc_by.jsonl")
+        return _jsonl_pieces(vr / "agriculture" / "epmc" / "epmc_cc_by.jsonl", commercial_only=True)
     if key == "vert-ag-epmc-nc":
         return _jsonl_pieces(vr / "agriculture" / "epmc" / "epmc_nc.jsonl")
     if key == "vert-mining-usgs":
@@ -758,7 +780,7 @@ def _pieces_for_key(key: str) -> Iterator[str]:
     if key == "vert-mining-stackexchange":
         return _se_dir_pieces(vr / "mining" / "stackexchange")
     if key == "vert-mining-epmc-oa":
-        return _jsonl_pieces(vr / "mining" / "epmc" / "epmc_cc_by.jsonl")
+        return _jsonl_pieces(vr / "mining" / "epmc" / "epmc_cc_by.jsonl", commercial_only=True)
     if key == "vert-mining-epmc-nc":
         return _jsonl_pieces(vr / "mining" / "epmc" / "epmc_nc.jsonl")
     if key == "vert-health-openfda":
@@ -770,7 +792,7 @@ def _pieces_for_key(key: str) -> Iterator[str]:
     if key == "vert-health-stackexchange":
         return _se_dir_pieces(vr / "health" / "stackexchange")
     if key == "vert-health-epmc-cc-by":
-        return _jsonl_pieces(vr / "health" / "epmc" / "epmc_cc_by.jsonl")
+        return _jsonl_pieces(vr / "health" / "epmc" / "epmc_cc_by.jsonl", commercial_only=True)
     if key == "vert-health-epmc-nc":
         return _jsonl_pieces(vr / "health" / "epmc" / "epmc_nc.jsonl")
     return iter(())
@@ -786,6 +808,8 @@ class VerticalSource:
         self.name = meta["name"]
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_: Any) -> Iterator[BulkBook]:
+        if limit is not None and limit <= 0:
+            return
         seen = 0
         for idx, book in enumerate(_pack_volumes(self.key, _pieces_for_key(self.key)), 1):
             if idx <= offset:

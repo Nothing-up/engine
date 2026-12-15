@@ -34,23 +34,16 @@ _ROW = re.compile(
 
 def _rows() -> list[dict]:
     """Every book in the all-books table (author, title, pid, year)."""
-    import httpx
-
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
+    from nothingup.corpus.sources.base import atomic_write_text, http_get
 
     cache = paths.catalogue_dir() / "fadedpage-allbooks.html"
-    cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.exists():
         out = []
         for start in range(0, TOTAL, PAGE):
-            r = httpx.get(
-                f"{BASE}/allbooks.php?range={start}&n={TOTAL}",
-                headers={"User-Agent": USER_AGENT},
-                timeout=120,
-            )
+            r = http_get(f"{BASE}/allbooks.php?range={start}&n={TOTAL}", timeout=120)
             r.raise_for_status()
             out.append(r.text)
-        cache.write_text("\n".join(out), encoding="utf-8")
+        atomic_write_text(cache, "\n".join(out))
     body = cache.read_text(encoding="utf-8", errors="replace")
     rows = []
     for author, pid, title, year in _ROW.findall(body):
@@ -66,16 +59,14 @@ def _rows() -> list[dict]:
 
 
 def _text(pid: str) -> str:
-    import httpx
-
-    from nothingup.corpus.sources.gutenberg import USER_AGENT
+    from nothingup.corpus.sources.base import http_get
     from nothingup.corpus.sources.webtext import html_to_text
 
     for ext in (".txt", ".html"):
-        r = httpx.get(f"{BASE}/books/{pid}/{pid}{ext}", headers={"User-Agent": USER_AGENT}, timeout=120, follow_redirects=True)
+        r = http_get(f"{BASE}/books/{pid}/{pid}{ext}", timeout=120)
         if r.status_code != 200:
             continue
-        ctype = r.headers.get("Content-Type", "")
+        ctype = (r.headers.get("Content-Type") or "").lower()
         text = r.text if ctype.startswith("text/plain") and "<html" not in r.text[:500].lower() else html_to_text(r.text)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         if text:
@@ -90,7 +81,7 @@ class FadedPage:
     unsigned = False
 
     def books(self, *, limit: int | None = None, offset: int = 0, path: str = "", **_):
-        if path:
+        if path or (limit is not None and limit <= 0):
             return
         seen = yielded = 0
         for row in _rows():

@@ -18,13 +18,14 @@ unsigned ones.
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 from pathlib import Path
 
-import httpx
-
 from nothingup.corpus import ocr
+from nothingup.corpus.sources.base import atomic_write_bytes, http_get
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
+from nothingup.corpus.sources.packing import pack
 from nothingup.kernel import paths
 
 KEY = "slq"
@@ -35,30 +36,40 @@ MANIFEST_ENV = "NOTHINGUP_SLQ_SEARCH"
 UA = "ThorpBooks/0.1 (https://github.com/Nothing-up/engine; book intake)"
 
 
-def _picq_rows(limit: int | None, offset: int) -> list[dict]:
+def _picq_cache() -> Path:
     cache = paths.catalogue_dir() / "slq-picture-queensland.csv"
     if not cache.exists():
-        r = httpx.get(PICQ_CSV, headers={"User-Agent": UA}, timeout=180, follow_redirects=True)
+        r = http_get(PICQ_CSV, headers={"User-Agent": UA}, timeout=180)
         r.raise_for_status()
-        cache.write_bytes(r.content)
-    rows = list(csv.DictReader(cache.open(encoding="utf-8", errors="replace")))
-    return rows[offset : offset + limit] if limit else rows[offset:]
+        atomic_write_bytes(cache, r.content)
+    return cache
+
+
+def _picq_rows(limit: int | None, offset: int) -> list[dict]:
+    if limit is not None and limit <= 0:
+        return []
+    cache = _picq_cache()
+    with cache.open(encoding="utf-8", errors="replace") as f:
+        rows = list(csv.DictReader(f))
+    return rows[offset : offset + limit] if limit is not None else rows[offset:]
 
 
 def _manifests(limit: int | None, offset: int) -> list[str]:
+    if limit is not None and limit <= 0:
+        return []
     url = (os.environ.get(MANIFEST_ENV) or "").strip()
     if not url:
         raise RuntimeError(
             f"{MANIFEST_ENV} is not set: name a JSON endpoint or a local file of IIIF manifest URLs (one a line)."
         )
     if Path(url).exists():
-        out = [ln.strip() for ln in Path(url).read_text().splitlines() if ln.strip()]
+        out = [ln.strip() for ln in Path(url).read_text(encoding="utf-8").splitlines() if ln.strip()]
     else:
-        r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
+        r = http_get(url, headers={"User-Agent": UA}, timeout=60)
         r.raise_for_status()
         d = r.json()
         out = [str(x) for x in _find_urls(d)]
-    return out[offset : offset + limit] if limit else out[offset:]
+    return out[offset : offset + limit] if limit is not None else out[offset:]
 
 
 def _find_urls(d) -> list:
@@ -76,22 +87,28 @@ def _find_urls(d) -> list:
 
 
 def _ocr_manifest(url: str) -> tuple[str, str, int]:
-    r = httpx.get(url, headers={"User-Agent": UA}, timeout=60, follow_redirects=True)
+    r = http_get(url, headers={"User-Agent": UA}, timeout=60)
     r.raise_for_status()
     d = r.json()
     label = d.get("label") or ""
     title = label if isinstance(label, str) else ""
     text, done = "", 0
-    for c in d.get("sequences", [{}])[0].get("canvases", []):
+    seqs = d.get("sequences") or []
+    canvases = (seqs[0].get("canvases", []) if seqs and isinstance(seqs[0], dict) else [])
+    for c in canvases:
         for img in c.get("images", []):
             res = img.get("resource") or {}
             service = res.get("service") or {}
+            if isinstance(service, list):
+                service = service[0] if service else {}
             base = res.get("@id") or (service.get("@id") or "")
             if not base:
                 continue
             page = base if "/full/" in base else base.rstrip("/") + "/full/full/0/default.jpg"
             try:
-                text += ocr.read(httpx.get(page, headers={"User-Agent": UA}, timeout=120, follow_redirects=True).content) + "\n\n"
+                pr = http_get(page, headers={"User-Agent": UA}, timeout=120)
+                pr.raise_for_status()
+                text += ocr.read(pr.content) + "\n\n"
                 done += 1
             except Exception:  # noqa: BLE001
                 continue
@@ -104,23 +121,54 @@ class SLQ:
     name = NAME
     unsigned = True  # unsigned items enter under the 24 November admission
 
-    def books(self, *, limit: int | None = None, offset: int = 0, manifest: bool = False, **_):
+    def books(self, *, limit: int | None = None, offset: int = 0, manifest: bool = False, packed: bool = True, **_):
+        if limit is not None and limit <= 0:
+            return
         if manifest:
             for url in _manifests(limit, offset):
-                title, text, done = _ocr_manifest(url)
+                try:
+                    title, text, done = _ocr_manifest(url)
+                except Exception:  # noqa: BLE001
+                    continue
                 if len(text) < 200:
                     continue
-                yield BulkBook(ident=safe_id(url), title=title or f"SLQ {url[:40]}", authors="", language="en",
+                uid = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+                yield BulkBook(ident=safe_id(f"iiif-{uid}"), title=title or f"SLQ {url[:40]}", authors="", language="en",
                                published=None, origin=url, text=text,
-                               extra={"source": KEY, "pages": done, "ocr": ocr.VERSION})
+                               extra={"source": KEY, "pages": done, "ocr": ocr.version()})
+            return
+        if packed:
+            def _picq_records():
+                with _picq_cache().open(encoding="utf-8", errors="replace") as f:
+                    for row in csv.DictReader(f):
+                        title = (row.get("title") or row.get("Title") or "").strip()
+                        desc = (row.get("description") or row.get("Description") or "").strip()
+                        sep = "\n" if title.endswith(".") else ".\n"
+                        text = f"{title}{sep}{desc}".strip(" .\n")
+                        if len(text) >= 40:
+                            yield text, None
+
+            yield from pack(
+                _picq_records(),
+                key=KEY,
+                prefix="picq-",
+                name=f"{NAME} (Picture Queensland)",
+                authors="State Library of Queensland",
+                origin="https://www.data.qld.gov.au/dataset/picture-queensland",
+                licence="CC BY 4.0",
+                offset=offset,
+                limit=limit,
+            )
             return
         for row in _picq_rows(limit, offset):
             title = (row.get("title") or row.get("Title") or "").strip()
             desc = (row.get("description") or row.get("Description") or "").strip()
-            text = f"{title}.\n{desc}".strip()
+            sep = "\n" if title.endswith(".") else ".\n"
+            text = f"{title}{sep}{desc}".strip(" .\n")
             if len(text) < 40:
                 continue
-            yield BulkBook(ident=safe_id(f"picq-{row.get('id') or abs(hash(title + desc))}"), title=title,
+            rid = row.get("id") or row.get("Record ID") or hashlib.sha1(f"{title}\0{desc}".encode("utf-8")).hexdigest()[:16]
+            yield BulkBook(ident=safe_id(f"picq-{rid}"), title=title,
                            authors="", language="en", published=None,
                            origin="https://www.data.qld.gov.au/dataset/picture-queensland", text=text,
                            extra={"source": KEY, "route": "picture-queensland"})

@@ -45,6 +45,16 @@ def page(image: str | Path, lang: str = "eng", timeout: float = 120.0) -> str:
     return out.stdout
 
 
+def read(image: bytes, lang: str = "eng", timeout: float = 120.0) -> str:
+    """OCR raw image bytes via a temporary file."""
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".img", delete=True) as tmp:
+        tmp.write(image)
+        tmp.flush()
+        return page(tmp.name, lang=lang, timeout=timeout)
+
+
 def pages(images: list[str | Path], lang: str = "eng") -> str:
     """The pages joined in order, a blank line between them."""
     return "\n\n".join(page(p, lang=lang) for p in images)
