@@ -62,24 +62,25 @@ def _cmd_capabilities(_args: argparse.Namespace) -> int:
 
 def _cmd_spec_check(args: argparse.Namespace) -> int:
     from nothingup.kernel import spec as spec_mod
+    from nothingup.kernel import train_common
 
     p = Path(args.spec)
-    doc = spec_mod.load(p)
+    doc = train_common.load_spec(p)
     rid = spec_mod.run_id(doc)
     print(json.dumps({"ok": True, "path": str(p), "run_id": rid, "name": doc.get("name")}, indent=2))
     return 0
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
-    """Run a local pretraining spec using MLX on macOS or PyTorch on Windows/Linux."""
+    """Run a local or chartered pretraining spec using MLX on macOS or PyTorch on Windows/Linux."""
     import nothingup.corpus  # noqa: F401 - register corpus hooks on kernel.protocols
     import nothingup.eval  # noqa: F401 - register eval hooks on kernel.protocols
     import nothingup.viable  # noqa: F401 - register viable hooks on kernel.protocols
-    from nothingup.kernel import spec as spec_mod
+    from nothingup.kernel import train_common
 
     p = Path(args.spec)
-    doc = spec_mod.load(p)
     if args.dry_run:
+        doc = train_common.load_spec(p)
         with FactoryClient(local_mode=True) as client:
             res = client.inspect_spec(doc)
         print(json.dumps(res, indent=2))
