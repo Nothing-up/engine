@@ -237,9 +237,17 @@ def run_smoke_vast(
         if micro_batch is not None:
             os.environ["NOTHINGUP_MICRO_BATCH"] = str(int(micro_batch))
 
+        old_marker = os.environ.get(coordinated.MARKER)
+        os.environ[coordinated.MARKER] = "1"
         t0 = time.time()
-        with coordinated.as_coordinator():
-            res = charter.sail(str(chosen_path), gpu=gpu, log=log, poll_s=15.0)
+        try:
+            with coordinated.as_coordinator():
+                res = charter.sail(str(chosen_path), gpu=gpu, log=log, poll_s=15.0)
+        finally:
+            if old_marker is None:
+                os.environ.pop(coordinated.MARKER, None)
+            else:
+                os.environ[coordinated.MARKER] = old_marker
         elapsed_s = round(time.time() - t0, 1)
 
         box_log_path = paths.runs_dir() / f"{rid}.box.log"

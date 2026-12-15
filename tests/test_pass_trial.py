@@ -51,6 +51,30 @@ def test_micro_of_with_explicit_spec_micro_batch():
     assert sea_trial._micro_of({"choice": 65536}, spec) == 65536
 
 
+def test_sea_trial_shell_commands_are_valid_posix_sh():
+    import subprocess
+    import types
+
+    seen: list[str] = []
+
+    class _FakeBox:
+        groups = ("cuda", "cloud")
+        env = {"NOTHINGUP_TORCH_COMPILE_MODE": "max-autotune-no-cudagraphs"}
+
+        def sh(self, cmd: str, **_kw):
+            seen.append(cmd)
+            return types.SimpleNamespace(returncode=0, stdout='{"choice": 32768, "kernels": "delta"}', stderr="")
+
+    box = _FakeBox()
+    spec = {"model": {"layers": 1, "mixer": "deltanet", "layout": [{"mixer": "deltanet"}]}, "optim": {"batch_tokens": 131072}}
+    sea_trial.kernel_check(box, "abc123", spec, log=lambda *_: None)
+    sea_trial.pass_trial(box, "abc123", spec, log=lambda *_: None)
+    assert len(seen) == 2
+    for cmd in seen:
+        r = subprocess.run(["sh", "-n", "-c", cmd], capture_output=True, text=True)
+        assert r.returncode == 0, f"Invalid POSIX sh syntax: {r.stderr}\nCMD: {cmd}"
+
+
 def test_eager_mode_defaults_on_and_applies_conservative_headroom(monkeypatch):
     monkeypatch.delenv("NOTHINGUP_PASS_TRIAL_EAGER", raising=False)
     monkeypatch.delenv("NOTHINGUP_PASS_TRIAL_COMPILE", raising=False)
