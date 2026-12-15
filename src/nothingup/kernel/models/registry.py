@@ -91,9 +91,10 @@ PRESETS: dict[str, dict] = {
     # (head_dim=80 or 128 with GQA kv_heads=4), tied 49,152-65,536 vocab -> ~495-525M params, all dims mult of 128
     "500m": dict(layers=24, width=1280, heads=16),
     "0.5B": dict(layers=24, width=1280, heads=16),
-    # 1B (On-premise class) & 3B (Cloud >1B class) starter hulls: all dims exact multiples of 128 for FP8 Tensor Cores
+    # 1B (On-premise class), 3B (Cloud class), & 7B starter hulls: all dims exact multiples of 128 for FP8 Tensor Cores
     "1b": dict(layers=24, width=1792, heads=14),
     "3b": dict(layers=30, width=2560, heads=20),
+    "7b": dict(layers=40, width=3584, heads=28),
 }
 
 

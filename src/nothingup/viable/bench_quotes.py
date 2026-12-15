@@ -33,7 +33,7 @@ DEFAULT_TOKENISER_BY_CLASS: dict[str, str] = {
 # Hull backbone geometry `(non_embed_params, width, mtp_heads)` matching `train_torch.build_model(..., device="meta")`.
 _CLASS_HULL_GEOM: dict[str, tuple[int, int, int]] = {
     "edith-cowan": (61_774_978, 576, 1),
-    "fred-emery": (317_226_240, 1024, 1),
+    "fred-emery": (464_640_000, 1152, 1),
     "on-premise-1b": (1_045_752_624, 1792, 0),
     "cloud-3b": (2_653_816_768, 2560, 0),
 }
@@ -177,7 +177,7 @@ TOKENISER_PRESETS: dict[str, dict[str, Any]] = {
 # Token budgets by ship class: `(finetune_tokens, scratch_total_tokens)`
 _CLASS_TOKENS: dict[str, tuple[int, int]] = {
     "edith-cowan": (1_200_000_000, 80_000_000_000),
-    "fred-emery": (6_000_000_000, 300_000_000_000),
+    "fred-emery": (6_000_000_000, 500_000_000_000),
     "on-premise-1b": (15_000_000_000, 1_000_000_000_000),
     "cloud-3b": (40_000_000_000, 3_000_000_000_000),
 }

@@ -90,6 +90,18 @@ def _empty_licence_counts() -> dict[str, int]:
     return {k: 0 for k in library_rooms.LICENCE_GROUPS}
 
 
+def _empty_licence_metrics() -> dict[str, Any]:
+    return {
+        "licence": _empty_licence_counts(),
+        "licence_chars": _empty_licence_counts(),
+        "commercial_chars": 0,
+        "research_chars": 0,
+        "tokens": 0,
+        "commercial_tokens": 0,
+        "research_tokens": 0,
+    }
+
+
 def _empty_tree() -> dict[str, Any]:
     """Static empty tree built from `library_tree.TREE` for local/standalone mode without Postgres."""
     doc = library_tree.tree_document()
@@ -102,9 +114,15 @@ def _empty_tree() -> dict[str, Any]:
                 "about": r["about"],
                 "documents": 0,
                 "chars": 0,
-                "licence": _empty_licence_counts(),
+                **_empty_licence_metrics(),
                 "bookcases": [
-                    {"key": b["key"], "name": b["name"], "documents": 0, "chars": 0}
+                    {
+                        "key": b["key"],
+                        "name": b["name"],
+                        "documents": 0,
+                        "chars": 0,
+                        **_empty_licence_metrics(),
+                    }
                     for b in r["bookcases"]
                 ],
             }
@@ -118,7 +136,7 @@ def _empty_tree() -> dict[str, Any]:
                 "rooms": rooms,
                 "documents": 0,
                 "chars": 0,
-                "licence": _empty_licence_counts(),
+                **_empty_licence_metrics(),
             }
         )
     return {

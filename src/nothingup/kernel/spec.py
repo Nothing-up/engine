@@ -283,6 +283,29 @@ class DataSpec(SpecModel):
         tier=TIER_BEGINNER,
         description="User-created or shared content pipeline pack IDs included in this run.",
     )
+    # Continuous Simple Scratch planner fields (15 December 2026): target token budget, capability purposes,
+    # domain tags, and per-bookcase Postgres Library allocation plan.
+    target_tokens: StrictInt | None = spec_field(
+        None,
+        ge=1,
+        tier=TIER_BEGINNER,
+        description="Total pretraining token budget chosen for this run.",
+    )
+    purposes: list[str] | None = spec_field(
+        None,
+        tier=TIER_BEGINNER,
+        description="Selected capability purpose keys guiding Library mix weights.",
+    )
+    domain_tags: list[str] | None = spec_field(
+        None,
+        tier=TIER_BEGINNER,
+        description="Optional domain tags mapped onto canonical Postgres Library bookcases.",
+    )
+    library_plan: dict[str, Any] | None = spec_field(
+        None,
+        tier=TIER_BEGINNER,
+        description="Resolved Wing -> Room -> Bookcase allocation plan (tokens, passes, sampling fractions).",
+    )
 
 
 class TokeniserSpec(SpecModel):

@@ -133,6 +133,7 @@ TREE: dict[str, tuple[str, str, list[tuple[str, str, str, list[tuple[str, str]]]
                     ("religion-and-belief", "Religion and belief"),
                     ("arts-and-design", "Arts and design"),
                     ("education-and-work", "Education and work"),
+                    ("encyclopaedias-and-reference", "Encyclopaedias and reference"),
                 ],
             ),
             (
@@ -747,6 +748,7 @@ DOLMA_FAMILIES: dict[str, list[Put]] = {
     "stack_edu-Markdown": [P(f"{CODE}/programmers-writing")],
     "finemath-3plus": [P(f"{MATH}/maths-on-the-web")],
     "rpj-proofpile-arxiv": [P(f"{SCI}/science-papers", 0.7), S(f"{MATH}/maths-on-the-web", 0.5)],
+    "dolma1_7-wiki-en": [P(f"{SOC}/encyclopaedias-and-reference", 0.6)],
 }
 
 # Common Corpus English's volumes are named for their category ("Common Corpus English · New Zealand newspapers · ...")
@@ -768,27 +770,21 @@ PHYSICS_ARXIV_TITLES: list[tuple[str, list[Put]]] = [
     ("%", [P(f"{SCI}/physics-and-chemistry"), S(f"{SCI}/science-papers")]),
 ]
 
-# Sources whose documents are mixed in subject, or lab-made lessons with no subject label: no rule places them by
-# source. Individual-document sources (CLASSIFIABLE_AWAITING) are placed by `classify_unplaced()`; packed multi-subject
-# volumes (Wikipedia, FineWeb-Edu, Longmino) remain unplaced until topic-sharded at ingest.
-AWAITING: dict[str, str] = {
-    "fineweb-edu": "educational web pages, every subject (packed volumes)",
-    "wikipedia-en-2026": "an encyclopaedia, every subject: one article at a time (packed volumes)",
-    "wikipedia-en": "an encyclopaedia, every subject (packed volumes)",
-    "wikipedia-simple": "an encyclopaedia, every subject (packed volumes)",
-    "dolma3-longmino-synth": "long synthetic documents from scanned PDFs, every subject (packed volumes)",
-    "common-pile-doab": "open-access academic books, every subject (classified per title)",
-    "common-pile-pressbooks": "open textbooks, every subject (classified per title)",
-    "common-pile-libretexts": "open textbooks, every subject (classified per title)",
-    "common-pile-oercommons": "open course material, every subject (classified per title)",
-    "kno-openstax": "textbooks, every subject (classified per title)",
-    "kno-openstax-nc": "textbooks, every subject (classified per title)",
-    "kno-wikibooks": "textbooks, every subject (classified per title)",
-    "kno-wikiversity": "course material, every subject (classified per title)",
-    "kno-acara": "the Australian curriculum, every subject (classified per title)",
-    "au-localised": "lab-made lessons of every kind (maths, logic, code, tools, chat), told apart by title",
-    "local": "lab-made lessons of every kind, told apart by title",
+# All formerly-awaiting sources are now sorted (15 December 2026):
+#   - Packed multi-subject sources (Wikipedia, FineWeb-Edu, Longmino) route to their per-topic bookcase once
+#     repacked (`% · topic:<topic> · volume %`); any legacy un-repacked volume falls back to `PACKED_FALLBACK_RULES`.
+#   - Individual-document multi-subject sources (`CLASSIFIABLE_AWAITING`) are placed by `classify_unplaced()`
+#     via `subject_for()`, with `DEFAULT_BOOKCASE_BY_SOURCE` catching any untagged residual document.
+AWAITING: dict[str, str] = {}
+
+PACKED_FALLBACK_RULES: dict[str, list[Put]] = {
+    "fineweb-edu": [P(f"{SOC}/education-and-work", 0.6)],
+    "wikipedia-en-2026": [P(f"{SOC}/encyclopaedias-and-reference", 0.6)],
+    "wikipedia-en": [P(f"{SOC}/encyclopaedias-and-reference", 0.6)],
+    "wikipedia-simple": [P(f"{SOC}/encyclopaedias-and-reference", 0.6)],
+    "dolma3-longmino-synth": [P(f"{SCI}/science-papers", 0.6)],
 }
+
 # Individual-document multi-subject sources that `classify_unplaced()` sorts into bookcases by title/id
 CLASSIFIABLE_AWAITING: tuple[str, ...] = (
     "common-pile-doab",
@@ -803,8 +799,24 @@ CLASSIFIABLE_AWAITING: tuple[str, ...] = (
     "au-localised",
     "local",
 )
-# the mix's own Wikipedia (every subject), and its PDF adult-content shard, which belongs in no bookcase (68 volumes)
-AWAITING_DOLMA_FAMILIES = {"dolma1_7-wiki-en", "olmocr_science_pdfs-adult_content"}
+
+# Deterministic fallback bookcase when a `CLASSIFIABLE_AWAITING` document's title/id matches no narrower subject regex.
+DEFAULT_BOOKCASE_BY_SOURCE: dict[str, str] = {
+    "common-pile-doab": f"{SOC}/education-and-work",
+    "common-pile-pressbooks": f"{SOC}/education-and-work",
+    "common-pile-libretexts": f"{SOC}/education-and-work",
+    "common-pile-oercommons": f"{SOC}/education-and-work",
+    "kno-openstax": f"{SOC}/education-and-work",
+    "kno-openstax-nc": f"{SOC}/education-and-work",
+    "kno-wikibooks": f"{SOC}/education-and-work",
+    "kno-wikiversity": f"{SOC}/education-and-work",
+    "kno-acara": f"{SOC}/education-and-work",
+    "au-localised": f"{LOGIC}/reasoning-lessons",
+    "local": f"{LOGIC}/reasoning-lessons",
+}
+
+# Adult-content PDF shard intentionally excluded from every bookcase (68 volumes)
+AWAITING_DOLMA_FAMILIES = {"olmocr_science_pdfs-adult_content"}
 
 # A collection of today's library (ships/library/library-v1.json) and the bookcase it is read as. None: the collection
 # is not sorted by subject yet (Wikipedia, the open education web). A collection's books, drawn from a shared source,
@@ -833,8 +845,8 @@ COLLECTION_BOOKCASE: dict[str, str | None] = {
     "agriculture-research-only": f"{LAND}/agriculture",
     "mining-open": f"{LAND}/mining",
     "mining-research-only": f"{LAND}/mining",
-    "wikipedia": None,
-    "open-education-web": None,
+    "wikipedia": f"{SOC}/encyclopaedias-and-reference",
+    "open-education-web": f"{SOC}/education-and-work",
     "maths": f"{MATH}/word-problems",
     "maths-web": f"{MATH}/maths-on-the-web",
     "think": f"{LOGIC}/reasoning-lessons",
@@ -895,6 +907,7 @@ def rule_problems() -> list[str]:
     out = []
     tables: list[tuple[str, dict]] = [
         ("source", SOURCE_RULES),
+        ("packed fallback", PACKED_FALLBACK_RULES),
         ("dolma topic", DOLMA_TOPICS),
         ("dolma pdf", DOLMA_PDF_OVERRIDES),
         ("dolma family", DOLMA_FAMILIES),
@@ -940,6 +953,9 @@ def rule_problems() -> list[str]:
     for pfx, bc, _conf in PREFIX_CLASSIFIER_RULES:
         if bc not in keys:
             out.append(f"prefix rule {pfx}: no bookcase {bc}")
+    for src, bc in DEFAULT_BOOKCASE_BY_SOURCE.items():
+        if bc not in keys:
+            out.append(f"default fallback {src}: no bookcase {bc}")
     return out
 
 
@@ -1045,6 +1061,17 @@ def place(s) -> dict[str, int]:
                 secondary,
                 "topic",
             )
+    # Fallback placement for packed multi-subject volumes not yet topic-repacked (placed after topic rules so
+    # repacked volumes keep their fine-grained subject bookcase).
+    for src, puts in PACKED_FALLBACK_RULES.items():
+        counts["source"] += _insert(
+            s,
+            "d.source = :src and d.title not like '% · topic:%' and not exists "
+            "(select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)",
+            {"src": src},
+            puts,
+            "source",
+        )
     counts["collection"] = _place_collection_lists(s) if has_collections else 0
     return counts
 
@@ -1517,7 +1544,7 @@ def classify_unplaced(s, *, sources: tuple[str, ...] = CLASSIFIABLE_AWAITING) ->
     rows = (
         s.execute(
             text(
-                "select d.id, d.title, d.author from library.documents d "
+                "select d.id, d.source, d.title, d.author from library.documents d "
                 "where d.source = any(:sources) "
                 "and not exists (select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)"
             ),
@@ -1531,7 +1558,10 @@ def classify_unplaced(s, *, sources: tuple[str, ...] = CLASSIFIABLE_AWAITING) ->
     for r in rows:
         got = subject_for(r["title"], r["author"], r["id"])
         if not got:
-            continue
+            fallback_bc = DEFAULT_BOOKCASE_BY_SOURCE.get(str(r["source"] or ""))
+            if not fallback_bc:
+                continue
+            got = (fallback_bc, 0.4)
         bookcase, confidence = got
         counts[bookcase] = counts.get(bookcase, 0) + 1
         batch.append({"id": r["id"], "bc": bookcase, "conf": confidence})

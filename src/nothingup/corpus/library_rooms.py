@@ -444,12 +444,34 @@ def tree() -> dict:
     from nothingup.viable import store
 
     def _blank() -> dict[str, int]:
-        return {"n": 0, "chars": 0, **{g: 0 for g in LICENCE_GROUPS}}
+        return {
+            "n": 0,
+            "chars": 0,
+            **{g: 0 for g in LICENCE_GROUPS},
+            **{f"chars_{g}": 0 for g in LICENCE_GROUPS},
+        }
 
     def _add(bucket: dict[str, int], n: int, chars: int, group: str) -> None:
         bucket["n"] += n
         bucket["chars"] += chars
         bucket[group] += n
+        bucket[f"chars_{group}"] += chars
+
+    def _licence_metrics(h: dict[str, int] | None) -> dict[str, object]:
+        lic_docs = {g: (h[g] if h else 0) for g in LICENCE_GROUPS}
+        lic_chars = {g: int(h[f"chars_{g}"]) if h else 0 for g in LICENCE_GROUPS}
+        total_c = int(h["chars"]) if h else 0
+        comm_c = lic_chars["free"] + lic_chars["credit"]
+        res_c = comm_c + lic_chars["noncommercial"]
+        return {
+            "licence": lic_docs,
+            "licence_chars": lic_chars,
+            "commercial_chars": comm_c,
+            "research_chars": res_c,
+            "tokens": total_c // 4,
+            "commercial_tokens": comm_c // 4,
+            "research_tokens": res_c // 4,
+        }
 
     with store.session() as s:
         wings, rooms, cases = _tree_rows(s)
@@ -512,13 +534,14 @@ def tree() -> dict:
                     "about": r["about"],
                     "documents": h["n"] if h else 0,
                     "chars": int(h["chars"]) if h else 0,
-                    "licence": {g: (h[g] if h else 0) for g in LICENCE_GROUPS},
+                    **_licence_metrics(h),
                     "bookcases": [
                         {
                             "key": c["key"].split("/", 2)[2],
                             "name": c["name"],
                             "documents": by_case[c["key"]]["n"] if c["key"] in by_case else 0,
                             "chars": int(by_case[c["key"]]["chars"]) if c["key"] in by_case else 0,
+                            **_licence_metrics(by_case.get(c["key"])),
                         }
                         for c in cases
                         if c["room_key"] == r["key"]
@@ -534,7 +557,7 @@ def tree() -> dict:
                 "rooms": rs,
                 "documents": h["n"] if h else 0,
                 "chars": int(h["chars"]) if h else 0,
-                "licence": {g: (h[g] if h else 0) for g in LICENCE_GROUPS},
+                **_licence_metrics(h),
             }
         )
     return {

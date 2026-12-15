@@ -29,6 +29,12 @@ VERTICAL_KEYS: tuple[str, ...] = ("robotics", "agriculture", "mining", "health",
 
 CHOICES: tuple[str, ...] = (
     "model_class",
+    "target_params",
+    "target_tokens",
+    "token_regime",
+    "purposes",
+    "domain_tags",
+    "library_plan",
     "licence",
     "verticals",
     "other_vertical",
@@ -391,9 +397,16 @@ def _scratch_three_stage_phases(
     class_slug: str,
     model_block: dict[str, Any],
     shares: dict[str, float],
+    *,
+    total_tokens_override: int | None = None,
 ) -> list[dict[str, Any]]:
     """Build Edith Base B's 3-stage progressive context curriculum (`2048 -> 4096 -> 8192`) for from-scratch runs."""
-    t1, t2, t3 = _SCRATCH_TOKEN_BUDGETS.get(class_slug, (64_000_000_000, 72_000_000_000, 80_000_000_000))
+    if total_tokens_override and total_tokens_override > 0:
+        t3 = int(total_tokens_override)
+        t1 = int(round(t3 * 0.80))
+        t2 = int(round(t3 * 0.90))
+    else:
+        t1, t2, t3 = _SCRATCH_TOKEN_BUDGETS.get(class_slug, (64_000_000_000, 72_000_000_000, 80_000_000_000))
     pos = str(model_block.get("positions") or "nope")
     has_mtp = bool(model_block.get("mtp"))
     m1 = _stage_shifted_mix(shares, 0.0)
@@ -522,6 +535,245 @@ def base_for(
     raise ComposeError("base_id", "choose a class or a base to start from")
 
 
+def _parse_target_params(raw: Any) -> int | None:
+    if raw is None or raw == "":
+        return None
+    from nothingup.viable import scratch_planner
+
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError) as exc:
+        raise ComposeError("target_params", "target_params must be a parameter count (e.g. 500000000)") from exc
+    if val < scratch_planner.MIN_TARGET_PARAMS or val > scratch_planner.MAX_TARGET_PARAMS:
+        raise ComposeError(
+            "target_params",
+            f"target_params must be between {scratch_planner.MIN_TARGET_PARAMS:,} (100M) and "
+            f"{scratch_planner.MAX_TARGET_PARAMS:,} (7B)",
+        )
+    return val
+
+
+def _parse_str_list(raw: Any, field: str) -> list[str]:
+    if not raw:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ComposeError(field, f"{field} must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in raw:
+        s = str(x or "").strip().lower()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _compose_continuous_scratch(
+    choices: dict[str, Any],
+    target_params: int,
+    *,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    from nothingup.viable import bench_quotes, scratch_planner
+
+    licence = _licence(choices.get("licence")) or "commercial"
+    name = str(choices.get("name") or "").strip()
+    if not name:
+        raise ComposeError("name", "she needs a name")
+    if len(name) > 80:
+        raise ComposeError("name", "keep the name under 80 characters")
+
+    hull = scratch_planner.synthesize_hull(target_params)
+    regime = str(choices.get("token_regime") or "competitive").strip().lower()
+    budgets = scratch_planner.competitive_token_budgets(hull["actual_params"])
+    raw_toks = choices.get("target_tokens")
+    if raw_toks is not None and raw_toks != "":
+        try:
+            target_tokens = int(round(float(raw_toks)))
+        except (TypeError, ValueError) as exc:
+            raise ComposeError("target_tokens", "target_tokens must be a positive integer") from exc
+        if target_tokens < 100_000_000:
+            raise ComposeError("target_tokens", "target_tokens must be at least 100,000,000")
+    else:
+        target_tokens = int((budgets.get(regime) or budgets["competitive"])["tokens"])
+
+    purposes = _parse_str_list(choices.get("purposes"), "purposes") or ["general-assistant"]
+    domain_tags = _parse_str_list(choices.get("domain_tags"), "domain_tags")
+    raw_plan = choices.get("library_plan") if isinstance(choices.get("library_plan"), dict) else None
+    shares = _shares(choices.get("shares")) or (
+        _shares(raw_plan.get("shares")) if raw_plan and isinstance(raw_plan.get("shares"), dict) else {}
+    )
+    if not shares:
+        shares = scratch_planner.compute_target_wing_shares(purposes, domain_tags)
+
+    raw_upacks = _user_packs(choices.get("user_packs"))
+    validated_upacks: list[dict[str, Any]] = []
+    if raw_upacks:
+        from nothingup.viable import content_pipelines
+
+        try:
+            validated_upacks = content_pipelines.validate_user_packs_for_spec(
+                raw_upacks,
+                caller_username=owner,
+                licence=licence,
+            )
+        except content_pipelines.PipelineError as exc:
+            raise ComposeError("user_packs", str(exc)) from exc
+
+    comp_tier = _compute_tier(choices.get("compute_tier")) or "balanced"
+    quotes = scratch_planner.estimate_continuous_quotes(
+        params=hull["actual_params"],
+        target_tokens=target_tokens,
+        selected_tier=comp_tier,
+    )
+    sel_q = quotes["selected_quote"]
+    tok_preset = str(hull["tokeniser_preset"])
+    if choices.get("tokeniser"):
+        try:
+            tok_preset = bench_quotes.normalise_tokeniser_preset(
+                choices.get("tokeniser"),
+                "on-premise-1b",
+                default_preset=tok_preset,
+            )
+        except ValueError as exc:
+            raise ComposeError("tokeniser", str(exc)) from exc
+
+    data_block: dict[str, Any] = {
+        "recipe": "english",
+        "passes": 1,
+        "refuse": [
+            "lists/hole-cards.csv",
+            "lists/hole-cards-v2.csv",
+            "lists/hole-cards-unseen.csv",
+            "lists/hole-cards-au.csv",
+        ],
+        "shares": shares,
+        "licence": licence,
+        "target_tokens": target_tokens,
+        "purposes": purposes,
+    }
+    if domain_tags:
+        data_block["domain_tags"] = domain_tags
+    if raw_plan:
+        data_block["library_plan"] = raw_plan
+    if validated_upacks:
+        data_block["user_packs"] = [p["pipeline_id"] for p in validated_upacks]
+
+    spec: dict[str, Any] = {
+        "name": name,
+        "seed": 42,
+        "fitout": "pretrain",
+        "scratch": True,
+        "ship": f"{hull['model']['preset']}/scratch",
+        "gpu": sel_q["gpu"],
+        "cards": sel_q["cards"],
+        "data": data_block,
+        "tokeniser": bench_quotes.tokeniser_spec_for_preset(tok_preset),
+        "model": copy.deepcopy(hull["model"]),
+        "optim": copy.deepcopy(hull["optim"]),
+        "phases": _scratch_three_stage_phases(
+            "custom",
+            dict(hull["model"]),
+            shares,
+            total_tokens_override=target_tokens,
+        ),
+        "execution": {
+            "kernels": "auto",
+            "dist_strategy": "auto",
+            "grad_comm_dtype": "bf16",
+            "sync_every": 16,
+            "ema_device": "cpu",
+            "defer_generative_evals": True,
+            "tensor_core_align": 128,
+        },
+    }
+    tools = _tools(choices.get("tools"))
+    if tools:
+        spec["tools"] = {"set": tools}
+    raw_residency = choices.get("residency")
+    if raw_residency is not None and str(raw_residency).strip() != "":
+        res_val = str(raw_residency).strip().lower()
+        if res_val not in ("any", "au-only"):
+            raise ComposeError("residency", f"unknown residency {raw_residency!r}; choose 'any' or 'au-only'")
+        spec["residency"] = res_val
+    return spec
+
+
+def _describe_continuous_scratch(
+    choices: dict[str, Any],
+    target_params: int,
+    *,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    from nothingup.viable import scratch_planner
+
+    licence = _licence(choices.get("licence")) or "commercial"
+    hull = scratch_planner.synthesize_hull(target_params)
+    regime = str(choices.get("token_regime") or "competitive").strip().lower()
+    budgets = scratch_planner.competitive_token_budgets(hull["actual_params"])
+    raw_toks = choices.get("target_tokens")
+    target_tokens = (
+        int(round(float(raw_toks)))
+        if raw_toks not in (None, "")
+        else int((budgets.get(regime) or budgets["competitive"])["tokens"])
+    )
+    comp_tier = _compute_tier(choices.get("compute_tier")) or "balanced"
+    quotes = scratch_planner.estimate_continuous_quotes(
+        params=hull["actual_params"],
+        target_tokens=target_tokens,
+        selected_tier=comp_tier,
+    )
+    t1 = int(round(target_tokens * 0.80))
+    t2 = int(round(target_tokens * 0.90))
+    curriculum_desc = [
+        {"stage": 1, "name": "stage1_foundation", "context": 2048, "tokens": t1, "share_pct": 80},
+        {"stage": 2, "name": "stage2_mid_context", "context": 4096, "tokens": t2 - t1, "share_pct": 10},
+        {"stage": 3, "name": "stage3_long_anneal", "context": 8192, "tokens": target_tokens - t2, "share_pct": 10},
+    ]
+    return {
+        "model_class": hull["class_label"].lower(),
+        "class": {
+            "id": f"custom-{hull['model']['preset']}",
+            "title": f"{hull['class_label']} ({hull['model']['preset'].upper()})",
+            "slug": f"custom-{hull['model']['preset']}",
+            "size": hull["model"]["preset"],
+            "model_key": hull["model"]["preset"],
+        },
+        "base": {
+            "id": "scratch",
+            "label": "From scratch",
+            "status": "scratch",
+            "licence_track": licence,
+            "variant": {},
+            "shape_label": f"4:1 GDN + NoPE ({hull['model']['layers']}L × {hull['model']['width']}w)",
+        },
+        "from_scratch": True,
+        "hull": hull,
+        "purposes": _parse_str_list(choices.get("purposes"), "purposes"),
+        "domain_tags": _parse_str_list(choices.get("domain_tags"), "domain_tags"),
+        "target_tokens": target_tokens,
+        "token_regime": regime,
+        "compute_tier": comp_tier,
+        "tokeniser": hull["tokeniser_preset"],
+        "quotes": quotes,
+        "curriculum": curriculum_desc,
+        "licence": {
+            "intent": licence,
+            "licence_track": licence,
+            "effective": "commercial_permissive" if licence == "commercial" else "cc-by-nc-4.0",
+            "requires_approval": False,
+            "note": (
+                "Random weights trained only on commercial-permissive Library bookcases — no CC BY-NC terms inherited."
+                if licence == "commercial"
+                else "Open for non-commercial research and educational use with attribution (CC BY-NC 4.0)."
+            ),
+        },
+        "sailable": True,
+        "sailable_reason": None,
+        "chooses": list(CHOICES),
+    }
+
+
 def compose(choices: dict[str, Any], *, owner: str | None = None) -> dict[str, Any]:
     """The full spec for a student's choices. Raises `ComposeError` naming the field that failed.
 
@@ -529,6 +781,9 @@ def compose(choices: dict[str, Any], *, owner: str | None = None) -> dict[str, A
     hull, the tokeniser and the optimiser (a Beginner does not choose a shape), but nothing is inherited from a
     checkpoint, so the passport must say `scratch` and not name a base it did not use.
     """
+    target_params = _parse_target_params(choices.get("target_params"))
+    if target_params is not None:
+        return _compose_continuous_scratch(choices, target_params, owner=owner)
     licence = _licence(choices.get("licence"))
     resolved_cid = _resolve_class_id(choices)
     scratch = bool(choices.get("from_scratch"))
@@ -766,6 +1021,9 @@ def sailable_status(cls: ship_registry.ShipClass, *, scratch: bool) -> tuple[boo
 
 def describe(choices: dict[str, Any], *, owner: str | None = None) -> dict[str, Any]:
     """What the choice means, before it is run: the class, the base (or scratch), licence and sailability."""
+    target_params = _parse_target_params(choices.get("target_params"))
+    if target_params is not None:
+        return _describe_continuous_scratch(choices, target_params, owner=owner)
     scratch = bool(choices.get("from_scratch"))
     licence = _licence(choices.get("licence"))
     resolved_cid = _resolve_class_id(choices)
