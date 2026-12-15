@@ -542,19 +542,6 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
               secretRef: 'hf-box-token'
             }
           ] : [])
-          volumeMounts: [
-            {
-              volumeName: 'thorp-data'
-              mountPath: '/app/data'
-            }
-          ]
-        }
-      ]
-      volumes: [
-        {
-          name: 'thorp-data'
-          storageName: 'thorpdata'
-          storageType: 'AzureFile'
         }
       ]
       scale: {
