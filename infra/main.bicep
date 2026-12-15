@@ -94,11 +94,11 @@ param deployCoordinator bool = true
 @description('Name of the S2 queue coordinator Container App.')
 param coordinatorName string = 'thorp-coordinator'
 
-@description('Coordinator vCPU allocation (lightweight Vast.ai API + SSH/rsync orchestration only).')
-param coordinatorCpu string = '0.25'
+@description('Coordinator vCPU allocation (holds 3-5 concurrent Vast.ai charter sail processes cleanly).')
+param coordinatorCpu string = '1.0'
 
-@description('Coordinator memory allocation.')
-param coordinatorMemory string = '0.5Gi'
+@description('Coordinator memory allocation (2Gi avoids OOM kills when 3+ charter sail subprocesses run concurrently).')
+param coordinatorMemory string = '2Gi'
 
 @description('Minimum coordinator replicas (0 = KEDA Postgres scale-to-zero when queue & at_sea are empty; 1 = always-on).')
 param coordinatorMinReplicas int = 0
