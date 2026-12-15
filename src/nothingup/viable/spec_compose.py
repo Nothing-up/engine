@@ -34,6 +34,9 @@ CHOICES: tuple[str, ...] = (
     "token_regime",
     "purposes",
     "domain_tags",
+    "tool_calling",
+    "reasoning",
+    "control_token_standard",
     "library_plan",
     "licence",
     "verticals",
@@ -599,12 +602,22 @@ def _compose_continuous_scratch(
 
     purposes = _parse_str_list(choices.get("purposes"), "purposes") or ["general-assistant"]
     domain_tags = _parse_str_list(choices.get("domain_tags"), "domain_tags")
+    tool_calling = True if choices.get("tool_calling") is None else bool(choices.get("tool_calling"))
+    reasoning = True if choices.get("reasoning") is None else bool(choices.get("reasoning"))
+    ctrl_std = str(choices.get("control_token_standard") or "nothingup-qwen3").strip().lower()
+    if ctrl_std not in scratch_planner.CONTROL_TOKEN_STANDARDS:
+        raise ComposeError(
+            "control_token_standard",
+            f"unknown control_token_standard {ctrl_std!r}; choose from {', '.join(scratch_planner.CONTROL_TOKEN_STANDARDS)}",
+        )
     raw_plan = choices.get("library_plan") if isinstance(choices.get("library_plan"), dict) else None
     shares = _shares(choices.get("shares")) or (
         _shares(raw_plan.get("shares")) if raw_plan and isinstance(raw_plan.get("shares"), dict) else {}
     )
     if not shares:
-        shares = scratch_planner.compute_target_wing_shares(purposes, domain_tags)
+        shares = scratch_planner.compute_target_wing_shares(
+            purposes, domain_tags, tool_calling=tool_calling, reasoning=reasoning
+        )
 
     raw_upacks = _user_packs(choices.get("user_packs"))
     validated_upacks: list[dict[str, Any]] = []
@@ -651,6 +664,8 @@ def _compose_continuous_scratch(
         "licence": licence,
         "target_tokens": target_tokens,
         "purposes": purposes,
+        "tool_calling": tool_calling,
+        "reasoning": reasoning,
     }
     if domain_tags:
         data_block["domain_tags"] = domain_tags
@@ -658,6 +673,13 @@ def _compose_continuous_scratch(
         data_block["library_plan"] = raw_plan
     if validated_upacks:
         data_block["user_packs"] = [p["pipeline_id"] for p in validated_upacks]
+
+    tok_spec = bench_quotes.tokeniser_spec_for_preset(tok_preset)
+    tok_spec["symbols"] = scratch_planner.control_tokens_for(
+        ctrl_std,
+        tool_calling=tool_calling,
+        reasoning=reasoning,
+    )
 
     spec: dict[str, Any] = {
         "name": name,
@@ -668,7 +690,7 @@ def _compose_continuous_scratch(
         "gpu": sel_q["gpu"],
         "cards": sel_q["cards"],
         "data": data_block,
-        "tokeniser": bench_quotes.tokeniser_spec_for_preset(tok_preset),
+        "tokeniser": tok_spec,
         "model": copy.deepcopy(hull["model"]),
         "optim": copy.deepcopy(hull["optim"]),
         "phases": _scratch_three_stage_phases(

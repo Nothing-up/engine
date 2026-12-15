@@ -142,3 +142,31 @@ def test_spec_compose_continuous_scratch():
     desc = spec_compose.describe({"target_params": 1_000_000_000, "licence": "commercial", "from_scratch": True})
     assert desc["sailable"] is True
     assert desc["quotes"]["selected_quote"]["train_tokens"] > 0
+
+
+def test_control_tokens_respect_tool_calling_and_reasoning_toggles():
+    both = scratch_planner.control_tokens_for("nothingup-qwen3", tool_calling=True, reasoning=True)
+    assert "<tool_call>" in both and "<think>" in both
+
+    tools_only = scratch_planner.control_tokens_for("nothingup-qwen3", tool_calling=True, reasoning=False)
+    assert "<tool_call>" in tools_only and "<think>" not in tools_only
+
+    reasoning_only = scratch_planner.control_tokens_for("gemma", tool_calling=False, reasoning=True)
+    assert "<thought>" in reasoning_only and "<start_function_call>" not in reasoning_only
+
+    spec = spec_compose.compose(
+        {
+            "target_params": 100_000_000,
+            "licence": "commercial",
+            "tool_calling": False,
+            "reasoning": True,
+            "control_token_standard": "chatml",
+            "from_scratch": True,
+            "name": "chatml-think-100m",
+        }
+    )
+    assert "<|im_start|>" in spec["tokeniser"]["symbols"]
+    assert "<think>" in spec["tokeniser"]["symbols"]
+    assert "<tool_call>" not in spec["tokeniser"]["symbols"]
+    assert spec["data"]["tool_calling"] is False
+    assert spec["data"]["reasoning"] is True

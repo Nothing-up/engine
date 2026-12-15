@@ -306,6 +306,16 @@ class DataSpec(SpecModel):
         tier=TIER_BEGINNER,
         description="Resolved Wing -> Room -> Bookcase allocation plan (tokens, passes, sampling fractions).",
     )
+    tool_calling: StrictBool | None = spec_field(
+        None,
+        tier=TIER_BEGINNER,
+        description="Whether to train structured tool-calling traces and declare tool-calling control tokens.",
+    )
+    reasoning: StrictBool | None = spec_field(
+        None,
+        tier=TIER_BEGINNER,
+        description="Whether to train explicit chain-of-thought reasoning traces and declare reasoning control tokens.",
+    )
 
 
 class TokeniserSpec(SpecModel):

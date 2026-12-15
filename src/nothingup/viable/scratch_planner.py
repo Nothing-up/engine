@@ -562,12 +562,97 @@ _BULK_BOOKCASES: frozenset[str] = frozenset(
 )
 
 
+# ---------------------------------------------------------------------------- Control Token Standards
+
+CONTROL_TOKEN_STANDARDS: dict[str, dict[str, Any]] = {
+    "nothingup-qwen3": {
+        "id": "nothingup-qwen3",
+        "label": "Nothing Up / Qwen 3 (Default)",
+        "base": ("<bos>", "<eos>", "<question>", "<answer>", "<end>"),
+        "tool_calling": ("<tools>", "</tools>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"),
+        "reasoning": ("<think>", "</think>"),
+    },
+    "chatml": {
+        "id": "chatml",
+        "label": "ChatML (OpenAI / Qwen)",
+        "base": ("<|endoftext|>", "<|im_start|>", "<|im_end|>"),
+        "tool_calling": ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"),
+        "reasoning": ("<think>", "</think>"),
+    },
+    "harmony": {
+        "id": "harmony",
+        "label": "OpenAI Harmony (gpt-oss)",
+        "base": ("<|start|>", "<|end|>", "<|message|>", "<|channel|>", "<|return|>"),
+        "tool_calling": ("<|call|>", "<|constrain|>"),
+        "reasoning": ("<|channel|>analysis", "<|channel|>final"),
+    },
+    "llama3": {
+        "id": "llama3",
+        "label": "Meta Llama 3 / 3.2",
+        "base": ("<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"),
+        "tool_calling": ("<|python_tag|>", "<|eom_id|>"),
+        "reasoning": ("<think>", "</think>"),
+    },
+    "gemma": {
+        "id": "gemma",
+        "label": "Google Gemma 2 / 3",
+        "base": ("<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>"),
+        "tool_calling": ("<start_function_call>", "<end_function_call>", "<start_function_response>", "<end_function_response>"),
+        "reasoning": ("<thought>", "</thought>"),
+    },
+    "deepseek": {
+        "id": "deepseek",
+        "label": "DeepSeek R1 / V3",
+        "base": ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>"),
+        "tool_calling": (
+            "<｜tool▁calls▁begin｜>",
+            "<｜tool▁calls▁end｜>",
+            "<｜tool▁call▁begin｜>",
+            "<｜tool▁call▁end｜>",
+            "<｜tool▁outputs▁begin｜>",
+            "<｜tool▁outputs▁end｜>",
+        ),
+        "reasoning": ("<think>", "</think>"),
+    },
+    "minimal": {
+        "id": "minimal",
+        "label": "Minimal (Base Pretraining Only)",
+        "base": ("<bos>", "<eos>"),
+        "tool_calling": (),
+        "reasoning": (),
+    },
+}
+
+
+def control_tokens_for(
+    standard: str = "nothingup-qwen3",
+    *,
+    tool_calling: bool = True,
+    reasoning: bool = True,
+) -> list[str]:
+    """Return ordered deduplicated special control tokens for `(standard, tool_calling, reasoning)`."""
+    std = CONTROL_TOKEN_STANDARDS.get(standard) or CONTROL_TOKEN_STANDARDS["nothingup-qwen3"]
+    tokens: list[str] = list(std["base"])
+    if tool_calling:
+        for tok in std["tool_calling"]:
+            if tok not in tokens:
+                tokens.append(tok)
+    if reasoning:
+        for tok in std["reasoning"]:
+            if tok not in tokens:
+                tokens.append(tok)
+    return tokens
+
+
 def compute_target_wing_shares(
     purposes: list[str],
     domain_tags: list[str],
     selected_wings: list[str] | None = None,
+    *,
+    tool_calling: bool = True,
+    reasoning: bool = True,
 ) -> dict[str, float]:
-    """Blend Step 2 Capability Purposes + Domain Tags into normalised target wing weights."""
+    """Blend Step 2 Capability Purposes + Domain Tags + Tool-Calling/Reasoning toggles into wing weights."""
     p_map = {p["id"]: p for p in CAPABILITY_PURPOSES}
     d_map = {d["id"]: d for d in DOMAIN_TAGS}
     active_p = [p_map[pid] for pid in purposes if pid in p_map] or [CAPABILITY_PURPOSES[0]]
@@ -581,6 +666,10 @@ def compute_target_wing_shares(
             continue
         for w, boost in d["wing_boost"].items():
             acc[w] += float(boost)
+    if tool_calling:
+        acc["skills"] += 0.06
+    if reasoning:
+        acc["skills"] += 0.06
     allowed = set(selected_wings) if selected_wings is not None else set(WING_KEYS)
     filtered = {w: v for w, v in acc.items() if w in allowed and v > 0}
     tot = sum(filtered.values()) or 1.0
@@ -597,6 +686,8 @@ def allocate_library(
     selected_wings: list[str] | None = None,
     pinned_bookcases: list[str] | None = None,
     excluded_bookcases: list[str] | None = None,
+    tool_calling: bool = True,
+    reasoning: bool = True,
 ) -> dict[str, Any]:
     """Hierarchical Wing -> Room -> Bookcase priority water-filling allocator.
 
@@ -614,6 +705,11 @@ def allocate_library(
     for pid in purposes_list:
         if pid in p_map:
             priority_rooms.update(p_map[pid]["priority_rooms"])
+    if tool_calling:
+        priority_rooms.add("skills/tools-and-the-web")
+    if reasoning:
+        priority_rooms.add("skills/logic-and-reasoning")
+        priority_rooms.add("skills/mathematics")
     priority_bookcases: set[str] = set()
     for did in tags_list:
         if did in d_map:
@@ -622,7 +718,13 @@ def allocate_library(
     pinned = set(pinned_bookcases or [])
     excluded = set(excluded_bookcases or [])
     active_wings = set(selected_wings) if selected_wings is not None else set(WING_KEYS)
-    shares = compute_target_wing_shares(purposes_list, tags_list, list(active_wings))
+    shares = compute_target_wing_shares(
+        purposes_list,
+        tags_list,
+        list(active_wings),
+        tool_calling=tool_calling,
+        reasoning=reasoning,
+    )
 
     tok_field = "commercial_tokens" if licence == "commercial" else "research_tokens"
     wings_out: list[dict[str, Any]] = []
