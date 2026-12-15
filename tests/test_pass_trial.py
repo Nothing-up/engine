@@ -1,0 +1,51 @@
+from __future__ import annotations
+
+from nothingup.kernel import pass_trial
+from nothingup.viable.s1_operations import sea_trial
+
+
+def test_step_down_sizes_halves_cleanly():
+    spec = {
+        "model": {"context": 2048},
+        "optim": {"batch_tokens": 131072},
+    }
+    assert pass_trial.step_down_sizes(spec, 131072, cards=1) == [65536, 32768, 16384, 8192, 4096, 2048]
+
+
+def test_step_down_sizes_respects_stretch():
+    spec = {
+        "model": {"context": 2048, "stretch": {"to": 8192}},
+        "optim": {"batch_tokens": 131072},
+    }
+    assert pass_trial.step_down_sizes(spec, 131072, cards=1) == [65536, 32768, 16384, 8192]
+
+
+def test_choose_picks_fitting_micro_batch_under_headroom():
+    results = [
+        {"tokens": 131072, "ms": 400.0, "peak_gb": 28.4},
+        {"tokens": 65536, "ms": 420.0, "peak_gb": 16.2},
+    ]
+    # On 32 GB RTX 5090 with defer_generative_evals=True, cap=0.62 -> 19.84 GB
+    assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=True) == 65536
+
+
+def test_choose_falls_back_to_lowest_peak_when_all_over_headroom():
+    results = [
+        {"tokens": 131072, "ms": None, "peak_gb": None, "why": "out of memory"},
+        {"tokens": 65536, "ms": 420.0, "peak_gb": 22.0},
+    ]
+    assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=True) == 65536
+
+
+def test_micro_of_honours_split_when_spec_omitted_micro_batch():
+    spec = {"cards": 1, "optim": {"batch_tokens": 131072}}
+    # 1-pass kept -> None override
+    assert sea_trial._micro_of({"choice": 131072}, spec) is None
+    # stepped down to 65536 -> returns 65536 so charter sets NOTHINGUP_MICRO_BATCH=65536
+    assert sea_trial._micro_of({"choice": 65536}, spec) == 65536
+
+
+def test_micro_of_with_explicit_spec_micro_batch():
+    spec = {"cards": 1, "optim": {"batch_tokens": 131072, "micro_batch": 32768}}
+    assert sea_trial._micro_of({"choice": 32768}, spec) is None
+    assert sea_trial._micro_of({"choice": 65536}, spec) == 65536

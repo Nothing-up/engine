@@ -737,6 +737,7 @@ def _build_custom_screen_arm_spec(
             "weight_decay": 0.1,
             "grad_clip": 1.0,
             "batch_tokens": 131072 if is_100m else 65536,
+            **({"micro_batch": 32768} if is_100m else {}),
             "schedule": "wsd-slope",
         },
         "phases": [

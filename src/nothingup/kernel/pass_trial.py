@@ -27,7 +27,7 @@ import time
 # training at 6.3, so they want ~9 GB beside it; half of a 24 GB card leaves them that, a pass that might not is never
 # worth a voyage lost to an out-of-memory at its first reading
 HEADROOM = 0.5
-HEADROOM_DEFERRED_LARGE = 0.72  # >=30 GB cards (RTX 5090 / H100) when slow generative evals run off-box
+HEADROOM_DEFERRED_LARGE = 0.62  # >=30 GB cards (RTX 5090 / H100) when slow generative evals run off-box (leaves room for AdamW+Muon & Inductor autotune)
 KEEP_WITHIN = 0.03  # the spec's own pass size is kept unless another is more than 3% faster
 STEPS, WARM = 6, 2
 
@@ -83,6 +83,9 @@ def choose(
     cap = HEADROOM_DEFERRED_LARGE if (defer_generative_evals and card_gb >= 30.0) else HEADROOM
     fits = [r for r in results if r.get("ms") and r["peak_gb"] <= card_gb * cap]
     if not fits:
+        ok = [r for r in results if r.get("ms")]
+        if ok:
+            return min(ok, key=lambda r: r["peak_gb"])["tokens"]
         return spec_tokens
     fastest = min(fits, key=lambda r: r["ms"])
     own = next((r for r in fits if r["tokens"] == spec_tokens), None)
@@ -132,7 +135,7 @@ def time_pass(spec: dict, tokens: int, cards: int = 1, steps: int = STEPS, warm:
         use_doc_mask = bool(m.get("doc_mask")) and bool(getattr(model, "doc_mask", False)) and vocab > 2
         doc_eos_id = 1 if use_doc_mask else None
         mtp_depth = int(m.get("mtp") or 0)
-        mtp_weight = float(o.get("mtp_weight") or 0.0)
+        mtp_weight = float(o.get("mtp_weight", 0.3)) if mtp_depth > 0 else 0.0
         use_mtp = mtp_depth > 0 and mtp_weight > 0.0 and hasattr(model, "mtp_loss")
         from nothingup.kernel.models import packing
 
@@ -186,6 +189,11 @@ def time_pass(spec: dict, tokens: int, cards: int = 1, steps: int = STEPS, warm:
         return {"tokens": tokens, "ms": statistics.median(times), "peak_gb": peak}
     finally:
         execution._ACTIVE_PROFILE.reset(prof_tok)
+        if dev.type == "cuda":
+            import gc
+
+            gc.collect()
+            torch.cuda.empty_cache()
 
 
 def card_gb() -> float:
@@ -194,6 +202,27 @@ def card_gb() -> float:
     if torch.cuda.is_available():
         return torch.cuda.get_device_properties(0).total_memory / 1e9
     return float(os.environ.get("NOTHINGUP_CARD_GB", "24"))
+
+
+def step_down_sizes(spec: dict, full_tokens: int, cards: int = 1) -> list[int]:
+    """Smaller exact-divisor micro-batch sizes to probe when a spec omits optim.micro_batch and 1-pass exceeds VRAM headroom."""
+    m = spec.get("model") or {}
+    ctx = int(m.get("context") or 0)
+    if not ctx or full_tokens <= ctx:
+        return []
+    to = int((m.get("stretch") or {}).get("to") or 0)
+    bt = int((spec.get("optim") or {}).get("batch_tokens") or 0)
+    rows_to = (bt // to // max(1, cards)) if (to and bt) else 0
+    out: list[int] = []
+    n = full_tokens // 2
+    while n >= ctx:
+        if full_tokens % n == 0 and n % ctx == 0:
+            if not to or (n % to == 0 and rows_to >= 1 and rows_to % (n // to) == 0):
+                out.append(n)
+        if n % 2 != 0:
+            break
+        n //= 2
+    return out
 
 
 def main(argv: list[str]) -> int:
@@ -207,16 +236,28 @@ def main(argv: list[str]) -> int:
     from nothingup.kernel import execution
 
     defer_gen = execution.resolve_execution_profile(spec, world_size=cards).defer_generative_evals
+    cgb = card_gb()
+    cap = HEADROOM_DEFERRED_LARGE if (defer_gen and cgb >= 30.0) else HEADROOM
     timed = sizes(spec, cards)
     results = [time_pass(spec, n, cards) for n in timed]
+    # When the spec omitted micro_batch (so timed == [per_card_batch_tokens]) and 1-pass OOM'd or exceeded VRAM
+    # headroom, step down by halves until a micro-batch fits cleanly with room for optimiser states and autotune.
+    if not (spec.get("optim") or {}).get("micro_batch") and len(timed) == 1:
+        r0 = results[0]
+        if not r0.get("ms") or float(r0.get("peak_gb") or 0.0) > cgb * cap:
+            for smaller in step_down_sizes(spec, timed[0], cards):
+                res = time_pass(spec, smaller, cards)
+                results.append(res)
+                if res.get("ms") and float(res.get("peak_gb") or 0.0) <= cgb * cap:
+                    break
     choice = choose(
         results,
         (spec.get("optim") or {}).get("micro_batch") or (timed[0] if timed else None),
-        card_gb(),
+        cgb,
         defer_generative_evals=defer_gen,
     )
     tps = step_rate(results, choice, int((spec.get("optim") or {}).get("batch_tokens") or 0))
-    print(json.dumps({"choice": choice, "card_gb": round(card_gb(), 1), "tokens_per_s": tps, "results": results}))
+    print(json.dumps({"choice": choice, "card_gb": round(cgb, 1), "tokens_per_s": tps, "results": results}))
     return 0
 
 

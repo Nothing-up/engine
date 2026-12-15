@@ -760,10 +760,17 @@ def node_check(box, rid: str, spec: dict, log=print) -> str:
 
 def _micro_of(got: dict, spec: dict) -> int | None:
     choice = got.get("choice")
+    if not choice:
+        return None
     spec_micro = (spec.get("optim") or {}).get("micro_batch")
-    if not spec_micro:
-        return None  # the spec reads its share in one pass; the trial only timed it
-    return int(choice) if choice and choice != spec_micro else None
+    if spec_micro:
+        return int(choice) if int(choice) != int(spec_micro) else None
+    # Spec omitted micro_batch (defaulting to 1-pass = per-card batch_tokens): still honour pass_trial's split
+    # when 1-pass exceeded VRAM headroom or OOM'd on this card.
+    cards = max(1, int(spec.get("cards") or 1))
+    bt = int((spec.get("optim") or {}).get("batch_tokens") or 0)
+    per_card = bt // cards if bt else 0
+    return int(choice) if (per_card and int(choice) < per_card) else None
 
 
 def pass_trial(box, rid: str, spec: dict, log=print) -> int | None:
