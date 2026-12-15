@@ -319,6 +319,18 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
               secretRef: 'thorp-pg'
             }
             {
+              name: 'NOTHINGUP_DATA'
+              value: '/app/data'
+            }
+            {
+              name: 'NOTHINGUP_OBJECT_STORE'
+              value: 'az://thorp-runs'
+            }
+            {
+              name: 'AZURE_STORAGE_ACCOUNT_URL'
+              value: 'https://stnothinguplibrary.blob.core.windows.net'
+            }
+            {
               name: 'THORP_LOG_LEVEL'
               value: logLevel
             }
@@ -490,6 +502,18 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
               secretRef: 'thorp-pg'
             }
             {
+              name: 'NOTHINGUP_DATA'
+              value: '/app/data'
+            }
+            {
+              name: 'NOTHINGUP_OBJECT_STORE'
+              value: 'az://thorp-runs'
+            }
+            {
+              name: 'AZURE_STORAGE_ACCOUNT_URL'
+              value: 'https://stnothinguplibrary.blob.core.windows.net'
+            }
+            {
               name: 'THORP_LOG_LEVEL'
               value: logLevel
             }
@@ -518,6 +542,19 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
               secretRef: 'hf-box-token'
             }
           ] : [])
+          volumeMounts: [
+            {
+              volumeName: 'thorp-data'
+              mountPath: '/app/data'
+            }
+          ]
+        }
+      ]
+      volumes: [
+        {
+          name: 'thorp-data'
+          storageName: 'thorpdata'
+          storageType: 'AzureFile'
         }
       ]
       scale: {

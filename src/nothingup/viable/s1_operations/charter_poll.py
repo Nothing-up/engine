@@ -331,8 +331,13 @@ def bring_home(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, 
     snap = paths.data_dir() / "charter" / rid / "box-ledger.snapshot.sqlite"
     made = False
     with contextlib.suppress(Exception):
+        # Prefer whichever ledger path has the voyage's rows: `box.launch()` sets NOTHINGUP_LEDGER=/root/thorp/ledger.sqlite,
+        # while older boxes defaulted to `data/ledger.sqlite` via `paths.ledger_path()`.
         inner = (
-            "import sqlite3; s=sqlite3.connect('ledger.sqlite'); "
+            "import os, sqlite3; "
+            "cands = [p for p in ('ledger.sqlite', 'data/ledger.sqlite') if os.path.exists(p)]; "
+            "src = max(cands, key=lambda p: (os.path.getmtime(p), os.path.getsize(p))) if cands else 'ledger.sqlite'; "
+            "s=sqlite3.connect(src); "
             f"d=sqlite3.connect('{snap_rel}'); s.backup(d); d.close(); s.close()"
         )
         py = "$([ -x .venv/bin/python ] && echo .venv/bin/python || echo backend/.venv/bin/python)"

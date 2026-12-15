@@ -692,6 +692,7 @@ class Box:
         env_map: dict[str, str] = {
             "NOTHINGUP_COORDINATOR": "1",
             "NOTHINGUP_BACKEND": "torch",
+            "NOTHINGUP_LEDGER": f"{REMOTE}/ledger.sqlite",
             "OMP_NUM_THREADS": "4",
             "MKL_NUM_THREADS": "4",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
