@@ -27,32 +27,34 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
     {
         "target_params": 100_000_000,
         "preset": "100m",
-        "layers": 15,
-        "width": 640,
-        "heads": 8,
+        "layers": 25,
+        "width": 512,
+        "heads": 4,
         "kv_heads": 2,
-        "head_dim": 64,
-        "ffn_ratio": 3.0,
+        "head_dim": 128,
+        "ffn_ratio": 2.75,
         "tokeniser": "byte-bpe-32k",
         "vocab": 32768,
         "mtp": 1,
-        "lr": 8e-4,
+        "lr": 2e-3,
+        "muon_lr": 2e-2,
         "batch_tokens": 131072,
     },
     {
         "target_params": 250_000_000,
         "preset": "250m",
-        "layers": 20,
-        "width": 896,
-        "heads": 8,
+        "layers": 25,
+        "width": 768,
+        "heads": 6,
         "kv_heads": 2,
         "head_dim": 128,
-        "ffn_ratio": 3.0,
+        "ffn_ratio": 3.5,
         "tokeniser": "byte-bpe-32k",
         "vocab": 32768,
         "mtp": 1,
-        "lr": 6e-4,
-        "batch_tokens": 131072,
+        "lr": 1.2e-3,
+        "muon_lr": 1.5e-2,
+        "batch_tokens": 262144,
     },
     {
         "target_params": 500_000_000,
@@ -66,7 +68,8 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "tokeniser": "byte-bpe-32k",
         "vocab": 32768,
         "mtp": 1,
-        "lr": 5e-4,
+        "lr": 8e-4,
+        "muon_lr": 1.2e-2,
         "batch_tokens": 262144,
     },
     {
@@ -81,7 +84,8 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "tokeniser": "byte-bpe-49k",
         "vocab": 49152,
         "mtp": 1,
-        "lr": 4e-4,
+        "lr": 5e-4,
+        "muon_lr": 1e-2,
         "batch_tokens": 262144,
     },
     {
@@ -96,7 +100,8 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "tokeniser": "byte-bpe-49k",
         "vocab": 49152,
         "mtp": 0,
-        "lr": 3.5e-4,
+        "lr": 4e-4,
+        "muon_lr": 8e-3,
         "batch_tokens": 524288,
     },
     {
@@ -112,6 +117,7 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 65536,
         "mtp": 0,
         "lr": 3e-4,
+        "muon_lr": 6e-3,
         "batch_tokens": 524288,
     },
     {
@@ -127,6 +133,7 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 65536,
         "mtp": 0,
         "lr": 2.5e-4,
+        "muon_lr": 5e-3,
         "batch_tokens": 524288,
     },
     {
@@ -142,6 +149,7 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 65536,
         "mtp": 0,
         "lr": 2e-4,
+        "muon_lr": 4e-3,
         "batch_tokens": 1048576,
     },
 )
@@ -235,6 +243,7 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
             vocab = int(anc["vocab"])
             mtp = int(anc["mtp"])
             lr = float(anc["lr"])
+            muon_lr = float(anc["muon_lr"])
             batch_tokens = int(anc["batch_tokens"])
             break
     else:
@@ -248,15 +257,16 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
         t = (math.log(clamped) - math.log(lo["target_params"])) / max(
             1e-9, math.log(hi["target_params"]) - math.log(lo["target_params"])
         )
-        layers = _round_mult(lo["layers"] + t * (hi["layers"] - lo["layers"]), 5, 15)
-        width = _round_mult(lo["width"] + t * (hi["width"] - lo["width"]), 128, 640)
-        head_dim = 64 if clamped < 175_000_000 else 128
-        heads = max(8, width // head_dim)
+        layers = _round_mult(lo["layers"] + t * (hi["layers"] - lo["layers"]), 5, 25)
+        width = _round_mult(lo["width"] + t * (hi["width"] - lo["width"]), 128, 512)
+        head_dim = 128
+        heads = max(4, width // head_dim)
         kv_heads = 4 if heads >= 20 else 2
         ffn_ratio = 3.0
         mtp = 1 if clamped <= 1_100_000_000 else 0
         lr = round(math.exp(math.log(lo["lr"]) + t * (math.log(hi["lr"]) - math.log(lo["lr"]))), 5)
-        batch_tokens = 131072 if clamped < 400_000_000 else (262144 if clamped < 1_500_000_000 else (524288 if clamped < 5_000_000_000 else 1048576))
+        muon_lr = round(math.exp(math.log(lo["muon_lr"]) + t * (math.log(hi["muon_lr"]) - math.log(lo["muon_lr"]))), 4)
+        batch_tokens = 131072 if clamped < 200_000_000 else (262144 if clamped < 1_500_000_000 else (524288 if clamped < 5_000_000_000 else 1048576))
 
         # Fine-tune width by ±128 if that gets strictly closer to target_params
         best_width = width
@@ -267,8 +277,8 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
             - clamped
         )
         for delta in (-256, -128, 128, 256):
-            w_try = max(640, width + delta)
-            h_try = max(8, w_try // head_dim)
+            w_try = max(512, width + delta)
+            h_try = max(4, w_try // head_dim)
             kv_try = 4 if h_try >= 20 else 2
             tot_try = count_gdn_nope_params(
                 layers=layers, width=w_try, heads=h_try, kv_heads=kv_try, head_dim=head_dim, ffn_ratio=ffn_ratio, vocab=vocab
@@ -303,6 +313,8 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
         "ffn_ratio": ffn_ratio,
         "context": 8192,
         "pattern": pattern,
+        "attn_gate": "softplus",
+        "value_residual": True,
         "feed_forward": "swiglu",
         "norm": "rmsnorm",
         "positions": "nope",
@@ -324,12 +336,20 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
         "vocab": vocab,
         "model": model_block,
         "optim": {
+            "name": "adamw+muon",
             "lr": lr,
             "betas": [0.9, 0.95],
             "weight_decay": 0.1,
             "grad_clip": 1.0,
             "batch_tokens": batch_tokens,
             "schedule": "wsd-slope",
+            "muon": {
+                "lr": muon_lr,
+                "momentum": 0.95,
+                "weight_decay": 0.01,
+                "rms_match": True,
+                "decoupled_wd": True,
+            },
         },
         **dep,
     }

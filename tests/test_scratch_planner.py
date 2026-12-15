@@ -21,11 +21,22 @@ def test_synthesize_hull_across_100m_to_7b():
         hull = scratch_planner.synthesize_hull(target)
         m = hull["model"]
         assert m["width"] % 128 == 0
-        assert m["layers"] % 5 == 0
+        assert m["layers"] >= 25 and m["layers"] % 5 == 0
+        assert m["head_dim"] == 128
+        assert m["attn_gate"] == "softplus"
+        assert m["value_residual"] is True
+        assert hull["optim"]["name"] == "adamw+muon"
         assert hull["ffn_hidden"] % 128 == 0
         assert m["positions"] == "nope"
         assert "deltanet:neg_eigval" in m["pattern"]
         assert abs(hull["actual_params"] - target) / target < 0.25
+
+    h100 = scratch_planner.synthesize_hull(100_000_000)
+    assert h100["model"]["layers"] == 25
+    assert h100["model"]["width"] == 512
+    assert h100["model"]["heads"] == 4
+    assert h100["model"]["kv_heads"] == 2
+    assert h100["ffn_hidden"] == 1408
 
 
 def test_competitive_token_budgets_decrease_tpp_with_scale():
