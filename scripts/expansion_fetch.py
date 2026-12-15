@@ -455,19 +455,19 @@ def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
     out_jsonl = out_dir / "nist_pubs.jsonl"
     seen = _load_seen_ids(out_jsonl)
 
-    cursor = "*"
+    offset = 0
     got = 0
     base_api = "https://api.crossref.org/prefixes/10.6028/works"
 
     with out_jsonl.open("a", encoding="utf-8") as fh:
-        while got < limit:
+        while got < limit and offset < 5000:
             url = base_api + "?" + urllib.parse.urlencode(
                 {
                     "rows": 50,
+                    "offset": offset,
                     "filter": "type:report",
                     "sort": "published",
                     "order": "desc",
-                    "cursor": cursor,
                 }
             )
             raw = http_get(url, timeout=45)
@@ -477,7 +477,6 @@ def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
             items = msg.get("items") or []
             if not items:
                 break
-            next_cursor = msg.get("next-cursor")
             for item in items:
                 if got >= limit:
                     break
@@ -487,7 +486,7 @@ def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
                 pdf_url = str(((item.get("resource") or {}).get("primary") or {}).get("URL") or "").strip()
                 if not pdf_url.lower().endswith(".pdf") or "nvlpubs.nist.gov" not in pdf_url.lower():
                     continue
-                time.sleep(0.8)
+                time.sleep(0.5)
                 pdf_bytes = http_get(pdf_url, max_bytes=30_000_000)
                 if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
                     continue
@@ -513,10 +512,8 @@ def fetch_nist_pubs(root: Path, *, limit: int = 100) -> None:
                 fh.flush()
                 seen.add(doi)
                 got += 1
-            if not next_cursor or next_cursor == cursor:
-                break
-            cursor = next_cursor
-            time.sleep(1.0)
+            offset += 50
+            time.sleep(0.8)
 
     save_note(root, "sci-nist-pubs", status="admitted", licence="public-domain-us-gov", fetched=got, url=base_api)
     print(f"  [ok] sci-nist-pubs: +{got} NIST publications fetched", flush=True)
@@ -582,15 +579,15 @@ def fetch_au_pc_reports(root: Path, *, limit: int = 50) -> None:
         for u in re.findall(r"<loc>(https://www\.pc\.gov\.au/inquiries-research/[^<]+)</loc>", raw.decode("utf-8", errors="replace"))
         if not any(skip in u.lower() for skip in ("submission", "hearing", "terms-of-reference", "transcript", "media-release"))
     ]
-    # Prefer report/final pages first
-    pages.sort(key=lambda u: (0 if "report" in u.lower() else 1, u), reverse=False)
+    # Prefer newer inquiry/report pages first; skip broken legacy pages quickly (`tries=1`)
+    pages.sort(key=lambda u: (0 if "report" in u.lower() else 1, u), reverse=True)
     got = 0
     with out_jsonl.open("a", encoding="utf-8") as fh:
         for page_url in pages:
             if got >= limit:
                 break
-            time.sleep(1.0)
-            page = http_get(page_url)
+            time.sleep(0.5)
+            page = http_get(page_url, tries=1, timeout=20)
             if not page:
                 continue
             html_str = page.decode("utf-8", errors="replace")
