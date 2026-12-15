@@ -43,20 +43,31 @@ def _tar_limit() -> float:
 
 def _megashard_manifest_tokens(pack_ref: str) -> int | None:
     """Read `total_tokens` directly from a local or cloud megashard `manifest.json` without downloading shards."""
-    local = paths.resolve(pack_ref)
-    mf = local / "manifest.json" if local.is_dir() else local
-    if mf.exists() and mf.is_file():
-        data = json.loads(mf.read_text(encoding="utf-8"))
-        return int(data.get("total_tokens") or sum(int(s.get("tokens", 0)) for s in data.get("shards") or []))
+    ref = str(pack_ref or "").strip()
+    candidates: list[Path] = []
+    if ref.startswith(("az://", "hf://", "s3://")):
+        slug = ref.rstrip("/").rsplit("/", 1)[-1]
+        candidates.append(paths.data_dir() / "megashards" / slug / "manifest.json")
+    local = paths.resolve(ref)
+    candidates.append(local / "manifest.json" if local.is_dir() else local)
+    for mf in candidates:
+        if mf.exists() and mf.is_file():
+            data = json.loads(mf.read_text(encoding="utf-8"))
+            return int(data.get("total_tokens") or sum(int(s.get("tokens", 0)) for s in data.get("shards") or []))
     try:
+        import tempfile
+
         from nothingup.kernel import object_store
 
-        store = object_store.open_store()
+        uri = ref if ref.startswith(("az://", "hf://", "s3://")) else (os.environ.get("NOTHINGUP_SHARD_STORE") or os.environ.get("NOTHINGUP_OBJECT_STORE") or "")
+        store = object_store.open_store(uri) if uri else object_store.open_store()
         if store is not None:
-            key = f"{pack_ref.strip('/')}/manifest.json"
-            raw = store.download_bytes(key)
-            data = json.loads(raw.decode("utf-8"))
-            return int(data.get("total_tokens") or sum(int(s.get("tokens", 0)) for s in data.get("shards") or []))
+            key = "manifest.json" if ref.startswith(("az://", "hf://", "s3://")) else f"{ref.strip('/')}/manifest.json"
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "manifest.json"
+                store.download_file(key, dst)
+                data = json.loads(dst.read_text(encoding="utf-8"))
+                return int(data.get("total_tokens") or sum(int(s.get("tokens", 0)) for s in data.get("shards") or []))
     except Exception:  # noqa: BLE001
         return None
     return None

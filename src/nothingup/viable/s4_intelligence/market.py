@@ -9,10 +9,15 @@ reading of the market is kept (metasystem.s4_market_reads in Postgres), so the p
 from __future__ import annotations
 
 import contextlib
+import time
 from datetime import UTC, datetime
 
 from nothingup.viable.s3_control import charter as s3
 from nothingup.viable.s5_policy import charter as s5
+
+_CACHE_TTL_S = 30.0
+_THROUGHPUT_CACHE: dict[tuple[str, str], tuple[float, float | None]] = {}
+_SETUP_CACHE: dict[str, tuple[float, float]] = {}
 
 # (26 November) a run that saw fewer tokens is a speed test, and its rate at sea is set aside (its steps' rate stands).
 # The H100's one 100m hire was 147 steps: its box stepped at 230,380 tokens/s, but compiling and the last readings
@@ -42,16 +47,27 @@ def _wall_rate(r: dict) -> float | None:
 def setup_hours(gpu: str) -> float:
     """The hours a hire of this class spends not training, out and home: measured (s4 hires.setup), else S5's
     constant. A measurement that cannot be read costs the constant, never the quote."""
+    now = time.monotonic()
+    hit = _SETUP_CACHE.get(gpu)
+    if hit is not None and (now - hit[0]) < _CACHE_TTL_S:
+        return hit[1]
+    val = float(s5.SETUP_HOURS)
     with contextlib.suppress(Exception):
         from nothingup.viable.s4_intelligence import hires
 
-        return float(hires.setup(gpu)["total_min"]) / 60
-    return float(s5.SETUP_HOURS)
+        val = float(hires.setup(gpu)["total_min"]) / 60
+    _SETUP_CACHE[gpu] = (now, val)
+    return val
 
 
 def throughput(gpu: str, preset: str) -> float | None:
     """The measured rate (tokens a second) of the last voyages of this preset on this class, or None: the slower
     of the training steps' rate and the rate at sea, readings included."""
+    key = (gpu, preset)
+    now = time.monotonic()
+    hit = _THROUGHPUT_CACHE.get(key)
+    if hit is not None and (now - hit[0]) < _CACHE_TTL_S:
+        return hit[1]
     rates = []
     for r in s3.log():
         if r["event"] == "released" and r.get("gpu") == gpu and r.get("preset") == preset and r.get("tokens_per_s"):
@@ -61,7 +77,9 @@ def throughput(gpu: str, preset: str) -> float | None:
             rates.append(min(float(r["tokens_per_s"]), wall) if wall else float(r["tokens_per_s"]))
     # the slowest of the last three, not their mean (21 November: one class's hosts ran the same 300k at 13 and at 92
     # ms a step; the mean of 2.16M, 226k and 186k tokens/s quoted a base at 0.5 h, a deadline the slow hosts miss)
-    return min(rates[-3:]) if rates else None
+    ans = min(rates[-3:]) if rates else None
+    _THROUGHPUT_CACHE[key] = (now, ans)
+    return ans
 
 
 def scaled(gpu: str, cfg, preset: str) -> tuple[float, str] | None:

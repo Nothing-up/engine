@@ -131,6 +131,7 @@ class Vast:
         n = max(1, int(num_gpus))
         bid = offer_type(terms) == "bid"
         ceiling = float(terms["gpus"][gpu]) * n
+        min_cuda = max(float(terms["min_cuda"]), required_cuda())
         q = {
             "num_gpus": {"eq": n},
             "rentable": {"eq": True},
@@ -139,13 +140,12 @@ class Vast:
             "inet_down": {"gte": float(terms["min_inet_down_mbps"])},
             "inet_up": {"gte": float(terms["min_inet_up_mbps"])},
             "disk_space": {"gte": float(terms["disk_gb"])},
-            "cuda_max_good": {"gte": max(float(terms["min_cuda"]), required_cuda())},
             # a bid offer's `dph_total` is not known to be the bid's price (the docs do not say), so the ceiling is
             # held on `min_bid` there, in the query and again in `offer`
             ("min_bid" if bid else "dph_total"): {"lte": ceiling},
             "order": [["min_bid" if bid else "dph_total", "asc"]],
             "type": "bid" if bid else "ondemand",
-            "limit": limit + len(avoid),
+            "limit": max(20, limit + len(avoid)),
         }
         if terms.get("verified"):
             q["verified"] = {"eq": True}
@@ -164,7 +164,11 @@ class Vast:
             if isinstance(offers, dict):
                 offers = [offers]
             if offers:
-                kept = [x for x in (offer(o, gpu, terms if bid else None) for o in offers) if not avoided(x, avoid)]
+                kept = [
+                    x
+                    for x in (offer(o, gpu, terms if bid else None) for o in offers)
+                    if not avoided(x, avoid) and float(x.get("cuda") or 0.0) >= min_cuda
+                ]
                 if bid:  # never a bid over the ceiling, whatever the market answered; cheapest bid first, and of
                     # two bids at the ceiling the one with more room over its minimum
                     kept = sorted((x for x in kept if x.get("bid_price") is not None), key=lambda x: (x["dph"], x["min_bid"]))

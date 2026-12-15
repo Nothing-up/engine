@@ -198,6 +198,13 @@ class AzureBlobObjectStore(ObjectStore):
         self.prefix = parts[1].strip("/") if len(parts) > 1 else ""
         self._client = None
         self._sas_url = (sas_url or "").strip() or None
+        if not self._sas_url:
+            env_sas = (os.environ.get("NOTHINGUP_BOX_AZURE_SAS_URL") or "").strip()
+            if env_sas:
+                from urllib.parse import urlsplit
+
+                if urlsplit(env_sas).path.strip("/").split("/", 1)[0] == self.container:
+                    self._sas_url = env_sas
         if self._sas_url:
             from urllib.parse import urlsplit
 
