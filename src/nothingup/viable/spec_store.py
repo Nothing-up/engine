@@ -136,14 +136,27 @@ def get_spec(ref: str) -> dict[str, Any] | None:
         _BY_NAME.move_to_end(stem)
         return copy.deepcopy(_BY_NAME[stem])
     try:
+        from sqlalchemy import text as sa_text
+
+        parts = Path(raw).parts
+        scoped_name = f"{parts[-2]}-{stem}" if len(parts) >= 2 and stem else ""
         with store.session() as s:
             row = None
             if _is_sha1(raw):
                 row = s.get(RunSpecRow, raw.lower())
             if row is None and stem:
                 row = s.scalar(select(RunSpecRow).where(RunSpecRow.name == stem))
+            if row is None and scoped_name:
+                row = s.scalar(select(RunSpecRow).where(RunSpecRow.name == scoped_name))
             if row is None and raw != stem:
                 row = s.scalar(select(RunSpecRow).where(RunSpecRow.name == raw))
+            if row is None:
+                linked_id = s.execute(
+                    sa_text("select spec_id from metasystem.s2_queue_lines where payload = :p and spec_id is not null limit 1"),
+                    {"p": raw},
+                ).scalar()
+                if linked_id:
+                    row = s.get(RunSpecRow, str(linked_id).lower())
             if row is None:
                 return None
             doc = dict(row.spec)
