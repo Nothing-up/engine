@@ -84,15 +84,10 @@ def _cmd_train(args: argparse.Namespace) -> int:
             res = client.inspect_spec(doc)
         print(json.dumps(res, indent=2))
         return 0
-    if sys.platform == "darwin":
-        from nothingup.kernel import train_mlx
+    from nothingup.kernel import train_mlx
 
-        train_mlx.train(str(p))
-    else:
-        from nothingup.kernel import train_torch
-
-        train_torch.train(str(p))
-    return 0
+    out = train_mlx.run(str(p))
+    return train_mlx.exit_code(out)
 
 
 def _cmd_experiment(args: argparse.Namespace) -> int:
