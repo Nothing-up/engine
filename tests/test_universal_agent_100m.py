@@ -29,6 +29,12 @@ def test_sft_episodes_enforce_70_30_split_restraint_and_micro_think_budget() -> 
     chains = [r for r in rows if r["mode"] == "multi_turn_chain"]
     assert chains and all(r["num_turns"] >= 2 for r in chains)
 
+    parallels = [r for r in rows if r["mode"] == "parallel_calls"]
+    assert parallels and all(r["text"].count("<tool_call>") >= 2 for r in parallels)
+
+    recoveries = [r for r in rows if r["mode"] == "error_recovery"]
+    assert recoveries and all('"error":' in r["text"] and r["num_turns"] == 2 for r in recoveries)
+
     for r in rows:
         assert r["licence"] == "apache-2.0"
         assert r["commercial_ok"] is True

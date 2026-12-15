@@ -27,10 +27,12 @@ from typing import Any
 
 MAX_MICRO_THINK_TOKENS = 90
 MODE_WEIGHTS: tuple[tuple[str, float], ...] = (
-    ("multi_turn_chain", 0.35),
-    ("restraint_abstain", 0.25),
-    ("js_compute_offload", 0.20),
-    ("direct_lookup_no_think", 0.20),
+    ("multi_turn_chain", 0.28),
+    ("restraint_abstain", 0.24),
+    ("js_compute_offload", 0.18),
+    ("direct_lookup_no_think", 0.12),
+    ("parallel_calls", 0.10),
+    ("error_recovery", 0.08),
 )
 PROTOCOLS: tuple[str, ...] = ("mcp_tools", "openai_tools", "inline_json_schemas")
 
@@ -178,6 +180,49 @@ UNSEEN_MCP_TOOLS: list[dict[str, Any]] = [
         "description": "Return daily forecast high/low Celsius and rain chance for a city.",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
     },
+    {
+        "domain": "orders",
+        "name": "orders.create_batch",
+        "description": "Create a multi-item order with nested line items and shipping destination.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "customer_id": {"type": "string"},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"sku": {"type": "string"}, "qty": {"type": "integer"}},
+                        "required": ["sku", "qty"],
+                    },
+                },
+                "shipping": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}, "express": {"type": "boolean"}},
+                    "required": ["city", "express"],
+                },
+            },
+            "required": ["customer_id", "items", "shipping"],
+        },
+    },
+    {
+        "domain": "analytics",
+        "name": "analytics.aggregate",
+        "description": "Run a structured metric aggregation with nested filter criteria.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "dataset": {"type": "string"},
+                "metrics": {"type": "array", "items": {"type": "string"}},
+                "filters": {
+                    "type": "object",
+                    "properties": {"region": {"type": "string"}, "min_value": {"type": "number"}},
+                    "required": ["region"],
+                },
+            },
+            "required": ["dataset", "metrics", "filters"],
+        },
+    },
 ]
 
 ONTOLOGY_V2_MCP_TOOLS: list[dict[str, Any]] = [
@@ -323,6 +368,8 @@ class _BuiltEpisode:
     restraint_mode: str | None = None
     gold_answer: str = ""
 
+    parallel: bool = False
+
     def render_prompt(self) -> str:
         return format_tools_header(self.tools, self.protocol) + f"<question>{self.question}"
 
@@ -331,6 +378,15 @@ class _BuiltEpisode:
         if not self.calls:
             if self.think_steps:
                 parts.append(f"<think>{self.think_steps[0]}</think>")
+            parts.append(f"<answer>{self.answer}<end>")
+            return "".join(parts)
+        if self.parallel and len(self.calls) >= 2:
+            if self.think_steps and self.think_steps[0]:
+                parts.append(f"<think>{self.think_steps[0]}</think>")
+            for call in self.calls:
+                parts.append("<tool_call>" + json.dumps(call, separators=(",", ":")) + "</tool_call>")
+            for resp in self.responses:
+                parts.append("<tool_response>" + json.dumps(resp, separators=(",", ":")) + "</tool_response>")
             parts.append(f"<answer>{self.answer}<end>")
             return "".join(parts)
         for idx, (call, resp) in enumerate(zip(self.calls, self.responses, strict=True)):
@@ -757,6 +813,199 @@ def _build_direct_lookup_no_think(rng: random.Random, *, use_ontology: bool) -> 
     )
 
 
+def _build_parallel_calls(rng: random.Random, *, use_ontology: bool) -> _BuiltEpisode:
+    """Two independent tool calls emitted in parallel in one turn, plus nested JSON schema exercises."""
+    proto = rng.choice(PROTOCOLS)
+    all_pool = [*UNSEEN_MCP_TOOLS, *ONTOLOGY_V2_MCP_TOOLS]
+    if use_ontology:
+        k1, k2 = rng.sample(["preferred_timezone", "workspace_branch", "default_units", "active_model"], k=2)
+        v1, v2 = rng.choice(("Australia/Sydney", "UTC")), rng.choice(("main", "100m-gdn"))
+        active = [_TOOL_INDEX["memory.read"]]
+        calls = [
+            {"name": "memory.read", "arguments": {"key": k1}},
+            {"name": "memory.read", "arguments": {"key": k2}},
+        ]
+        resps = [{"key": k1, "value": v1}, {"key": k2, "value": v2}]
+        thinks = [f"Both `{k1}` and `{k2}` are independent memory reads; issue both calls in parallel."]
+        q = rng.choice(
+            (
+                f"Fetch both `{k1}` and `{k2}` from memory.",
+                f"Check my saved values for `{k1}` and `{k2}` at the same time.",
+            )
+        )
+        ans = f"`{k1}` is `{v1}` and `{k2}` is `{v2}`."
+        gold = v2
+        source_family = "ontology_v2_mcp"
+    else:
+        variant = rng.choice(("weather_compare", "warehouse_compare", "nested_batch_order"))
+        if variant == "weather_compare":
+            c1, c2 = rng.sample(["Sydney", "Tokyo", "London", "Denver", "Singapore", "Hobart"], k=2)
+            t1, t2 = rng.randint(14, 34), rng.randint(14, 34)
+            active = [_TOOL_INDEX["weather.forecast"]]
+            calls = [
+                {"name": "weather.forecast", "arguments": {"city": c1}},
+                {"name": "weather.forecast", "arguments": {"city": c2}},
+            ]
+            resps = [{"city": c1, "high_c": t1, "rain_chance_pct": 10}, {"city": c2, "high_c": t2, "rain_chance_pct": 20}]
+            active, calls, _ = _maybe_alias(active, calls, rng=rng, allow_alias=True)
+            thinks = [f"Compare {c1} and {c2} forecasts in parallel via {calls[0]['name']}."]
+            q = rng.choice((f"Which is warmer today: {c1} or {c2}?", f"Compare today's high temperatures in {c1} and {c2}."))
+            warmer = c1 if t1 >= t2 else c2
+            ans = f"{c1} has a high of {t1}°C and {c2} has a high of {t2}°C; {warmer} is warmer."
+            gold = warmer
+        elif variant == "warehouse_compare":
+            sku = f"SKU-{rng.randint(100, 999)}"
+            h1, h2 = rng.sample(["SYD-2", "MEL-1", "SIN-4", "LAX-3"], k=2)
+            u1, u2 = rng.randint(5, 60), rng.randint(5, 60)
+            active = [_TOOL_INDEX["warehouse.stock"]]
+            calls = [
+                {"name": "warehouse.stock", "arguments": {"sku": sku, "hub": h1}},
+                {"name": "warehouse.stock", "arguments": {"sku": sku, "hub": h2}},
+            ]
+            resps = [{"sku": sku, "hub": h1, "units_available": u1}, {"sku": sku, "hub": h2, "units_available": u2}]
+            active, calls, _ = _maybe_alias(active, calls, rng=rng, allow_alias=True)
+            thinks = [f"Query {sku} inventory at {h1} and {h2} in parallel."]
+            q = f"Check stock for {sku} across both {h1} and {h2} hubs."
+            ans = f"{sku}: {u1} units at {h1} and {u2} units at {h2} ({u1 + u2} total)."
+            gold = str(u1 + u2)
+        else:
+            # Nested JSON object + array parameters in parallel with analytics query
+            cid = f"CUST-{rng.randint(1000, 9999)}"
+            city = rng.choice(("Sydney", "Melbourne", "Auckland", "Singapore"))
+            order_id = f"ORD-{rng.randint(1000, 9999)}"
+            region = rng.choice(("APAC", "EMEA", "NA"))
+            active = [_TOOL_INDEX["orders.create_batch"], _TOOL_INDEX["analytics.aggregate"]]
+            calls = [
+                {
+                    "name": "orders.create_batch",
+                    "arguments": {
+                        "customer_id": cid,
+                        "items": [{"sku": "SKU-101", "qty": 2}, {"sku": "SKU-204", "qty": 1}],
+                        "shipping": {"city": city, "express": True},
+                    },
+                },
+                {
+                    "name": "analytics.aggregate",
+                    "arguments": {
+                        "dataset": "orders_daily",
+                        "metrics": ["count", "revenue_usd"],
+                        "filters": {"region": region, "min_value": 50},
+                    },
+                },
+            ]
+            resps = [
+                {"order_id": order_id, "status": "created"},
+                {"region": region, "count": 42, "revenue_usd": 8450},
+            ]
+            thinks = ["Submit the nested batch order and fetch regional order totals in parallel."]
+            q = f"Place an express order for {cid} to {city} (2× SKU-101, 1× SKU-204) and fetch {region} daily order totals over $50."
+            ans = f"Created order {order_id} (express to {city}). {region} daily orders >$50: 42 orders ($8,450)."
+            gold = order_id
+        source_family = "unseen_mcp"
+
+    tools = _assemble_tool_set(active, rng=rng, pool=all_pool)
+    return _BuiltEpisode(
+        question=q,
+        tools=tools,
+        protocol=proto,
+        source_family=source_family,
+        mode="parallel_calls",
+        think_steps=thinks,
+        calls=calls,
+        responses=resps,
+        answer=ans,
+        gold_answer=gold,
+        parallel=True,
+    )
+
+
+def _build_error_recovery(rng: random.Random, *, use_ontology: bool) -> _BuiltEpisode:
+    """Turn 1 receives a realistic schema/runtime error; Turn 2 diagnoses and self-corrects cleanly."""
+    proto = rng.choice(PROTOCOLS)
+    all_pool = [*UNSEEN_MCP_TOOLS, *ONTOLOGY_V2_MCP_TOOLS]
+    if use_ontology:
+        path = "/docs/gdn-q4"
+        summary = "Q4_0 packs 8 nibbles per uint32 word with per-group f32 scales."
+        active = [_TOOL_INDEX["browser.read_page"]]
+        calls = [
+            {"name": "browser.read_page", "arguments": {"path": "docs/gdn-q4"}},
+            {"name": "browser.read_page", "arguments": {"path": path}},
+        ]
+        resps = [
+            {"error": "invalid_path", "hint": "path must start with leading '/'"},
+            {"path": path, "content": summary},
+        ]
+        thinks = [
+            "Read the GDN Q4 doc page via browser.read_page.",
+            "Tool returned invalid_path needing a leading '/'; retry with '/docs/gdn-q4'.",
+        ]
+        q = "Read the GDN Q4 doc page and summarise its packing format."
+        ans = f"From {path}: {summary}"
+        gold = "uint32"
+        source_family = "ontology_v2_mcp"
+    else:
+        variant = rng.choice(("iso_date_fix", "nested_field_fix"))
+        if variant == "iso_date_fix":
+            iso_date = f"2026-12-{rng.randint(10, 28)}"
+            active = [_TOOL_INDEX["calendar.find_events"]]
+            calls = [
+                {"name": "calendar.find_events", "arguments": {"date": iso_date.replace("-", "/")}},
+                {"name": "calendar.find_events", "arguments": {"date": iso_date}},
+            ]
+            resps = [
+                {"error": "invalid_date_format", "expected": "YYYY-MM-DD"},
+                {"date": iso_date, "events": [{"title": "100M MCP Release Review", "time": "10:00"}]},
+            ]
+            active, calls, _ = _maybe_alias(active, calls, rng=rng, allow_alias=True)
+            thinks = [
+                f"Look up calendar events for {iso_date}.",
+                f"Date format error (expected YYYY-MM-DD); retry {calls[1]['name']} with `{iso_date}`.",
+            ]
+            q = f"What meetings are scheduled on {iso_date}?"
+            ans = f"On {iso_date}: 100M MCP Release Review at 10:00."
+            gold = "100M MCP Release Review"
+        else:
+            cid = f"CUST-{rng.randint(1000, 9999)}"
+            oid = f"ORD-{rng.randint(5000, 9999)}"
+            active = [_TOOL_INDEX["orders.create_batch"]]
+            calls = [
+                {
+                    "name": "orders.create_batch",
+                    "arguments": {"customer_id": cid, "items": [{"sku": "SKU-300", "qty": 3}], "shipping": {"city": "Perth"}},
+                },
+                {
+                    "name": "orders.create_batch",
+                    "arguments": {"customer_id": cid, "items": [{"sku": "SKU-300", "qty": 3}], "shipping": {"city": "Perth", "express": False}},
+                },
+            ]
+            resps = [
+                {"error": "missing_required_field", "field": "shipping.express", "expected_type": "boolean"},
+                {"order_id": oid, "status": "created"},
+            ]
+            thinks = [
+                f"Create standard batch order for {cid} to Perth.",
+                "Schema error: shipping.express boolean is required; retry with express=false for standard shipping.",
+            ]
+            q = f"Create a standard (non-express) order for {cid} shipping 3× SKU-300 to Perth."
+            ans = f"Order {oid} created for {cid} (3× SKU-300, standard shipping to Perth)."
+            gold = oid
+        source_family = "unseen_mcp"
+
+    tools = _assemble_tool_set(active, rng=rng, pool=all_pool)
+    return _BuiltEpisode(
+        question=q,
+        tools=tools,
+        protocol=proto,
+        source_family=source_family,
+        mode="error_recovery",
+        think_steps=thinks,
+        calls=calls,
+        responses=resps,
+        answer=ans,
+        gold_answer=gold,
+    )
+
+
 def _generate_episodes(n: int, *, seed: int = 42, ontology_share: float = 0.30) -> list[_BuiltEpisode]:
     rng = random.Random(seed)
     modes = [m for m, _ in MODE_WEIGHTS]
@@ -771,6 +1020,10 @@ def _generate_episodes(n: int, *, seed: int = 42, ontology_share: float = 0.30) 
             ep = _build_js_compute_offload(rng, use_ontology=use_ont)
         elif mode == "restraint_abstain":
             ep = _build_restraint_abstain(rng, use_ontology=use_ont)
+        elif mode == "parallel_calls":
+            ep = _build_parallel_calls(rng, use_ontology=use_ont)
+        elif mode == "error_recovery":
+            ep = _build_error_recovery(rng, use_ontology=use_ont)
         else:
             ep = _build_direct_lookup_no_think(rng, use_ontology=use_ont)
         # Hard verification invariant: micro-reasoning stays strictly within budget

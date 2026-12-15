@@ -5,7 +5,11 @@ from __future__ import annotations
 import torch
 
 from nothingup.corpus.universal_agent_100m import generate_rlvr_pack
-from nothingup.eval.flagship_100m_gate import evaluate_flagship_100m_gate
+from nothingup.eval.flagship_100m_gate import (
+    build_schema_needle_eval,
+    evaluate_flagship_100m_gate,
+    score_schema_needle_response,
+)
 from nothingup.kernel import grpo_torch
 from nothingup.kernel.models import registry
 
@@ -158,3 +162,12 @@ def test_flagship_100m_graduation_gate() -> None:
     assert failing["passed"] is False
     assert "BFCL v4 Live Tool Calling" in failing["failed_checks"]
     assert "100% Commercial-Clean Library Provenance" in failing["failed_checks"]
+
+    needle_items = build_schema_needle_eval(n_items=6, n_tools=20, context_filler_sentences=12, seed=5)
+    assert len(needle_items) == 6
+    it0 = needle_items[0]
+    assert it0["n_tools"] == 20
+    good_resp = f"<think>Found exact reference.</think><tool_call>{grpo_torch.json.dumps(it0['expected_call'])}</tool_call><answer>Done.<end>"
+    assert score_schema_needle_response(it0, good_resp)["passed"] is True
+    bad_resp = '<tool_call>{"name":"wrong.tool","arguments":{}}</tool_call>'
+    assert score_schema_needle_response(it0, bad_resp)["passed"] is False

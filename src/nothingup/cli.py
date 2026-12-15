@@ -368,6 +368,51 @@ def _cmd_tui(args: argparse.Namespace) -> int:
     return int(launch_tui(base_url=args.remote, token=args.token, snapshot=args.snapshot))
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    """Export an Option C checkpoint to Hugging Face (`hf-gdn`), ~60 MB Q4 WebGPU (`webgpu-q4`), or both (`all`)."""
+    import yaml
+    from safetensors.torch import load_file
+
+    from nothingup.kernel import export
+
+    spec_path = Path(args.spec)
+    raw = spec_path.read_text(encoding="utf-8")
+    spec = json.loads(raw) if spec_path.suffix.lower() == ".json" else yaml.safe_load(raw)
+    tensors = load_file(str(Path(args.weights)))
+    weights = {k: v.detach().cpu().float().numpy() for k, v in tensors.items()}
+
+    out_root = Path(args.out)
+    emitted: dict[str, str] = {}
+    if args.format in ("hf-gdn", "all"):
+        hf_dir = out_root / "hf" if args.format == "all" else out_root
+        export.export_hf_nothingup_gdn(
+            spec,
+            weights,
+            hf_dir,
+            dtype=args.dtype,
+            model_name=args.model_name,
+            repo_id=args.repo_id,
+            licence=args.licence,
+        )
+        emitted["hf_gdn"] = str(hf_dir)
+    if args.format in ("webgpu-q4", "all"):
+        q4_dir = out_root / "webgpu-q4" if args.format == "all" else out_root
+        export.export_webgpu_q4(spec, weights, q4_dir, group_size=int(args.group_size))
+        emitted["webgpu_q4"] = str(q4_dir)
+    print(json.dumps({"ok": True, "format": args.format, "outputs": emitted}, indent=2))
+    return 0
+
+
+def _cmd_flagship_gate(args: argparse.Namespace) -> int:
+    """Evaluate a candidate 100M checkpoint metrics JSON against the flagship release gate."""
+    from nothingup.eval.flagship_100m_gate import evaluate_flagship_100m_gate
+
+    metrics = json.loads(Path(args.metrics).read_text(encoding="utf-8"))
+    verdict = evaluate_flagship_100m_gate(metrics)
+    print(json.dumps(verdict, indent=2))
+    return 0 if verdict["passed"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="nothingup",
@@ -588,6 +633,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_lib_repack.add_argument("--no-refresh", action="store_true", help="Skip refreshing library.bookcase_books after each source")
     s_lib_repack.set_defaults(fn=_cmd_library)
+
+    s_exp_out = sub.add_parser("export", help="Export an Option C checkpoint to HF Transformers and/or ~60 MB Q4 WebGPU bundle")
+    s_exp_out.add_argument("--spec", required=True, help="Path to RunSpec JSON or YAML")
+    s_exp_out.add_argument("--weights", required=True, help="Path to model.safetensors checkpoint")
+    s_exp_out.add_argument("--out", required=True, help="Output directory")
+    s_exp_out.add_argument("--format", choices=["hf-gdn", "webgpu-q4", "all"], default="all")
+    s_exp_out.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16")
+    s_exp_out.add_argument("--group-size", type=int, default=32)
+    s_exp_out.add_argument("--model-name", default="Nothing Up 100M (Option C)")
+    s_exp_out.add_argument("--repo-id", default="NothingUp/NothingUp-100M")
+    s_exp_out.add_argument("--licence", default="apache-2.0")
+    s_exp_out.set_defaults(fn=_cmd_export)
+
+    s_gate = sub.add_parser("flagship-gate", help="Evaluate a candidate 100M metrics JSON against the flagship release gate")
+    s_gate.add_argument("--metrics", required=True, help="Path to benchmark metrics JSON")
+    s_gate.set_defaults(fn=_cmd_flagship_gate)
 
     return p
 

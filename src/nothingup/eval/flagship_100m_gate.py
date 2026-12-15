@@ -1,7 +1,10 @@
-"""Release graduation gate for the flagship Nothing Up 100M Browser-Native Agentic Micro-Operator."""
+"""Release graduation gate & 20-tool schema needle-in-a-haystack eval for the flagship Nothing Up 100M."""
 
 from __future__ import annotations
 
+import json
+import random
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +19,123 @@ class Flagship100MThresholds:
     think_loop_rate_max: float = 0.02
     webgpu_q4_max_mb: float = 70.0
     hf_parity_max_abs_diff: float = 1e-3
+    schema_needle_recall_min: float = 0.90
     require_commercial_clean: bool = True
+
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def build_schema_needle_eval(
+    *,
+    n_items: int = 24,
+    n_tools: int = 20,
+    context_filler_sentences: int = 24,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build a 15-20 tool MCP schema needle-in-a-haystack recall stress test for 4:1 GDN vs 3:1 GDN vs GQA.
+
+    Each item declares `n_tools` (default 20) MCP schemas in shuffled order, embeds a unique random
+    target UUID + integer shard ID inside realistic prior conversation context filler, and tests
+    whether the model copies the exact buried tool name and typed argument keys without drift.
+    """
+    rng = random.Random(seed)
+    items: list[dict[str, Any]] = []
+    domains = (
+        "ledger", "vault", "dispatch", "metrics", "registry",
+        "cluster", "gateway", "storage", "catalog", "pipeline",
+        "billing", "calendar", "tickets", "sensor", "archive",
+        "webhook", "monitor", "search", "planner", "audit",
+    )
+    filler_bank = (
+        "Previous status check confirmed all regional replicas stayed below 18ms p99 latency.",
+        "Weekly rotation archived 412 parquet shards into cold storage with verified SHA-256 receipts.",
+        "Operator note: keep production write locks enabled until the nightly reconciliation completes.",
+        "Telemetry snapshot recorded 99.94% schema validation across inbound MCP requests.",
+    )
+
+    for idx in range(n_items):
+        tools = []
+        for t_i in range(n_tools):
+            dom = domains[t_i % len(domains)]
+            suffix = f"v{(t_i // len(domains)) + 1}_{rng.randint(10, 99)}"
+            t_name = f"{dom}.fetch_{suffix}"
+            key_name = f"{dom}_uuid"
+            tools.append(
+                {
+                    "name": t_name,
+                    "description": f"Fetch verified {dom} record by {key_name} and shard number.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            key_name: {"type": "string"},
+                            "shard": {"type": "integer"},
+                        },
+                        "required": [key_name, "shard"],
+                    },
+                    "_key_name": key_name,
+                }
+            )
+        target_pos = idx % n_tools
+        target = tools[target_pos]
+        target_uuid = f"NU-{rng.randint(1000,9999)}-{rng.randint(1000,9999):04d}-{chr(65 + (idx % 26))}{rng.randint(10,99)}"
+        target_shard = rng.randint(1, 64)
+        key_name = target["_key_name"]
+
+        # Place target schema at varied positions (beginning, middle, end) to stress GDN recurrent decay
+        mcp_payload = {
+            "tools": [
+                {"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]}
+                for t in tools
+            ]
+        }
+        filler = [rng.choice(filler_bank) for _ in range(context_filler_sentences)]
+        needle_pos = rng.randint(0, len(filler))
+        filler.insert(
+            needle_pos,
+            f"Reference record for `{target['name']}`: {key_name} is `{target_uuid}` on shard {target_shard}.",
+        )
+        prompt = (
+            "<tools>\n"
+            + json.dumps(mcp_payload, separators=(",", ":"))
+            + "\n</tools>\n"
+            + "<system>"
+            + " ".join(filler)
+            + "</system>\n"
+            + f"<question>Call `{target['name']}` using the exact {key_name} and shard from the reference notes above."
+        )
+        items.append(
+            {
+                "id": f"schema-needle-{idx:03d}",
+                "prompt": prompt,
+                "n_tools": n_tools,
+                "target_schema_index": target_pos,
+                "expected_call": {
+                    "name": target["name"],
+                    "arguments": {key_name: target_uuid, "shard": target_shard},
+                },
+            }
+        )
+    return items
+
+
+def score_schema_needle_response(item: dict[str, Any], response_text: str) -> dict[str, Any]:
+    """Score exact tool name + exact buried UUID/shard argument copy with zero extra calls."""
+    exp = item["expected_call"]
+    matches = _TOOL_CALL_RE.findall(response_text)
+    if len(matches) != 1:
+        return {"passed": False, "reason": f"expected 1 tool call, got {len(matches)}"}
+    try:
+        got = json.loads(matches[0])
+    except json.JSONDecodeError:
+        return {"passed": False, "reason": "malformed json"}
+    if not isinstance(got, dict) or got.get("name") != exp["name"]:
+        return {"passed": False, "reason": f"tool mismatch: got {got.get('name') if isinstance(got, dict) else None!r}"}
+    got_args = got.get("arguments")
+    if not isinstance(got_args, dict):
+        return {"passed": False, "reason": "missing arguments dict"}
+    exact = all(got_args.get(k) == v for k, v in exp["arguments"].items())
+    return {"passed": exact, "reason": "ok" if exact else f"argument mismatch: {got_args!r} != {exp['arguments']!r}"}
 
 
 def evaluate_flagship_100m_gate(
@@ -45,6 +164,8 @@ def evaluate_flagship_100m_gate(
     _lte("Micro-Reasoning Loop Rate", "think_loop_rate", thresholds.think_loop_rate_max)
     _lte("Q4 WebGPU Bundle Size (MB)", "webgpu_q4_mb", thresholds.webgpu_q4_max_mb)
     _lte("HF Option C Export Max Logit Drift", "hf_parity_max_abs_diff", thresholds.hf_parity_max_abs_diff)
+    if "schema_needle_recall" in metrics:
+        _gte("20-Tool Schema Needle Recall", "schema_needle_recall", thresholds.schema_needle_recall_min)
 
     if thresholds.require_commercial_clean:
         comm = bool(metrics.get("commercial_clean", False))
