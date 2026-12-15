@@ -116,3 +116,28 @@ def test_charter_required_admits_hull_screen_arms() -> None:
     assert charter_policy.check_required({"name": "screen-20261215-015711-arm-1-4to1-gdn-25l"}) == []
     assert charter_policy.check_required({"name": "custom-arm", "hull_screen": {"screen_id": "s1"}}) == []
     assert charter_policy.check_required({"name": "handwritten-unregistered-run"}) != []
+
+
+def test_shard_bucket_local_manifest_falls_back_to_remote_download_file(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    from nothingup.kernel import paths
+    from nothingup.viable.s1_operations import shard_bucket
+
+    monkeypatch.setattr(paths, "data_dir", lambda: tmp_path)
+    monkeypatch.setenv("NOTHINGUP_SHARD_STORE", "az://thorp-shards")
+    monkeypatch.setenv("NOTHINGUP_BOX_AZURE_SAS_URL", "https://stnothinguplibrary.blob.core.windows.net/thorp-shards?sig=x")
+
+    class FakeStore:
+        def exists(self, key: str) -> bool:
+            return key == "cargo/manifests/deadbeef.json"
+
+        def download_file(self, key: str, local: Path) -> None:
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_text(json.dumps({"run_id": "deadbeef", "store": "az://thorp-shards", "chunks": []}), encoding="utf-8")
+
+    monkeypatch.setattr(shard_bucket, "open_store", lambda uri=None, token=None: FakeStore())
+    mf = shard_bucket.local_manifest("deadbeef")
+    assert mf is not None
+    assert mf["run_id"] == "deadbeef"
+    assert (tmp_path / "charter" / "bucket" / "deadbeef.json").is_file()

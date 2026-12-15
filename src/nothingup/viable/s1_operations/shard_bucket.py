@@ -343,7 +343,7 @@ def local_manifest(rid: str) -> dict | None:
         if not st.exists(key):
             return None
         p.parent.mkdir(parents=True, exist_ok=True)
-        st.get(key, p)
+        st.download_file(key, p)
         return json.loads(p.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return None
