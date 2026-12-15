@@ -762,6 +762,39 @@ def _character_catalog_entries() -> list[dict]:
 SOURCES += _character_catalog_entries()
 
 
+def _bertrand_russell_catalog_entries() -> list[dict]:
+    from nothingup.corpus.sources import bertrand_russell
+
+    rule = (
+        "the modern shelf: Australian-copyright-compliant Bertrand Russell material — his six UK House of Lords "
+        "speeches under the Open Parliament Licence v3.0 and verified English CC BY / CC BY-SA / CC0 open-access "
+        "scholarship on his philosophy and logic (primary books remain in AU copyright until 1 January 2041)"
+    )
+    return [
+        {
+            "key": k,
+            "name": s["name"],
+            "holds": s["holds"],
+            "after_rule": rule,
+            "licence": s["licence"],
+            "access": f"on the drive: data/sources/bertrand-russell/{s['file']} (scripts/bertrand_russell_fetch.py)",
+            "status": "admitted",
+            "kind": "bulk",
+            "adapter": k,
+            "unsigned": False,
+            "tokens": None,
+            "books": None,
+            "url": s["url"],
+            "wall": s["wall"],
+            "how": f"uv run thorp gather {k} --set modern",
+        }
+        for k, s in bertrand_russell.SOURCES.items()
+    ]
+
+
+SOURCES += _bertrand_russell_catalog_entries()
+
+
 # Common Pile v0.1 high-value expansion (15 December 2026): strictly commercial-eligible `_filtered` subsets
 _CP_EXPANSION_RULE = (
     "the modern shelf: commercial-permissive Common Pile v0.1 `_filtered` subsets (arXiv all categories, "

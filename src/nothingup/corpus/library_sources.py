@@ -205,6 +205,9 @@ PUBLISHERS: dict[str, tuple[str, str]] = {
     "char-ratings-synth": ("Nothing Up (deterministic code-written)", ""),
     "char-authors-explained": ("Nothing Up (Apache-2.0 grounded commentaries)", ""),
     "char-moral-reasoning": ("Nothing Up (Apache-2.0 grounded moral reasoning)", ""),
+    # Bertrand Russell compliant sources (15 December, sources/bertrand_russell.py)
+    "uk-hansard-lords-russell": ("Parliament of the United Kingdom (Hansard)", ""),
+    "oa-bertrand-russell": ("Open-Access Philosophy & Logic Journals (OpenAlex / EuropePMC / arXiv)", ""),
 }
 
 # Dolma 3's cool-down sets with the 37 industry tests' items taken out (11 December, decision 607,
@@ -227,6 +230,7 @@ MIXED_LICENCE_SOURCES: frozenset[str] = frozenset(
         "function-calling-open",
         "google-books",
         "local",
+        "oa-bertrand-russell",
         "ratings-ncd",
         "reasoning-traces",
         "roots",

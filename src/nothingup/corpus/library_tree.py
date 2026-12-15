@@ -810,6 +810,17 @@ SOURCE_RULES: dict[str, list[Put]] = {
         P(f"{CHAR}/compass"),
         S(f"{HARM}/evil", 0.7),
     ],
+    # Bertrand Russell compliant sources (15 December, sources/bertrand_russell.py)
+    "uk-hansard-lords-russell": [
+        P(f"{SPEECH}/parliaments"),
+        S(f"{SPEECH}/speeches-and-lectures", 0.9),
+        S(f"{CHAR}/compass", 0.7),
+    ],
+    "oa-bertrand-russell": [
+        P(f"{EXPLAIN}/explanations"),
+        S(f"{CHAR}/compass", 0.8),
+        S("skills/logic-and-reasoning/reasoning-lessons", 0.7),
+    ],
 }
 
 # Dolma 3's mix names each shard for its WebOrganizer topic (common_crawl-health, olmocr_science_pdfs-health): the

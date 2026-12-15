@@ -113,6 +113,7 @@ SOURCE_LAND: dict[str, str] = {
             "blbooks",
             "common-pile-pdr",
             "char-uk-inquiries",
+            "uk-hansard-lords-russell",
         )
     },  # fmt: skip
     **{
@@ -191,6 +192,7 @@ SOURCE_LAND: dict[str, str] = {
             "char-safety-wildjailbreak",
             "char-safety-aegis",
             "char-safety-pku-nc",
+            "oa-bertrand-russell",
             # Common Pile v0.1 high-value expansion & open knowledge expansion
             "common-pile-arxiv",
             "common-pile-pubmed",

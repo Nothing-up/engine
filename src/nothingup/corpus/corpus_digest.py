@@ -232,6 +232,9 @@ RIGHTS_BY_SOURCE = {
     "char-ratings-synth": "thorp-code-written",
     "char-authors-explained": "apache-2.0",
     "char-moral-reasoning": "apache-2.0",
+    # Bertrand Russell compliant sources (15 December, sources/bertrand_russell.py)
+    "uk-hansard-lords-russell": "open-parliament-licence-3.0",
+    "oa-bertrand-russell": "cc-by",
     # Common Pile v0.1 expansion (15 December, sources/common_pile_open.py)
     "common-pile-arxiv": "cc-by-sa",
     "common-pile-pubmed": "cc-by",

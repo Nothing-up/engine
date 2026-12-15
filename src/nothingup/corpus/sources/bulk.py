@@ -214,6 +214,7 @@ def bulk_sources() -> dict[str, BulkSource]:
         arc_corpus,
         arxiv_maths,
         arxiv_physics,
+        bertrand_russell,
         character_distill,
         character_humanities,
         character_inquiries,

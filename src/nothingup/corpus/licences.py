@@ -1133,6 +1133,9 @@ SOURCE_DEFAULT_LICENCE: dict[str, str] = {
     "char-ratings-synth": "thorp-code-written",
     "char-authors-explained": "apache-2.0",
     "char-moral-reasoning": "apache-2.0",
+    # Bertrand Russell compliant sources (15 December, sources/bertrand_russell.py)
+    "uk-hansard-lords-russell": "open-parliament-licence-3.0",
+    "oa-bertrand-russell": "cc-by",
     # Non-commercial / research
     "hansard": "cc-by-nc-nd",
     "hansard-speech": "cc-by-nc-nd",
@@ -1409,6 +1412,8 @@ SOURCE_DEFAULT_WING: dict[str, str] = {
     "char-ratings-synth": "character",
     "char-authors-explained": "character",
     "char-moral-reasoning": "character",
+    "uk-hansard-lords-russell": "english",
+    "oa-bertrand-russell": "character",
     "dolma3-mix-150b": "english",
     "dolma3-cranemath": "skills",
     "dolma3-megamatt": "skills",
