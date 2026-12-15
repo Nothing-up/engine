@@ -14,7 +14,7 @@ from nothingup.app.dash.routes._router import build_router, caller
 from nothingup.eval import heldout_leak
 from nothingup.factory.hull_screen_service import (
     api_factory_hull_screen_status,
-    post_factory_hull_screen_launch,
+    post_factory_hull_screen_launch as _service_hull_screen_launch,
 )
 from nothingup.factory.templates import factory_templates as _templates
 from nothingup.factory.templates import registered_specs_dir as _registered_specs_dir
@@ -661,6 +661,25 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
         "job": job,
         "inspection": inspection,
     }
+
+
+def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
+    """Operator-gated Cloud GPU hull-screen launcher (blocks unauthenticated and non-operator callers)."""
+    from nothingup.app.dash import auth
+
+    claim = _register_profile()
+    if not claim.get("ok"):
+        return {"launched": False, "error": claim["error"], **({"login": True} if claim.get("login") else {})}
+    who, role = str(claim["username"]), str(claim["role"])
+    if not auth.is_operator_role(role):
+        return {
+            "launched": False,
+            "error": (
+                f"permission denied: the {role} role cannot launch Vast.ai hull screens "
+                f"(operator or sovereign role required; signed in as {who})"
+            ),
+        }
+    return _service_hull_screen_launch({**(body if isinstance(body, dict) else {}), "_caller": who})
 
 
 

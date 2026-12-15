@@ -804,7 +804,8 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
 
     raw_arms = body.get("arms") if isinstance(body.get("arms"), list) and body.get("arms") else None
     ship_tag = "100m" if "100m" in ship.lower() else "70m"
-    by_words = f"justin: confirmed ${quote_usd:.2f} {len(raw_arms) if raw_arms else len(_HULL_SCREEN_ARMS)}-arm {ship} hull screen ({screen_id}) in Factory"
+    actor = str(body.get("_caller") or "operator").strip() or "operator"
+    by_words = f"{actor}: confirmed ${quote_usd:.2f} {len(raw_arms) if raw_arms else len(_HULL_SCREEN_ARMS)}-arm {ship} hull screen ({screen_id}) in Factory"
     arms_meta: list[dict[str, Any]] = []
     prepared: list[tuple[dict[str, Any], dict[str, Any], str, Path, str]] = []
 
