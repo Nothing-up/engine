@@ -249,6 +249,10 @@ def build_auth_router() -> APIRouter:
                 return _json(410, {"error": str(exc)})
             except ValueError as exc:
                 return _json(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                return _json(503, {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                return _json(500, {"error": f"email verification unavailable ({type(exc).__name__}: {exc})"})
 
         return await asyncio.to_thread(run)
 
