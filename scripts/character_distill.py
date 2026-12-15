@@ -32,10 +32,15 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+if not os.environ.get("NOTHINGUP_DATA") and Path("/Volumes/Thorp/thorp-data").is_dir():
+    os.environ["NOTHINGUP_DATA"] = "/Volumes/Thorp/thorp-data"
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 import httpx
 
@@ -164,9 +169,50 @@ def call_teacher(
     return json.loads(content)
 
 
+def _extract_json_obj(raw_text: str) -> dict[str, Any] | None:
+    """Extract the first JSON object from a model reply (stripping optional `<think>...</think>` and code fences)."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.S).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I | re.S).strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        obj = json.loads(cleaned[start : end + 1])
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def call_teacher_mlx(
+    model,
+    tokenizer,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_tokens: int = 900,
+) -> dict[str, Any] | None:
+    import mlx.core as mx
+    import mlx_lm
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt + "\n\nRespond ONLY with a valid JSON object."},
+    ]
+    prompt = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    out = mlx_lm.generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, verbose=False)
+    mx.clear_cache()
+    return _extract_json_obj(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Apache-2.0 grounded Character distillation pipeline (Lever 5).")
     ap.add_argument("--target", choices=sorted(cd.SOURCES), required=True)
+    ap.add_argument("--backend", choices=["http", "mlx"], default="http")
     ap.add_argument("--teacher", default="allenai/Olmo-3.1-32B-Instruct", help="Must be an approved Apache-2.0 teacher")
     ap.add_argument("--api-base", default=os.environ.get("TEACHER_API_BASE", "http://127.0.0.1:8000/v1"))
     ap.add_argument("--api-key", default=os.environ.get("TEACHER_API_KEY", ""))
@@ -195,6 +241,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Dry-run complete: target={args.target} teacher={args.teacher} planned={shown}")
         return 0
 
+    mlx_model = mlx_tok = None
+    if args.backend == "mlx":
+        import mlx_lm
+
+        print(f"Loading local Apple Silicon MLX Apache-2.0 teacher: {args.teacher}...", flush=True)
+        mlx_model, mlx_tok = mlx_lm.load(args.teacher)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     seen: set[str] = set()
     if out_file.exists():
@@ -215,7 +268,10 @@ def main(argv: list[str] | None = None) -> int:
                 skipped += 1
                 continue
             sys_p, usr_p = build_prompt(args.target, item)
-            got = call_teacher(args.api_base, args.api_key, args.teacher, sys_p, usr_p)
+            if args.backend == "mlx":
+                got = call_teacher_mlx(mlx_model, mlx_tok, sys_p, usr_p)
+            else:
+                got = call_teacher(args.api_base, args.api_key, args.teacher, sys_p, usr_p)
             if not isinstance(got, dict):
                 continue
             rec = {
@@ -233,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
             fh.flush()
             seen.add(eh)
             written += 1
+            if written % 5 == 0:
+                print(f"[{args.target}] generated & validated {written}/{args.limit}", flush=True)
 
     print(f"Done: target={args.target} teacher={args.teacher} written={written} skipped={skipped} out={out_file}")
     return 0

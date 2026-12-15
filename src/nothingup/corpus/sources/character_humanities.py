@@ -115,13 +115,21 @@ OPEN_PHILOSOPHY_BOOKS_MANIFEST: tuple[dict[str, str], ...] = (
     },
 )
 
-# Non-duplicate Stack Exchange sites focused on caring, mentoring, constructive pushback, and practical ethics.
+# Non-duplicate Stack Exchange sites focused on caring, mentoring, practical ethics, defensive security,
+# open-source governance/charters, and comparative scripture/moral traditions (Room 1 of `evil_wing.py`).
 # Strictly disjoint from `forums.ALREADY_HELD_SE_SITES` and `forums.SE_PACK_FILES`.
 SE_CHARACTER_SITES: tuple[str, ...] = (
     "parenting.stackexchange.com.7z",
     "interpersonal.stackexchange.com.7z",
     "workplace.stackexchange.com.7z",
     "academia.stackexchange.com.7z",
+    "security.stackexchange.com.7z",
+    "opensource.stackexchange.com.7z",
+    "buddhism.stackexchange.com.7z",
+    "christianity.stackexchange.com.7z",
+    "judaism.stackexchange.com.7z",
+    "islam.stackexchange.com.7z",
+    "hinduism.stackexchange.com.7z",
 )
 
 # Open-access ethics & philosophy query seeds for EuropePMC / OpenAlex / arXiv cs.CY
@@ -242,6 +250,19 @@ def _strip_html(raw: str) -> str:
 def _iter_humanities_docs(source_key: str, root: Path) -> Iterator[dict[str, str]]:
     """Yield cleaned, licence-verified records from `root`."""
     if not root.exists():
+        return
+    if source_key == "char-se-character-forums" and any(root.glob("*.7z")):
+        from nothingup.corpus.sources import forums as forums_mod
+
+        for piece in forums_mod._se_dir_pieces(root):
+            title = piece.splitlines()[0].lstrip("# ").strip() if piece else "Stack Exchange Thread"
+            yield {
+                "title": title,
+                "authors": "Stack Exchange Contributors",
+                "licence": SOURCES[source_key]["licence"],
+                "url": "https://archive.org/details/stackexchange",
+                "text": piece,
+            }
         return
     check_oa_licence = source_key in ("char-oa-ethics-philosophy", "char-open-philosophy-books")
     for p in sorted(root.rglob("*")):

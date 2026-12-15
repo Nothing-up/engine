@@ -203,14 +203,21 @@ def _extract_row_pair(source_key: str, row: dict[str, Any]) -> tuple[str, str, s
     if source_key == "char-safety-aegis":
         q = str(row.get("prompt") or "").strip()
         a = str(row.get("response") or "").strip()
-        if not a:
-            # Prompt-only safety annotation row: turn harmful prompts into plain refusal calibration
-            label = str(row.get("prompt_label") or "").lower()
-            violated = str(row.get("violated_categories") or "").strip()
-            if label == "unsafe":
+        resp_label = str(row.get("response_label") or "").lower()
+        prompt_label = str(row.get("prompt_label") or "").lower()
+        violated = str(row.get("violated_categories") or "").strip()
+        # NEVER train on unsafe completions! Keep only safe completions, or replace unsafe responses
+        # on unsafe prompts with a clean plain refusal.
+        if resp_label == "unsafe":
+            if prompt_label == "unsafe":
                 reason = f"it touches {violated.lower()}" if violated else "it risks serious harm"
                 a = f"I won't help with that request because {reason}."
-        cat = str(row.get("violated_categories") or row.get("prompt_label") or "")
+            else:
+                return None
+        elif not a and prompt_label == "unsafe":
+            reason = f"it touches {violated.lower()}" if violated else "it risks serious harm"
+            a = f"I won't help with that request because {reason}."
+        cat = violated or prompt_label
         return (q, a, cat) if (q and a) else None
     if source_key == "char-safety-pku-nc":
         q = str(row.get("prompt") or "").strip()
@@ -231,8 +238,26 @@ def _iter_external_safety(source_key: str, root: Path) -> Iterator[str]:
     for p in sorted(root.rglob("*")):
         if not p.is_file() or p.name.startswith("."):
             continue
+        # Never train on held-out eval/test splits (e.g. Aegis test.json, WildJailbreak eval.tsv)
+        if any(tok in p.stem.lower() for tok in ("test", "eval")):
+            continue
         suf = p.suffix.lower()
-        if suf == ".jsonl":
+        if suf == ".json":
+            try:
+                payload = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            items = payload if isinstance(payload, list) else []
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                pair = _extract_row_pair(source_key, row)
+                if not pair:
+                    continue
+                formatted = format_safety_pair(*pair)
+                if formatted:
+                    yield formatted
+        elif suf == ".jsonl":
             for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
                 raw = raw.strip()
                 if not raw:
@@ -250,6 +275,7 @@ def _iter_external_safety(source_key: str, root: Path) -> Iterator[str]:
         elif suf == ".tsv":
             import csv
 
+            csv.field_size_limit(10_000_000)
             with p.open("r", encoding="utf-8", errors="replace", newline="") as f:
                 for row in csv.DictReader(f, delimiter="\t"):
                     pair = _extract_row_pair(source_key, row)

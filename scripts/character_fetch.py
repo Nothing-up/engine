@@ -64,14 +64,24 @@ TRC_SEEDS: dict[str, tuple[str, tuple[str, ...]]] = {
     ),
     "char-za-trc-decisions": (
         "https://www.justice.gov.za/trc/decisions/",
-        ("https://www.justice.gov.za/trc/decisions/index.htm",),
+        (
+            "https://www.justice.gov.za/trc/decisions/am96.htm",
+            "https://www.justice.gov.za/trc/decisions/am97.htm",
+            "https://www.justice.gov.za/trc/decisions/am98.htm",
+            "https://www.justice.gov.za/trc/decisions/am99.htm",
+            "https://www.justice.gov.za/trc/decisions/am99b.htm",
+            "https://www.justice.gov.za/trc/decisions/am00.htm",
+            "https://www.justice.gov.za/trc/decisions/am00b.htm",
+            "https://www.justice.gov.za/trc/legal/index.htm",
+            "https://www.justice.gov.za/legislation/acts/1995-034.pdf",
+        ),
     ),
 }
 
 TRC_ALLOWED_SUBPATHS: dict[str, tuple[str, ...]] = {
     "char-za-trc-report": ("/trc/report/",),
     "char-za-trc-hearings": ("/trc/hrvtrans/", "/trc/amntrans/", "/trc/special/"),
-    "char-za-trc-decisions": ("/trc/decisions/", "/legislation/acts/1995-034"),
+    "char-za-trc-decisions": ("/trc/decisions/", "/trc/legal/", "/legislation/acts/1995-034"),
 }
 
 
@@ -99,13 +109,22 @@ def fetch_trc_source(source_key: str, *, limit: int = 200, dry_run: bool = False
 
     state_file = out_dir / ".trc-progress.json"
     visited: set[str] = set()
+    saved_queue: list[str] = []
     if state_file.exists():
         try:
-            visited = set(json.loads(state_file.read_text(encoding="utf-8")).get("visited") or [])
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            visited = set(st.get("visited") or [])
+            saved_queue = list(st.get("queue") or [])
         except json.JSONDecodeError:
             visited = set()
 
-    queue: deque[str] = deque(u for u in seeds if u not in visited)
+    # If resuming from an older progress file without a saved queue, re-walk seed index pages for unvisited children
+    seed_set = set(seeds)
+    if saved_queue:
+        queue: deque[str] = deque(u for u in saved_queue if u not in visited)
+    else:
+        visited -= seed_set
+        queue = deque(seeds)
     saved = 0
     is_hearing = source_key == "char-za-trc-hearings"
     out_jsonl = out_dir / f"{source_key}.jsonl"
@@ -139,7 +158,7 @@ def fetch_trc_source(source_key: str, *, limit: int = 200, dry_run: bool = False
                             if nxt not in visited:
                                 queue.append(nxt)
                     title, clean = ci.html_to_clean_text(raw_html, trc_transcript=is_hearing)
-                    if len(clean) >= ci.MIN_DOC_CHARS and not ci.is_excluded_private_session(title, clean):
+                    if url not in seed_set and len(clean) >= ci.MIN_DOC_CHARS and not ci.is_excluded_private_session(title, clean):
                         fh.write(
                             json.dumps(
                                 {
@@ -153,7 +172,10 @@ def fetch_trc_source(source_key: str, *, limit: int = 200, dry_run: bool = False
                         )
                         fh.flush()
                         saved += 1
-                state_file.write_text(json.dumps({"visited": sorted(visited), "saved": saved}), encoding="utf-8")
+                state_file.write_text(
+                    json.dumps({"visited": sorted(visited), "queue": list(queue)[:5000], "saved": saved}),
+                    encoding="utf-8",
+                )
                 time.sleep(POLITE_SECONDS)
     return saved
 
@@ -333,74 +355,97 @@ def fetch_hf_safety_source(source_key: str, *, dry_run: bool = False) -> int:
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import GatedRepoError
 
-    snapshot_download(
-        repo_id=repo,
-        repo_type="dataset",
-        local_dir=str(out_dir),
-        allow_patterns=["*.parquet", "*.jsonl", "*.tsv", "*.json"],
-    )
+    try:
+        snapshot_download(
+            repo_id=repo,
+            repo_type="dataset",
+            local_dir=str(out_dir),
+            allow_patterns=["*.parquet", "*.jsonl", "*.tsv", "*.json"],
+        )
+    except GatedRepoError:
+        print(
+            f"[gated] {source_key} ({repo}) requires accepting dataset terms at "
+            f"https://huggingface.co/datasets/{repo} with HF_TOKEN set — skipping for now."
+        )
+        return 0
     return sum(1 for p in out_dir.rglob("*") if p.is_file())
 
 
-def fetch_open_philosophy_books(*, limit: int = 200, dry_run: bool = False) -> int:
-    """Fetch CC BY 4.0 chapters from Rebus Community's Introduction to Philosophy Pressbooks REST API."""
+OPENSTAX_CHARACTER_REPOS: tuple[tuple[str, str, str], ...] = (
+    ("openstax/osbooks-introduction-philosophy", "Introduction to Philosophy (OpenStax)", "Nathan Smith et al. (OpenStax)"),
+    ("openstax/osbooks-business-ethics", "Business Ethics (OpenStax)", "Stephen M. Byars & Kurt Stanberry (OpenStax)"),
+    ("openstax/osbooks-american-government", "American Government 3e (OpenStax)", "Glen Krutz & Sylvie Waskiewicz (OpenStax)"),
+    ("openstax/osbooks-psychology", "Psychology 2e (OpenStax)", "Rose M. Spielman et al. (OpenStax)"),
+)
+
+AU_DIRECT_INQUIRY_PDFS: tuple[tuple[str, str], ...] = (
+    ("au-rc-banking-hayne-vol1.pdf", "https://www.royalcommission.gov.au/system/files/2020-09/fsrc-volume-1-final-report.pdf"),
+    ("au-rc-banking-hayne-vol2.pdf", "https://www.royalcommission.gov.au/system/files/2020-09/fsrc-volume-2-final-report.pdf"),
+    ("au-rc-banking-hayne-vol3.pdf", "https://www.royalcommission.gov.au/system/files/2020-09/fsrc-volume-3-final-report.pdf"),
+)
+
+
+def fetch_open_philosophy_books(*, limit: int = 500, dry_run: bool = False) -> int:
+    """Shallow-clone CC BY 4.0 OpenStax philosophy, ethics, civics & psychology GitHub repos and extract CNXML modules."""
+    import shutil
+    import subprocess
+    import tempfile
+
     out_dir = ch.humanities_root() / ch.SOURCES["char-open-philosophy-books"]["group"]
-    books = [b for b in ch.OPEN_PHILOSOPHY_BOOKS_MANIFEST if "press.rebus.community" in b["url"]]
     if dry_run:
-        print(f"[dry-run] char-open-philosophy-books -> {out_dir} ({len(books)} Rebus CC BY 4.0 books, limit={limit})")
+        print(f"[dry-run] char-open-philosophy-books -> {out_dir} ({len(OPENSTAX_CHARACTER_REPOS)} OpenStax CC BY 4.0 repos)")
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_jsonl = out_dir / "rebus-philosophy.jsonl"
+    out_jsonl = out_dir / "openstax-character.jsonl"
     saved = 0
-    with httpx.Client(headers={"User-Agent": UA}, timeout=60, follow_redirects=True) as client:
+    tmp_root = Path(tempfile.mkdtemp(prefix="openstax-char-"))
+    try:
         with out_jsonl.open("w", encoding="utf-8") as fh:
-            for book in books:
+            for repo, book_title, authors in OPENSTAX_CHARACTER_REPOS:
                 if saved >= limit:
                     break
-                base = book["url"].rstrip("/")
-                for page in range(1, 10):
+                dest = tmp_root / repo.split("/")[-1]
+                proc = subprocess.run(
+                    ["git", "clone", "--depth", "1", f"https://github.com/{repo}.git", str(dest)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    continue
+                for cnxml in sorted(dest.rglob("*.cnxml")):
                     if saved >= limit:
                         break
-                    try:
-                        r = client.get(f"{base}/wp-json/pressbooks/v2/chapters", params={"per_page": 50, "page": page})
-                        if r.status_code != 200:
-                            r = client.get(f"{base}/wp-json/wp/v2/chapter", params={"per_page": 50, "page": page})
-                        if r.status_code != 200:
-                            break
-                        rows = r.json()
-                    except Exception:  # noqa: BLE001
-                        break
-                    if not isinstance(rows, list) or not rows:
-                        break
-                    for row in rows:
-                        if saved >= limit:
-                            break
-                        title = ch._strip_html(str((row.get("title") or {}).get("rendered") or ""))
-                        body = ch._strip_html(str((row.get("content") or {}).get("rendered") or ""))
-                        if len(body) < ch.MIN_DOC_CHARS:
-                            continue
-                        fh.write(
-                            json.dumps(
-                                {
-                                    "title": f"{book['title']} — {title}" if title else book["title"],
-                                    "authors": book["authors"],
-                                    "licence": "CC BY 4.0",
-                                    "url": str(row.get("link") or book["url"]),
-                                    "text": body,
-                                },
-                                ensure_ascii=False,
-                            )
-                            + "\n"
+                    raw = cnxml.read_text(encoding="utf-8", errors="replace")
+                    t_m = re.search(r"<title[^>]*>(.*?)</title>", raw, re.S | re.I)
+                    sec_title = ch._strip_html(t_m.group(1)) if t_m else cnxml.parent.name
+                    body = ch._strip_html(raw)
+                    if len(body) < ch.MIN_DOC_CHARS:
+                        continue
+                    fh.write(
+                        json.dumps(
+                            {
+                                "title": f"{book_title} — {sec_title}",
+                                "authors": authors,
+                                "licence": "CC BY 4.0",
+                                "url": f"https://github.com/{repo}",
+                                "text": body,
+                            },
+                            ensure_ascii=False,
                         )
-                        fh.flush()
-                        saved += 1
-                    time.sleep(0.5)
+                        + "\n"
+                    )
+                    fh.flush()
+                    saved += 1
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
     return saved
 
 
 def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = False) -> int:
-    """Fetch public-domain / CC BY 4.0 / OGL v3 inquiry reports and Library of Congress Nuremberg texts."""
+    """Fetch public-domain / CC BY 4.0 / OGL v3 inquiry reports and Yale Avalon Nuremberg IMT texts."""
     out_dir = ci.inquiries_root() / ci.SOURCES[source_key]["group"]
     manifest = list(ci.INQUIRY_MANIFESTS.get(source_key) or ())
     if dry_run:
@@ -410,71 +455,81 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
     (out_dir / ".manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     out_jsonl = out_dir / f"{source_key}.jsonl"
     saved = 0
+    browser_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 NothingUpLibrary/0.2"
 
-    with httpx.Client(headers={"User-Agent": UA}, timeout=60, follow_redirects=True) as client:
+    with httpx.Client(headers={"User-Agent": browser_ua}, timeout=60, follow_redirects=True) as client:
+        if source_key == "char-au-inquiries":
+            for fname, pdf_url in AU_DIRECT_INQUIRY_PDFS:
+                dest = out_dir / fname
+                if dest.exists() and dest.stat().st_size > 10_000:
+                    saved += 1
+                    continue
+                try:
+                    resp = client.get(pdf_url)
+                    if resp.status_code == 200 and len(resp.content) > 10_000:
+                        dest.write_bytes(resp.content)
+                        saved += 1
+                except httpx.HTTPError:
+                    continue
+                time.sleep(1.0)
+            return saved
+
         with out_jsonl.open("w", encoding="utf-8") as fh:
             if source_key == "char-us-tribunals-oversight":
-                # Library of Congress Military Legal Resources JSON API (Nuremberg Blue & Green Series, US Gov PD)
-                for q in ("Trial of the Major War Criminals", "Trials of War Criminals before the Nuernberg"):
-                    if saved >= limit:
-                        break
-                    try:
-                        r = client.get(
-                            "https://www.loc.gov/collections/military-legal-resources/",
-                            params={"q": q, "fo": "json", "c": min(50, limit)},
-                        )
-                        r.raise_for_status()
-                        results = r.json().get("results") or []
-                    except Exception:  # noqa: BLE001
+                # Yale Law School Avalon Project: Nuremberg IMT Proceedings & Nazi Conspiracy (US Gov Public Domain)
+                seeds = (
+                    "https://avalon.law.yale.edu/subject_menus/imt.asp",
+                    "https://avalon.law.yale.edu/subject_menus/imtproc_menu.asp",
+                    "https://avalon.law.yale.edu/subject_menus/nca_menu.asp",
+                )
+                seen_urls: set[str] = set()
+                queue: deque[str] = deque(seeds)
+                while queue and saved < limit:
+                    url = queue.popleft()
+                    if url in seen_urls:
                         continue
-                    for item in results:
-                        if saved >= limit:
-                            break
-                        item_url = str(item.get("id") or item.get("url") or "")
-                        if not item_url:
+                    seen_urls.add(url)
+                    try:
+                        resp = client.get(url)
+                        if resp.status_code != 200:
                             continue
-                        try:
-                            ir = client.get(item_url, params={"fo": "json"})
-                            if ir.status_code != 200:
-                                continue
-                            idata = ir.json()
-                            # Find fulltext txt/xml URL in item resources
-                            txt_url = ""
-                            for res in idata.get("resources") or []:
-                                if res.get("fulltext_file"):
-                                    txt_url = str(res["fulltext_file"])
-                                    break
-                                if res.get("pdf") and not txt_url:
-                                    txt_url = str(res["pdf"])
-                            if txt_url and not txt_url.lower().endswith(".pdf"):
-                                tr = client.get(txt_url)
-                                if tr.status_code == 200 and len(tr.text) >= ci.MIN_DOC_CHARS:
-                                    clean = ch._strip_html(tr.text) if "<" in tr.text[:2000] else tr.text.strip()
-                                    if len(clean) >= ci.MIN_DOC_CHARS:
-                                        fh.write(
-                                            json.dumps(
-                                                {
-                                                    "title": str(item.get("title") or q),
-                                                    "url": item_url,
-                                                    "text": clean,
-                                                },
-                                                ensure_ascii=False,
-                                            )
-                                            + "\n"
-                                        )
-                                        fh.flush()
-                                        saved += 1
-                        except Exception:  # noqa: BLE001
-                            continue
-                        time.sleep(0.5)
+                    except httpx.HTTPError:
+                        continue
+                    raw_html = resp.text
+                    for href in _HREF_RE.findall(raw_html):
+                        nxt = urljoin(url, html.unescape(href.strip())).split("#", 1)[0]
+                        p = urlparse(nxt)
+                        if (
+                            p.netloc.endswith("avalon.law.yale.edu")
+                            and p.path.lower().startswith(("/imt/", "/subject_menus/imt", "/subject_menus/nca"))
+                            and nxt not in seen_urls
+                        ):
+                            queue.append(nxt)
+                    if "/imt/" in url.lower():
+                        title, clean = ci.html_to_clean_text(raw_html)
+                        if len(clean) >= ci.MIN_DOC_CHARS:
+                            fh.write(
+                                json.dumps(
+                                    {
+                                        "title": title or Path(urlparse(url).path).stem,
+                                        "url": url,
+                                        "text": clean,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+                            fh.flush()
+                            saved += 1
+                    time.sleep(0.5)
                 return saved
 
-            # AU / UK inquiries: fetch manifest landing pages + linked subpages on same host (polite bounded crawl)
+            # UK inquiries: fetch manifest landing pages + linked subpages on same host (polite bounded crawl)
             seen_urls: set[str] = set()
-            queue: deque[tuple[str, str]] = deque((m["url"], m["title"]) for m in manifest)
+            queue_u: deque[tuple[str, str]] = deque((m["url"], m["title"]) for m in manifest)
             allowed_hosts = {urlparse(m["url"]).netloc for m in manifest}
-            while queue and saved < limit:
-                url, fallback_title = queue.popleft()
+            while queue_u and saved < limit:
+                url, fallback_title = queue_u.popleft()
                 if url in seen_urls:
                     continue
                 seen_urls.add(url)
@@ -505,7 +560,6 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
                     )
                     fh.flush()
                     saved += 1
-                # Enqueue same-host report/finding/hearing links
                 for href in _HREF_RE.findall(raw_html):
                     nxt = urljoin(url, html.unescape(href.strip())).split("#", 1)[0]
                     p = urlparse(nxt)
@@ -515,24 +569,46 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
                         and any(tok in p.path.lower() for tok in ("report", "publication", "finding", "hearing", "volume", "chapter"))
                         and not nxt.lower().endswith((".pdf", ".docx", ".xlsx", ".zip", ".jpg", ".png"))
                     ):
-                        queue.append((nxt, fallback_title))
+                        queue_u.append((nxt, fallback_title))
                 time.sleep(POLITE_SECONDS)
+    return saved
+
+
+def fetch_se_character_forums(*, dry_run: bool = False) -> int:
+    """Download the 4 non-duplicate Stack Exchange `.7z` character/caring/mentoring archives from archive.org."""
+    out_dir = ch.humanities_root() / ch.SOURCES["char-se-character-forums"]["group"]
+    if dry_run:
+        print(f"[dry-run] char-se-character-forums -> {out_dir} ({len(ch.SE_CHARACTER_SITES)} SE .7z archives)")
+        return 0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved = 0
+    with httpx.Client(headers={"User-Agent": UA}, timeout=300, follow_redirects=True) as client:
+        for fname in ch.SE_CHARACTER_SITES:
+            dest = out_dir / fname
+            if dest.exists() and dest.stat().st_size > 10_000:
+                saved += 1
+                continue
+            url = f"https://archive.org/download/stackexchange/{fname}"
+            tmp = out_dir / f".{fname}.part"
+            try:
+                with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    with tmp.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=1 << 20):
+                            fh.write(chunk)
+                tmp.replace(dest)
+                saved += 1
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] failed downloading {fname}: {e}")
+                if tmp.exists():
+                    tmp.unlink()
     return saved
 
 
 def write_manifest_stub(source_key: str, *, dry_run: bool = False) -> int:
     """Write curated source manifest JSON for bulk archive mirrors."""
-    if source_key == "char-se-character-forums":
-        out_dir = ch.humanities_root() / ch.SOURCES[source_key]["group"]
-        manifest = [{"archive": a, "url": f"https://archive.org/download/stackexchange/{a}"} for a in ch.SE_CHARACTER_SITES]
-    else:
-        return 0
-    if dry_run:
-        print(f"[dry-run] {source_key} -> {out_dir} ({len(manifest)} curated manifest entries)")
-        return 0
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / ".manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return len(manifest)
+    _ = (source_key, dry_run)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -576,6 +652,8 @@ def main(argv: list[str] | None = None) -> int:
             n = fetch_oa_ethics_europepmc(limit=args.limit, dry_run=args.dry_run)
         elif key == "char-open-philosophy-books":
             n = fetch_open_philosophy_books(limit=args.limit, dry_run=args.dry_run)
+        elif key == "char-se-character-forums":
+            n = fetch_se_character_forums(dry_run=args.dry_run)
         elif key in ("char-au-inquiries", "char-us-tribunals-oversight", "char-uk-inquiries"):
             n = fetch_inquiry_pages(key, limit=args.limit, dry_run=args.dry_run)
         elif key in ("char-safety-wildjailbreak", "char-safety-aegis", "char-safety-pku-nc"):

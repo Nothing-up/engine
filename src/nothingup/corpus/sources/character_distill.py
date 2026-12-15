@@ -48,8 +48,14 @@ APPROVED_COMMERCIAL_TEACHERS: frozenset[str] = frozenset(
     {
         "qwen3-32b",
         "qwen/qwen3-32b",
+        "qwen3-30b-a3b",
+        "qwen/qwen3-30b-a3b",
+        "mlx-community/qwen3-30b-a3b-4bit",
         "qwen3-14b",
         "qwen/qwen3-14b",
+        "qwen3-4b",
+        "qwen/qwen3-4b",
+        "mlx-community/qwen3-4b-4bit",
         "qwen3-235b-a22b",
         "qwen/qwen3-235b-a22b",
         "qwen2.5-32b-instruct",
@@ -142,8 +148,12 @@ def is_approved_commercial_teacher(model_id: str | None) -> bool:
 
 def is_commercial_source_licence(licence_id: str | None) -> bool:
     """Return True iff the grounded primary text carries a commercial-eligible licence."""
-    lid = lic_mod.normalise_licence_id(licence_id)
-    return lid in _COMMERCIAL_LICENCE_IDS
+    raw = (licence_id or "").strip()
+    lid = lic_mod.normalise_licence_id(raw)
+    if lid in _COMMERCIAL_LICENCE_IDS:
+        return True
+    slug = "-".join(raw.lower().split())
+    return lic_mod.normalise_licence_id(slug) in _COMMERCIAL_LICENCE_IDS
 
 
 def validate_distill_record(source_key: str, row: dict[str, Any]) -> str | None:
