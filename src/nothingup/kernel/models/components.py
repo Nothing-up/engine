@@ -110,6 +110,29 @@ SWITCHES: dict[str, tuple[str, object]] = {
     "mup": ("bool", (False, True)),
     "mup_base_width": ("int", (16, 2048)),
     "mtp": ("int", (0, 4)),
+    "vision": (
+        "dict",
+        {
+            "encoder": "str?",
+            "hidden_size": "int?",
+            "patch_size": "int?",
+            "image_size": "int?",
+            "projector": "mlp2x_gelu|mlp2x_swiglu|linear|perceiver?",
+            "freeze_encoder": "bool?",
+            "sentinel_token": "str?",
+        },
+    ),
+    "audio": (
+        "dict",
+        {
+            "encoder": "str?",
+            "hidden_size": "int?",
+            "sample_rate": "int?",
+            "projector": "mlp2x_gelu|linear|discrete_codec?",
+            "freeze_encoder": "bool?",
+            "sentinel_token": "str?",
+        },
+    ),
 }
 
 
@@ -315,6 +338,9 @@ def _check(key: str, v):
             if t.startswith("bool"):
                 if not isinstance(x, bool):
                     raise ValueError(f"model.{key}.{k} must be a boolean, not {x!r}")
+            elif t.startswith("str"):
+                if not isinstance(x, str) or not x.strip():
+                    raise ValueError(f"model.{key}.{k} must be a non-empty string, not {x!r}")
             elif "|" in t:  # one of a few names: "dense|grouped?"
                 names = t.rstrip("?").split("|")
                 if x not in names:

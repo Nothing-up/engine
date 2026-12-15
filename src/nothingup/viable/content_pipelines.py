@@ -222,12 +222,24 @@ CONNECTOR_SCHEMAS: tuple[dict[str, Any], ...] = (
     {
         "kind": "media_upload",
         "label": "Multimodal Media + JSONL Bundle",
-        "badge": "Images · Audio · Multimodal JSONL",
+        "badge": "Images · Audio · .zip · JSONL",
         "default_rights": "own",
-        "about": "Content-addressed image (.png/.jpg/.webp) or audio (.wav/.flac/.mp3) assets paired with multimodal messages JSONL.",
+        "about": "Content-addressed image (.png/.jpg/.webp), audio (.wav/.flac/.mp3), or .zip media+JSONL bundle synced to Azure Blob Storage.",
         "fields": [
             {"key": "upload_id", "label": "Uploaded bundle ID", "placeholder": "Uploaded via media bundle picker"},
             {"key": "modalities", "label": "Modalities", "placeholder": "text,image or text,audio"},
+        ],
+    },
+    {
+        "kind": "azure_blob",
+        "label": "Azure Blob Storage Container",
+        "badge": "az:// · Text & Multimodal",
+        "default_rights": "own",
+        "about": "Pulls text or canonical multimodal JSONL + media assets directly from an Azure Blob Storage container (`az://<container>/<prefix>`).",
+        "fields": [
+            {"key": "uri", "label": "Azure Blob URI", "placeholder": "az://nothingup-data/datasets/my-pack"},
+            {"key": "prefix", "label": "Optional sub-prefix", "placeholder": "train/"},
+            {"key": "max_records", "label": "Max rows", "placeholder": "500"},
         ],
     },
 )
@@ -440,18 +452,27 @@ def validate_licence_id(raw: Any) -> str:
 
 
 def validate_custom_hf_uri(raw: Any) -> str | None:
+    """Validate an optional BYO object-store URI (`az://<container>/<prefix>`, `file://`, or `hf://buckets/...`)."""
     if raw is None or str(raw).strip() == "":
         return None
     uri = str(raw).strip().rstrip("/")
+    if uri.startswith("az://"):
+        rest = uri[len("az://") :]
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) < 1 or any(".." in p for p in parts):
+            raise PipelineError("destination URI must look like 'az://<container>/<optional-prefix>'")
+        return uri
     if uri.startswith("hf://buckets/"):
         rest = uri[len("hf://buckets/") :]
         parts = [p for p in rest.split("/") if p]
         if len(parts) < 2 or any(".." in p for p in parts):
-            raise PipelineError("custom_hf_uri must look like 'hf://buckets/<org-or-user>/<bucket-name>'")
+            raise PipelineError("custom URI must look like 'az://<container>/<prefix>' or 'hf://buckets/<org>/<bucket>'")
         return uri
     if uri.startswith("file://"):
         return uri
-    raise PipelineError("custom_hf_uri must start with 'hf://buckets/<namespace>/<bucket>' (or leave blank for Nothing Up's managed HF shard bucket)")
+    raise PipelineError(
+        "destination URI must start with 'az://<container>/<prefix>' (Azure Blob Storage), 'file://', or leave blank for managed Azure storage"
+    )
 
 
 def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
@@ -562,6 +583,24 @@ def normalise_sources(raw_sources: Any, *, default_rights: str) -> list[dict[str
                 clean["filename"] = str(item["filename"])[:120]
             if item.get("chars") is not None:
                 clean["chars"] = int(item["chars"])
+        elif kind == "media_upload":
+            uid = str(item.get("upload_id") or "").strip()
+            if not uid or not re.match(r"^[A-Za-z0-9_-]{4,64}$", uid):
+                raise PipelineError(f"source #{idx} (media_upload): valid upload_id is required")
+            clean["upload_id"] = uid
+            if item.get("filename"):
+                clean["filename"] = str(item["filename"])[:120]
+            if item.get("modalities"):
+                clean["modalities"] = str(item["modalities"])[:80]
+            if item.get("media_assets") is not None:
+                clean["media_assets"] = int(item["media_assets"])
+        elif kind == "azure_blob":
+            uri = str(item.get("uri") or "").strip().rstrip("/")
+            if not uri.startswith(("az://", "file://")):
+                raise PipelineError(f"source #{idx} (azure_blob): uri must start with 'az://' (Azure Blob Storage)")
+            clean["uri"] = uri
+            clean["prefix"] = str(item.get("prefix") or "").strip().strip("/")[:240]
+            clean["max_records"] = max(1, min(2000, int(item.get("max_records") or 500)))
         out.append(clean)
     return out
 
@@ -892,15 +931,166 @@ def save_pipeline(owner: str, payload: dict[str, Any]) -> dict[str, Any]:
     return _row_to_dict(record)
 
 
+def _add_media_upload_to_pipeline(
+    owner: str,
+    rec: dict[str, Any],
+    *,
+    pipeline_id: str,
+    filename: str,
+    raw_bytes: bytes,
+    rights: str,
+    caption: str = "",
+) -> dict[str, Any]:
+    """Store an uploaded binary image, audio file, or `.zip` media+JSONL bundle inside `pipeline_id`."""
+    import zipfile
+
+    if not raw_bytes:
+        raise PipelineError("uploaded media file is empty")
+    if len(raw_bytes) > MAX_MEDIA_ASSET_BYTES:
+        raise PipelineError(f"uploaded media bundle exceeds {MAX_MEDIA_ASSET_BYTES:,} bytes limit")
+
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", filename or "media.bin").strip("-")[:80] or "media.bin"
+    ext = Path(safe_name).suffix.lower()
+    upload_id = f"mm-{hashlib.sha256(raw_bytes).hexdigest()[:12]}"
+    bundle_dir = _pipeline_dir(owner, pipeline_id) / "uploads" / upload_id
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    samples: list[dict[str, Any]] = []
+
+    if ext == ".zip":
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            names = zf.namelist()
+            if len(names) > 2000:
+                raise PipelineError("zip bundle contains more than 2,000 entries")
+            staged_files: dict[str, bytes] = {}
+            jsonl_blobs: list[str] = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = Path(info.filename)
+                if rel.is_absolute() or ".." in rel.parts or any(p.startswith("__MACOSX") for p in rel.parts):
+                    continue
+                if info.file_size > MAX_MEDIA_ASSET_BYTES:
+                    raise PipelineError(f"zip entry `{info.filename}` exceeds {MAX_MEDIA_ASSET_BYTES:,} bytes")
+                data = zf.read(info)
+                rel_posix = rel.as_posix()
+                if rel.suffix.lower() == ".jsonl":
+                    jsonl_blobs.append(data.decode("utf-8", errors="replace"))
+                elif rel.suffix.lower() in _ALLOWED_IMAGE_EXTS or rel.suffix.lower() in _ALLOWED_AUDIO_EXTS:
+                    staged_files[rel_posix] = data
+                    staged_files[rel.name] = data
+
+            for blob in jsonl_blobs:
+                for line in blob.splitlines():
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        continue
+                    msgs = row.get("messages")
+                    if isinstance(msgs, list):
+                        for msg in msgs:
+                            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                                continue
+                            for part in msg["content"]:
+                                if not isinstance(part, dict):
+                                    continue
+                                ptype = str(part.get("type") or "").lower()
+                                if ptype in ("image", "audio"):
+                                    ref = str(part.get("media_ref") or part.get(ptype) or "").strip()
+                                    if ref and ref in staged_files:
+                                        part["data_bytes"] = staged_files[ref]
+                                        part["ext"] = Path(ref).suffix.lower()
+                                        part.pop("media_ref", None)
+                        samples.append(row)
+            if not samples and staged_files:
+                # Plain zip of images/audio without JSONL -> build caption rows
+                seen_sha: set[str] = set()
+                for rel_posix, data in staged_files.items():
+                    if "/" not in rel_posix and any(k.endswith(f"/{rel_posix}") for k in staged_files):
+                        continue
+                    sha = hashlib.sha256(data).hexdigest()
+                    if sha in seen_sha:
+                        continue
+                    seen_sha.add(sha)
+                    f_ext = Path(rel_posix).suffix.lower()
+                    mtype = "image" if f_ext in _ALLOWED_IMAGE_EXTS else "audio"
+                    samples.append(
+                        {
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": mtype, "data_bytes": data, "ext": f_ext},
+                                        {"type": "text", "text": caption or f"Analyze {Path(rel_posix).name}."},
+                                    ],
+                                }
+                            ]
+                        }
+                    )
+    elif ext in _ALLOWED_IMAGE_EXTS or ext in _ALLOWED_AUDIO_EXTS:
+        mtype = "image" if ext in _ALLOWED_IMAGE_EXTS else "audio"
+        samples.append(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": mtype, "data_bytes": raw_bytes, "ext": ext},
+                            {"type": "text", "text": caption or f"Inspect uploaded {mtype}: {safe_name}"},
+                        ],
+                    }
+                ]
+            }
+        )
+    else:
+        raise PipelineError(f"Unsupported binary upload extension `{ext}`.")
+
+    if not samples:
+        raise PipelineError("uploaded media bundle contained no readable multimodal samples")
+
+    posture = str(ALLOWED_LICENCES.get(rights, ALLOWED_LICENCES["own"]).get("posture") or "commercial_clean")
+    manifest = write_canonical_multimodal_jsonl(
+        bundle_dir,
+        samples,
+        licence_id=rights,
+        posture=posture,
+        vertical=str(rec.get("vertical") or "other"),
+        region=str(rec.get("region") or "GLOBAL"),
+    )
+
+    sources = list(rec.get("sources") or [])
+    if not any(s.get("kind") == "media_upload" and s.get("upload_id") == upload_id for s in sources):
+        sources.append(
+            {
+                "kind": "media_upload",
+                "label": f"Media · {safe_name}",
+                "rights": rights,
+                "upload_id": upload_id,
+                "filename": safe_name,
+                "modalities": ",".join(manifest["modalities"]),
+                "media_assets": manifest["media_assets"],
+            }
+        )
+    existing_mods = list(rec.get("modalities") or ["text"])
+    for m in manifest["modalities"]:
+        if m not in existing_mods:
+            existing_mods.append(m)
+    return save_pipeline(owner, {**rec, "sources": sources, "modalities": existing_mods})
+
+
 def add_upload_to_pipeline(
     owner: str,
     *,
     pipeline_id: str,
     filename: str,
-    content: str,
+    content: str = "",
+    content_b64: str | None = None,
+    caption: str = "",
     rights: str = "own",
 ) -> dict[str, Any]:
-    """Store an uploaded text/markdown/JSONL/CSV/OpenAPI file inside `pipeline_id` and append an `upload` source."""
+    """Store an uploaded text document OR binary image/audio/zip multimodal bundle inside `pipeline_id`."""
+    import base64
+
     if not owner:
         raise PermissionError("log in first")
     rec = get_pipeline(pipeline_id, caller_username=owner)
@@ -909,10 +1099,27 @@ def add_upload_to_pipeline(
     lic = validate_licence_id(rights)
     if rec["visibility"] == "shared" and not ALLOWED_LICENCES[lic]["shareable"]:
         raise PipelineError("a shared pipeline cannot accept 'own' private uploads; choose an open licence or switch to private")
+
+    ext = Path(filename or "upload.txt").suffix.lower()
+    if content_b64 and (ext == ".zip" or ext in _ALLOWED_IMAGE_EXTS or ext in _ALLOWED_AUDIO_EXTS):
+        try:
+            raw_bytes = base64.b64decode(content_b64)
+        except Exception as exc:  # noqa: BLE001
+            raise PipelineError(f"invalid base64 media payload: {exc}") from exc
+        return _add_media_upload_to_pipeline(
+            owner,
+            rec,
+            pipeline_id=pipeline_id,
+            filename=filename,
+            raw_bytes=raw_bytes,
+            rights=lic,
+            caption=caption,
+        )
+
     if not (content or "").strip():
         raise PipelineError("uploaded file is empty")
     if len(content) > MAX_UPLOAD_CHARS:
-        raise PipelineError(f"upload exceeds {MAX_UPLOAD_CHARS:,} characters; split into smaller files or use a HuggingFace dataset connector")
+        raise PipelineError(f"upload exceeds {MAX_UPLOAD_CHARS:,} characters; split into smaller files or use an Azure Blob connector")
 
     extracted = _extract_uploaded_text(filename, content)
     if not extracted.strip():
@@ -1199,6 +1406,127 @@ def _fetch_upload(owner: str, pipeline_id: str, src: dict[str, Any]) -> list[str
     return [body] if body else []
 
 
+def _fetch_media_upload(owner: str, pipeline_id: str, src: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read staged multimodal samples + resolve their local `source_path` from an uploaded media bundle."""
+    bundle_dir = _pipeline_dir(owner, pipeline_id) / "uploads" / str(src["upload_id"])
+    jsonl_path = bundle_dir / "canonical.jsonl"
+    if not jsonl_path.is_file():
+        raise PipelineError(f"uploaded media bundle {src['upload_id']!r} was not found in pipeline storage")
+    samples: list[dict[str, Any]] = []
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        msgs = row.get("messages")
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                    for part in msg["content"]:
+                        if isinstance(part, dict) and str(part.get("type") or "").lower() in ("image", "audio"):
+                            ref = str(part.get("media_ref") or "").strip()
+                            if ref:
+                                part["source_path"] = str((bundle_dir / ref).resolve())
+            samples.append({"messages": msgs})
+    return samples
+
+
+def _fetch_azure_blob(src: dict[str, Any], stage_dir: Path) -> tuple[list[str], list[dict[str, Any]]]:
+    """Pull text documents or canonical multimodal bundles from an Azure Blob Storage container (`az://...`)."""
+    from nothingup.kernel import object_store
+
+    uri = str(src.get("uri") or "").strip()
+    if not uri.startswith(("az://", "file://")):
+        raise PipelineError("azure_blob connector requires `uri` starting with `az://` (or `file://` for local tests)")
+    store_obj = object_store.open_store(uri)
+    if store_obj is None:
+        raise PipelineError(f"could not open Azure Blob store: {uri}")
+    prefix = str(src.get("prefix") or "").strip().strip("/")
+    limit = min(500, int(src.get("max_records") or 500))
+    keys = store_obj.list_prefix(prefix)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    text_docs: list[str] = []
+    mm_samples: list[dict[str, Any]] = []
+
+    # First stage any media blobs referenced by canonical.jsonl
+    for key in keys:
+        if "/media/" in f"/{key}" or key.startswith("media/"):
+            rel = key[len(prefix) + 1 :] if prefix and key.startswith(prefix + "/") else key
+            dest = stage_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            store_obj.download_file(key, dest)
+
+    for key in keys:
+        low = key.lower()
+        if not low.endswith((".jsonl", ".txt", ".md")):
+            continue
+        rel = key[len(prefix) + 1 :] if prefix and key.startswith(prefix + "/") else key
+        dest = stage_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        store_obj.download_file(key, dest)
+        body = dest.read_text(encoding="utf-8", errors="replace")
+        if low.endswith(".jsonl"):
+            for line in body.splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    continue
+                if isinstance(row.get("messages"), list):
+                    for msg in row["messages"]:
+                        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                            for part in msg["content"]:
+                                if isinstance(part, dict) and str(part.get("type") or "").lower() in ("image", "audio"):
+                                    ref = str(part.get("media_ref") or "").strip()
+                                    if ref and (dest.parent / ref).is_file():
+                                        part["source_path"] = str((dest.parent / ref).resolve())
+                    mm_samples.append({"messages": row["messages"]})
+                elif str(row.get("text") or "").strip():
+                    text_docs.append(str(row["text"]).strip())
+                if len(text_docs) + len(mm_samples) >= limit:
+                    break
+        elif body.strip():
+            text_docs.append(body.strip())
+        if len(text_docs) + len(mm_samples) >= limit:
+            break
+    return text_docs, mm_samples
+
+
+def push_canonical_bundle_to_store(
+    canonical_dir: Path,
+    store_uri: str,
+    remote_prefix: str,
+    *,
+    sas_url: str | None = None,
+) -> dict[str, Any]:
+    """Upload `canonical.jsonl`, `manifest.json`, and all `media/*` blobs directly to Azure Blob Storage (`az://`) or `file://`."""
+    from nothingup.kernel import object_store
+
+    uri = store_uri.strip().rstrip("/")
+    if uri.startswith("az://"):
+        store_obj: object_store.ObjectStore | None = object_store.AzureBlobObjectStore(uri, sas_url=sas_url)
+    else:
+        store_obj = object_store.open_store(uri)
+    if store_obj is None:
+        raise PipelineError(f"Could not open object store for canonical bundle upload: {uri}")
+
+    pfx = remote_prefix.strip("/")
+    uploaded: list[str] = []
+    total_bytes = 0
+    for fpath in sorted(p for p in canonical_dir.rglob("*") if p.is_file()):
+        rel = fpath.relative_to(canonical_dir).as_posix()
+        key = f"{pfx}/{rel}" if pfx else rel
+        store_obj.upload_file(fpath, key)
+        uploaded.append(key)
+        total_bytes += fpath.stat().st_size
+    return {
+        "store_uri": uri,
+        "remote_prefix": pfx,
+        "files_uploaded": len(uploaded),
+        "bytes_uploaded": total_bytes,
+        "keys": uploaded,
+    }
+
+
 def _scrub_text(text_in: str) -> str:
     """Apply 8-word held-out benchmark decontamination (`plain_knowledge.scrub`) when available."""
     try:
@@ -1355,6 +1683,7 @@ def run_pipeline(
     _mark("running", "fetching")
     try:
         gathered_docs: list[str] = []
+        gathered_mm_samples: list[dict[str, Any]] = []
         for src in sources:
             kind = src["kind"]
             _log(f"[fetch] {src.get('label') or kind} ({kind})")
@@ -1374,12 +1703,39 @@ def run_pipeline(
                 docs = _fetch_url_feed(src)
             elif kind == "upload":
                 docs = _fetch_upload(owner, pipeline_id, src)
+            elif kind == "media_upload":
+                mm_rows = _fetch_media_upload(owner, pipeline_id, src)
+                gathered_mm_samples.extend(mm_rows)
+                docs = [
+                    " ".join(
+                        str(p.get("text") or "")
+                        for m in row.get("messages", [])
+                        if isinstance(m, dict)
+                        for p in (m.get("content") if isinstance(m.get("content"), list) else [])
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    ).strip()
+                    for row in mm_rows
+                ]
+            elif kind == "azure_blob":
+                az_stage = _pipeline_dir(owner, pipeline_id) / "azure_stage"
+                docs, az_mm = _fetch_azure_blob(src, az_stage)
+                gathered_mm_samples.extend(az_mm)
+                for row in az_mm:
+                    txt_joined = " ".join(
+                        str(p.get("text") or "")
+                        for m in row.get("messages", [])
+                        if isinstance(m, dict)
+                        for p in (m.get("content") if isinstance(m.get("content"), list) else [])
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    ).strip()
+                    if txt_joined:
+                        docs.append(txt_joined)
             else:
                 docs = []
             _log(f"  -> {len(docs):,} document(s)")
             gathered_docs.extend(d for d in docs if d and d.strip())
 
-        if not gathered_docs:
+        if not gathered_docs and not gathered_mm_samples:
             raise PipelineError("pipeline connectors returned 0 documents; check your search filter or upload a file")
 
         _mark("running", "scrubbing")
@@ -1421,20 +1777,50 @@ def run_pipeline(
         _flush_vol()
 
         # Stage A: Emit tokeniser-agnostic canonical `.jsonl` + provenance `manifest.json`
-        # so the exact same verified dataset feeds both Nothing Up from-scratch runs and any HF fine-tune.
+        # (and content-addressed `media/` when multimodal samples are present) so the exact same verified dataset
+        # feeds both Nothing Up from-scratch runs and fine-tunes, and syncs cleanly to Azure Blob Storage.
         canonical_dir = data_root / "pipelines" / _owner_slug(owner) / rec["slug"]
-        canonical_info = write_canonical_jsonl(
-            canonical_dir,
-            scrubbed_docs,
-            licence_id=str(rec.get("licence_id") or "own"),
-            posture=str(ALLOWED_LICENCES.get(str(rec.get("licence_id") or "own"), ALLOWED_LICENCES["own"]).get("posture") or "commercial_clean"),
-            vertical=str(rec.get("vertical") or "other"),
-            region=str(rec.get("region") or "GLOBAL"),
-        )
-        _log(
-            f"[canonical] wrote {canonical_info['documents']} verified docs "
-            f"({canonical_info['bytes']:,} bytes, sha256={canonical_info['sha256'][:12]})"
-        )
+        posture_str = str(ALLOWED_LICENCES.get(str(rec.get("licence_id") or "own"), ALLOWED_LICENCES["own"]).get("posture") or "commercial_clean")
+        if gathered_mm_samples:
+            canonical_info = write_canonical_multimodal_jsonl(
+                canonical_dir,
+                gathered_mm_samples,
+                licence_id=str(rec.get("licence_id") or "own"),
+                posture=posture_str,
+                vertical=str(rec.get("vertical") or "other"),
+                region=str(rec.get("region") or "GLOBAL"),
+            )
+            _log(
+                f"[canonical:multimodal] wrote {canonical_info['documents']} samples + "
+                f"{canonical_info['media_assets']} media assets ({','.join(canonical_info['modalities'])}, sha256={canonical_info['sha256'][:12]})"
+            )
+        else:
+            canonical_info = write_canonical_jsonl(
+                canonical_dir,
+                scrubbed_docs,
+                licence_id=str(rec.get("licence_id") or "own"),
+                posture=posture_str,
+                vertical=str(rec.get("vertical") or "other"),
+                region=str(rec.get("region") or "GLOBAL"),
+            )
+            _log(
+                f"[canonical] wrote {canonical_info['documents']} verified docs "
+                f"({canonical_info['bytes']:,} bytes, sha256={canonical_info['sha256'][:12]})"
+            )
+
+        azure_canonical_push: dict[str, Any] | None = None
+        base_store_uri_preview = (rec.get("custom_hf_uri") or shard_bucket.store_uri() or "").strip().rstrip("/")
+        if gathered_mm_samples and base_store_uri_preview.startswith(("az://", "file://")):
+            azure_canonical_push = push_canonical_bundle_to_store(
+                canonical_dir,
+                base_store_uri_preview,
+                f"pipelines/{_owner_slug(owner)}/{rec['slug']}",
+                sas_url=(hf_token or "").strip() or None,
+            )
+            _log(
+                f"[azure] synced canonical multimodal bundle ({azure_canonical_push['files_uploaded']} files, "
+                f"{azure_canonical_push['bytes_uploaded']:,} bytes) -> {base_store_uri_preview}"
+            )
 
         _register_documents_pg(pipeline=rec, volumes=volumes)
         total_chars = sum(v[2] for v in volumes)

@@ -45,7 +45,7 @@ def post_factory_pipelines_save(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def post_factory_pipelines_upload(body: dict[str, Any]) -> dict[str, Any]:
-    """Attach an uploaded document (.txt/.md/.jsonl/.csv/.json/OpenAPI) to a user-owned pipeline."""
+    """Attach an uploaded document (.txt/.md/.jsonl/.csv/.json) or binary media/zip bundle to a user-owned pipeline."""
     from nothingup.viable import content_pipelines
 
     who = caller()
@@ -54,6 +54,8 @@ def post_factory_pipelines_upload(body: dict[str, Any]) -> dict[str, Any]:
     pid = str((body or {}).get("pipeline_id") or "").strip()
     filename = str((body or {}).get("filename") or "upload.txt").strip()
     content = str((body or {}).get("content") or "")
+    content_b64 = str((body or {}).get("content_b64") or "").strip() or None
+    caption = str((body or {}).get("caption") or "").strip()
     rights = str((body or {}).get("rights") or "own").strip()
     try:
         pipeline = content_pipelines.add_upload_to_pipeline(
@@ -61,6 +63,8 @@ def post_factory_pipelines_upload(body: dict[str, Any]) -> dict[str, Any]:
             pipeline_id=pid,
             filename=filename,
             content=content,
+            content_b64=content_b64,
+            caption=caption,
             rights=rights,
         )
         return {"ok": True, "pipeline": pipeline}

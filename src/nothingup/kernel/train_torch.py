@@ -1024,6 +1024,18 @@ def _train_body(
                         sparse_hold[0] = None
                     log(f"phase[{activated.index}] sparse attention {activated.sparse}"
                         + (": only the scorer learns" if activated.sparse == "warm" else ""))
+                if (
+                    activated.freeze_backbone is not None or activated.train_projectors is not None
+                ) and hasattr(raw_model, "set_multimodal_freeze"):
+                    mm_counts = raw_model.set_multimodal_freeze(
+                        freeze_backbone=activated.freeze_backbone,
+                        train_projectors=activated.train_projectors,
+                    )
+                    log(
+                        f"phase[{activated.index}] multimodal freeze: "
+                        f"freeze_backbone={activated.freeze_backbone} train_projectors={activated.train_projectors} "
+                        f"({mm_counts['trainable_params']:,} trainable / {mm_counts['frozen_params']:,} frozen)"
+                    )
                 if activated.qat and not qat_enabled:
                     q_dict = activated.qat if isinstance(activated.qat, dict) else {"scheme": "w4a16"}
                     start_qat(raw_model, q_dict, at_step, log)

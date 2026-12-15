@@ -9,10 +9,14 @@ Pure-Python, zero-external-dependency scorers designed for reproducible Fine-Tun
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
+import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 MULTIMODAL_EVAL_SUITES: tuple[dict[str, Any], ...] = (
@@ -262,3 +266,188 @@ def compare_multimodal_evals(before: dict[str, Any], after: dict[str, Any]) -> d
         "before_sha256": before.get("eval_sha256"),
         "after_sha256": after.get("eval_sha256"),
     }
+
+
+def load_multimodal_eval_items(dataset_jsonl: Path) -> list[dict[str, Any]]:
+    """Load multimodal evaluation items from a `.jsonl` benchmark file."""
+    if not dataset_jsonl.is_file():
+        raise FileNotFoundError(f"Multimodal eval dataset not found: {dataset_jsonl}")
+    items: list[dict[str, Any]] = []
+    for idx, line in enumerate(dataset_jsonl.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            continue
+        row.setdefault("id", f"item-{idx:04d}")
+        items.append(row)
+    if not items:
+        raise ValueError(f"Multimodal eval dataset `{dataset_jsonl}` contains zero items.")
+    return items
+
+
+def attach_eval_to_passport(
+    passport_path: Path,
+    eval_report: dict[str, Any],
+    *,
+    slot: str = "after",
+) -> dict[str, Any]:
+    """Attach a multimodal eval report to `passport.json` and auto-compute `delta` when both before/after exist."""
+    if slot not in ("before", "after"):
+        raise ValueError("slot must be 'before' or 'after'")
+    passport: dict[str, Any] = {}
+    if passport_path.is_file():
+        passport = json.loads(passport_path.read_text(encoding="utf-8"))
+    evals = dict(passport.get("multimodal_evals") or {})
+    suite_id = str(eval_report["suite"])
+    entry = dict(evals.get(suite_id) or {})
+    entry[slot] = {k: v for k, v in eval_report.items() if k != "items"}
+    if "before" in entry and "after" in entry:
+        entry["delta"] = compare_multimodal_evals(entry["before"], entry["after"])
+    evals[suite_id] = entry
+    passport["multimodal_evals"] = evals
+    passport_path.parent.mkdir(parents=True, exist_ok=True)
+    passport_path.write_text(json.dumps(passport, indent=2) + "\n", encoding="utf-8")
+    return passport
+
+
+def run_hf_multimodal_eval(
+    model_source: str,
+    suite_id: str,
+    dataset_jsonl: Path,
+    *,
+    adapter_dir: Path | None = None,
+    max_new_tokens: int = 64,
+    device: str | None = None,
+    trust_remote_code: bool = False,
+    passport_path: Path | None = None,
+    slot: str = "after",
+    predictor_fn: Callable[[dict[str, Any], Path], str] | None = None,
+) -> dict[str, Any]:
+    """Run multimodal generation over `dataset_jsonl`, score deterministically, and optionally update `passport.json`."""
+    items = load_multimodal_eval_items(dataset_jsonl)
+    data_dir = dataset_jsonl.parent
+
+    if predictor_fn is not None:
+        predictions = [str(predictor_fn(item, data_dir)) for item in items]
+    else:
+        import torch
+        import transformers
+
+        from nothingup.kernel.finetune_hf import _resolve_media_path, load_text_decoder_model
+
+        dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        load_dtype = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+        proc_src = str(adapter_dir) if (adapter_dir and (adapter_dir / "preprocessor_config.json").is_file()) else model_source
+        processor = transformers.AutoProcessor.from_pretrained(proc_src, trust_remote_code=trust_remote_code)
+        model, _ = load_text_decoder_model(model_source, dtype=load_dtype, trust_remote_code=trust_remote_code)
+        if adapter_dir is not None and (adapter_dir / "adapter_config.json").is_file():
+            import peft
+
+            model = peft.PeftModel.from_pretrained(model, str(adapter_dir))
+        model.to(dev)
+        model.eval()
+
+        predictions = []
+        with torch.no_grad():
+            for item in items:
+                prompt_text = str(item.get("prompt") or "Answer concisely.")
+                msgs = item.get("messages")
+                images: list[Any] = []
+                audios: list[Any] = []
+                if isinstance(msgs, list) and msgs:
+                    norm_msgs: list[dict[str, Any]] = []
+                    for msg in msgs:
+                        if str(msg.get("role") or "").lower() == "assistant":
+                            continue
+                        content = msg.get("content")
+                        parts: list[dict[str, Any]] = []
+                        if isinstance(content, list):
+                            for part in content:
+                                ptype = str(part.get("type") or "text").lower()
+                                if ptype == "text":
+                                    parts.append({"type": "text", "text": str(part.get("text") or "")})
+                                elif ptype == "image" and part.get("media_ref"):
+                                    from PIL import Image
+
+                                    images.append(Image.open(_resolve_media_path(data_dir, str(part["media_ref"]))).convert("RGB"))
+                                    parts.append({"type": "image"})
+                                elif ptype == "audio" and part.get("media_ref"):
+                                    import soundfile as sf
+
+                                    wav, _ = sf.read(str(_resolve_media_path(data_dir, str(part["media_ref"]))), dtype="float32")
+                                    audios.append(wav.mean(axis=-1) if getattr(wav, "ndim", 1) > 1 else wav)
+                                    parts.append({"type": "audio"})
+                        else:
+                            parts.append({"type": "text", "text": str(content or "")})
+                        norm_msgs.append({"role": str(msg.get("role") or "user"), "content": parts})
+                    rendered = processor.apply_chat_template(norm_msgs, tokenize=False, add_generation_prompt=True)
+                else:
+                    parts = []
+                    if item.get("media_ref"):
+                        mref = str(item["media_ref"])
+                        if SUITE_BY_ID[suite_id]["modality"] == "audio":
+                            import soundfile as sf
+
+                            wav, _ = sf.read(str(_resolve_media_path(data_dir, mref)), dtype="float32")
+                            audios.append(wav.mean(axis=-1) if getattr(wav, "ndim", 1) > 1 else wav)
+                            parts.append({"type": "audio"})
+                        else:
+                            from PIL import Image
+
+                            images.append(Image.open(_resolve_media_path(data_dir, mref)).convert("RGB"))
+                            parts.append({"type": "image"})
+                    parts.append({"type": "text", "text": prompt_text})
+                    rendered = processor.apply_chat_template(
+                        [{"role": "user", "content": parts}], tokenize=False, add_generation_prompt=True
+                    )
+
+                proc_kw: dict[str, Any] = {"text": [str(rendered)], "return_tensors": "pt"}
+                if images:
+                    proc_kw["images"] = images
+                if audios:
+                    proc_kw["audio"] = audios
+                inputs = {k: (v.to(dev) if isinstance(v, torch.Tensor) else v) for k, v in dict(processor(**proc_kw)).items()}
+                prompt_len = int(inputs["input_ids"].shape[1])
+                gen = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+                tok = getattr(processor, "tokenizer", processor)
+                decoded = tok.decode(gen[0][prompt_len:], skip_special_tokens=True).strip()
+                predictions.append(decoded)
+
+    report = evaluate_multimodal_predictions(suite_id, items, predictions)
+    if passport_path is not None:
+        attach_eval_to_passport(passport_path, report, slot=slot)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m nothingup.eval.multimodal",
+        description="Run deterministic multimodal evaluation (Vision OCR/DocVQA/ChartQA or Audio ASR WER) and update a Passport.",
+    )
+    parser.add_argument("--model", required=True, help="Base Hugging Face repo ID or local checkpoint directory.")
+    parser.add_argument("--suite", required=True, choices=sorted(SUITE_BY_ID), help="Multimodal evaluation suite ID.")
+    parser.add_argument("--dataset", required=True, type=Path, help="Path to evaluation benchmark .jsonl file.")
+    parser.add_argument("--adapter", type=Path, default=None, help="Optional PEFT LoRA adapter directory.")
+    parser.add_argument("--passport", type=Path, default=None, help="Optional passport.json to update.")
+    parser.add_argument("--slot", choices=("before", "after"), default="after", help="Passport eval slot.")
+    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--device", default=None)
+    args = parser.parse_args(argv)
+
+    report = run_hf_multimodal_eval(
+        args.model,
+        args.suite,
+        args.dataset,
+        adapter_dir=args.adapter,
+        max_new_tokens=args.max_new_tokens,
+        device=args.device,
+        passport_path=args.passport,
+        slot=args.slot,
+    )
+    print(json.dumps({k: v for k, v in report.items() if k != "items"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

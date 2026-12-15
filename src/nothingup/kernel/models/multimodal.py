@@ -12,6 +12,8 @@ hardware sizing, and offline tests run without requiring `torch` installed; PyTo
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+import struct
 from typing import Any
 
 import numpy as np
@@ -194,3 +196,98 @@ def build_mmproj_manifest(spec: dict[str, Any], weights: dict[str, np.ndarray]) 
         "projector_params": sum(t["params"] for t in proj_tensors.values()),
         "gguf_sidecar_required": True,
     }
+
+
+_GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
+_GGUF_VERSION = 3
+_GGUF_ALIGN = 32
+_GGUF_TYPE_UINT32 = 4
+_GGUF_TYPE_BOOL = 7
+_GGUF_TYPE_STRING = 8
+_GGML_TYPE_F32 = 0
+_GGML_TYPE_F16 = 1
+
+
+def _gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _gguf_kv(key: str, vtype: int, payload: bytes) -> bytes:
+    return _gguf_str(key) + struct.pack("<I", vtype) + payload
+
+
+def export_mmproj_gguf(
+    spec: dict[str, Any],
+    weights: dict[str, np.ndarray],
+    out_path: Path,
+    *,
+    quant: str = "f16",
+) -> Path:
+    """Write a valid GGUF v3 `mmproj` sidecar binary containing multimodal projector tensors for `llama.cpp` / `ollama`."""
+    manifest = build_mmproj_manifest(spec, weights)
+    if manifest is None or not manifest["projector_tensors"]:
+        raise ValueError("Checkpoint contains no multimodal projector tensors to export as mmproj GGUF.")
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    vision = manifest.get("vision") or {}
+    audio = manifest.get("audio") or {}
+    has_vision = "image" in manifest["modalities"]
+    has_audio = "audio" in manifest["modalities"]
+    proj_type = str(vision.get("projector") or audio.get("projector") or "mlp2x_gelu")
+
+    kvs: list[bytes] = [
+        _gguf_kv("general.architecture", _GGUF_TYPE_STRING, _gguf_str("clip")),
+        _gguf_kv("general.name", _GGUF_TYPE_STRING, _gguf_str(f"{spec.get('name') or 'nothingup'}-mmproj")),
+        _gguf_kv("clip.has_vision_encoder", _GGUF_TYPE_BOOL, struct.pack("<?", has_vision)),
+        _gguf_kv("clip.has_audio_encoder", _GGUF_TYPE_BOOL, struct.pack("<?", has_audio)),
+        _gguf_kv("clip.projector_type", _GGUF_TYPE_STRING, _gguf_str(proj_type)),
+    ]
+    if has_vision:
+        if vision.get("encoder"):
+            kvs.append(_gguf_kv("clip.vision.encoder_name", _GGUF_TYPE_STRING, _gguf_str(str(vision["encoder"]))))
+        if vision.get("hidden_size"):
+            kvs.append(_gguf_kv("clip.vision.embedding_length", _GGUF_TYPE_UINT32, struct.pack("<I", int(vision["hidden_size"]))))
+        if vision.get("image_size"):
+            kvs.append(_gguf_kv("clip.vision.image_size", _GGUF_TYPE_UINT32, struct.pack("<I", int(vision["image_size"]))))
+        if vision.get("patch_size"):
+            kvs.append(_gguf_kv("clip.vision.patch_size", _GGUF_TYPE_UINT32, struct.pack("<I", int(vision["patch_size"]))))
+    if has_audio:
+        if audio.get("encoder"):
+            kvs.append(_gguf_kv("clip.audio.encoder_name", _GGUF_TYPE_STRING, _gguf_str(str(audio["encoder"]))))
+        if audio.get("sample_rate"):
+            kvs.append(_gguf_kv("clip.audio.sample_rate", _GGUF_TYPE_UINT32, struct.pack("<I", int(audio["sample_rate"]))))
+
+    tensor_infos: list[bytes] = []
+    tensor_blobs: list[bytes] = []
+    offset = 0
+    for name in sorted(manifest["projector_tensors"]):
+        arr = np.ascontiguousarray(weights[name], dtype=np.float32)
+        if arr.ndim == 1 or quant == "f32":
+            ttype = _GGML_TYPE_F32
+            blob = arr.tobytes()
+        else:
+            ttype = _GGML_TYPE_F16
+            blob = arr.astype(np.float16).tobytes()
+        dims = list(reversed(arr.shape))
+        tinfo = _gguf_str(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        tinfo += struct.pack("<IQ", ttype, offset)
+        tensor_infos.append(tinfo)
+        pad_len = (-len(blob)) % _GGUF_ALIGN
+        tensor_blobs.append(blob + (b"\x00" * pad_len))
+        offset += len(blob) + pad_len
+
+    header = bytearray()
+    header += struct.pack("<IIQQ", _GGUF_MAGIC, _GGUF_VERSION, len(tensor_infos), len(kvs))
+    for kv in kvs:
+        header += kv
+    for ti in tensor_infos:
+        header += ti
+    header += b"\x00" * ((-len(header)) % _GGUF_ALIGN)
+
+    with out_path.open("wb") as fh:
+        fh.write(header)
+        for blob in tensor_blobs:
+            fh.write(blob)
+    return out_path

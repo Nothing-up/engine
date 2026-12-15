@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from nothingup.kernel.models import components, registry
-from nothingup.kernel.models.multimodal import build_mmproj_manifest
+from nothingup.kernel.models.multimodal import build_mmproj_manifest, export_mmproj_gguf
 
 # Standard Jinja2 chat template matching Thorp's marked dialect (<question>/<think>/<tool_call>/<answer>/<end>)
 NOTHINGUP_CHAT_TEMPLATE = (
@@ -92,7 +92,7 @@ def _resolved_cfg(spec: dict, weights: dict[str, np.ndarray]):
     }
 
 
-__all__ = ["build_mmproj_manifest"]
+__all__ = ["build_mmproj_manifest", "export_mmproj_gguf"]
 
 
 def map_weights_to_hf(weights: dict[str, np.ndarray], info: dict) -> dict[str, np.ndarray]:

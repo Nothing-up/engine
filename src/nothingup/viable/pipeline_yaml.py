@@ -27,6 +27,7 @@ CONNECTOR_USES_TO_KIND: dict[str, str] = {
     "nothingup/url-feed@v1": "url_feed",
     "nothingup/uploads@v1": "upload",
     "nothingup/media-uploads@v1": "media_upload",
+    "nothingup/azure-blob@v1": "azure_blob",
 }
 KIND_TO_CONNECTOR_USES: dict[str, str] = {v: k for k, v in CONNECTOR_USES_TO_KIND.items()}
 

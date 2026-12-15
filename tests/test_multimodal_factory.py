@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import struct
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -11,8 +14,8 @@ import pytest
 
 from nothingup.eval import multimodal as mm_eval
 from nothingup.factory.client import FactoryClient
-from nothingup.kernel import finetune_hf, spec as spec_mod
-from nothingup.kernel.models import multimodal as mm_models
+from nothingup.kernel import curriculum, finetune_hf, spec as spec_mod
+from nothingup.kernel.models import components, multimodal as mm_models
 from nothingup.viable import content_pipelines, hf_preflight, pipeline_yaml
 
 
@@ -547,3 +550,191 @@ def test_sovereign_multimodal_scratch_spec_projector_and_mmproj_manifest() -> No
     assert manifest["modalities"] == ["text", "image"]
     assert manifest["gguf_sidecar_required"] is True
     assert manifest["projector_params"] == 2 * 640 * 768 + 640 * 640
+
+    # Verify components.ext_switches accepts vision/audio blocks and curriculum carries freeze_backbone/train_projectors
+    ext = components.ext_switches(mm_scratch.to_raw_dict()["model"])
+    assert ext["vision"]["projector"] == "mlp2x_swiglu"
+    ctrl = curriculum.CurriculumController.from_spec(mm_scratch.to_raw_dict(), total_steps=100)
+    assert ctrl.phases[0].freeze_backbone is True
+    assert ctrl.phases[0].train_projectors is True
+    assert ctrl.phases[1].freeze_backbone is False
+    assert ctrl.phases[1].train_projectors is True
+
+
+def test_mmproj_gguf_binary_export_header_and_alignment(tmp_path: Path) -> None:
+    spec = {
+        "name": "edith-70m-vision",
+        "model": {
+            "preset": "70m",
+            "vision": {
+                "encoder": "google/siglip2-base-patch16-224",
+                "hidden_size": 768,
+                "patch_size": 16,
+                "image_size": 224,
+                "projector": "mlp2x_gelu",
+            },
+        },
+    }
+    weights = {
+        "tok.weight": np.zeros((16, 64), dtype=np.float32),
+        "vision_projector.0.weight": np.ones((64, 768), dtype=np.float32),
+        "vision_projector.2.weight": np.ones((64, 64), dtype=np.float32),
+    }
+    out_gguf = mm_models.export_mmproj_gguf(spec, weights, tmp_path / "edith-mmproj.gguf", quant="f16")
+    raw = out_gguf.read_bytes()
+    magic, version, n_tensors, n_kv = struct.unpack_from("<IIQQ", raw, 0)
+    assert magic == 0x46554747  # "GGUF"
+    assert version == 3
+    assert n_tensors == 2
+    assert n_kv >= 5
+    assert b"general.architecture" in raw[:512]
+    assert b"clip.has_vision_encoder" in raw[:512]
+    assert b"vision_projector.0.weight" in raw
+
+
+def test_binary_zip_media_upload_and_azure_store_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
+    monkeypatch.delenv("NOTHINGUP_PG", raising=False)
+
+    # Azure Blob URI validation
+    assert content_pipelines.validate_custom_hf_uri("az://nothingup-data/multimodal") == "az://nothingup-data/multimodal"
+    with pytest.raises(content_pipelines.PipelineError):
+        content_pipelines.validate_custom_hf_uri("az://../escape")
+
+    # Declarative azure-blob pipeline.yaml
+    az_yaml = """name: azure-vision-pack
+region: AU
+vertical: robotics
+wing: skills
+licence_posture: commercial_clean
+visibility: private
+destination: az://nothingup-data/datasets/robotics
+modalities: [text, image]
+
+sources:
+  - uses: nothingup/azure-blob@v1
+    name: field-images
+    with:
+      rights: own-private
+      uri: az://nothingup-data/raw/field-images
+"""
+    parsed = pipeline_yaml.parse_pipeline_yaml(az_yaml)
+    assert parsed["custom_hf_uri"] == "az://nothingup-data/datasets/robotics"
+    assert parsed["sources"][0]["kind"] == "azure_blob"
+
+    # Binary zip upload with JSONL + PNG attached to a saved pipeline
+    saved = content_pipelines.save_pipeline(
+        "alice",
+        {
+            "name": "zip-vision-test",
+            "region": "AU",
+            "vertical": "robotics",
+            "wing": "skills",
+            "licence_id": "own",
+            "visibility": "private",
+            "target_sizes": ["70m"],
+            "sources": [],
+        },
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("media/gauge1.png", b"\x89PNG\r\n\x1a\nzip-gauge-bytes")
+        zf.writestr(
+            "samples.jsonl",
+            json.dumps(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image", "media_ref": "media/gauge1.png"},
+                                {"type": "text", "text": "Read gauge"},
+                            ],
+                        },
+                        {"role": "assistant", "content": [{"type": "text", "text": "42 bar"}]},
+                    ]
+                }
+            )
+            + "\n",
+        )
+    updated = content_pipelines.add_upload_to_pipeline(
+        "alice",
+        pipeline_id=saved["pipeline_id"],
+        filename="gauges.zip",
+        content_b64=base64.b64encode(buf.getvalue()).decode("ascii"),
+        rights="own",
+    )
+    assert any(s["kind"] == "media_upload" for s in updated["sources"])
+    mm_src = next(s for s in updated["sources"] if s["kind"] == "media_upload")
+    fetched = content_pipelines._fetch_media_upload("alice", saved["pipeline_id"], mm_src)
+    assert len(fetched) == 1
+    img_part = fetched[0]["messages"][0]["content"][0]
+    assert Path(img_part["source_path"]).is_file()
+
+    # Sync canonical multimodal bundle to object store (file:// test double for AzureBlobObjectStore)
+    canon_dir = tmp_path / "canon_sync"
+    content_pipelines.write_canonical_multimodal_jsonl(
+        canon_dir,
+        fetched,
+        licence_id="own",
+        posture="commercial_clean",
+        vertical="robotics",
+        region="AU",
+    )
+    store_root = tmp_path / "az_mirror"
+    push_res = content_pipelines.push_canonical_bundle_to_store(
+        canon_dir,
+        f"file://{store_root}",
+        "pipelines/alice/zip-vision-test",
+    )
+    assert push_res["files_uploaded"] == 3  # canonical.jsonl + manifest.json + 1 PNG media asset
+    assert (store_root / "pipelines/alice/zip-vision-test/canonical.jsonl").is_file()
+
+    # Pull back via _fetch_azure_blob
+    txt_back, mm_back = content_pipelines._fetch_azure_blob(
+        {"uri": f"file://{store_root}", "prefix": "pipelines/alice/zip-vision-test"},
+        tmp_path / "az_stage",
+    )
+    assert len(mm_back) == 1
+    assert Path(mm_back[0]["messages"][0]["content"][0]["source_path"]).is_file()
+
+
+def test_multimodal_eval_runner_and_passport_attachment(tmp_path: Path) -> None:
+    ds_path = tmp_path / "bench.jsonl"
+    ds_path.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "q1", "prompt": "Read dial", "reference": "100"}),
+                json.dumps({"id": "q2", "prompt": "Read dial", "reference": "50"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    passport_path = tmp_path / "passport.json"
+    passport_path.write_text(json.dumps({"schema": "nothingup-finetune-passport-v1"}) + "\n", encoding="utf-8")
+
+    mm_eval.run_hf_multimodal_eval(
+        "Qwen/Qwen3.5-0.8B",
+        "vision_chart_qa",
+        ds_path,
+        passport_path=passport_path,
+        slot="before",
+        predictor_fn=lambda item, _dir: "100" if item["id"] == "q1" else "20",
+    )
+    mm_eval.run_hf_multimodal_eval(
+        "Qwen/Qwen3.5-0.8B",
+        "vision_chart_qa",
+        ds_path,
+        passport_path=passport_path,
+        slot="after",
+        predictor_fn=lambda item, _dir: "102" if item["id"] == "q1" else "50",
+    )
+    passport = json.loads(passport_path.read_text(encoding="utf-8"))
+    ev = passport["multimodal_evals"]["vision_chart_qa"]
+    assert ev["before"]["primary_score"] == 0.5
+    assert ev["after"]["primary_score"] == 1.0
+    assert ev["delta"]["improved"] is True
+    assert ev["delta"]["delta"] == 0.5

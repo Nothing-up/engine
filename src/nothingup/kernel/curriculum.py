@@ -41,6 +41,8 @@ class ResolvedPhase:
     atomic_pack: bool | None = None
     mtp_weight: float | None = None
     sparse: str | None = None  # (3 December) sparse attention's phase: off, warm or on; None leaves it as it was
+    freeze_backbone: bool | None = None
+    train_projectors: bool | None = None
 
     @property
     def num_steps(self) -> int:
@@ -163,6 +165,8 @@ class CurriculumController:
                         atomic_pack=bool(p["atomic_pack"]) if p.get("atomic_pack") is not None else None,
                         mtp_weight=float(p["mtp_weight"]) if p.get("mtp_weight") is not None else None,
                         sparse=str(p["sparse"]) if p.get("sparse") is not None else None,
+                        freeze_backbone=bool(p["freeze_backbone"]) if p.get("freeze_backbone") is not None else None,
+                        train_projectors=bool(p["train_projectors"]) if p.get("train_projectors") is not None else None,
                     )
                 )
                 cur = end

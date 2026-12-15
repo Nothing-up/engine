@@ -391,7 +391,57 @@ class GPTExt(nn.Module):
                 raise ValueError(f"model.attn_res.block ({self.res_block}) must be between 1 and the layers ({cfg.layers})")
             self.res_f = nn.Parameter(torch.zeros(cfg.width))
             self.res_f_norm = RMSNorm(cfg.width)
+        # Optional sovereign multimodal projectors (Phase 4: SigLIP-2 / Whisper grafting onto GPTExt)
+        vis_cfg = e.get("vision") if isinstance(e.get("vision"), dict) else None
+        aud_cfg = e.get("audio") if isinstance(e.get("audio"), dict) else None
+        self.vision_projector: nn.Module | None = None
+        self.audio_projector: nn.Module | None = None
+        if vis_cfg or aud_cfg:
+            from nothingup.kernel.models.multimodal import ProjectorConfig, build_torch_projector
+
+            if vis_cfg:
+                self.vision_projector = build_torch_projector(
+                    ProjectorConfig(
+                        modality="image",
+                        in_dim=int(vis_cfg.get("hidden_size") or 768),
+                        out_dim=cfg.width,
+                        kind=str(vis_cfg.get("projector") or "mlp2x_gelu"),
+                    )
+                )
+            if aud_cfg and str(aud_cfg.get("projector") or "mlp2x_gelu") != "discrete_codec":
+                self.audio_projector = build_torch_projector(
+                    ProjectorConfig(
+                        modality="audio",
+                        in_dim=int(aud_cfg.get("hidden_size") or 768),
+                        out_dim=cfg.width,
+                        kind=str(aud_cfg.get("projector") or "mlp2x_gelu"),
+                    )
+                )
         self._init()
+
+    def set_multimodal_freeze(
+        self,
+        *,
+        freeze_backbone: bool | None = None,
+        train_projectors: bool | None = None,
+    ) -> dict[str, int]:
+        """Toggle trainable weights across text hull vs multimodal projectors for two-stage grafting phases."""
+        proj_ids: set[int] = set()
+        for mod in (self.vision_projector, self.audio_projector):
+            if mod is not None:
+                proj_ids.update(id(p) for p in mod.parameters())
+        trainable = frozen = 0
+        for p in self.parameters():
+            is_proj = id(p) in proj_ids
+            if is_proj and train_projectors is not None:
+                p.requires_grad_(bool(train_projectors))
+            elif (not is_proj) and freeze_backbone is not None:
+                p.requires_grad_(not bool(freeze_backbone))
+            if p.requires_grad:
+                trainable += p.numel()
+            else:
+                frozen += p.numel()
+        return {"trainable_params": trainable, "frozen_params": frozen}
 
     def stack(self) -> list[Block]:
         once = [cast(Block, b) for b in self.layers for _ in range(self.every)][: self.cfg.layers]
@@ -659,6 +709,9 @@ class GPTExt(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: int | None = None,
         return_aux: bool = False,
+        media_embeds: torch.Tensor | None = None,
+        media_mask: torch.Tensor | None = None,
+        media_modality: str = "image",
     ):
         """The final hidden state (after ln_f). With `return_aux`, `(hidden, aux)`: aux is the sum of the blocks' extra
         loss terms, a scalar (zero for a model that has none), for the loop to add to its loss (`has_aux`)."""
@@ -698,8 +751,18 @@ class GPTExt(nn.Module):
                     same = doc_ids[:, :, None] == doc_ids[:, None, :]
                     attn_mask = (same & causal[None, :, :]).unsqueeze(1)
         aux: list | None = [] if return_aux else None
+        h_in = self.embed(tokens, position_ids=position_ids)
+        if media_embeds is not None and media_mask is not None:
+            proj = self.audio_projector if media_modality == "audio" else self.vision_projector
+            m_proj = proj(media_embeds) if proj is not None else media_embeds
+            mask_bool = media_mask.to(dtype=torch.bool, device=h_in.device)
+            n_slots = int(mask_bool.sum().item())
+            if n_slots != int(m_proj.shape[0]):
+                raise ValueError(f"media_mask slots ({n_slots}) != projected media vectors ({m_proj.shape[0]})")
+            h_in = h_in.clone()
+            h_in[mask_bool] = m_proj.to(dtype=h_in.dtype, device=h_in.device)
         x = self._walk(
-            self.embed(tokens, position_ids=position_ids),
+            h_in,
             attn_mask=attn_mask,
             position_ids=position_ids,
             block_mask=block_mask,
@@ -726,6 +789,9 @@ class GPTExt(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: int | None = None,
         return_aux: bool = False,
+        media_embeds: torch.Tensor | None = None,
+        media_mask: torch.Tensor | None = None,
+        media_modality: str = "image",
     ):
         """The logits (or with `return_hidden` the hidden state); with `return_aux`, `(that, aux)` (`forward_hidden`)."""
         got = self.forward_hidden(
@@ -736,6 +802,9 @@ class GPTExt(nn.Module):
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             return_aux=return_aux,
+            media_embeds=media_embeds,
+            media_mask=media_mask,
+            media_modality=media_modality,
         )
         h, aux = got if return_aux else (got, None)
         if return_hidden:
