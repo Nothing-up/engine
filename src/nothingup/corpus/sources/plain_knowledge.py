@@ -258,8 +258,10 @@ def eval_texts() -> dict[str, list[str]]:
     if gpqa.exists():
         with gpqa.open(newline="", encoding="utf-8") as f:
             qa("gpqa-diamond", ((r.get("Question") or "", r.get("Correct Answer") or "") for r in csv.DictReader(f)))
-    with paths.resolve("lists/math500.csv").open(newline="", encoding="utf-8") as f:
-        qa("math500", ((r["problem"], r["answer"]) for r in csv.DictReader(f)))
+    math500 = paths.resolve("lists/math500.csv")
+    if math500.exists():
+        with math500.open(newline="", encoding="utf-8") as f:
+            qa("math500", ((r["problem"], r["answer"]) for r in csv.DictReader(f)))
     out["gsm8k-test"] = open_maths.gsm8k_test()
     return out
 

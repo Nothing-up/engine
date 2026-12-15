@@ -92,6 +92,7 @@ SOURCE_LAND: dict[str, str] = {
             "land-ga",
             "vert-mining-ga-au",
             "kno-acara",
+            "gov-au-pc-reports",
         )
     },  # fmt: skip
     **{
@@ -103,6 +104,13 @@ SOURCE_LAND: dict[str, str] = {
             "scottish-parliament",
             "ni-assembly",
             "blbooks",
+            "common-pile-pdr",
+        )
+    },  # fmt: skip
+    **{
+        k: "commonwealth-other"
+        for k in (
+            "gov-nz-legislation",
         )
     },  # fmt: skip
     **{
@@ -122,6 +130,13 @@ SOURCE_LAND: dict[str, str] = {
             "vert-health-medlineplus",
             "kno-openstax",
             "kno-openstax-nc",
+            "common-pile-uspto",
+            "common-pile-caselaw",
+            "common-pile-usgpo",
+            "common-pile-regulations",
+            "sci-nasa-ntrs",
+            "sci-nist-pubs",
+            "kno-mit-ocw",
         )
     },  # fmt: skip
     **{k: "elsewhere" for k in ("perseus-greek", "perseus-latin", "cdli", "etcsl", "incunabula")},
@@ -148,6 +163,24 @@ SOURCE_LAND: dict[str, str] = {
             "for-ml-w3c",
             "for-ml-python",
             "for-ml-lkml",
+            # Commercial Model Context Protocol (MCP) corpus
+            "tool-mcp-spec",
+            "tool-mcp-docs",
+            "tool-mcp-extensions",
+            "tool-mcp-sdks",
+            "for-mcp-discussions",
+            # Common Pile v0.1 high-value expansion & open knowledge expansion
+            "common-pile-arxiv",
+            "common-pile-pubmed",
+            "common-pile-pes2o",
+            "common-pile-bhl",
+            "common-pile-peps",
+            "common-pile-news",
+            "common-pile-wikimedia-extra",
+            "tool-rust-rfcs",
+            "maths-isabelle-afp",
+            "maths-oeis",
+            "kno-wiktionary",
             # arXiv open physics & astronomy (international authors)
             "physics-arxiv-cc-by",
             "physics-arxiv-cc-by-sa",

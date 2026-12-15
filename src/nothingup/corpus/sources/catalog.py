@@ -661,6 +661,137 @@ SOURCES += [
 ]
 
 
+# Commercial Model Context Protocol (MCP) specifications, docs, extensions, SDKs & discussions (15 December 2026)
+_MCP_RULE = (
+    "the modern shelf: commercial-permissive Model Context Protocol specifications, SEPs, documentation, "
+    "official extensions, SDKs and GitHub standard discussions (Justin, 15 December 2026: "
+    "\"yup get as much as you can for commercial\"); every repo's LICENSE is verified Apache-2.0 / MIT / CC BY 4.0 "
+    "and jsonrpc.org (No-Derivatives) and unlicensed repos are excluded"
+)
+
+
+def _mcp_catalog_entry(key: str) -> dict:
+    from nothingup.corpus.sources import mcp_corpus as mcp_mod
+
+    s = mcp_mod.SOURCES[key]
+    return {
+        "key": key,
+        "name": s["name"],
+        "holds": s["holds"],
+        "after_rule": _MCP_RULE,
+        "licence": s["licence"],
+        "access": f"on the drive: data/sources/mcp/{s['group']} (scripts/mcp_fetch.py --source {key})",
+        "status": "admitted",
+        "kind": "bulk",
+        "adapter": key,
+        "unsigned": True,
+        "tokens": None,
+        "books": None,
+        "url": s["url"],
+        "wall": s.get("wall", ""),
+        "how": f"uv run thorp gather {key} --set modern --allow-unsigned",
+    }
+
+
+SOURCES += [
+    _mcp_catalog_entry(k)
+    for k in (
+        "tool-mcp-spec",
+        "tool-mcp-docs",
+        "tool-mcp-extensions",
+        "tool-mcp-sdks",
+        "for-mcp-discussions",
+    )
+]
+
+
+# Common Pile v0.1 high-value expansion (15 December 2026): strictly commercial-eligible `_filtered` subsets
+_CP_EXPANSION_RULE = (
+    "the modern shelf: commercial-permissive Common Pile v0.1 `_filtered` subsets (arXiv all categories, "
+    "PubMed Central OA, peS2o, USPTO patents, Caselaw Access Project, USGPO, Regulations.gov, BHL, Python PEPs, "
+    "Public Domain Review, open-licence news and Wiktionary/Wikivoyage); every record is licence-checked and "
+    "benchmark-decontaminated"
+)
+
+
+def _cp_expansion_catalog_entry(src) -> dict:
+    return {
+        "key": src.key,
+        "name": src.name,
+        "holds": src.holds,
+        "after_rule": _CP_EXPANSION_RULE,
+        "licence": src.licence_note or src.licence,
+        "access": f"open Hugging Face dataset ({src.repo}), streamed and decontaminated",
+        "status": "admitted",
+        "kind": "bulk",
+        "adapter": src.key,
+        "unsigned": True,
+        "tokens": None,
+        "books": None,
+        "url": f"https://huggingface.co/datasets/{src.repo}",
+        "wall": "",
+        "how": f"uv run thorp gather {src.key} --set modern --allow-unsigned --limit 50",
+    }
+
+
+def _cp_expansion_entries() -> list[dict]:
+    from nothingup.corpus.sources import common_pile_open as cpo
+
+    return [_cp_expansion_catalog_entry(s) for s in cpo.EXPANSION_SOURCES]
+
+
+SOURCES += _cp_expansion_entries()
+
+
+# Open knowledge, formal proof, technical standards & ANZ sovereign expansion (15 December 2026)
+_EXPANSION_RULE = (
+    "the modern shelf: high-signal open technical, formal proof, US Gov public-domain and ANZ sovereign corpora "
+    "(Rust RFCs, Isabelle AFP BSD subset, OEIS, NASA NTRS, NIST publications, NZ Legislation XML, Australian "
+    "Productivity Commission reports, English Wiktionary, plus lab-only MIT OCW); NC/LGPL/ND strictly walled or excluded"
+)
+
+
+def _expansion_catalog_entry(key: str) -> dict:
+    from nothingup.corpus.sources import open_knowledge_expansion as exp_mod
+
+    s = exp_mod.SOURCES[key]
+    wall = s.get("wall", "")
+    rule = _EXPANSION_RULE + ("; non-commercial text is for Research builds only, never Commercial" if wall else "")
+    return {
+        "key": key,
+        "name": s["name"],
+        "holds": s["holds"],
+        "after_rule": rule,
+        "licence": s["licence"],
+        "access": f"on the drive: data/sources/expansion/{s['group']} (scripts/expansion_fetch.py --source {key})",
+        "status": "admitted",
+        "kind": "bulk",
+        "adapter": key,
+        "unsigned": True,
+        "tokens": None,
+        "books": None,
+        "url": s["url"],
+        "wall": wall,
+        "how": f"uv run thorp gather {key} --set modern --allow-unsigned",
+    }
+
+
+SOURCES += [
+    _expansion_catalog_entry(k)
+    for k in (
+        "tool-rust-rfcs",
+        "maths-isabelle-afp",
+        "maths-oeis",
+        "sci-nasa-ntrs",
+        "sci-nist-pubs",
+        "gov-nz-legislation",
+        "gov-au-pc-reports",
+        "kno-wiktionary",
+        "kno-mit-ocw",
+    )
+]
+
+
 # Ai2's Dolma 3 (9 December 2026). Justin: "I don't mind if we use training on model outputs as long as we can
 # use it for a commercial base", then "Yes, add them" for the parts that pass that test. The test is the writer's
 # licence, source by source: a model-written source passes only when the model that wrote it puts no limit and no

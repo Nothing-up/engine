@@ -206,6 +206,35 @@ RIGHTS_BY_SOURCE = {
     "for-ml-w3c": "noncommercial-archive",  # lab use only
     "for-ml-python": "noncommercial-archive",  # lab use only
     "for-ml-lkml": "noncommercial-archive",  # lab use only
+    # Commercial Model Context Protocol (MCP) corpus (15 December, sources/mcp_corpus.py)
+    "tool-mcp-spec": "apache-2.0",
+    "tool-mcp-docs": "cc-by-4.0",
+    "tool-mcp-extensions": "apache-2.0",
+    "tool-mcp-sdks": "permissive-per-file",
+    "for-mcp-discussions": "permissive-per-file",
+    # Common Pile v0.1 expansion (15 December, sources/common_pile_open.py)
+    "common-pile-arxiv": "cc-by-sa",
+    "common-pile-pubmed": "cc-by",
+    "common-pile-pes2o": "cc-by-sa",
+    "common-pile-uspto": "public-domain-us-gov",
+    "common-pile-caselaw": "public-domain-us",
+    "common-pile-usgpo": "public-domain-us-gov",
+    "common-pile-regulations": "public-domain-us-gov",
+    "common-pile-bhl": "cc-by",
+    "common-pile-peps": "cc0-1.0",
+    "common-pile-pdr": "cc-by-sa",
+    "common-pile-news": "cc-by",
+    "common-pile-wikimedia-extra": "cc-by-sa-4.0",
+    # Open knowledge, formal proof, standards & ANZ sovereign expansion (15 December, sources/open_knowledge_expansion.py)
+    "tool-rust-rfcs": "apache-2.0",
+    "maths-isabelle-afp": "bsd-3-clause",
+    "maths-oeis": "cc-by-sa-4.0",
+    "sci-nasa-ntrs": "public-domain-us-gov",
+    "sci-nist-pubs": "public-domain-us-gov",
+    "gov-nz-legislation": "public-domain-nz",
+    "gov-au-pc-reports": "cc-by-4.0",
+    "kno-wiktionary": "cc-by-sa-4.0",
+    "kno-mit-ocw": "cc-by-nc-sa-4.0",  # lab use only
     # Ai2's Dolma 3 (9 December): each dataset card's own licence
     "dolma3-mix-150b": "odc-by-1.0",
     "dolma3-cranemath": "odc-by-1.0",

@@ -448,6 +448,7 @@ DEBATE = "conversation/discussion-and-debate"
 DIAL = "conversation/dialogue"
 ABOUT = "conversation/what-she-talks-about"
 CHAR = "character/character-and-compass"
+EXPLAIN = "character/authors-explained"
 RATE = "character/rating-and-declining"
 HARM = "character/harm-evil-children"
 
@@ -480,7 +481,11 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "nt-hansard": [P(f"{AU}/spoken-record")],
     "pm-transcripts": [P(f"{AU}/spoken-record")],
     "pc-hearings": [P(f"{AU}/spoken-record"), S(f"{SPEECH}/hearings-and-committees")],
-    "rc-hearings": [P(f"{AU}/spoken-record"), S(f"{SPEECH}/hearings-and-committees")],
+    "rc-hearings": [
+        P(f"{AU}/spoken-record"),
+        S(f"{SPEECH}/hearings-and-committees"),
+        S(f"{HARM}/royal-commissions"),
+    ],
     "gutenberg-australia": [P(f"{AU}/literature", 0.7)],
     "trove": [P(f"{AU}/press"), S(f"{HIST}/australias-past")],
     "slnsw": [P(f"{HIST}/australias-past"), S(f"{AU}/literature", 0.6)],
@@ -563,7 +568,13 @@ SOURCE_RULES: dict[str, list[Put]] = {
     # Intellectual forums, open peer review & technical mailing lists (15 December, sources/forums.py)
     "for-se-maths-logic": [P(f"{MATH}/maths-on-the-web"), S(f"{LOGIC}/reasoning-lessons", 0.7), S(f"{QA}/forum-questions")],
     "for-se-sciences": [P(f"{LAND}/environment-and-geography"), S(f"{SCI}/science-on-the-web"), S(f"{QA}/forum-questions")],
-    "for-se-humanities-gov": [P(f"{SOC}/politics-and-government", 0.7), S(f"{HIST}/general-history", 0.6), S(f"{ABOUT}/governing", 0.6), S(f"{QA}/forum-questions")],
+    "for-se-humanities-gov": [
+        P(f"{SOC}/politics-and-government", 0.7),
+        S(f"{HIST}/general-history", 0.6),
+        S(f"{ABOUT}/governing", 0.6),
+        S(f"{CHAR}/character", 0.6),
+        S(f"{QA}/forum-questions"),
+    ],
     "for-open-peer-review": [P(f"{LOGIC}/reasoning-lessons", 0.8), S(f"{SCI}/science-papers")],
     "for-biostars": [P(f"{SCI}/life-sciences"), S(f"{SCI}/medicine-and-health", 0.7), S(f"{QA}/forum-questions")],
     "for-discourse-rust": [P(f"{CODE}/systems-code"), S(f"{TECH}/computing-and-ai"), S(f"{DEBATE}/github-threads", 0.6)],
@@ -573,6 +584,35 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "for-ml-w3c": [P(f"{TOOLS}/how-the-web-works"), S(f"{TECH}/computing-and-ai")],
     "for-ml-python": [P(f"{CODE}/python"), S(f"{TECH}/computing-and-ai")],
     "for-ml-lkml": [P(f"{CODE}/systems-code"), S(f"{TOOLS}/linux-and-small-boxes"), S(f"{TECH}/computing-and-ai")],
+    # Commercial Model Context Protocol (MCP) corpus (15 December, sources/mcp_corpus.py)
+    "tool-mcp-spec": [P(f"{CODE}/interface-standards"), S(f"{TOOLS}/function-calling"), S(f"{TOOLS}/how-the-web-works", 0.7)],
+    "tool-mcp-docs": [P(f"{TOOLS}/function-calling"), S(f"{CODE}/interface-standards"), S(f"{TOOLS}/how-the-web-works", 0.7)],
+    "tool-mcp-extensions": [P(f"{CODE}/interface-standards"), S(f"{TOOLS}/function-calling"), S(f"{TECH}/computing-and-ai", 0.6)],
+    "tool-mcp-sdks": [P(f"{TOOLS}/function-calling"), S(f"{CODE}/interface-standards"), S(f"{CODE}/programmers-writing", 0.6)],
+    "for-mcp-discussions": [P(f"{CODE}/interface-standards"), S(f"{DEBATE}/github-threads"), S(f"{TOOLS}/function-calling", 0.7)],
+    # Common Pile v0.1 high-value expansion (15 December, sources/common_pile_open.py)
+    "common-pile-arxiv": [P(f"{SCI}/science-papers"), S(f"{MATH}/maths-on-the-web", 0.5)],
+    "common-pile-pubmed": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/life-sciences"), S(f"{SCI}/science-papers")],
+    "common-pile-pes2o": [P(f"{SCI}/science-papers")],
+    "common-pile-uspto": [P(f"{TECH}/industry-and-engineering"), S(f"{TECH}/electronics", 0.6)],
+    "common-pile-caselaw": [P(f"{SOC}/law"), S(f"{LOGIC}/reasoning-lessons", 0.6)],
+    "common-pile-usgpo": [P(f"{SOC}/politics-and-government"), S(f"{SOC}/economics-and-business", 0.6)],
+    "common-pile-regulations": [P(f"{SOC}/politics-and-government"), S(f"{SOC}/law", 0.7)],
+    "common-pile-bhl": [P(f"{SCI}/life-sciences"), S(f"{LAND}/environment-and-geography", 0.7)],
+    "common-pile-peps": [P(f"{CODE}/python"), S(f"{CODE}/interface-standards", 0.7)],
+    "common-pile-pdr": [P(f"{LIT}/essays-and-letters"), S(f"{HIST}/general-history", 0.7)],
+    "common-pile-news": [P(f"{NEWS}/world")],
+    "common-pile-wikimedia-extra": [P(f"{SOC}/encyclopaedias-and-reference")],
+    # Open knowledge, formal proof, standards & ANZ sovereign expansion (15 December, sources/open_knowledge_expansion.py)
+    "tool-rust-rfcs": [P(f"{CODE}/systems-code"), S(f"{CODE}/interface-standards", 0.7)],
+    "maths-isabelle-afp": [P(f"{MATH}/maths-on-the-web"), S(f"{LOGIC}/logic-engine", 0.8)],
+    "maths-oeis": [P(f"{MATH}/maths-on-the-web")],
+    "sci-nasa-ntrs": [P(f"{SCI}/earth-and-space"), S(f"{TECH}/industry-and-engineering"), S(f"{SCI}/science-papers")],
+    "sci-nist-pubs": [P(f"{TECH}/computing-and-ai"), S(f"{CODE}/interface-standards", 0.7), S(f"{TECH}/industry-and-engineering", 0.6)],
+    "gov-nz-legislation": [P(f"{SOC}/law")],
+    "gov-au-pc-reports": [P(f"{SOC}/economics-and-business"), S(f"{SOC}/politics-and-government", 0.7)],
+    "kno-wiktionary": [P(f"{SOC}/encyclopaedias-and-reference")],
+    "kno-mit-ocw": [P(f"{SOC}/education-and-work"), S(f"{SCI}/science-on-the-web", 0.6)],
     # Skills
     "finemath": [P(f"{MATH}/maths-on-the-web")],
     "finemath-3": [P(f"{MATH}/maths-on-the-web")],
@@ -665,7 +705,11 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "vert-robotics-stackexchange": [P(f"{ROBO}/builders-questions"), S(f"{QA}/forum-questions")],
     # Conversation
     "hansard-qwn": [P(f"{ABOUT}/governing"), S(f"{AU}/spoken-record")],
-    "robodebt-hearings": [P(f"{ABOUT}/governing"), S(f"{AU}/spoken-record")],
+    "robodebt-hearings": [
+        P(f"{ABOUT}/governing"),
+        S(f"{AU}/spoken-record"),
+        S(f"{HARM}/royal-commissions"),
+    ],
     "smol-smoltalk": [P(f"{TALK}/open-chat")],
     "chat-open": [P(f"{TALK}/open-chat")],
     "chat-human": [P(f"{TALK}/people-talking")],
@@ -945,6 +989,7 @@ def rule_problems() -> list[str]:
     for label, rules in (
         ("genre", GENRE_RULES),
         ("history", HISTORY_SHELF_RULES),
+        ("character", CHARACTER_SHELF_RULES),
         ("subject", SUBJECT_CLASSIFIER_RULES),
     ):
         for bc, _pat, _conf in rules:
@@ -1306,6 +1351,155 @@ def classify_history(s) -> dict[str, int]:
     return {k.split("/", 2)[2]: v for k, v in counts.items()}
 
 
+# --------------------------------------------------------------------------------------------- character's shelves
+
+# Zero-gather mining of already-held book & open-textbook sources into the Character wing (15 December 2026).
+# Mirrors `classify_literature` and `classify_history`: gives high-signal biographies/critical studies of the
+# authors she reads (`authors-explained/explanations`), ethics/moral philosophy/virtue/statecraft (`character`,
+# `compass`), care & children's moral stories (`caring-more`), satire & dry wit (`voltaire`), and primary records
+# of injustice/trials/tyranny (`evil`, `child-safety`) a SECOND home in Character without disturbing their primary
+# bookcase or training accounting.
+CHARACTER_BOOK_SOURCES: tuple[str, ...] = (
+    *BOOK_SOURCES,
+    "gutenberg-australia",
+    "common-corpus-english",
+    "common-pile-doab",
+    "common-pile-libretexts",
+    "common-pile-pressbooks",
+    "common-pile-oercommons",
+    "kno-openstax",
+    "kno-wikibooks",
+    "kno-wikiversity",
+    "wikisource",
+)
+
+# Ordered specific-before-general so biographies/studies of core authors land in `authors-explained/explanations`
+# before broader ethics or satire rules.
+CHARACTER_SHELF_RULES: tuple[tuple[str, str, float], ...] = (
+    # 1. Her authors explained (fills the previously empty `character/authors-explained/explanations` bookcase):
+    #    Lives, letters, memoirs, and critical studies of the authors she reads (Boswell, Forster, Gaskell, Lewes,
+    #    Tallentyre, Stephen, English Men of Letters, Plutarch/philosopher biographies).
+    (
+        f"{EXPLAIN}/explanations",
+        r"\b(english men of letters|life of (samuel )?johnson|life of charlotte bront|life of charles dickens|"
+        r"life of voltaire|life of goethe|life of socrates|life of sir thomas more|life of milton|"
+        r"life of swift|life of austen|life of montaigne|life of tolstoy|life of darwin|life of faraday|"
+        r"life of florence nightingale|life of adam smith|life of shakespeare|lives of the (noble )?(greeks|romans|philosophers|poets)|"
+        r"memoir of jane austen|biographical sketch|literary criticism|studies in literature|"
+        r"critical essays|hours in a library|friends of voltaire|boswell'?s life|gaskell|leslie stephen|"
+        r"tallentyre|john forster|g\.?\s*h\.?\s*lewes)\b",
+        0.7,
+    ),
+    # 2. Child safety & children's protection / welfare
+    (
+        f"{HARM}/child-safety",
+        r"\b(child safety|child protection|child welfare|safeguarding children|rights of the child|"
+        r"prevention of cruelty to children|online safety|cyberbullying|esafety)\b",
+        0.75,
+    ),
+    # 3. Harm, evil, trials, abolition, tyranny & institutional accountability
+    (
+        f"{HARM}/evil",
+        r"\b(nuremberg|war crimes?|crimes against humanity|genocide|truth and reconciliation|"
+        r"slave narrative|narrative of the life of frederick douglass|abolition of (the )?slave|"
+        r"on crimes and punishments|beccaria|inquisition|atrocity|atrocities|tyranny|totalitarianism|"
+        r"civil disobedience|jerilderie letter|convict system|norfolk island|for the term of his natural life|"
+        r"problem of evil|theodicy|de malo|beyond good and evil|just war|lieber code|geneva conventions?)\b",
+        0.7,
+    ),
+    # 4. Voltaire & dry wit (satire, irony, understatement)
+    (
+        f"{CHAR}/voltaire",
+        r"\b(voltaire|candide|zadig|micromegas|philosophical dictionary|letters on england|"
+        r"rasselas|tale of a tub|modest proposal|gulliver'?s travels|jonathan swift|"
+        r"steele rudd|c\.?\s*j\.?\s*dennis|joseph furphy|lennie lower|jerome k\.?\s*jerome|"
+        r"jane austen|satire|satirical|irony|epigrams|aphorisms|maxims)\b",
+        0.7,
+    ),
+    # 5. Caring, fellow-feeling & gentleness shown in narrative
+    (
+        f"{CHAR}/caring-more",
+        r"\b(theory of moral sentiments|fellow[- ]feeling|florence nightingale|notes on nursing|"
+        r"black beauty|henry lawson|mateship|silas marner|middlemarch|little women|little men|"
+        r"heidi|a little princess|cranford|david copperfield|what men live by|velveteen rabbit|"
+        r"little lame prince|little lord fauntleroy|mencius|benevolence|compassion|humanitarian|"
+        r"philanthropy|kindness to animals)\b",
+        0.65,
+    ),
+    # 6. The moral compass (applied ethics, moral philosophy, conscience, education & civic duty)
+    (
+        f"{CHAR}/compass",
+        r"\b(moral philosophy|moral compass|virtue ethics|applied ethics|bioethics|business ethics|"
+        r"medical ethics|environmental ethics|engineering ethics|computer ethics|ai ethics|"
+        r"nicomachean ethics|groundwork of the metaphysics of morals|critique of practical reason|"
+        r"utilitarianism|on liberty|social contract|meditations|enchiridion|epictetus|marcus aurelius|"
+        r"seneca|stoicism|montaigne|plutarch'?s? morals|confessions of (st\.?\s*)?augustine|"
+        r"montessori|john dewey|democracy and education|ethics of belief|what is enlightenment)\b",
+        0.7,
+    ),
+    # 7. Character & the vizier (truthfulness, curiosity, charter/law as king, statecraft/advising)
+    (
+        f"{CHAR}/character",
+        r"\b(apology of socrates|crito|phaedo|antigone|magna carta|arthashastra|siyasatnama|"
+        r"book of government|kalila and dimna|fables of bidpai|mirror for princes|philosopher king|"
+        r"english constitution|bagehot|voyage of the beagle|chemical history of a candle|"
+        r"endeavour journal|flinders|voyage to terra australis|on bullshit|critical thinking|"
+        r"epistemology|introduction to philosophy|ethics|jurisprudence|rule of law|constitutionalism|"
+        r"statecraft|civic virtue|public ethics|whistleblow|institutional integrity)\b",
+        0.6,
+    ),
+)
+
+
+def character_shelf_for(
+    title: str | None, author: str | None = None, doc_id: str | None = None
+) -> tuple[str, float] | None:
+    """The Character bookcase a document's title/author/id names, with confidence, or None."""
+    hay = f"{title or ''} {author or ''} {(doc_id or '').replace('-', ' ').replace('_', ' ')}"
+    for bookcase, pattern, confidence in CHARACTER_SHELF_RULES:
+        if re.search(pattern, hay, re.IGNORECASE):
+            return bookcase, confidence
+    return None
+
+
+def classify_character(s) -> dict[str, int]:
+    """Give already-held books & open textbooks whose titles/authors match Character themes a second home in
+    the Character wing, inside a store session `s`. Leaves primary bookcases and hand-curated rows untouched.
+    Deletes only previous `how = 'classifier'` rows under `character/%`; idempotent."""
+    s.execute(
+        text(
+            "delete from library.document_bookcases where how = 'classifier' "
+            "and bookcase_key like 'character/%' and not is_primary"
+        )
+    )
+    rows = s.execute(
+        text(
+            "select d.id, d.title, d.author from library.documents d "
+            "where d.source = any(:sources) and d.title is not null"
+        ),
+        {"sources": list(CHARACTER_BOOK_SOURCES)},
+    ).mappings().all()
+    counts: dict[str, int] = {}
+    batch: list[dict] = []
+    for r in rows:
+        got = character_shelf_for(r["title"], r["author"], r["id"])
+        if not got:
+            continue
+        bookcase, confidence = got
+        counts[bookcase] = counts.get(bookcase, 0) + 1
+        batch.append({"id": r["id"], "bc": bookcase, "conf": confidence})
+    for i in range(0, len(batch), 2000):
+        s.execute(
+            text(
+                "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
+                "values (:id, :bc, false, 'classifier', :conf) "
+                "on conflict (document_id, bookcase_key) do nothing"
+            ),
+            batch[i : i + 2000],
+        )
+    return {k.split("/", 2)[2]: v for k, v in counts.items()}
+
+
 def refresh(s, concurrently: bool = True) -> None:
     """Rebuild library.bookcase_books (migration m0v5t6p7u8n9), the copy the room pages read, from the placements.
     Run it after `place()` and after any gather that adds placed documents. Concurrently, readers are not blocked."""
@@ -1579,10 +1773,11 @@ def classify_unplaced(s, *, sources: tuple[str, ...] = CLASSIFIABLE_AWAITING) ->
 
 
 def classify_all(s) -> dict[str, dict[str, int]]:
-    """Run all classifier passes (Literature genres, History regions/topics, and multi-subject awaiting sources)."""
+    """Run all classifier passes (Literature genres, History regions/topics, Character themes, and multi-subject awaiting sources)."""
     return {
         "literature": classify_literature(s),
         "history": classify_history(s),
+        "character": classify_character(s),
         "unplaced": classify_unplaced(s),
     }
 

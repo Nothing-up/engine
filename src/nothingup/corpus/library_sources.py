@@ -23,8 +23,10 @@ from nothingup.corpus.sources import (
     arxiv_maths,
     arxiv_physics,
     catalog,
+    common_pile_open,
     cybernetics,
     land_open,
+    open_knowledge_expansion,
     open_maths,
     tool_corpus,
 )
@@ -173,6 +175,16 @@ PUBLISHERS: dict[str, tuple[str, str]] = {
     "for-ml-w3c": ("World Wide Web Consortium (W3C)", ""),
     "for-ml-python": ("Python Software Foundation (mail.python.org)", ""),
     "for-ml-lkml": ("Linux Kernel Mailing Lists (lore.kernel.org)", ""),
+    # Commercial Model Context Protocol (MCP) specifications, extensions, SDKs & discussions (15 December, sources/mcp_corpus.py)
+    "tool-mcp-spec": ("Model Context Protocol (Linux Foundation / AAIF)", ""),
+    "tool-mcp-docs": ("Model Context Protocol (Linux Foundation / AAIF)", ""),
+    "tool-mcp-extensions": ("Model Context Protocol (Official Extensions & Working Groups)", ""),
+    "tool-mcp-sdks": ("Model Context Protocol (Official SDKs & Reference Servers)", ""),
+    "for-mcp-discussions": ("Model Context Protocol (GitHub Discussions & SEPs)", ""),
+    # Common Pile v0.1 high-value expansion (15 December, sources/common_pile_open.py)
+    **{s.key: (s.publisher, "") for s in common_pile_open.EXPANSION_SOURCES},
+    # Open knowledge, formal proof, standards & ANZ sovereign expansion (15 December, sources/open_knowledge_expansion.py)
+    **{k: (s["publisher"], "") for k, s in open_knowledge_expansion.SOURCES.items()},
 }
 
 # Dolma 3's cool-down sets with the 37 industry tests' items taken out (11 December, decision 607,

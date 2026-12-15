@@ -45,7 +45,9 @@ import functools
 import gzip
 import json
 import random
+import re
 import statistics
+import tarfile
 import threading
 import time
 from collections import Counter, defaultdict
@@ -393,6 +395,92 @@ def mark_gathered(archives: list[str]) -> list[str]:
     return sorted(done)
 
 
+# ------------------------------------------------------------------------------------------------ S3 bulk tar ingest
+
+_LEGACY_ARXIV_ID = re.compile(r"^([a-z-]+)(\d{7})$")
+
+
+def arxiv_id_from_bulk_member(member_name: str) -> str | None:
+    """Derive a canonical arXiv id from an S3 bulk `arXiv_src_YYMM_NNN.tar` member path.
+
+    Examples:
+        `2301/2301.01234.gz`  -> `2301.01234`
+        `0601/astro-ph0601001.gz` -> `astro-ph/0601001`
+        `2301/2301.01234.pdf` -> `2301.01234`
+    """
+    stem = Path(member_name).name
+    for suffix in (".tar.gz", ".gz", ".pdf", ".ps.gz"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    if not stem:
+        return None
+    if "." in stem and stem.split(".", 1)[0].isdigit():
+        return stem
+    m = _LEGACY_ARXIV_ID.match(stem)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    return None
+
+
+def ingest_bulk_tar(tar_path: Path, *, open_ids: set[str] | None = None, log=print) -> dict[str, int]:
+    """Extract ONLY open-licence physics `.tex` files from an arXiv S3 bulk tarball (`s3://arxiv/src/*.tar`).
+
+    Bypasses `export.arxiv.org`'s 3.5s per-paper pacing (weeks -> hours) while keeping the exact same on-disk
+    `<id>.tex.json.gz` / `<id>.none` format and strict licence filter (`OPEN` = CC BY, CC BY-SA, CC0 only).
+    """
+    if open_ids is None:
+        open_ids = {r["id"] for r in records() if r["family"] in OPEN}
+    eprint_dir().mkdir(parents=True, exist_ok=True)
+    tally = {"scanned": 0, "kept_tex": 0, "marked_none": 0, "skipped_closed": 0, "already_held": 0, "bytes_kept": 0}
+    with tarfile.open(tar_path, "r:*") as tar:
+        for member in tar:
+            if not member.isfile():
+                continue
+            aid = arxiv_id_from_bulk_member(member.name)
+            if not aid:
+                continue
+            tally["scanned"] += 1
+            if aid not in open_ids:
+                tally["skipped_closed"] += 1
+                continue
+            if held(aid):
+                tally["already_held"] += 1
+                continue
+            f = tar.extractfile(member)
+            if f is None:
+                continue
+            data = f.read()
+            if member.name.lower().endswith(".pdf"):
+                none_path(aid).write_bytes(b"")
+                tally["marked_none"] += 1
+                continue
+            n = keep_tex(aid, data)
+            if n:
+                tally["kept_tex"] += 1
+                tally["bytes_kept"] += n
+            else:
+                tally["marked_none"] += 1
+    log(
+        f"bulk tar {tar_path.name}: scanned {tally['scanned']:,}, kept_tex {tally['kept_tex']:,}, "
+        f"no_tex {tally['marked_none']:,}, skipped_closed {tally['skipped_closed']:,}, "
+        f"already_held {tally['already_held']:,}"
+    )
+    return tally
+
+
+def ingest_bulk_dir(tar_dir: Path, log=print) -> dict[str, int]:
+    """Ingest every `*.tar` bundle in `tar_dir` against the open-licence physics manifest."""
+    open_ids = {r["id"] for r in records() if r["family"] in OPEN}
+    totals = {"tars": 0, "scanned": 0, "kept_tex": 0, "marked_none": 0, "skipped_closed": 0, "already_held": 0, "bytes_kept": 0}
+    for tp in sorted(tar_dir.glob("*.tar")):
+        sub = ingest_bulk_tar(tp, open_ids=open_ids, log=log)
+        totals["tars"] += 1
+        for k, v in sub.items():
+            totals[k] += v
+    return totals
+
+
 # ------------------------------------------------------------------------------------------------ the books
 
 
@@ -481,9 +569,13 @@ del _key
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    ap = argparse.ArgumentParser(description="arXiv's open physics and astronomy: count, sample, measure")
-    ap.add_argument("what", choices=["count", "fetch-sample", "measure", "fetch", "progress", "pending", "mark-gathered"])
+    ap = argparse.ArgumentParser(description="arXiv's open physics and astronomy: count, sample, measure, bulk S3 ingest")
+    ap.add_argument(
+        "what",
+        choices=["count", "fetch-sample", "measure", "fetch", "progress", "pending", "mark-gathered", "ingest-bulk"],
+    )
     ap.add_argument("--n", type=int, default=200)
+    ap.add_argument("--tar-dir", type=Path, default=None, help="ingest-bulk: directory containing s3://arxiv/src/*.tar bundles")
     ap.add_argument("archives", nargs="*", help="mark-gathered: the archives the watcher has gathered and exported")
     a = ap.parse_args(argv)
     if a.what == "pending":
@@ -491,6 +583,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.what == "mark-gathered":
         print(json.dumps(mark_gathered(a.archives)))
+        return 0
+    if a.what == "ingest-bulk":
+        if not a.tar_dir:
+            ap.error("ingest-bulk requires --tar-dir <path>")
+        print(json.dumps(ingest_bulk_dir(a.tar_dir), indent=1))
         return 0
     out = {"count": count, "measure": measure, "fetch": fetch, "progress": progress}.get(a.what,
                                                                                       lambda: fetch_sample(a.n))()
