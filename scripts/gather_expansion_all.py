@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -52,18 +53,18 @@ DIRECT_ORDER: tuple[str, ...] = (
 )
 
 COMMON_PILE_ORDER: tuple[str, ...] = (
-    "common-pile-peps",
-    "common-pile-pdr",
-    "common-pile-news",
-    "common-pile-wikimedia-extra",
-    "common-pile-bhl",
-    "common-pile-regulations",
-    "common-pile-usgpo",
     "common-pile-arxiv",
     "common-pile-pubmed",
     "common-pile-pes2o",
-    "common-pile-caselaw",
     "common-pile-uspto",
+    "common-pile-caselaw",
+    "common-pile-wikimedia-extra",
+    "common-pile-news",
+    "common-pile-usgpo",
+    "common-pile-regulations",
+    "common-pile-bhl",
+    "common-pile-peps",
+    "common-pile-pdr",
 )
 
 _LOG_LOCK = threading.Lock()
@@ -115,23 +116,34 @@ def run_direct_track(fetch_limit: int, *, commercial_only: bool, log) -> None:
             log(f"[direct:{key}] gather error: {e}")
 
 
-def run_common_pile_track(cp_limit: int | None, log) -> None:
+def _gather_one_cp(key: str, cp_limit: int | None, log) -> None:
+    log(f"[common-pile] gathering {key} (limit={cp_limit or 'all'}, prune_cache=True)...")
+    try:
+        gather.run(
+            key,
+            limit=cp_limit,
+            set_name="modern",
+            allow_unsigned=True,
+            prune_cache=True,
+            log=lambda m, k=key: log(f"[gather:{k}] {m}"),
+        )
+    except Exception as e:  # noqa: BLE001
+        log(f"[common-pile:{key}] gather error: {e}")
+
+
+def run_common_pile_track(cp_limit: int | None, cp_workers: int, log) -> None:
     valid = {s.key for s in cpo.EXPANSION_SOURCES}
-    for key in COMMON_PILE_ORDER:
-        if key not in valid:
-            continue
-        log(f"[common-pile] gathering {key} (limit={cp_limit or 'all'}, prune_cache=True)...")
-        try:
-            gather.run(
-                key,
-                limit=cp_limit,
-                set_name="modern",
-                allow_unsigned=True,
-                prune_cache=True,
-                log=lambda m, k=key: log(f"[gather:{k}] {m}"),
-            )
-        except Exception as e:  # noqa: BLE001
-            log(f"[common-pile:{key}] gather error: {e}")
+    keys = [k for k in COMMON_PILE_ORDER if k in valid]
+    workers = max(1, cp_workers)
+    log(f"[common-pile] starting {len(keys)} sources across {workers} parallel workers (limit={cp_limit or 'all'})")
+    if workers == 1:
+        for key in keys:
+            _gather_one_cp(key, cp_limit, log)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_gather_one_cp, key, cp_limit, log) for key in keys]
+        for fut in as_completed(futs):
+            fut.result()
 
 
 def _ensure_pg_env(log) -> None:
@@ -222,11 +234,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--cp-limit",
         type=int,
-        default=None,
-        help="Optional max volumes per Common Pile source (default: gather all volumes)",
+        default=500,
+        help="Max volumes per Common Pile source (default: 500 ≈ 2 GB / ~500M tokens; pass 0 for unlimited)",
+    )
+    ap.add_argument(
+        "--cp-workers",
+        type=int,
+        default=4,
+        help="Number of concurrent Common Pile worker threads (default: 4)",
     )
     ap.add_argument("--commercial-only", action="store_true", help="Skip research-only sources (kno-mit-ocw)")
     args = ap.parse_args(argv)
+    cp_limit = None if args.cp_limit == 0 else args.cp_limit
 
     # Allow all 21 expansion sources to gather independently without contending on the global intake lock.
     existing = os.environ.get("NOTHINGUP_GATHER_UNLOCKED", "").strip()
@@ -238,10 +257,17 @@ def main(argv: list[str] | None = None) -> int:
     log = make_logger(log_path)
     log(
         f"Starting Library expansion orchestrator (data_dir={paths.data_dir()}, "
-        f"track={args.track}, fetch_limit={args.fetch_limit}, cp_limit={args.cp_limit})"
+        f"track={args.track}, fetch_limit={args.fetch_limit}, cp_limit={cp_limit}, cp_workers={args.cp_workers})"
     )
     _ensure_pg_env(log)
     _seed_expansion_sources(all_tuple, log)
+
+    # Pre-warm benchmark decontamination index once on the main thread before spawning worker threads.
+    from nothingup.corpus.sources import plain_knowledge as pk
+
+    log("Pre-warming benchmark decontamination index (pk.evals)...")
+    ev = pk.evals()
+    log(f"Decontamination index ready ({len(ev.runs):,} 8-word benchmark runs loaded).")
 
     threads: list[threading.Thread] = []
     if args.track in ("all", "direct"):
@@ -257,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         threads.append(
             threading.Thread(
                 target=run_common_pile_track,
-                args=(args.cp_limit, log),
+                args=(cp_limit, args.cp_workers, log),
                 name="common-pile-track",
             )
         )
