@@ -324,7 +324,7 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
             }
             {
               name: 'NOTHINGUP_OBJECT_STORE'
-              value: 'az://thorp-runs'
+              value: 'az://thorp-shards'
             }
             {
               name: 'AZURE_STORAGE_ACCOUNT_URL'
@@ -507,7 +507,7 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
             }
             {
               name: 'NOTHINGUP_OBJECT_STORE'
-              value: 'az://thorp-runs'
+              value: 'az://thorp-shards'
             }
             {
               name: 'AZURE_STORAGE_ACCOUNT_URL'
