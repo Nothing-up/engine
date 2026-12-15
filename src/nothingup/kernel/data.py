@@ -39,6 +39,8 @@ class Batch:
     stages: np.ndarray | None = None  # (batch,) per-window stage index for row-level mixing (MixedRows)
     token_starts: np.ndarray | None = None  # (batch,) global token offset per window (MegashardStream + distill_topk)
     assistant_mask: np.ndarray | None = None  # (batch, context + 1) uint8 pre-indexed SFT span mask from v2 sidecar
+    media_embeds: np.ndarray | None = None  # optional (N, D) pre-encoded vision/audio embeddings for multimodal splice
+    media_mask: np.ndarray | None = None  # optional (batch, context + 1) uint8 sentinel positions for media_embeds
 
     def family_mix(self, families: list[str]) -> dict[str, float]:
         c = Counter(families[i] for i in self.book_index)

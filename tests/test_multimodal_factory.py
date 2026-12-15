@@ -6,10 +6,13 @@ import base64
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+from nothingup.eval import multimodal as mm_eval
 from nothingup.factory.client import FactoryClient
 from nothingup.kernel import finetune_hf, spec as spec_mod
+from nothingup.kernel.models import multimodal as mm_models
 from nothingup.viable import content_pipelines, hf_preflight, pipeline_yaml
 
 
@@ -428,3 +431,119 @@ def test_factory_api_multimodal_capabilities_and_local_finetune(
         assert res["passport"]["provenance"]["modalities"] == ["text", "image"]
         assert res["passport"]["provenance"]["media_assets"] == 1
         assert res["passport"]["fitout"]["train_scope"] == "decoder_and_projector"
+
+        eval_ids = {e["id"] for e in caps["multimodal_eval_suites"]}
+        assert {"vision_ocr_anls", "vision_doc_qa", "vision_chart_qa", "audio_asr_wer"} <= eval_ids
+
+
+def test_multimodal_eval_harnesses_and_passport_deltas() -> None:
+    # 1. OCR ANLS + CER
+    ocr_exact = mm_eval.score_ocr_exact_and_cer("420 kPa", "420 kPa!")
+    assert ocr_exact["exact"] == 1.0
+    assert ocr_exact["anls"] == 1.0
+    assert ocr_exact["cer"] == 0.0
+
+    ocr_bad = mm_eval.score_ocr_exact_and_cer("pressure gauge", "xyz")
+    assert ocr_bad["anls"] == 0.0  # below 0.5 ANLS cutoff
+
+    # 2. ChartQA 5% relaxed numeric accuracy
+    vqa_ok = mm_eval.score_vqa_relaxed("100.0", "104.2")
+    assert vqa_ok["relaxed_accuracy"] == 1.0
+    assert vqa_ok["exact"] == 0.0
+
+    vqa_miss = mm_eval.score_vqa_relaxed("100.0", "112.0")
+    assert vqa_miss["relaxed_accuracy"] == 0.0
+
+    # 3. Suite scoring + before/after Passport delta (Vision higher-is-better)
+    items = [
+        {"id": "g1", "reference": "420", "media_ref": "media/a.png"},
+        {"id": "g2", "reference": "18.5", "media_ref": "media/b.png"},
+    ]
+    before = mm_eval.evaluate_multimodal_predictions("vision_chart_qa", items, ["300", "18.5"])
+    after = mm_eval.evaluate_multimodal_predictions("vision_chart_qa", items, ["415", "18.6"])
+    delta = mm_eval.compare_multimodal_evals(before, after)
+    assert before["primary_score"] == 0.5
+    assert after["primary_score"] == 1.0
+    assert delta["improved"] is True
+    assert delta["delta"] == 0.5
+    assert len(before["eval_sha256"]) == 64
+
+    # 4. Audio ASR WER (lower-is-better)
+    asr_items = [{"id": "a1", "reference": "open valve three immediately"}]
+    asr_before = mm_eval.evaluate_multimodal_predictions("audio_asr_wer", asr_items, ["open valve two now"])
+    asr_after = mm_eval.evaluate_multimodal_predictions("audio_asr_wer", asr_items, ["open valve three immediately"])
+    asr_delta = mm_eval.compare_multimodal_evals(asr_before, asr_after)
+    assert asr_before["primary_score"] == 0.5
+    assert asr_after["primary_score"] == 0.0
+    assert asr_delta["improved"] is True
+    assert asr_delta["delta"] == -0.5
+
+
+def test_sovereign_multimodal_scratch_spec_projector_and_mmproj_manifest() -> None:
+    # Two-stage multimodal grafting RunSpec
+    mm_scratch = spec_mod.RunSpec.from_dict(
+        _base_spec(
+            model={
+                "family": "gpt",
+                "preset": "70m",
+                "layers": 8,
+                "width": 640,
+                "heads": 8,
+                "vision": {
+                    "encoder": "google/siglip2-base-patch16-224",
+                    "hidden_size": 768,
+                    "projector": "mlp2x_swiglu",
+                    "freeze_encoder": True,
+                },
+            },
+            phases=[
+                {"name": "stage1-projector-align", "until_frac": 0.2, "freeze_backbone": True, "train_projectors": True},
+                {"name": "stage2-joint-sft", "until_frac": 1.0, "freeze_backbone": False, "train_projectors": True},
+            ],
+        )
+    )
+    mm_scratch.check_backend("torch")
+    with pytest.raises(spec_mod.UnsupportedSpec, match="model.vision"):
+        mm_scratch.check_backend("mlx")
+
+    # Exact projector parameter counts across all four projector architectures
+    assert mm_models.projector_param_count(mm_models.ProjectorConfig("image", 768, 640, "linear")) == 768 * 640
+    assert mm_models.projector_param_count(mm_models.ProjectorConfig("image", 768, 640, "mlp2x_gelu")) == (
+        768 * 640 + 640 * 640
+    )
+    assert mm_models.projector_param_count(mm_models.ProjectorConfig("image", 768, 640, "mlp2x_swiglu")) == (
+        2 * 768 * 640 + 640 * 640
+    )
+    assert mm_models.projector_param_count(mm_models.ProjectorConfig("image", 768, 640, "perceiver", num_queries=32)) > 0
+
+    # Deterministic NumPy media embedding splice
+    text_embeds = np.zeros((2, 5, 4), dtype=np.float32)
+    token_ids = np.array([[1, 99, 99, 2, 3], [4, 99, 5, 6, 7]], dtype=np.int32)
+    media_embeds = np.array(
+        [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]],
+        dtype=np.float32,
+    )
+    spliced = mm_models.splice_media_embeddings_np(text_embeds, token_ids, 99, media_embeds)
+    assert np.allclose(spliced[0, 1], [1.0, 2.0, 3.0, 4.0])
+    assert np.allclose(spliced[0, 2], [5.0, 6.0, 7.0, 8.0])
+    assert np.allclose(spliced[1, 1], [9.0, 10.0, 11.0, 12.0])
+    assert np.allclose(spliced[0, 0], [0.0, 0.0, 0.0, 0.0])
+
+    with pytest.raises(ValueError, match="Sentinel token count"):
+        mm_models.splice_media_embeddings_np(text_embeds, token_ids, 99, media_embeds[:2])
+
+    # mmproj sidecar export manifest
+    assert mm_models.build_mmproj_manifest({"model": {"preset": "70m"}}, {"tok.weight": np.zeros((16, 8))}) is None
+    manifest = mm_models.build_mmproj_manifest(
+        mm_scratch.to_raw_dict(),
+        {
+            "tok.weight": np.zeros((16, 640), dtype=np.float32),
+            "vision_projector.gate.weight": np.zeros((640, 768), dtype=np.float32),
+            "vision_projector.up.weight": np.zeros((640, 768), dtype=np.float32),
+            "vision_projector.down.weight": np.zeros((640, 640), dtype=np.float32),
+        },
+    )
+    assert manifest is not None
+    assert manifest["modalities"] == ["text", "image"]
+    assert manifest["gguf_sidecar_required"] is True
+    assert manifest["projector_params"] == 2 * 640 * 768 + 640 * 640

@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from nothingup import __version__
+from nothingup.eval.multimodal import MULTIMODAL_EVAL_SUITES
 
 FACTORY_SURFACES: list[dict[str, Any]] = [
     {
@@ -245,6 +246,7 @@ FACTORY_CAPABILITIES: dict[str, Any] = {
     "finetune_methods": FINETUNE_METHODS,
     "modalities": MODALITIES,
     "multimodal_train_scopes": MULTIMODAL_TRAIN_SCOPES,
+    "multimodal_eval_suites": list(MULTIMODAL_EVAL_SUITES),
     "openshell_postures": list(OPENSHELL_POSTURES.keys()),
 }
 

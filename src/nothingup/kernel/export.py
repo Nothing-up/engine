@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from nothingup.kernel.models import components, registry
+from nothingup.kernel.models.multimodal import build_mmproj_manifest
 
 # Standard Jinja2 chat template matching Thorp's marked dialect (<question>/<think>/<tool_call>/<answer>/<end>)
 NOTHINGUP_CHAT_TEMPLATE = (
@@ -89,6 +90,9 @@ def _resolved_cfg(spec: dict, weights: dict[str, np.ndarray]):
         "untied": untied,
         "norm": m.get("norm", "rmsnorm"),
     }
+
+
+__all__ = ["build_mmproj_manifest"]
 
 
 def map_weights_to_hf(weights: dict[str, np.ndarray], info: dict) -> dict[str, np.ndarray]:
@@ -774,4 +778,368 @@ def export_hf_ned_kelly(
         passport=passport,
     )
     (out_dir / "README.md").write_text(readme, encoding="utf-8")
+    return out_dir
+
+
+# ------------------------------------------------------------------ Option C (4:1 GDN + NoPE) HF & Q4 WebGPU Export
+
+NOTHINGUP_AGENT_CHAT_TEMPLATE = (
+    "{% if tools %}<tools>{{ tools | tojson }}</tools>\n{% endif %}"
+    "{% for m in messages %}"
+    "{% if m['role'] == 'system' %}<system>{{ m['content'] }}</system>\n"
+    "{% elif m['role'] == 'user' %}<question>{{ m['content'] }}"
+    "{% elif m['role'] == 'tool' %}<tool_response>{{ m['content'] }}</tool_response>"
+    "{% elif m['role'] == 'assistant' %}"
+    "{% if m.get('reasoning_content') %}<think>{{ m['reasoning_content'] }}</think>{% endif %}"
+    "{% if m.get('tool_calls') %}{% for tc in m['tool_calls'] %}"
+    "<tool_call>{{ {'name': tc['function']['name'], 'arguments': tc['function']['arguments']} | tojson }}</tool_call>"
+    "{% endfor %}{% endif %}"
+    "{% if m.get('content') %}<answer>{{ m['content'] }}<end>{% endif %}"
+    "{% endif %}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{% if enable_thinking %}<think>{% else %}<answer>{% endif %}{% endif %}"
+)
+
+
+def _infer_gdn_architecture(spec: dict, weights: dict[str, np.ndarray]) -> dict:
+    """Derive exact Option C (4:1 GDN + NoPE + ValRes + Softplus Gate) geometry from spec & weight shapes."""
+    m = spec.get("model") or {}
+    e = components.ext_switches(m)
+    info = _resolved_cfg(spec, weights)
+    n_layers = info["layers"]
+    layer_types: list[str] = []
+    for i in range(n_layers):
+        if f"layers.{i}.delta.qkv.weight" in weights:
+            layer_types.append("linear_attention")
+        elif f"layers.{i}.attn.q_proj.weight" in weights or f"layers.{i}.attn.qkv.weight" in weights:
+            layer_types.append("full_attention")
+        else:
+            raise ValueError(f"Unsupported layer {i} in NothingUpGDN export (expected deltanet or attention)")
+
+    dn_cfg = e.get("deltanet") or {}
+    first_dn = next((i for i, t in enumerate(layer_types) if t == "linear_attention"), None)
+    if first_dn is not None:
+        dn_heads = int(weights[f"layers.{first_dn}.delta.A_log"].shape[0])
+        dn_head_dim = int(weights[f"layers.{first_dn}.delta.norm.weight"].shape[0])
+        dn_conv = int(weights[f"layers.{first_dn}.delta.conv_w"].shape[1])
+    else:
+        dn_heads = int(dn_cfg.get("heads") or info["heads"])
+        dn_head_dim = int(dn_cfg.get("head_dim") or info["head_dim"])
+        dn_conv = int(dn_cfg.get("d_conv", 4))
+
+    allow_neg_eigval = bool(dn_cfg.get("allow_neg_eigval", True))
+    if not allow_neg_eigval and isinstance(m.get("layout"), list):
+        allow_neg_eigval = any(
+            bool((entry.get("deltanet") or {}).get("allow_neg_eigval", False))
+            for entry in m["layout"]
+            if isinstance(entry, dict)
+        )
+
+    first_attn = next((i for i, t in enumerate(layer_types) if t == "full_attention"), None)
+    if first_attn is not None:
+        has_qk_norm = f"layers.{first_attn}.attn.q_norm.weight" in weights
+        has_val_res = any(f"layers.{i}.attn.vmix" in weights for i in range(n_layers))
+        if f"layers.{first_attn}.attn.q_proj.weight" in weights:
+            q_out = int(weights[f"layers.{first_attn}.attn.q_proj.weight"].shape[0])
+            k_out = int(weights[f"layers.{first_attn}.attn.k_proj.weight"].shape[0])
+            hd = int(weights[f"layers.{first_attn}.attn.q_norm.weight"].shape[0]) if has_qk_norm else info["head_dim"]
+            attn_heads = q_out // hd
+            attn_kv_heads = k_out // hd
+        else:
+            qkv_out = int(weights[f"layers.{first_attn}.attn.qkv.weight"].shape[0])
+            hd = int(weights[f"layers.{first_attn}.attn.q_norm.weight"].shape[0]) if has_qk_norm else info["head_dim"]
+            attn_heads = (qkv_out // 3) // hd
+            attn_kv_heads = attn_heads
+        has_gate_proj = f"layers.{first_attn}.attn.gate_proj.weight" in weights
+        attn_gate = str(e.get("attn_gate") or m.get("attn_gate") or ("softplus" if has_gate_proj else "")) or None
+    else:
+        has_qk_norm = info["qk_norm"]
+        has_val_res = bool(m.get("value_residual", False))
+        attn_heads = info["heads"]
+        attn_kv_heads = info["kv_heads"]
+        hd = info["head_dim"]
+        attn_gate = str(e.get("attn_gate") or m.get("attn_gate") or "") or None
+
+    positions = str(e.get("positions") or m.get("positions") or "nope")
+    if isinstance(m.get("layout"), list) and first_attn is not None and first_attn < len(m["layout"]):
+        entry_pos = m["layout"][first_attn].get("positions")
+        if entry_pos:
+            positions = str(entry_pos)
+
+    return {
+        **info,
+        "layer_types": layer_types,
+        "heads": attn_heads,
+        "kv_heads": attn_kv_heads,
+        "head_dim": hd,
+        "qk_norm": has_qk_norm,
+        "value_residual": has_val_res,
+        "attn_gate": attn_gate,
+        "positions": positions,
+        "deltanet_heads": dn_heads,
+        "deltanet_head_dim": dn_head_dim,
+        "deltanet_conv": dn_conv,
+        "allow_neg_eigval": allow_neg_eigval,
+    }
+
+
+def export_hf_nothingup_gdn(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    tok=None,
+    dtype: str = "bfloat16",
+    model_name: str = "Nothing Up 100M (Option C)",
+    repo_id: str = "NothingUp/NothingUp-100M",
+    licence: str = "apache-2.0",
+) -> Path:
+    """Export an Option C hybrid 4:1 Gated DeltaNet + Global NoPE checkpoint to Hugging Face Transformers.
+
+    Writes `config.json` (with `auto_map`), standalone `configuration_nothingup_gdn.py` and
+    `modeling_nothingup_gdn.py`, `model.safetensors`, `generation_config.json`, `chat_template.jinja`,
+    optional tokenizer files, and `README.md`. Drops MTP auxiliary heads (`mtp.*`) cleanly for inference.
+    """
+    from safetensors.torch import save_file
+
+    m = spec.get("model") or {}
+    if m.get("feed_forward") == "moe" or any(".mlp.router." in k or ".mlp.experts." in k for k in weights):
+        raise ValueError("NothingUpGDN HF export does not support MoE routers")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Exclude training-only MTP auxiliary heads from inference export
+    infer_weights = {k: v for k, v in weights.items() if not k.startswith("mtp.")}
+    info = _infer_gdn_architecture(spec, infer_weights)
+
+    t_dtype = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
+    tensors = {}
+    for k, v in infer_weights.items():
+        arr = np.asarray(v)
+        # Keep 1D DeltaNet dynamics / vmix parameters in float32 for numerical stability
+        keep_f32 = k.endswith((".A_log", ".dt_bias", ".vmix"))
+        tensors[k] = torch.from_numpy(arr).to(torch.float32 if keep_f32 else t_dtype)
+    save_file(tensors, str(out_dir / "model.safetensors"))
+
+    special_ids: dict[str, int] = {}
+    if tok is not None:
+        special_ids = _export_spm_tokenizer_hf(tok, out_dir)
+
+    bos_id = int(special_ids.get("<bos>", getattr(tok, "bos_id", 1) if tok is not None else 1))
+    eos_ids = sorted(
+        {
+            i
+            for i in (
+                special_ids.get("<end>"),
+                special_ids.get("<eos>"),
+                int(getattr(tok, "eos_id", 2)) if tok is not None else 2,
+            )
+            if isinstance(i, int) and i >= 0
+        }
+    )
+    primary_eos = special_ids.get("<end>", eos_ids[0] if eos_ids else 2)
+
+    cfg = {
+        "architectures": ["NothingUpGDNForCausalLM"],
+        "auto_map": {
+            "AutoConfig": "configuration_nothingup_gdn.NothingUpGDNConfig",
+            "AutoModelForCausalLM": "modeling_nothingup_gdn.NothingUpGDNForCausalLM",
+        },
+        "model_type": "nothingup_gdn",
+        "vocab_size": info["vocab"],
+        "hidden_size": info["width"],
+        "intermediate_size": info["intermediate"],
+        "num_hidden_layers": info["layers"],
+        "layer_types": info["layer_types"],
+        "num_attention_heads": info["heads"],
+        "num_key_value_heads": info["kv_heads"],
+        "head_dim": info["head_dim"],
+        "max_position_embeddings": info["context"],
+        "rms_norm_eps": 1e-5,
+        "positions": info["positions"],
+        "rope_theta": info["rope_base"],
+        "qk_norm": info["qk_norm"],
+        "value_residual": info["value_residual"],
+        "attn_gate": info["attn_gate"],
+        "feed_forward": info["ffn"],
+        "tie_word_embeddings": not info["untied"],
+        "deltanet_heads": info["deltanet_heads"],
+        "deltanet_head_dim": info["deltanet_head_dim"],
+        "deltanet_conv": info["deltanet_conv"],
+        "allow_neg_eigval": info["allow_neg_eigval"],
+        "bos_token_id": bos_id,
+        "eos_token_id": eos_ids if len(eos_ids) > 1 else primary_eos,
+        "pad_token_id": 0,
+        "torch_dtype": dtype,
+    }
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "generation_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token_id": bos_id,
+                "eos_token_id": eos_ids if len(eos_ids) > 1 else primary_eos,
+                "pad_token_id": 0,
+                "do_sample": False,
+                "max_new_tokens": 256,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (out_dir / "chat_template.jinja").write_text(NOTHINGUP_AGENT_CHAT_TEMPLATE, encoding="utf-8")
+
+    pkg_dir = Path(__file__).resolve().parent / "hf_nothingup_gdn"
+    for fname in ("configuration_nothingup_gdn.py", "modeling_nothingup_gdn.py"):
+        (out_dir / fname).write_text((pkg_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+
+    total_params = sum(int(np.asarray(v).size) for v in infer_weights.values())
+    n_dn = sum(1 for t in info["layer_types"] if t == "linear_attention")
+    n_at = sum(1 for t in info["layer_types"] if t == "full_attention")
+    readme = (
+        f"---\nlicense: {licence}\nlanguage:\n- en\npipeline_tag: text-generation\ntags:\n"
+        f"- nothingup\n- gated-deltanet\n- tool-calling\n- micro-reasoning\n- webgpu\n---\n\n"
+        f"# {model_name}\n\n"
+        f"- **Parameters:** {total_params:,}\n"
+        f"- **Backbone:** {n_dn}× Gated DeltaNet (`allow_neg_eigval={info['allow_neg_eigval']}`) + "
+        f"{n_at}× Global {info['positions'].upper()} GQA (`{info['heads']}Q/{info['kv_heads']}KV`, `hd={info['head_dim']}`)\n"
+        f"- **Features:** SwiGLU (`{info['intermediate']}`), QK-Norm={info['qk_norm']}, "
+        f"Value Residual={info['value_residual']}, Attention Gate={info['attn_gate']}\n"
+        f"- **Quickstart:** `AutoModelForCausalLM.from_pretrained({repo_id!r}, trust_remote_code=True)`\n"
+    )
+    (out_dir / "README.md").write_text(readme, encoding="utf-8")
+    return out_dir
+
+
+def pack_q4_0(weight: np.ndarray, *, group_size: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    """Pack a 2D float weight `(N, K)` into symmetric group-wise Q4_0 (`uint32` packed nibbles + `float32` scales).
+
+    Each group of `group_size` (default 32, must be divisible by 8) weights shares one `float32` scale
+    `s = max(|w|) / 7.0`. Signed 4-bit integers `q in [-8, 7]` are stored biased by +8 as unsigned nibbles
+    `u in [0, 15]`, 8 consecutive nibbles per little-endian `uint32` word (5.0 bits/weight total).
+    """
+    arr = np.asarray(weight, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"pack_q4_0 expects 2D weight, got shape {arr.shape}")
+    N, K = arr.shape
+    if group_size % 8 != 0 or K % group_size != 0:
+        raise ValueError(f"K={K} must be divisible by group_size={group_size} (multiple of 8)")
+    G = K // group_size
+    blocks = arr.reshape(N, G, group_size)
+    max_abs = np.max(np.abs(blocks), axis=-1)  # (N, G)
+    scales = (max_abs / 7.0).astype(np.float32)
+    inv_scales = np.zeros_like(scales)
+    np.divide(1.0, scales, out=inv_scales, where=scales > 0.0)
+    inv_scales = inv_scales[..., None]
+    q = np.clip(np.rint(blocks * inv_scales), -8, 7).astype(np.int32)
+    u = (q + 8).astype(np.uint32)  # [0, 15]
+    u8 = u.reshape(N, K // 8, 8)
+    packed = np.zeros((N, K // 8), dtype=np.uint32)
+    for j in range(8):
+        packed |= u8[:, :, j] << np.uint32(4 * j)
+    return packed, scales
+
+
+def unpack_q4_0(packed: np.ndarray, scales: np.ndarray, *, group_size: int = 32) -> np.ndarray:
+    """Exact float32 dequantisation reference matching the WGSL `matmul_q4` / `logits_q4` shaders."""
+    p = np.asarray(packed, dtype=np.uint32)
+    s = np.asarray(scales, dtype=np.float32)
+    N, words = p.shape
+    K = words * 8
+    u8 = np.empty((N, words, 8), dtype=np.int32)
+    for j in range(8):
+        u8[:, :, j] = ((p >> np.uint32(4 * j)) & np.uint32(0xF)).astype(np.int32) - 8
+    blocks = u8.reshape(N, K // group_size, group_size).astype(np.float32)
+    return (blocks * s[..., None]).reshape(N, K)
+
+
+def export_webgpu_q4(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    group_size: int = 32,
+) -> Path:
+    """Export an Option C (4:1 GDN + NoPE) checkpoint as a compact ~60 MB Q4_0 browser WebGPU bundle.
+
+    Writes `manifest.json` + 16-byte-aligned `weights.bin`. Every 2D projection whose inner dimension `K`
+    is divisible by `group_size` (including tied `tok.weight`) is packed with `pack_q4_0`; small 1D norms,
+    convolutions, biases, and DeltaNet dynamics remain `f32` for exact numerical fidelity.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    infer_weights = {k: v for k, v in weights.items() if not k.startswith("mtp.")}
+    info = _infer_gdn_architecture(spec, infer_weights)
+
+    buf = bytearray()
+    entries: dict[str, dict] = {}
+
+    def _align16() -> int:
+        rem = len(buf) % 16
+        if rem:
+            buf.extend(b"\x00" * (16 - rem))
+        return len(buf)
+
+    for name in sorted(infer_weights.keys()):
+        arr = np.asarray(infer_weights[name], dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] >= group_size and arr.shape[1] % group_size == 0:
+            packed, scales = pack_q4_0(arr, group_size=group_size)
+            data_off = _align16()
+            p_bytes = np.ascontiguousarray(packed, dtype="<u4").tobytes()
+            buf.extend(p_bytes)
+            scales_off = _align16()
+            s_bytes = np.ascontiguousarray(scales, dtype="<f4").tobytes()
+            buf.extend(s_bytes)
+            entries[name] = {
+                "dtype": "q4_0",
+                "shape": list(arr.shape),
+                "group_size": group_size,
+                "offset": data_off,
+                "bytes": len(p_bytes),
+                "scales_offset": scales_off,
+                "scales_bytes": len(s_bytes),
+            }
+        else:
+            data_off = _align16()
+            f_bytes = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+            buf.extend(f_bytes)
+            entries[name] = {
+                "dtype": "f32",
+                "shape": list(arr.shape),
+                "offset": data_off,
+                "bytes": len(f_bytes),
+            }
+
+    weights_path = out_dir / "weights.bin"
+    weights_path.write_bytes(bytes(buf))
+
+    manifest = {
+        "format": "nothingup-gdn-q4-v1",
+        "group_size": group_size,
+        "total_bytes": len(buf),
+        "model": {
+            "vocab_size": info["vocab"],
+            "hidden_size": info["width"],
+            "intermediate_size": info["intermediate"],
+            "num_hidden_layers": info["layers"],
+            "layer_types": info["layer_types"],
+            "num_attention_heads": info["heads"],
+            "num_key_value_heads": info["kv_heads"],
+            "head_dim": info["head_dim"],
+            "max_position_embeddings": info["context"],
+            "rms_norm_eps": 1e-5,
+            "positions": info["positions"],
+            "rope_theta": info["rope_base"],
+            "qk_norm": info["qk_norm"],
+            "value_residual": info["value_residual"],
+            "attn_gate": info["attn_gate"],
+            "feed_forward": info["ffn"],
+            "tie_word_embeddings": not info["untied"],
+            "deltanet_heads": info["deltanet_heads"],
+            "deltanet_head_dim": info["deltanet_head_dim"],
+            "deltanet_conv": info["deltanet_conv"],
+            "allow_neg_eigval": info["allow_neg_eigval"],
+        },
+        "tensors": entries,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return out_dir

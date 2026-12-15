@@ -372,6 +372,46 @@ class DeltaNetSpec(SpecModel):
     allow_neg_eigval: StrictBool | None = spec_field(None)
 
 
+class VisionEncoderSpec(SpecModel):
+    """Optional vision encoder & multimodal projector grafted onto a sovereign Nothing Up hull."""
+
+    encoder: str = spec_field(
+        "google/siglip2-base-patch16-224",
+        min_length=1,
+        tier=TIER_INTERMEDIATE,
+        description="Permissive pretrained vision encoder ID (e.g. SigLIP-2) or 'patch_embed' for native early fusion.",
+    )
+    hidden_size: StrictInt = spec_field(768, ge=64, tier=TIER_INTERMEDIATE)
+    patch_size: StrictInt = spec_field(16, ge=4, tier=TIER_INTERMEDIATE)
+    image_size: StrictInt = spec_field(224, ge=32, tier=TIER_INTERMEDIATE)
+    projector: Literal["mlp2x_gelu", "mlp2x_swiglu", "linear", "perceiver"] = spec_field(
+        "mlp2x_gelu",
+        tier=TIER_INTERMEDIATE,
+        description="Connector architecture projecting vision features into the hull's embedding width.",
+    )
+    freeze_encoder: StrictBool = spec_field(True, tier=TIER_INTERMEDIATE)
+    sentinel_token: str = spec_field("<image>", min_length=1, tier=TIER_ADVANCED)
+
+
+class AudioEncoderSpec(SpecModel):
+    """Optional audio encoder & projector (or discrete codec) grafted onto a sovereign Nothing Up hull."""
+
+    encoder: str = spec_field(
+        "openai/whisper-small",
+        min_length=1,
+        tier=TIER_INTERMEDIATE,
+        description="Permissive audio encoder ID or discrete neural audio codec (e.g. 'mimi-8cb').",
+    )
+    hidden_size: StrictInt = spec_field(768, ge=64, tier=TIER_INTERMEDIATE)
+    sample_rate: StrictInt = spec_field(16000, ge=8000, le=48000, tier=TIER_INTERMEDIATE)
+    projector: Literal["mlp2x_gelu", "linear", "discrete_codec"] = spec_field(
+        "mlp2x_gelu",
+        tier=TIER_INTERMEDIATE,
+    )
+    freeze_encoder: StrictBool = spec_field(True, tier=TIER_INTERMEDIATE)
+    sentinel_token: str = spec_field("<audio>", min_length=1, tier=TIER_ADVANCED)
+
+
 class ModelSpec(SpecModel):
     family: str | None = spec_field(None)
     preset: str | None = spec_field(None)
@@ -424,6 +464,18 @@ class ModelSpec(SpecModel):
     sparse_attn: dict[str, Any] | None = spec_field(
         None, backends=("torch",),
         description="sparse attention: {top_k, kind?: token|block, index_heads?, index_dim?, block?, kl_weight?}",
+    )
+    vision: VisionEncoderSpec | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_INTERMEDIATE,
+        description="Optional vision encoder + projector grafted onto this hull for multimodal training.",
+    )
+    audio: AudioEncoderSpec | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_INTERMEDIATE,
+        description="Optional audio encoder + projector (or discrete codec) attached to this hull.",
     )
 
     @model_validator(mode="after")
@@ -730,6 +782,19 @@ class PhaseSpec(SpecModel):
     atomic_pack: StrictBool | None = spec_field(None)
     # (3 December, step 8 of the CUDA plan) sparse attention's phase: warm trains the scorer alone on full attention
     sparse: Literal["off", "warm", "on"] | None = spec_field(None, backends=("torch",))
+    # Multimodal two-stage grafting switches (Stage 1: freeze_backbone=True, train_projectors=True; Stage 2: joint SFT)
+    freeze_backbone: StrictBool | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_INTERMEDIATE,
+        description="Freeze text hull weights during this phase (e.g. Stage 1 multimodal projector alignment).",
+    )
+    train_projectors: StrictBool | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_INTERMEDIATE,
+        description="Enable gradient updates on multimodal vision/audio projectors during this phase.",
+    )
 
     @model_validator(mode="after")
     def _validate_span_bounds(self) -> PhaseSpec:
