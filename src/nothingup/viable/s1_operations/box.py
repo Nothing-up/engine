@@ -507,17 +507,21 @@ class Box:
         shapes). It is kept out of the main sync because the wheel is hosted on GitHub and a 504 there once held
         a box's set-up for half an hour. So: use the image's copy when it has one, otherwise fetch it with a
         five-minute bound, and never fail the fit-out for it."""
-        probe = (f"cd {REMOTE} && backend/.venv/bin/python -c 'import en_core_web_sm' >/dev/null 2>&1 && echo present || "
-                 "(timeout 300 ~/.local/bin/uv sync --project backend --group tagger --inexact "
-                 "> data/charter/tagger.log 2>&1; echo $?)")  # fmt: skip
+        probe = (
+            f"cd {REMOTE} && if [ ! -f backend/pyproject.toml ]; then echo skipped; "
+            "elif backend/.venv/bin/python -c 'import en_core_web_sm' >/dev/null 2>&1; then echo present; else "
+            "(timeout 300 ~/.local/bin/uv sync --project backend --group tagger --inexact "
+            "> data/charter/tagger.log 2>&1; echo $?); fi"
+        )
         try:
             r = self.sh(probe, check=False, timeout=330, quiet=True)
             code = ((r.stdout or "").strip().splitlines() or [""])[-1].strip()
         except Exception as e:  # noqa: BLE001 - a missing tagger must never stop a voyage
             self._say(f"shapes tagger not installed ({e!r}); the voyage sails without shape readings")
             return
-        if code in ("present", "0"):
-            self._say("shapes tagger ready")
+        if code in ("present", "skipped", "0"):
+            if code != "skipped":
+                self._say("shapes tagger ready")
             return
         tail = self.sh(f"tail -n 4 {REMOTE}/data/charter/tagger.log", check=False, timeout=60, quiet=True).stdout or ""
         self._say(f"shapes tagger not installed (exit {code or '?'}); the voyage sails without shape readings: "

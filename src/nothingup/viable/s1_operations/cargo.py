@@ -556,7 +556,7 @@ def book_carried() -> list[str]:
         return []
 
 
-def stage(rid: str) -> Path:
+def stage(rid: str, *, spec: dict | None = None) -> Path:
     """The files carried to a hired box: the manifest, exported from the store when the home no longer keeps a
     `data/manifest.sqlite` (12 November: the local SQLite copy was retired); any other `data/*.sqlite` is copied
     consistently. The papers' ledger is written into the same stage by `s2.papers`."""
@@ -577,6 +577,8 @@ def stage(rid: str) -> Path:
         src.close()
         dst.close()
     if not (st / "manifest.sqlite").exists():
-        manifest_store.export_sqlite(st / "manifest.sqlite")
+        uses_megashards = bool(((spec or {}).get("data") or {}).get("megashards"))
+        has_eval_sets = bool(((spec or {}).get("eval") or {}).get("sets"))
+        manifest_store.export_sqlite(st / "manifest.sqlite", empty=bool(uses_megashards and not has_eval_sets))
     return st
 

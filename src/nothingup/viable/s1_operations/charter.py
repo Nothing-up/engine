@@ -856,7 +856,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             # the environment and the pass trial's speed gate, and only then the data (the 50m's is hours on our uplink)
             _phase(instance, "check")
             sea_trial.card_check(box, spec, log)  # a card in use or missing: CardBusy, the host's failure
-            st = stage(rid)
+            st = stage(rid, spec=spec)
             with _uplink_lock(log):
                 with contextlib.suppress(Exception):
                     limit = fitout_limit()

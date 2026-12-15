@@ -558,10 +558,13 @@ def backfill(only: list[str] | None = None, source: Path | None = None, log=prin
     return counts
 
 
-def export_sqlite(path: Path) -> int:
+def export_sqlite(path: Path, *, empty: bool = False) -> int:
     """Write the box's carried `manifest.sqlite` from the store. The home register is Postgres alone; a hired box
     reads the SQLite copy `charter.stage` carries, so this is the one place the file is made (12 November: the
-    local `data/manifest.sqlite` was retired, and `stage()` exports this instead)."""
+    local `data/manifest.sqlite` was retired, and `stage()` exports this instead).
+
+    Streams Core tuples in 5,000-row chunks so exporting a large library stays under ~15 MB RAM inside
+    containers; pass `empty=True` for megashard voyages with no library-book eval sets."""
     import sqlite3
 
     from nothingup.corpus import manifest
@@ -573,15 +576,29 @@ def export_sqlite(path: Path) -> int:
     con = sqlite3.connect(path)
     try:
         con.executescript(manifest.SCHEMA)
+        if empty:
+            con.commit()
+            return 0
+        cols = [Book.__table__.c[c] for c in BOOK_COLUMNS]
+        insert_sql = (
+            f"insert into books ({', '.join(chr(34) + c + chr(34) for c in BOOK_COLUMNS)}) "
+            f"values ({', '.join('?' for _ in BOOK_COLUMNS)})"
+        )
+        total = 0
+        batch: list[tuple] = []
         with store.session() as s:
-            rows = s.scalars(select(Book).order_by(Book.id)).all()
-            con.executemany(
-                f"insert into books ({', '.join(chr(34) + c + chr(34) for c in BOOK_COLUMNS)}) "
-                f"values ({', '.join('?' for _ in BOOK_COLUMNS)})",
-                [[getattr(b, "book_set" if c == "set" else c) for c in BOOK_COLUMNS] for b in rows],
-            )
+            stmt = select(*cols).order_by(Book.__table__.c["id"]).execution_options(yield_per=5000)
+            for row in s.execute(stmt):
+                batch.append(tuple(row))
+                if len(batch) >= 5000:
+                    con.executemany(insert_sql, batch)
+                    total += len(batch)
+                    batch.clear()
+        if batch:
+            con.executemany(insert_sql, batch)
+            total += len(batch)
         con.commit()
-        return len(rows)
+        return total
     finally:
         con.close()
 
