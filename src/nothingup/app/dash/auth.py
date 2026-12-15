@@ -655,7 +655,17 @@ def request_email_code(email: str, *, invite_token: str | None = None, client_ip
         )
         s.commit()
 
-    mail.send_login_code(clean_email, code, expires_minutes=OTP_TTL_SECONDS // 60)
+    try:
+        mail.send_login_code(clean_email, code, expires_minutes=OTP_TTL_SECONDS // 60)
+    except Exception:
+        # Never burn a rate-limit slot when transactional mail delivery fails
+        with store.session() as s:
+            s.execute(
+                text("delete from public.email_otp_codes where lower(email) = :e and code_hash = :h"),
+                {"e": clean_email, "h": code_hash},
+            )
+            s.commit()
+        raise
     return {
         "sent": True,
         "expires_in": OTP_TTL_SECONDS,

@@ -14,8 +14,10 @@ import pytest
 
 from nothingup.eval import multimodal as mm_eval
 from nothingup.factory.client import FactoryClient
-from nothingup.kernel import curriculum, finetune_hf, spec as spec_mod
-from nothingup.kernel.models import components, multimodal as mm_models
+from nothingup.kernel import curriculum, finetune_hf
+from nothingup.kernel import spec as spec_mod
+from nothingup.kernel.models import components
+from nothingup.kernel.models import multimodal as mm_models
 from nothingup.viable import content_pipelines, hf_preflight, pipeline_yaml
 
 

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
-import torch
+import pytest
 
-from nothingup.kernel import export
-from nothingup.kernel.models import registry
+torch = pytest.importorskip("torch")
+pytest.importorskip("transformers")
+
+from nothingup.kernel import export  # noqa: E402
+from nothingup.kernel.models import registry  # noqa: E402
 
 
 def _mini_option_c_spec() -> dict:
@@ -90,6 +92,7 @@ def test_export_hf_nothingup_gdn_exact_logit_parity(tmp_path: Path) -> None:
 
     # Load exported model using the standalone files
     from safetensors.torch import load_file
+
     from nothingup.kernel.hf_nothingup_gdn import NothingUpGDNConfig, NothingUpGDNForCausalLM
 
     cfg = NothingUpGDNConfig(**json.loads((out_dir / "config.json").read_text()))

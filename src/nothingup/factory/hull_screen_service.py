@@ -622,7 +622,7 @@ def _build_custom_screen_arm_spec(
     seed: int,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build a valid RunSpec for a UI-submitted hull-screen arm (including 100M MCP Pre-Flight)."""
-    from nothingup.corpus import cleaning
+    from nothingup.corpus import cleaning, marks
     from nothingup.eval import hull_eval
     from nothingup.viable.scratch_planner import control_tokens_for
 

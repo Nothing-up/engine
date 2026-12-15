@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import torch
+import pytest
 
-from nothingup.corpus.universal_agent_100m import generate_rlvr_pack
-from nothingup.eval.flagship_100m_gate import (
+torch = pytest.importorskip("torch")
+
+from nothingup.corpus.universal_agent_100m import generate_rlvr_pack  # noqa: E402
+from nothingup.eval.flagship_100m_gate import (  # noqa: E402
     build_schema_needle_eval,
     evaluate_flagship_100m_gate,
     score_schema_needle_response,
 )
-from nothingup.kernel import grpo_torch
-from nothingup.kernel.models import registry
+from nothingup.kernel import grpo_torch  # noqa: E402
+from nothingup.kernel.models import registry  # noqa: E402
 
 
 class _TinyTok:

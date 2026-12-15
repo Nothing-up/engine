@@ -36,12 +36,16 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Roll out to Azure Container Apps (thorp-dash) when configured
-        if: github.ref == 'refs/heads/main' && secrets.AZURE_CREDENTIALS != ''
+        if: github.ref == 'refs/heads/main' && env.HAS_AZURE_CREDENTIALS == 'true'
+        env:
+          HAS_AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS != '' }}
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
       - name: Build ACR image and update thorp-dash
-        if: github.ref == 'refs/heads/main' && secrets.AZURE_CREDENTIALS != ''
+        if: github.ref == 'refs/heads/main' && env.HAS_AZURE_CREDENTIALS == 'true'
+        env:
+          HAS_AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS != '' }}
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           az acr build --registry acrdemitonstaging --image "thorp-dash:${SHORT_SHA}" --image thorp-dash:latest .

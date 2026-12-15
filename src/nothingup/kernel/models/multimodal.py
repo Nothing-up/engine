@@ -11,9 +11,9 @@ hardware sizing, and offline tests run without requiring `torch` installed; PyTo
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass
 from pathlib import Path
-import struct
 from typing import Any
 
 import numpy as np
