@@ -21,6 +21,14 @@ from nothingup.viable.s2_coordination import charter as s2
 from nothingup.viable.s2_coordination import lanes, leases
 from nothingup.viable.s3star_audit import charter as s3star
 
+try:
+    import fcntl  # noqa: F401
+
+    FLOCK = True
+except ImportError:  # Windows
+    FLOCK = False
+needs_flock = pytest.mark.skipif(not FLOCK, reason="the lock-file berth is an flock: POSIX only")
+
 PG = os.environ.get("NOTHINGUP_TEST_PG", "").strip()
 SQLITE_DDL = [
     "CREATE TABLE IF NOT EXISTS metasystem.s2_berth_leases (slot INTEGER PRIMARY KEY, run_id TEXT NOT NULL, holder TEXT NOT NULL, "
@@ -202,6 +210,7 @@ def test_a_lease_another_charter_took_is_said_to_be_lost(db):
 # ------------------------------------------------------------------ the berth (leases + lock files)
 
 
+@needs_flock
 def test_berth_without_a_store_is_the_lock_file_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(leases, "available", lambda: False)
     monkeypatch.setattr(s2, "lock_dir", lambda: tmp_path)
@@ -213,6 +222,7 @@ def test_berth_without_a_store_is_the_lock_file_alone(tmp_path, monkeypatch):
         assert i == 0
 
 
+@needs_flock
 def test_berth_with_a_store_holds_a_lease_and_the_lock_file(tmp_path, db, monkeypatch):
     monkeypatch.setattr(leases, "available", lambda: True)
     monkeypatch.setattr(leases, "_session", db)
@@ -224,6 +234,7 @@ def test_berth_with_a_store_holds_a_lease_and_the_lock_file(tmp_path, db, monkey
     assert leases.live_run_ids() == set()
 
 
+@needs_flock
 def test_berth_refused_by_the_lease_does_not_leave_a_lock_file_held(tmp_path, db, monkeypatch):
     monkeypatch.setattr(leases, "available", lambda: True)
     monkeypatch.setattr(leases, "_session", db)
@@ -234,6 +245,7 @@ def test_berth_refused_by_the_lease_does_not_leave_a_lock_file_held(tmp_path, db
     assert s3star._lock_files_held() == set() or "run-a" not in s3star._lock_files_held()
 
 
+@needs_flock
 def test_a_store_that_fails_lets_the_voyage_sail_on_its_lock_file(tmp_path, monkeypatch):
     monkeypatch.setattr(leases, "available", lambda: True)
     monkeypatch.setattr(s2, "lock_dir", lambda: tmp_path)
@@ -248,6 +260,7 @@ def test_a_store_that_fails_lets_the_voyage_sail_on_its_lock_file(tmp_path, monk
     assert any("lock file alone" in m for m in said)
 
 
+@needs_flock
 def test_held_berths_sees_a_lease_from_another_container(tmp_path, db, monkeypatch):
     monkeypatch.setattr(leases, "available", lambda: True)
     monkeypatch.setattr(leases, "_session", db)

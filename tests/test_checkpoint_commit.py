@@ -61,6 +61,7 @@ def pull(store):
 
 
 def test_the_torch_loops_wrapper_is_the_same_resume(home, store):
+    pytest.importorskip("resource")  # step_torch reads the process limits: POSIX only
     pytest.importorskip("torch")
     from nothingup.kernel.step_torch import _maybe_pull_cloud_checkpoint
 

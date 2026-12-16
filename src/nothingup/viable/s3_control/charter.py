@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # the house's week (23 November, Justin: the weekly cap should reset on Brisbane's Monday, not UTC's)
-BRISBANE = ZoneInfo("Australia/Brisbane")
+try:
+    BRISBANE = ZoneInfo("Australia/Brisbane")
+except ZoneInfoNotFoundError:  # a machine with no timezone database (Windows without tzdata): Brisbane keeps no daylight saving, so UTC+10 is the same clock
+    BRISBANE = timezone(timedelta(hours=10), "AEST")  # type: ignore[assignment]
 
 OVERHEAD = 1.15  # the evaluators, the scaffold's attending passes, checkpoints: over the training FLOPs
 

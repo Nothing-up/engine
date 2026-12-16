@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+
+try:  # POSIX only: the home-uplink and warm-pool locks are flocks. Windows can import this module, not sail from it
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import os
 import time
 
