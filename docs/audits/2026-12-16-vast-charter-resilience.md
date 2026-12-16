@@ -615,7 +615,7 @@ All twelve findings are implemented on the branch `audit/vast-resilience`, one c
 | 7. Faster fit-out | `de60116` | Tags, CI and image contents done. SSH multiplexing and the overlapped cargo are off by default (`ssh_multiplex`, `overlap_cargo`). The slim image is built on demand and not used |
 | 8. Time-based checkpoints | `7b8b8cc` | Done |
 | 9. Alerts that reach a person | `ae3c239` | Done; needs an email address, webhook and heartbeat URL in the deploy parameters |
-| 10. One interface for every provider | `e4cf759` | Interface, contract, spend-log columns, failover and launch command done. The warm pool and the audit's listing still read Vast's records directly |
+| 10. One interface for every provider | `e4cf759` | Interface, contract, spend-log columns and launch command done. Failover is wired through the `providers` term but is not end to end and stays inert while it is `["vast"]`: quoting does not catch a Vast outage, the lane gate and `NoKey` assume a Vast key, `GpuProvider.status()` has no callers, `int(instance)` remains in `charter.py`, `charter_poll.py` and `warm.py`, and KEDA's scale query is not keyed by provider. The audit, orphan report, re-attach and billing fold now read Vast's ships only (`d8291d1`); the warm pool still reads Vast's records directly |
 | 11. Fail fast on bad pulls | `d0a8ad1` | Done in code; the production terms below are not changed |
 | 12. Store, run-state and terms integrity | `73b9d8a` | Done in code; stale terms below are not changed |
 
