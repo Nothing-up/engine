@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import signal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -188,3 +189,121 @@ def test_an_abandoned_sailing_voyage_is_swept_as_lost(monkeypatch):
 def test_a_run_whose_status_says_it_ended_is_written_as_that_and_not_swept_again(monkeypatch):
     lost, written, _ = sweep_with(monkeypatch, [("r9", "n", "finished", 9000.0)])
     assert lost == [] and written == [("r9", "finished")]
+
+
+# ------------------------------------------------------------------ review round 2
+
+
+def run_coordinator(monkeypatch, *, held=True, loop=lambda **k: None):
+    """`thorp coordinator` with its collaborators stubbed: whether the leader lock is free, what the loop does, and the
+    record of whether the container's leases were lapsed on the way out."""
+    import sys
+    import types
+
+    from nothingup import cli
+    from nothingup.viable import store
+    from nothingup.viable.s2_coordination import lanes, notifier
+
+    for m in ("nothingup.corpus", "nothingup.eval"):  # heavy, and not what is under test
+        monkeypatch.setitem(sys.modules, m, types.ModuleType(m))
+    lapsed: list[int] = []
+    monkeypatch.setattr(cli, "_materialize_vast_ssh_keys", lambda: None)
+    monkeypatch.setattr(cli, "_lapse_leases_in_container", lambda: lapsed.append(1))
+    monkeypatch.setattr(store, "ping", lambda: None)
+    monkeypatch.setattr(notifier, "alert", lambda *a, **k: None)
+    monkeypatch.setattr(signal, "signal", lambda *a: None)  # a worker thread may not install handlers
+
+    @contextlib.contextmanager
+    def one_coordinator():
+        if not held:
+            raise lanes.AlreadyRunning("another coordinator holds the leader lock")
+        yield
+
+    monkeypatch.setattr(lanes, "one_coordinator", one_coordinator)
+    monkeypatch.setattr(lanes, "run", loop)
+    args = argparse.Namespace(keep=False, poll_seconds=5)
+    return cli, args, lapsed
+
+
+def test_a_second_coordinator_refused_by_the_leader_lock_does_not_lapse_the_live_ones_leases(monkeypatch, capsys):
+    """H2: the lapse ran in a `finally` outside the lock, so `az containerapp exec thorp coordinator` (refused with
+    AlreadyRunning) lapsed every lease of the replica's live coordinator on its way out."""
+    cli, args, lapsed = run_coordinator(monkeypatch, held=False)
+    assert cli._cmd_coordinator(args) == 1
+    assert lapsed == []
+    assert "leader lock" in capsys.readouterr().out
+
+
+def test_the_coordinator_that_holds_the_lock_lapses_its_leases_when_it_ends(monkeypatch):
+    cli, args, lapsed = run_coordinator(monkeypatch)
+    assert cli._cmd_coordinator(args) == 0 and lapsed == [1]
+
+
+def test_a_sigterm_exit_still_lapses_them(monkeypatch):
+    def term(**k):
+        raise SystemExit(0)
+
+    cli, args, lapsed = run_coordinator(monkeypatch, loop=term)
+    assert cli._cmd_coordinator(args) == 0 and lapsed == [1]
+
+
+def test_a_crashing_loop_lapses_them_too_and_the_crash_is_not_swallowed(monkeypatch):
+    def boom(**k):
+        raise RuntimeError("the loop died")
+
+    cli, args, lapsed = run_coordinator(monkeypatch, loop=boom)
+    with pytest.raises(RuntimeError, match="the loop died"):
+        cli._cmd_coordinator(args)
+    assert lapsed == [1]
+
+
+# M1: the checkpoint cadence is an S5 box setting like the others
+
+
+def test_the_checkpoint_cadence_can_be_set_in_the_box_env_term_and_reaches_the_box():
+    """The charter's own 12-minute default for a bid is a `setdefault` after the terms' box settings were carried, so an
+    operator's value was meant to win; but `validate_term` rejected the key and `_carry_box_env` dropped it."""
+    from nothingup.viable.s1_operations import charter
+    from nothingup.viable.s5_policy import charter as s5
+
+    assert "NOTHINGUP_CHECKPOINT_EVERY_MIN" in s5.BOX_ENV_KEYS
+    assert s5.validate_term("box_env", {"NOTHINGUP_CHECKPOINT_EVERY_MIN": "10"}) == []
+    box = SimpleNamespace(env={})
+    said: list[str] = []
+    charter._carry_box_env(box, {"box_env": {"NOTHINGUP_CHECKPOINT_EVERY_MIN": "10", "NOT_ALLOWED": "1"}}, said.append)
+    assert box.env == {"NOTHINGUP_CHECKPOINT_EVERY_MIN": "10"}
+    box.env.setdefault("NOTHINGUP_CHECKPOINT_EVERY_MIN", str(charter.BID_CHECKPOINT_MIN))  # what the bid default does next
+    assert box.env["NOTHINGUP_CHECKPOINT_EVERY_MIN"] == "10"
+    assert any("NOT_ALLOWED" in m for m in said)
+
+
+# H5: every Key Vault secret the coordinator and the sweep read is a dependency of theirs
+
+BICEP = Path(__file__).resolve().parents[1] / "infra" / "main.bicep"
+
+
+@pytest.mark.skipif(not BICEP.exists(), reason="the repository's infra/ is not here (the container job mounts only tests/)")
+def test_the_coordinator_and_the_sweep_wait_for_every_vault_secret_they_read():
+    """`keyVaultUrl` is a string built from the vault, so Bicep sees no dependency on the secret resources: a first deploy that
+    created a secret and the app that reads it together raced (KeyVaultSecretNotFound)."""
+    import re
+
+    text = BICEP.read_text(encoding="utf-8")
+    secret_resources = dict(re.findall(r"resource (\w+) 'Microsoft\.KeyVault/vaults/secrets@[^']+' = (?:if \(.*\) )?\{\s*parent: \w+\s*name: '([^']+)'", text))
+    by_name = {name: sym for sym, name in secret_resources.items()}
+    assert {"alert-webhook-url", "heartbeat-url", "resend-api-key", "acs-email-connection-string"} <= set(by_name), by_name
+    start = text.index("var coordinatorSecrets")
+    read = set(re.findall(r"secrets/([\w-]+)'", text[start : text.index("var coordinatorEnv", start)]))
+    assert {"alert-webhook-url", "heartbeat-url", "acs-email-connection-string"} <= read
+    for resource in ("resource coordinator 'Microsoft.App/containerApps", "resource sweepJob 'Microsoft.App/jobs"):
+        body = text[text.index(resource) :]
+        deps = body[body.index("dependsOn: [") : body.index("]", body.index("dependsOn: ["))]
+        missing = sorted(n for n in read if n in by_name and by_name[n] not in deps)
+        assert not missing, f"{resource.split()[1]} reads {missing} without depending on their secrets"
+
+
+@pytest.mark.skipif(not BICEP.exists(), reason="the repository's infra/ is not here (the container job mounts only tests/)")
+def test_the_coordinator_gets_the_acs_settings_its_alert_emails_need():
+    text = BICEP.read_text(encoding="utf-8")
+    env = text[text.index("var coordinatorEnv") : text.index("var coordinatorScaleQuery")]
+    assert "ACS_EMAIL_CONNECTION_STRING" in env and "ACS_EMAIL_SENDER" in env and "THORP_MAIL_PROVIDER" in env

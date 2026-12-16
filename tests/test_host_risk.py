@@ -282,3 +282,61 @@ def test_hires_failures_counts_the_same_hires():
     rows = timing_rows([row(i, sailed=False, total_s=20.0, ended=NOW - DAY + i) for i in range(5)] + [row(50, ended=NOW - DAY)])
     f = hires.failures("RTX 4090", rows=rows, now=NOW)
     assert (f["hires"], f["failed"]) == (6, 5)  # five fail-fast failures were not hires at all before
+
+
+# ------------------------------------------------------------------ review round 2: the ranking after the voyage's own rate
+
+
+def _own_rate(monkeypatch, tps_by_gpu):
+    from nothingup.viable.s1_operations import sea_trial
+
+    monkeypatch.setattr(sea_trial, "rate", lambda spec, gpu, rec: (tps_by_gpu[gpu], f"measured {tps_by_gpu[gpu]:,.0f} tokens/s"))
+    monkeypatch.setattr(sea_trial, "cards_of", lambda spec: 1)
+
+
+def test_a_quote_re_timed_at_the_voyages_own_rate_has_its_expected_cost_reckoned_again(monkeypatch):
+    """H9: `reprice` changed `hours` and `cost` and left `expected_cost` at the market's estimate for the faster time, and the
+    quotes were then sorted on it: a class this shape runs slowly on stayed at the top."""
+    from nothingup.viable.s1_operations import charter_quote as cq
+
+    _own_rate(monkeypatch, {"RTX 4090": 50_000.0, "A100": 200_000.0})  # the cheap class is 4x slower on this shape
+    cheap = quote_(dph=0.5, hours=5.0, gpu="RTX 4090", machine=1, tokens=3.6e9)  # priced as if it took 5 h: $2.7
+    pricey = quote_(dph=1.0, hours=5.0, gpu="A100", machine=2, tokens=3.6e9)  # 3.6e9 / 200k / 3600 = 5 h + setup: $5.35
+    hosts.annotate([cheap, pricey], [], now=NOW)
+    stale = sorted([cheap, pricey], key=lambda q: q["expected_cost"])
+    assert stale[0]["gpu"] == "RTX 4090"  # what the market believed
+    a = cq.retimed(cheap, {}, object(), 0.0, [], bid=False)
+    b = cq.retimed(pricey, {}, object(), 0.0, [], bid=False)
+    assert a["hours"] == pytest.approx(3.6e9 / 50_000 / 3600 + 0.35) and a["expected_cost"] >= a["cost"] * 0.99
+    assert a["expected_cost"] > b["expected_cost"]  # 20 h at $0.50 is $10.2: the fast class is cheaper now
+    assert sorted([a, b], key=lambda q: q["expected_cost"])[0]["gpu"] == "A100"
+
+
+def test_a_re_timed_quote_without_history_costs_what_it_now_costs(monkeypatch):
+    from nothingup.viable.s1_operations import charter_quote as cq
+
+    _own_rate(monkeypatch, {"RTX 4090": 50_000.0})
+    q = quote_(dph=0.5, hours=5.0, machine=1, tokens=3.6e9)
+    hosts.annotate([q], None, now=NOW)
+    assert q["expected_cost"] == pytest.approx(q["cost"])
+    out = cq.retimed(q, {}, object(), 0.0, None, bid=False)
+    assert out["cost"] > q["cost"] and out["expected_cost"] == pytest.approx(out["cost"]) and out["risk"] is None
+
+
+def test_a_quote_that_was_not_re_timed_is_left_as_it_was(monkeypatch):
+    from nothingup.viable.s1_operations import charter_quote as cq
+    from nothingup.viable.s1_operations import sea_trial
+
+    monkeypatch.setattr(sea_trial, "rate", lambda spec, gpu, rec: None)
+    q = quote_(dph=0.5, machine=1, tokens=3.6e9)
+    hosts.annotate([q], [], now=NOW)
+    before = dict(q)
+    assert cq.retimed(q, {}, object(), 0.0, [], bid=False) is q and q == before
+
+
+def test_a_bid_quote_keeps_its_preemption_allowance_when_the_term_is_auto():
+    """The allowance was applied only when the whole term said `bid`, so `auto` (a mix of both kinds) priced a bid as on-demand."""
+    rows = [row(1, ended=NOW - DAY)]
+    bid = hosts.annotate([quote_(dph=1.2, offer_type="bid")], rows, now=NOW, bid=False)[0]
+    od = hosts.annotate([quote_(dph=2.0)], rows, now=NOW, bid=False)[0]
+    assert bid["risk"]["preempting"] > 0.0 and od["risk"]["preempting"] == 0.0

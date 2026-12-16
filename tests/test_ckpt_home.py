@@ -207,7 +207,7 @@ def test_bring_home_pulls_checkpoints_only_when_the_bucket_cannot_stand_in(home,
     assert any(g.endswith(f"{RID}.log") for g in box.gets) and any("ledger" in g for g in box.gets)
     # and with the steps left in the bucket, what is not a step (the deferred evaluators' eval-<step> snapshots, the compile
     # cache) is still pulled: the bucket never held it
-    non_step = [kw for src, kw in box.get_kw if src == f"data/checkpoints/{RID}/" and kw.get("exclude") == ("step-*",)]
+    non_step = [kw for src, kw in box.get_kw if src == f"data/checkpoints/{RID}/" and kw.get("exclude") == ("step-*", "*.tmp")]
     assert bool(non_step) is (not need_rsync)
 
 

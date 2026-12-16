@@ -213,12 +213,28 @@ def test_a_slow_pull_that_keeps_moving_is_waited_for():
     assert clock.t - 1000.0 >= 590  # ten minutes of progress is fine
 
 
-def test_a_frozen_status_while_loading_is_released_after_five_minutes():
-    vast = FakeVast([{"actual_status": "loading", "status_msg": "Extracting layer"}])
+def test_a_frozen_status_while_loading_is_released_only_late_in_the_wait():
+    """Review round 2 (H11): five minutes was shorter than a healthy pull of the 12 GB image on the slowest allowed line, and a
+    released host is banned for seven days. The limit is most of the wait's own timeout, and never under ten minutes."""
+    for timeout, lo in ((900, 720), (600, 600), (3600, 2880)):
+        vast = FakeVast([{"actual_status": "loading", "status_msg": "Extracting layer"}])
+        clock = Clock()
+        with pytest.raises(V.HostCannotRun, match="unchanged"):
+            wait(vast, timeout=timeout, clock=clock)
+        assert lo <= clock.t - 1000.0 < lo + 20, (timeout, clock.t - 1000.0)
+
+
+def test_a_pull_whose_status_message_stands_still_for_nine_minutes_is_waited_for():
+    """The message that does not move while the layers come down is not a hung host."""
+    msgs = [{"actual_status": "loading", "status_msg": "Pulling image"}] * 54 + [RUNNING]  # 540 s of one message
+    vast = FakeVast(msgs)
     clock = Clock()
-    with pytest.raises(V.HostCannotRun, match="unchanged"):
-        wait(vast, timeout=900, clock=clock)
-    assert 300 <= clock.t - 1000.0 < 320
+    assert wait(vast, timeout=900, clock=clock)["ssh_host"] == "h"
+    assert clock.t - 1000.0 >= 530
+
+
+def test_the_frozen_limit_follows_the_wait():
+    assert V.frozen_limit(900) == 720 and V.frozen_limit(300) == V.PULL_FROZEN_S == 600 and V.frozen_limit(2400) == 1920
 
 
 # ------------------------------------------------------------------ a hedged hire

@@ -334,7 +334,7 @@ def bring_home(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, 
         # what is not a `step-N` (the deferred evaluators' `eval-<step>` snapshots and the compile cache) is never uploaded
         # to the bucket, so it still comes home: it is small beside the steps, and `thorp score` and the next hire need it
         with contextlib.suppress(Exception):
-            _get_with_retries(box, f"data/checkpoints/{rid}/", train.checkpoint_root(rid), exclude=("step-*",))
+            _get_with_retries(box, f"data/checkpoints/{rid}/", train.checkpoint_root(rid), exclude=("step-*", "*.tmp"))
     from nothingup.kernel import compile_cache
 
     compile_cache.adopt(rid, log=getattr(box, "_say", None) or _say)  # the box's compiled graphs, for the next hire

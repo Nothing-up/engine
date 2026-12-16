@@ -532,8 +532,14 @@ def _cmd_coordinator(args: argparse.Namespace) -> int:
     old_term = signal.signal(signal.SIGTERM, _on_term)
     try:
         with lanes.one_coordinator():
-            alert(f"coordinator up (pid {os.getpid()}{', --keep' if args.keep else ''})", notify=False)
-            lanes.run(until_empty=not bool(args.keep), poll_s=float(args.poll_seconds))
+            try:
+                alert(f"coordinator up (pid {os.getpid()}{', --keep' if args.keep else ''})", notify=False)
+                lanes.run(until_empty=not bool(args.keep), poll_s=float(args.poll_seconds))
+            finally:
+                # Only the coordinator that holds the leader lock may lapse the leases: a second one started in the same replica
+                # (`az containerapp exec`, a rollout overlap) is refused above, and used to lapse the live coordinator's leases
+                # on its way out, which deferred every ship at sea into `pending_reattach`.
+                _lapse_leases_in_container()
     except lanes.AlreadyRunning as exc:
         print(f"[coordinator] {exc}", flush=True)
         return 1
@@ -541,7 +547,6 @@ def _cmd_coordinator(args: argparse.Namespace) -> int:
         return int(exc.code or 0)
     finally:
         signal.signal(signal.SIGTERM, old_term)
-        _lapse_leases_in_container()
     return 0
 
 

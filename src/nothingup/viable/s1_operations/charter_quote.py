@@ -30,6 +30,7 @@ from nothingup.viable.s1_operations.vast import (
     VastError,
     VastUnreachable,
     api_key,
+    frozen_limit,
     http_status,
     http_transport,
     transient,
@@ -295,6 +296,21 @@ def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) ->
     return held if held is not None else []
 
 
+def retimed(q: dict, spec: dict, home, disk_gb: float, history: list[dict] | None, *, bid: bool = False) -> dict:
+    """`q` at the voyage's own rate (`sea_trial.reprice`), with its expected cost reckoned again on the new hours. Until 17
+    December `reprice` changed the hours and the cost and left `expected_cost` at the market's estimate, and the quotes were then
+    ranked on it: a class this shape runs slowly on kept the standing of the faster time it was priced at."""
+    out = sea_trial.reprice(q, spec, home, disk_gb)
+    if out is q:
+        return q  # not re-timed: its expected cost still matches its hours
+    from nothingup.viable.s4_intelligence import hosts
+
+    out.pop("expected_cost", None)
+    out.pop("risk", None)
+    hosts.annotate([out], history, now=time.time(), bid=bid, ckpt_h=hosts.CKPT_H)  # no history readable: the sticker, as in the market
+    return out
+
+
 def _priced_from(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) -> list[dict]:
     """One provider's quotes for this voyage, each with what the gate reads beside it (the week's spend, the
     credit, the ships out) and the terms it breaks: for the first hire and for a hire again after a dead box."""
@@ -331,10 +347,15 @@ def _priced_from(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoi
     home = None
     with contextlib.suppress(Exception):
         home = reader()
+    history = None
+    if home is not None:
+        from nothingup.viable.s4_intelligence import hosts as _hosts
+
+        history = _hosts.read_rows()  # once: the spend log is scanned for the fit-out record, not once a quote
     for i, q in enumerate(qs):
         q.update(week_spent=spent, credit=credit, instances_out=out_, tokens=p["tokens_left"], run_id=p["run_id"], cards=cards)
         if home is not None:  # the voyage's own shape and cards, where they have sailed (sea_trial.rate, 26 November)
-            qs[i] = q = sea_trial.reprice(q, spec, home, float(disk))
+            qs[i] = q = retimed(q, spec, home, float(disk), history, bid=str(t_eff.get("offer_type") or "").strip().lower() == "bid")
         q["breaks"] = s3.violations(q, t_eff)
     qs.sort(key=lambda q: float(q.get("expected_cost", q["cost"])))
     return qs
@@ -430,7 +451,7 @@ def first_running(vast, instances: list[int], timeout: float, every: float = 10.
     a poll that fails as a call can is passed over. Raises VastError when every one has dropped out or none is up by
     `timeout`; `VastUnreachable` when the last polls never reached Vast.ai (so no host was seen to fail)."""
     t0, left, last = clock(), list(instances), {}
-    watches = {i: UpWatch(clock) for i in instances}
+    watches = {i: UpWatch(clock, frozen_limit(timeout)) for i in instances}
     out: dict[int, str] = {}
     while True:
         for i in list(left):

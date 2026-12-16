@@ -366,7 +366,7 @@ class Vast:
         status message says it can never pull its image (`HostCannotRun`). Out of time with the last polls failing
         raises `VastUnreachable`, so the caller knows it never saw the host fail."""
         t0 = clock()
-        watch = UpWatch(clock)
+        watch = UpWatch(clock, frozen_limit(timeout))
         inst: dict = {}
         while True:
             try:
@@ -397,16 +397,27 @@ FATAL_STATUS = (
     "repository does not exist", "no space left", "toomanyrequests", "未获授权",
 )  # fmt: skip
 PULL_STALL_S = 180.0  # the same "Retrying in N seconds" this long: the pull is going nowhere
-PULL_FROZEN_S = 300.0  # the very same status message this long while loading
+PULL_FROZEN_S = 600.0  # the very same status message this long while loading, at the least ...
+PULL_FROZEN_SHARE = 0.8  # ... or this share of the wait's own timeout: what a healthy pull's message does is not known (see below)
 RETRYING = re.compile(r"retrying in \d+ seconds?", re.I)
+
+
+def frozen_limit(timeout: float) -> float:
+    """How long one status message may stand while an instance loads before its host is called stuck. The two signals that
+    were seen on 32 lost hires, a fatal text and a pull retrying for ever, are caught on their own; a message that merely stands
+    still is not known to be a hung pull: the box image is 12 GB, a pull on the slowest allowed line (100 Mb/s) takes over 15
+    minutes, and whether Vast.ai's message moves through it has not been read from a real pull. So this only trims the tail of
+    the wait, and a healthy host is never banned for seven days on a guess."""
+    return max(PULL_FROZEN_S, PULL_FROZEN_SHARE * float(timeout))
 
 
 class UpWatch:
     """What a wait for `running` remembers between polls of one instance: the status message's history, and
     whether the last polls reached Vast.ai at all."""
 
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=time.time, frozen_s: float = PULL_FROZEN_S):
         self.clock = clock
+        self.frozen_s = float(frozen_s)
         self.msg = ""
         self.since = clock()
         self.retry_since: float | None = None
@@ -435,7 +446,7 @@ class UpWatch:
                 raise HostCannotRun(f"instance {instance}: its image pull has been retrying for {now - self.retry_since:.0f} s: {msg.strip()[:200]}")
         else:
             self.retry_since = None
-        if msg and now - self.since >= PULL_FROZEN_S and inst.get("actual_status") in ("loading", "created"):
+        if msg and now - self.since >= self.frozen_s and inst.get("actual_status") in ("loading", "created"):
             raise HostCannotRun(f"instance {instance}: status unchanged for {now - self.since:.0f} s while loading: {msg.strip()[:200]}")
 
     def timed_out(self, instance: int, timeout: float, inst: dict) -> VastError:

@@ -15,6 +15,36 @@ from nothingup.kernel import paths
 from nothingup.viable.s1_operations.vast import ssh_route
 
 REMOTE = "/root/thorp"
+
+# The Xid lines in the kernel log: a Vast container reads the HOST's ring buffer, with old faults and other renters' cards' in it.
+# A voyage counts only the lines that are new since it launched, by the kernel's own timestamp (the count of lines is not safe: the
+# ring wraps and the count falls), falling back to the count for a line with no timestamp.
+_XID_LINES = "dmesg 2>/dev/null | grep -i 'NVRM: Xid'"
+# "<kernel seconds of the last Xid line> <how many Xid lines there are>" now: the baseline a voyage reads past
+XID_STATE_SH = _XID_LINES + r""" | awk '{ n++; if (match($0, /^\[ *[0-9.]+\]/)) t = substr($0, RSTART + 1, RLENGTH - 2) + 0 } END { printf "%.6f %d\n", t + 0, n + 0 }'"""
+# the Xid lines past the baseline in $bt (seconds) and $bn (count), the last five
+XID_NEW_SH = _XID_LINES + r""" | awk -v bt="${bt:-0}" -v bn="${bn:-0}" '{ n++; if (match($0, /^\[ *[0-9.]+\]/)) { if (substr($0, RSTART + 1, RLENGTH - 2) + 0 > bt + 0) print } else if (n > bn + 0) print }' | tail -5"""
+
+
+def launch_baseline_sh(rid: str) -> str:
+    """Written at launch, before the trainer starts: the Xid baseline and the PCI ids of the box's own cards (a card that falls
+    off the bus leaves `nvidia-smi`'s list, and its Xid must still be attributed to this box)."""
+    return (f"{XID_STATE_SH} > data/charter/{rid}.xid.base; "
+            f"(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null || true) > data/charter/{rid}.gpu.buses; ")  # fmt: skip
+
+
+def health_probe(rid: str) -> str:
+    """The health round trip: `<log age s>|<util, mem MiB;...>|<Xid lines new since the launch>|<the box's cards' PCI ids;...>`.
+    A box launched before the baseline existed (a rolling deploy) gets it now, so only faults from here on count."""
+    base, buses = f"data/charter/{rid}.xid.base", f"data/charter/{rid}.gpu.buses"
+    return (
+        f"cd {REMOTE} 2>/dev/null || true; "
+        f"now=$(date +%s); m=$(stat -c %Y data/runs/{rid}.log 2>/dev/null || echo $now); echo $((now-m)); echo '|'; "
+        "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | tr '\\n' ';'; echo '|'; "
+        f"[ -f {base} ] || {{ {XID_STATE_SH} > {base} 2>/dev/null; }}; read bt bn < {base} 2>/dev/null; "
+        f"{XID_NEW_SH}; echo '|'; "
+        f"{{ [ -s {buses} ] && cat {buses} || nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null; }} | tr '\\n' ';'; true"
+    )
 FITOUT_MINUTES = 30.0
 REFRESH_EVERY = 4
 ENV_POLL_S = 15.0
@@ -777,7 +807,7 @@ class Box:
         )
         self.sh(
             f"cd {REMOTE}; cat > {launch_sh} << 'NOTHINGUP_LAUNCH_EOF'\n{script}NOTHINGUP_LAUNCH_EOF\n"
-            f"chmod 700 {launch_sh}; (dmesg 2>/dev/null | grep -ci 'NVRM: Xid' || true) > data/charter/{rid}.xid.base; "
+            f"chmod 700 {launch_sh}; {launch_baseline_sh(rid)}"
             f"nohup ./{launch_sh} > /dev/null 2>&1 < /dev/null &",
             timeout=120,
         )
@@ -799,16 +829,7 @@ class Box:
         when ssh does not reach the box."""
         from nothingup.viable.s1_operations.watchdog import parse_health
 
-        probe = (
-            f"cd {REMOTE} 2>/dev/null || true; "
-            f"now=$(date +%s); m=$(stat -c %Y data/runs/{rid}.log 2>/dev/null || echo $now); echo $((now-m)); echo '|'; "
-            "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | tr '\\n' ';'; echo '|'; "
-            # only the Xid lines that appeared since this voyage launched (the count was written then: the kernel's ring buffer
-            # is the HOST's, and holds old faults and other renters' cards'), and this box's own cards' PCI ids to filter them by
-            f"base=$(cat data/charter/{rid}.xid.base 2>/dev/null || echo 0); "
-            "dmesg 2>/dev/null | grep -i 'NVRM: Xid' | tail -n +$((base + 1)) | tail -5; echo '|'; "
-            "nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr '\\n' ';'; true"
-        )
+        probe = health_probe(rid)
         r = self.sh(probe, check=False, timeout=60, quiet=True)
         if r.returncode != 0:
             raise BoxError(f"ssh {self.host}:{self.port} exit {r.returncode}: {(r.stderr or '').strip()[-300:]}")

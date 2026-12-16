@@ -173,7 +173,7 @@ def annotate(priced: list[dict], rows: list[dict] | None, *, now: float, bid: bo
         return priced
     win = windowed(rows, now)
     recs = records(win)
-    lam = preempt_rate(win) if bid else 0.0
+    lam = preempt_rate(win)  # applied below to a bid quote (the term's, or the quote's own: `auto` mixes the two kinds)
     cache: dict[str | None, float] = {}
     for q in priced:
         gpu = q.get("gpu")

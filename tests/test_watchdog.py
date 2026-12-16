@@ -3,12 +3,16 @@ vanished box ends the watch; a slow trainer that keeps writing is left alone."""
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from nothingup.viable.s1_operations import box as watchdog_box
 from nothingup.viable.s1_operations import charter_poll as cp
 from nothingup.viable.s1_operations import preemption, watchdog
 from nothingup.viable.s1_operations.box import Box
@@ -411,20 +415,129 @@ def test_health_output_carries_the_boxs_card_ids():
     assert wd.feed_health(info) == "gpu fault: Xid 79 in the kernel log"
 
 
-def test_the_health_probe_reads_only_xid_lines_new_since_the_launch_and_asks_for_the_cards():
+def test_the_health_probe_is_one_round_trip_built_from_the_snippets():
     box = Box.__new__(Box)
     box.host, box.port = "h", 22
     seen = []
     box.sh = lambda cmd, **kw: (seen.append(cmd), SimpleNamespace(returncode=0, stdout="3|0, 10;||", stderr=""))[1]
     box.health("abc")
-    cmd = seen[0]
-    assert "abc.xid.base" in cmd and "tail -n +$((base + 1))" in cmd and "pci.bus_id" in cmd
+    assert seen == [watchdog_box.health_probe("abc")] and "abc.xid.base" in seen[0] and "abc.gpu.buses" in seen[0]
 
 
-def test_the_launch_writes_the_xid_baseline_before_the_trainer_starts():
+def test_the_launch_writes_the_xid_baseline_and_the_cards_before_the_trainer_starts():
     box = Box.__new__(Box)
     box.host, box.port, box.user, box.env, box.groups = "h", 22, "root", {}, ("torch",)
     sent = []
     box.sh = lambda cmd, **kw: sent.append(cmd)
     box.launch("abc")
-    assert sent[0].index("abc.xid.base") < sent[0].index("nohup ./data/charter/abc.launch.sh")
+    cmd = sent[0]
+    assert cmd.index("abc.xid.base") < cmd.index("abc.gpu.buses") < cmd.index("nohup ./data/charter/abc.launch.sh")
+
+
+# ---- the shell itself, run against a fake `dmesg` and `nvidia-smi` (the review's three edge cases in the Xid probe)
+
+needs_sh = pytest.mark.skipif(sys.platform == "win32" or shutil.which("sh") is None, reason="the probe is a POSIX shell snippet")
+OLD = "[  100.100000] NVRM: Xid (PCI:0000:3b:00): 79, an old fault on this card\n"
+OTHER = "[  300.500000] NVRM: Xid (PCI:0000:af:00): 79, another renter's card\n"
+NEW_ON_1 = "[  500.900000] NVRM: Xid (PCI:0000:3c:00): 79, GPU has fallen off the bus\n"
+
+
+class FakeHost:
+    """A directory with a `dmesg` and an `nvidia-smi` the probe's shell finds first on its PATH."""
+
+    def __init__(self, tmp_path):
+        self.root = tmp_path
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "data/charter").mkdir(parents=True)
+        (tmp_path / "data/runs").mkdir(parents=True)
+        for name, body in (("dmesg", 'cat "$FAKE_DMESG"'),
+                           ("nvidia-smi", 'case "$*" in *pci.bus_id*) cat "$FAKE_BUSES";; *) echo "0, 100";; esac')):  # fmt: skip
+            f = tmp_path / "bin" / name
+            f.write_text(f"#!/bin/sh\n{body}\n")
+            f.chmod(0o755)
+        self.kernel_log("")
+        self.cards("00000000:3B:00.0", "00000000:3C:00.0")
+
+    def kernel_log(self, text: str) -> None:
+        (self.root / "dmesg.txt").write_text(text)
+
+    def cards(self, *buses: str) -> None:
+        (self.root / "buses.txt").write_text("".join(b + "\n" for b in buses))
+
+    def run(self, cmd: str) -> str:
+        env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "FAKE_DMESG": str(self.root / "dmesg.txt"),
+               "FAKE_BUSES": str(self.root / "buses.txt")}  # fmt: skip
+        r = subprocess.run(["sh", "-c", cmd], cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    def launch(self, rid="r1") -> None:
+        self.run(watchdog_box.launch_baseline_sh(rid))
+
+    def health(self, rid="r1") -> dict:
+        return watchdog.parse_health(self.run(watchdog_box.health_probe(rid)))
+
+
+@needs_sh
+def test_old_and_other_renters_xids_are_not_this_voyages(tmp_path):
+    h = FakeHost(tmp_path)
+    h.kernel_log(OLD + OTHER)
+    h.launch()
+    assert h.health()["xid_text"] == ""
+    h.kernel_log(OLD + OTHER + NEW_ON_1)
+    wd = watchdog.Watchdog()
+    assert wd.feed_health(h.health()) == "gpu fault: Xid 79 in the kernel log"
+
+
+@needs_sh
+def test_a_card_that_fell_off_the_bus_is_still_this_boxs_when_nvidia_smi_stops_listing_it(tmp_path):
+    """Review round 2: the card ids were read live, so the Xid 79 of a card that had left nvidia-smi's list was filtered out as
+    another renter's: the one fault this check exists for."""
+    h = FakeHost(tmp_path)
+    h.kernel_log(OLD)
+    h.launch()
+    h.kernel_log(OLD + NEW_ON_1)
+    h.cards("00000000:3B:00.0")  # card 1 is gone from the list
+    info = h.health()
+    assert info["buses"] == {"0000:3b:00", "0000:3c:00"}
+    assert watchdog.Watchdog().feed_health(info) == "gpu fault: Xid 79 in the kernel log"
+
+
+@needs_sh
+def test_a_wrapped_kernel_ring_buffer_does_not_hide_a_new_fault(tmp_path):
+    """Review round 2: the baseline was a count of Xid lines, so when old lines rolled off the ring the count fell below it and
+    nothing new was read for the rest of the voyage."""
+    h = FakeHost(tmp_path)
+    h.kernel_log(OLD + OTHER)  # two old lines at launch: a count baseline of 2
+    h.launch()
+    h.kernel_log(NEW_ON_1)  # both old lines rolled off; one new line is all that is left
+    assert "fallen off the bus" in h.health()["xid_text"]
+
+
+@needs_sh
+def test_a_box_launched_before_the_baseline_existed_gets_one_at_its_first_probe(tmp_path):
+    """Review round 2: attaching across a deploy (no `.xid.base`) read from line 0 and condemned the box for faults it had had
+    for days."""
+    h = FakeHost(tmp_path)
+    h.kernel_log(OLD + OTHER)
+    first = h.health()  # no launch: the file is not there
+    assert first["xid_text"] == "" and (tmp_path / "data/charter/r1.xid.base").read_text().split()[0] == "300.500000"
+    h.kernel_log(OLD + OTHER + NEW_ON_1)
+    assert "fallen off the bus" in h.health()["xid_text"]
+
+
+@needs_sh
+def test_a_kernel_log_with_no_timestamps_falls_back_to_the_count(tmp_path):
+    h = FakeHost(tmp_path)
+    h.kernel_log("NVRM: Xid (PCI:0000:3b:00): 79, old\n")
+    h.launch()
+    assert h.health()["xid_text"] == ""
+    h.kernel_log("NVRM: Xid (PCI:0000:3b:00): 79, old\nNVRM: Xid (PCI:0000:3c:00): 79, new\n")
+    assert h.health()["xid_text"].endswith("79, new")
+
+
+def test_the_cards_seen_on_any_poll_stay_this_boxs():
+    wd = watchdog.Watchdog()
+    wd.feed_health({"buses": {"0000:3b:00", "0000:3c:00"}, "xid_text": ""})
+    assert wd.feed_health({"buses": {"0000:3b:00"}, "xid_text": NEW_ON_1}) == "gpu fault: Xid 79 in the kernel log"
+    assert wd.feed_health({"buses": {"0000:3b:00"}, "xid_text": OTHER}) is None

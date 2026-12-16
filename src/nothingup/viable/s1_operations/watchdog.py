@@ -132,6 +132,7 @@ class Watchdog:
         self.progress = Progress()
         self.vast_at = started
         self.last_health: dict = {}
+        self.buses: set[str] = set()  # every card of this box ever read: one that fell off the bus is gone from nvidia-smi's list, not from here
 
     def feed_step(self, step: int | None, now: float) -> None:
         self.progress.feed(step, now)
@@ -139,7 +140,8 @@ class Watchdog:
     def feed_health(self, info: dict) -> str | None:
         """A hardware fault in a health reading, as a reason (or None)."""
         self.last_health = info or {}
-        x = fatal_xid(self.last_health.get("xid_text", ""), self.last_health.get("buses") or None)
+        self.buses |= set(self.last_health.get("buses") or ())
+        x = fatal_xid(self.last_health.get("xid_text", ""), self.buses or None)
         return f"gpu fault: Xid {x} in the kernel log" if x is not None else None
 
     def vast_due(self, now: float) -> bool:

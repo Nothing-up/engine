@@ -285,6 +285,39 @@ def test_a_local_checkpoint_older_than_the_buckets_does_not_win(home, store):
     assert got.name == "step-5000" and T.latest_checkpoint(RID).name == "step-5000"
 
 
+def test_a_corrupt_newest_bucket_step_falls_back_to_the_next_newer_than_the_disk(home, store):
+    """Review round 2: it tried only the newest step, so one that failed its checksum left the box on the stale local step
+    though an intact, newer one was in the bucket."""
+    for n in (2000, 3000):
+        commit(store, home / "src", n)
+    store._path(f"checkpoints/{RID}/step-3000/model.safetensors").write_bytes(b"torn")  # fails the manifest's sha256
+    root = T.checkpoint_root(RID)
+    write_ckpt(root, 1000)
+    got = O.pull_newer_checkpoint(store, RID, root, 1000, log=lambda *_: None)
+    assert got is not None and got.name == "step-2000"
+
+
+def test_when_every_newer_bucket_step_is_corrupt_the_local_one_is_kept(home, store):
+    for n in (2000, 3000):
+        commit(store, home / "src", n)
+        store._path(f"checkpoints/{RID}/step-{n}/model.safetensors").write_bytes(b"torn")
+    root = T.checkpoint_root(RID)
+    write_ckpt(root, 1000)
+    said: list[str] = []
+    assert O.pull_newer_checkpoint(store, RID, root, 1000, log=said.append) is None
+    assert T.latest_checkpoint(RID).name == "step-1000" and any("resuming from it" in m for m in said)
+
+
+def test_a_step_no_newer_than_the_disk_is_never_tried(home, store):
+    for n in (1000, 2000):
+        commit(store, home / "src", n)
+    store._path(f"checkpoints/{RID}/step-2000/model.safetensors").write_bytes(b"torn")
+    root = T.checkpoint_root(RID)
+    write_ckpt(root, 1000)
+    assert O.pull_newer_checkpoint(store, RID, root, 1000, log=lambda *_: None) is None  # step-1000 is the disk's own
+    assert not (root / "step-1000" / ".pulled").exists() and [p.name for p in root.iterdir()] == ["step-1000"]
+
+
 def test_a_local_checkpoint_as_new_as_the_bucket_is_kept(home, store):
     commit(store, home / "src", 1000)
     root = T.checkpoint_root(RID)

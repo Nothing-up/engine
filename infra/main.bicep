@@ -468,6 +468,12 @@ var coordinatorSecrets = concat([
     keyVaultUrl: '${vault.properties.vaultUri}secrets/resend-api-key'
     identity: coordinatorIdentity.id
   }
+] : [], !empty(acsEmailConnectionString) ? [
+  {
+    name: 'acs-email-connection-string'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/acs-email-connection-string'
+    identity: coordinatorIdentity.id
+  }
 ] : [], !empty(alertWebhookUrl) ? [
   {
     name: 'alert-webhook-url'
@@ -542,6 +548,16 @@ var coordinatorEnv = concat([
   {
     name: 'THORP_MAIL_FROM'
     value: mailFrom
+  }
+] : [], (!empty(alertEmailTo) && !empty(acsEmailSender)) ? [
+  {
+    name: 'ACS_EMAIL_SENDER'
+    value: acsEmailSender
+  }
+] : [], (!empty(alertEmailTo) && !empty(acsEmailConnectionString)) ? [
+  {
+    name: 'ACS_EMAIL_CONNECTION_STRING'
+    secretRef: 'acs-email-connection-string'
   }
 ] : [], (!empty(alertEmailTo) && !empty(resendApiKey)) ? [
   {
@@ -660,6 +676,15 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
     coordinatorKvRole
     pgUri
     coordinatorAcrPull
+    // `keyVaultUrl` is a string built from the vault, so nothing else tells Bicep these secrets must exist first: without
+    // them a first deploy that creates both raced (KeyVaultSecretNotFound)
+    acsSecret
+    resendSecret
+    alertWebhookSecret
+    heartbeatSecret
+    vastApiKeySecret
+    vastSshPrivSecret
+    hfBoxTokenSecret
   ]
 }
 
@@ -722,6 +747,15 @@ resource sweepJob 'Microsoft.App/jobs@2024-03-01' = if (deployCoordinator && dep
     coordinatorKvRole
     pgUri
     coordinatorAcrPull
+    // `keyVaultUrl` is a string built from the vault, so nothing else tells Bicep these secrets must exist first: without
+    // them a first deploy that creates both raced (KeyVaultSecretNotFound)
+    acsSecret
+    resendSecret
+    alertWebhookSecret
+    heartbeatSecret
+    vastApiKeySecret
+    vastSshPrivSecret
+    hfBoxTokenSecret
   ]
 }
 

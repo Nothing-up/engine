@@ -650,7 +650,15 @@ def pull_newer_checkpoint(store: ObjectStore, run_id: str, root: Path, local_ste
         return None
     if local_step is not None:
         log(f"the bucket holds step-{steps[-1]}, newer than this disk's step-{local_step}: resuming from the bucket's")
-    return pull_checkpoint(store, run_id, root, log, step=steps[-1])
+    for n in reversed(steps):  # newest first; one that fails its checksum is skipped for the next newer than the disk's
+        if local_step is not None and n <= local_step:
+            break
+        got = pull_checkpoint(store, run_id, root, log, step=n)
+        if got is not None:
+            return got
+    if local_step is not None:
+        log(f"no committed step newer than this disk's step-{local_step} was usable: resuming from it")
+    return None
 
 
 def committed_steps(store: ObjectStore, run_id: str) -> list[int]:
