@@ -162,10 +162,13 @@ class TrainerEngine:
             res = self.engine.step_item(item)  # type: ignore[attr-defined]
             step = int(res.extras.get("step", step + 1))
             tokens_seen = int(res.extras.get("tokens_seen", tokens_seen + int(res.tokens)))
-            if res.extras.get("deferred_sync"):
-                continue
+            # before the deferred-sync skip: with `sync_every` > 1 most steps are skipped below, and a retune left after the skip
+            # ran only where a sync step fell on a multiple of 100 (every 400th with the default 16). Every card reaches this
+            # line at the same step, so the broadcast inside it is safe
             if self.ckpt_minutes and step % train_common.CKPT_RETUNE_STEPS == 0:
                 self._retune_checkpoint_every(step, time.time())
+            if res.extras.get("deferred_sync"):
+                continue
             latest = self.engine.run_eval(step)
             recall_reason = (
                 train_common.judge_milestones(

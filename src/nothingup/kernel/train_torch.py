@@ -54,6 +54,7 @@ from nothingup.kernel.step_torch import (  # noqa: F401
     Muon,
     _flat_np,
     _maybe_pull_cloud_checkpoint,
+    _pull_newer_cloud_checkpoint,
     _strip_none,
     _tril,
     align_head_losses,
@@ -229,12 +230,14 @@ def _train_body(
 
     start, tokens_seen, wall_before = 0, 0, 0.0
     ckpt = T.latest_checkpoint(rid)
-    if ckpt is None and cloud_store is not None:
-        _maybe_pull_cloud_checkpoint(rid, cloud_store, log)
-    if ckpt is None and dist_ctx.is_distributed:
-        distributed.barrier(dist_ctx)
-    if ckpt is None:
-        ckpt = T.latest_checkpoint(rid)
+    if cloud_store is not None:
+        if ckpt is None:
+            _maybe_pull_cloud_checkpoint(rid, cloud_store, log)
+        else:  # a checkpoint carried from home may be older than what the last box committed: the newer one wins
+            _pull_newer_cloud_checkpoint(rid, cloud_store, ckpt, log)
+    if dist_ctx.is_distributed:
+        distributed.barrier(dist_ctx)  # every card reads what the main card has just pulled
+    ckpt = T.latest_checkpoint(rid)
     resumed_state: dict = {}
     seed = spec.get("seeded_from")
     inherit = None
@@ -927,7 +930,7 @@ def _train_body(
     if sync_asked > 1:
         log(f"the step's scalars are read from the GPU every {sync_every} steps (NOTHINGUP_SYNC_EVERY)" if sync_every > 1 else
             "NOTHINGUP_SYNC_EVERY is not taken: this voyage's loss reads the GPU every step")  # fmt: skip
-    every_eval, every_ckpt = int(spec["eval"]["every_steps"]), int(spec["checkpoint"]["every_steps"])
+    every_eval = int(spec["eval"]["every_steps"])
     light_every = int((spec["eval"].get("light") or {}).get("every_steps") or 0)
     pending: list[dict] = []  # the steps taken since the last sync, their scalars still on the GPU
 
@@ -936,7 +939,7 @@ def _train_body(
             return True
         return is_sync_step(
             n, sync_every=sync_every, start=start, total=total, every_eval=every_eval,
-            every_ckpt=every_ckpt, light_every=light_every, plateau_step=plateau_step,
+            every_ckpt=train_common.checkpoint_every(spec), light_every=light_every, plateau_step=plateau_step,  # read live: `every_minutes` retunes it
             stop_after=stop_after, is_distributed=dist_ctx.is_distributed, has_signal=stop.signal is not None,
         )
 

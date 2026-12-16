@@ -178,12 +178,14 @@ def test_a_bucket_that_cannot_be_listed_falls_back_to_the_local_step(home):
 class FakeBox:
     def __init__(self):
         self.gets: list[str] = []
+        self.get_kw: list[tuple[str, dict]] = []
 
     def sh(self, cmd, **kw):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def get(self, src, dst, **kw):
         self.gets.append(src)
+        self.get_kw.append((src, kw))
         return False
 
 
@@ -203,6 +205,10 @@ def test_bring_home_pulls_checkpoints_only_when_the_bucket_cannot_stand_in(home,
     assert any("stay in the bucket" in m for m in said) is (not need_rsync)
     # the logs and the ledger still come home either way
     assert any(g.endswith(f"{RID}.log") for g in box.gets) and any("ledger" in g for g in box.gets)
+    # and with the steps left in the bucket, what is not a step (the deferred evaluators' eval-<step> snapshots, the compile
+    # cache) is still pulled: the bucket never held it
+    non_step = [kw for src, kw in box.get_kw if src == f"data/checkpoints/{RID}/" and kw.get("exclude") == ("step-*",)]
+    assert bool(non_step) is (not need_rsync)
 
 
 # ------------------------------------------------------------------ pruning the bucket (opt-in)
@@ -258,3 +264,54 @@ def test_pull_checkpoint_can_ask_for_one_step(store, home):
     assert O.pull_checkpoint(store, RID, root, log=lambda *_: None, step=100).name == "step-100"
     assert O.pull_checkpoint(store, RID, root, log=lambda *_: None, step=999) is None
     assert O.pull_checkpoint(store, RID, root, log=lambda *_: None).name == "step-200"
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+
+def test_a_box_with_only_an_unfinished_checkpoint_has_nothing_to_pull(store):
+    """C10: a lone `step-100.tmp` made `need` empty and `max(need)` raised, aborting the log and ledger pull."""
+    got, why = need(store, ([], "step-100.tmp"), mid_run=False)
+    assert got is False and "no finished checkpoint" in why
+
+
+def test_the_boxs_plan_names_phase_boundaries_as_well_as_plateaus(tmp_path):
+    import shlex
+    import subprocess
+    import sys
+
+    from nothingup.viable.s1_operations import charter_poll as cp
+
+    root = tmp_path / "data" / "checkpoints" / RID
+    for name, state in (("step-100", {"plateau": True}), ("step-200", {"phase_boundary": True}), ("step-300", {}), ("step-400.tmp", {})):
+        (root / name).mkdir(parents=True)
+        (root / name / "state.json").write_text(json.dumps(state))
+    seen = {}
+
+    class B:
+        def sh(self, cmd, **kw):
+            inner = shlex.split(cmd.split(" -c ", 1)[1])[0]
+            seen["out"] = subprocess.run([sys.executable, "-c", inner], cwd=tmp_path, capture_output=True, text=True)
+            return seen["out"]
+
+    plateau, latest = cp._remote_checkpoint_plan(B(), RID)
+    assert sorted(plateau) == ["step-100", "step-200"] and latest == "step-300"
+
+
+def test_steps_not_yet_scored_come_home_with_the_voyage(store, home, monkeypatch):
+    for n in (100, 200, 300):
+        commit(store, home / "src", n)
+    monkeypatch.setattr(ckpt_home, "unscored", lambda rid: {200})
+    got = ckpt_home.fetch_home(RID, store=store, root=home / "dst" / RID, log=lambda *_: None)
+    assert sorted(d.name for d in got) == ["step-200", "step-300"]  # the newest, and the one `thorp score` still has to read
+
+
+def test_the_voyages_own_stale_checkpoint_is_not_carried_when_the_bucket_has_a_newer_one(home, monkeypatch):
+    from nothingup.viable.s1_operations import charter_poll as cp
+
+    write_ckpt(T.checkpoint_root(RID), 1000)
+    spec = {"model": {"preset": "x"}}
+    monkeypatch.setattr(ckpt_home, "home_step", lambda rid, store=None: 1000)
+    assert any("step-1000" in f for f in cp.checkpoints_carried(RID, spec, SimpleNamespace()))
+    monkeypatch.setattr(ckpt_home, "home_step", lambda rid, store=None: 5000)  # the bucket moved on while the box trained
+    assert not any(f"{RID}/step-1000" in f for f in cp.checkpoints_carried(RID, spec, SimpleNamespace()))

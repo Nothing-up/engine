@@ -64,6 +64,8 @@ def rsync_needed(box, rid: str, *, mid_run: bool, store=None, plan=None) -> tupl
             return False, f"the bucket holds {len(committed)} committed checkpoint(s) (newest step-{max(committed)})"
         return True, "the box has a checkpoint and the bucket has none committed"
     need = {n for n in (_step_of(latest), *(_step_of(p) for p in plateau)) if n is not None}
+    if not need:  # only a `step-N.tmp` still being written: no finished checkpoint to pull
+        return False, "the box has no finished checkpoint yet"
     missing = sorted(need - committed)
     if missing:
         return True, f"the bucket lacks step(s) {', '.join(map(str, missing))} the box holds"
@@ -87,6 +89,16 @@ def special_steps(store, rid: str, steps: list[int]) -> set[int]:
     return out
 
 
+def unscored(rid: str) -> set[int]:
+    """The steps whose deferred evaluators `thorp score` has not yet read (`train_common.unscored_steps`): the weights it
+    will read, so they come home with the voyage. Empty where the ledger cannot be read."""
+    with contextlib.suppress(Exception):
+        from nothingup.kernel import train_common as T
+
+        return set(T.unscored_steps(rid, T.reader()))
+    return set()
+
+
 def fetch_home(rid: str, log=print, store=None, root: Path | None = None) -> list[Path]:
     """Bring from the bucket what home reads of a voyage that has come in, after its ship is released: the newest
     committed step and every plateau and phase boundary, each only if no usable copy is here already. A local copy is a
@@ -100,7 +112,7 @@ def fetch_home(rid: str, log=print, store=None, root: Path | None = None) -> lis
         steps = object_store.committed_steps(store, rid)
         if not steps:
             return []
-        want = {steps[-1]} | special_steps(store, rid, steps[:-1])
+        want = {steps[-1]} | special_steps(store, rid, steps[:-1]) | (unscored(rid) & set(steps))
         for n in sorted(want):
             have = root / f"step-{n}"
             if have.is_dir() and object_store.verify_checkpoint_dir(have, None) is None:

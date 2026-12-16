@@ -10,7 +10,6 @@ import pytest
 
 from nothingup.kernel import object_store as O
 from nothingup.kernel import train_common as T
-from nothingup.kernel.step_torch import _maybe_pull_cloud_checkpoint
 
 RID = "r" * 40
 
@@ -57,7 +56,17 @@ def put_raw(store, step: int, files: dict[str, bytes]) -> None:
 
 
 def pull(store):
-    return _maybe_pull_cloud_checkpoint(RID, store, log=lambda *_: None)
+    """The resume, as the box runs it (step_torch's wrapper needs torch, which CI does not install: see the test below)."""
+    return O.pull_checkpoint(store, RID, T.checkpoint_root(RID), log=lambda *_: None)
+
+
+def test_the_torch_loops_wrapper_is_the_same_resume(home, store):
+    pytest.importorskip("torch")
+    from nothingup.kernel.step_torch import _maybe_pull_cloud_checkpoint
+
+    commit(store, home / "src", 100)
+    put_raw(store, 200, {"state.json": b"{}", "model.safetensors": b"x"})
+    assert _maybe_pull_cloud_checkpoint(RID, store, log=lambda *_: None).name == "step-100"
 
 
 # ------------------------------------------------------------------ resume
@@ -221,3 +230,109 @@ def test_flush_waits_longer_for_bigger_checkpoints(home, store, monkeypatch):
     monkeypatch.setattr(up, "pending_bytes", lambda: int(6e9))  # a 6 GB checkpoint at 10 MB/s, doubled, and a minute
     assert up.flush_timeout() == pytest.approx(2 * 6e9 / 10e6 + 60)
     up.close()
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+
+class RawPrefix(O.LocalObjectStore):
+    """A store whose listing is a raw string-prefix match, as Azure's `name_starts_with`, S3's `Prefix` and Hugging Face's are."""
+
+    def list_prefix(self, prefix):
+        every = [str(f.relative_to(self.root)).replace("\\", "/") for f in self.root.rglob("*") if f.is_file()]
+        return sorted(k for k in every if k.startswith(prefix))
+
+
+def test_pulling_step_100_does_not_drag_in_step_1000(home):
+    """C4: `sync_down("…/step-100")` listed by raw prefix also matched `step-1000/` and `step-10000/`, and downloaded each of
+    them into a stray subfolder (tens of GB on a real run)."""
+    store = RawPrefix(f"file://{home / 'bucket'}")
+    commit(store, home / "src", 100)
+    commit(store, home / "src", 1000)
+    root = home / "dst"
+    got = O.pull_checkpoint(store, RID, root, log=lambda *_: None, step=100)
+    assert got.name == "step-100"
+    files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+    assert files == ["step-100/model.safetensors", "step-100/optimizer.safetensors", "step-100/state.json"], files
+
+
+def test_sync_down_takes_only_the_directory(home):
+    store = RawPrefix(f"file://{home / 'bucket'}")
+    for name in ("pack", "pack-extra", "packs/inner"):
+        p = store._path(f"{name}/f.bin")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(name.encode())
+    got = store.sync_down("pack", home / "d")
+    assert [p.name for p in got] == ["f.bin"] and (home / "d" / "f.bin").read_bytes() == b"pack"
+    assert not (home / "d" / "-extra").exists() and not (home / "d" / "s").exists()
+
+
+def test_a_legacy_step_without_its_model_is_not_resumed_from(home, store):
+    """H12: `state.json` and `optimizer.safetensors` passed, and `load_master` then died on the missing weights."""
+    put_raw(store, 100, {"state.json": b"{}", "model.safetensors": b"m", "optimizer.safetensors": b"o"})
+    put_raw(store, 200, {"state.json": b"{}", "optimizer.safetensors": b"o"})
+    assert [c for c in O.resume_candidates(store, RID)] == [(100, False)]
+
+
+def test_a_local_checkpoint_older_than_the_buckets_does_not_win(home, store):
+    """C5: a re-hired box is carried home's last checkpoint, which can be thousands of steps behind what the first box committed."""
+    commit(store, home / "src", 5000)
+    root = T.checkpoint_root(RID)
+    write_ckpt(root, 1000)  # the stale copy that came aboard
+    assert T.latest_checkpoint(RID).name == "step-1000"
+    got = O.pull_newer_checkpoint(store, RID, root, 1000, log=lambda *_: None)
+    assert got.name == "step-5000" and T.latest_checkpoint(RID).name == "step-5000"
+
+
+def test_a_local_checkpoint_as_new_as_the_bucket_is_kept(home, store):
+    commit(store, home / "src", 1000)
+    root = T.checkpoint_root(RID)
+    write_ckpt(root, 1000)
+    assert O.pull_newer_checkpoint(store, RID, root, 1000, log=lambda *_: None) is None
+    assert O.pull_newer_checkpoint(store, RID, root, 2000, log=lambda *_: None) is None  # local is newer
+    assert O.pull_newer_checkpoint(O.LocalObjectStore(f"file://{home / 'empty'}"), RID, root, 1000, log=lambda *_: None) is None
+
+
+def test_an_unreadable_bucket_leaves_the_local_checkpoint_alone(home):
+    class Down:
+        uri = "x"
+
+        def list_prefix(self, p):
+            raise ConnectionError("down")
+
+    assert O.pull_newer_checkpoint(Down(), RID, T.checkpoint_root(RID), 1000, log=lambda *_: None) is None
+
+
+class FakeS3Client:
+    def __init__(self):
+        self.calls, self.fail = [], None
+
+    def delete_objects(self, Bucket, Delete):  # noqa: N803 - boto3's own argument names
+        self.calls.append((Bucket, [o["Key"] for o in Delete["Objects"]], Delete.get("Quiet")))
+        return {"Errors": [self.fail]} if self.fail else {}
+
+
+def s3_store(client):
+    st = O.S3ObjectStore("s3://bkt/pfx")
+    st._client = lambda: client  # type: ignore[method-assign]
+    return st
+
+
+def test_s3_deletes_in_batches_of_a_thousand():
+    """C9: `S3ObjectStore` inherited `delete_keys` that raised NotImplementedError: the store check, a stale marker's removal
+    and `cloud_keep_last` all failed on s3:// and R2."""
+    c = FakeS3Client()
+    s3_store(c).delete_keys([f"checkpoints/r/step-{i}/state.json" for i in range(2500)])
+    assert [len(call[1]) for call in c.calls] == [1000, 1000, 500]
+    assert c.calls[0][0] == "bkt" and c.calls[0][1][0] == "pfx/checkpoints/r/step-0/state.json" and c.calls[0][2] is True
+
+
+def test_s3_delete_of_nothing_makes_no_call_and_a_missing_key_is_no_error():
+    c = FakeS3Client()
+    s3_store(c).delete_keys([])
+    assert c.calls == []
+    c.fail = {"Code": "NoSuchKey", "Message": "gone"}
+    s3_store(c).delete_keys(["a"])  # already gone: what was asked for
+    c.fail = {"Code": "AccessDenied", "Message": "no"}
+    with pytest.raises(OSError, match="AccessDenied"):
+        s3_store(c).delete_keys(["a"])

@@ -211,6 +211,14 @@ def checkpoints_carried(rid: str, spec: dict, rec: Ledger) -> list[str]:
     for r in rids:
         # a seed named at a step carries that step (the plateau), not the parent's latest (26 November)
         ck = (seed_parent.carried_checkpoint(spec, r) if r != rid else None) or train.latest_checkpoint(r)
+        if ck and r == rid:
+            # not the voyage's own checkpoint when the bucket holds a newer committed one: the box resumes from the bucket,
+            # and a stale copy carried from home would roll the run back (the box now prefers the newer, but it need not be sent)
+            from nothingup.viable.s1_operations import ckpt_home
+
+            with contextlib.suppress(Exception):
+                if ckpt_home.home_step(rid) > int(ck.name.split("-")[1]):
+                    ck = None
         if ck:
             out += [str(f.relative_to(paths.data_dir())) for f in sorted(ck.rglob("*")) if f.is_file()]
     return out
@@ -266,7 +274,7 @@ def _remote_checkpoint_plan(box, rid: str) -> tuple[list[str], str | None] | Non
         "key=lambda p: int(p.name.split('-', 1)[1]) if p.name.split('-', 1)[1].isdigit() else -1) if root.exists() else []; "
         "plat = []; "
         "[plat.append(p.name) for p in steps if (p / 'state.json').exists() and "
-        "json.loads((p / 'state.json').read_text()).get('plateau')]; "
+        "(lambda st: st.get('plateau') or st.get('phase_boundary'))(json.loads((p / 'state.json').read_text()))]; "
         "print(json.dumps({'plateau': plat, 'latest': steps[-1].name if steps else None}))"
     )
     try:
@@ -322,7 +330,11 @@ def bring_home(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, 
     else:
         # 16 December (audit finding 5): the bucket has them. Nothing crosses Vast's line while the GPU waits; what home
         # reads is fetched from the bucket after the ship is released (`ckpt_home.fetch_home`).
-        say(f"charter: checkpoints stay in the bucket, none pulled over Vast's line: {why}")
+        say(f"charter: step checkpoints stay in the bucket, none pulled over Vast's line: {why}")
+        # what is not a `step-N` (the deferred evaluators' `eval-<step>` snapshots and the compile cache) is never uploaded
+        # to the bucket, so it still comes home: it is small beside the steps, and `thorp score` and the next hire need it
+        with contextlib.suppress(Exception):
+            _get_with_retries(box, f"data/checkpoints/{rid}/", train.checkpoint_root(rid), exclude=("step-*",))
     from nothingup.kernel import compile_cache
 
     compile_cache.adopt(rid, log=getattr(box, "_say", None) or _say)  # the box's compiled graphs, for the next hire
@@ -805,6 +817,13 @@ def _deadline(hire: dict, t: dict) -> float:
     return float(hire["started"]) + float(hire["quote_hours"]) * float(t["overrun"]) * 3600
 
 
+def ended_well(status: str) -> bool:
+    """Whether a voyage's last words are a good ending for a process exit code: home, or brought home at its deadline. A box
+    that failed, was lost, came in unfinished, or whose voyage was written off is not."""
+    s_ = str(status or "")
+    return s_ in ("home", "overran") or s_.startswith("stopped")
+
+
 def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = None, log=_say, sleep=time.sleep,
            poll_s: float = 60.0) -> dict:  # fmt: skip
     """Take up a ship that is still hired though its charter is gone (11 November): the polling, the pulls,
@@ -837,6 +856,8 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
         deadline = _deadline(hire, t)
         start, commit = int(hire.get("start_step") or 0), hire.get("commit") or train.git_commit()
         box = (box_factory or (lambda i: Box(i["ssh_host"], i["ssh_port"])))(inst)
+        if t.get("ssh_multiplex") and hasattr(box, "enable_multiplex"):
+            box.enable_multiplex()
         with contextlib.suppress(Exception):
             box.log = log
         s2.note(rid, event="attached", instance=instance)
@@ -853,7 +874,8 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
         status, counts = "lost", {}
         with _recallable(log) as guard:
             try:
-                status, counts = _watch(box, rid, start, rec, hire, commit, deadline, log, sleep, poll_s)
+                status, counts = _watch(box, rid, start, rec, hire, commit, deadline, log, sleep, poll_s, vast=vast,
+                                        offer_type=str(hire.get("offer_type") or "on-demand"))  # as `sail` watches: Vast is asked, not only ssh
                 _phase(instance, "home")
                 counts = _last_pull(box, rid, start, rec, hire, commit, log, sleep)
                 _register_home(rec, rid, log)
@@ -867,6 +889,10 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
                 raise
             finally:
                 guard.closing()
+                with contextlib.suppress(Exception):  # the scoped store credentials leave the box with it, as `sail` removes them
+                    from nothingup.viable.s1_operations import box as box_mod
+
+                    box_mod.cleanup_box_store_env(box, rid)
                 ended, _ = _release(vast, hire, status, rec, log)
     from nothingup.viable.s1_operations import ckpt_home
 

@@ -464,6 +464,14 @@ def save_checkpoint(rid: str, step: int, master: dict, opt: AdamW, state: dict, 
     return save_checkpoint_flat(rid, step, master_np, flat, state, ema_np=ema_np)
 
 
+def _pull_newer_cloud_checkpoint(rid: str, cloud_store, local, log):
+    """With a checkpoint already on this disk: the bucket's newest committed step when it is newer (`object_store.pull_newer_checkpoint`)."""
+    if cloud_store is None:
+        return None
+    n = int(local.name.split("-")[1]) if local is not None else None
+    return object_store.pull_newer_checkpoint(cloud_store, rid, T.checkpoint_root(rid), n, log)
+
+
 def _maybe_pull_cloud_checkpoint(rid: str, cloud_store, log):
     """If no local checkpoint exists, take the newest usable one from the bucket (`object_store.pull_checkpoint`:
     committed steps only, verified, falling back one step at a time)."""

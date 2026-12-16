@@ -195,3 +195,62 @@ def test_without_the_minutes_the_loop_saves_as_it_always_did(monkeypatch, tmp_pa
     TrainerEngine(run_id="r" * 40, spec=sp, engine=FakeEngine(), total_steps=700, loader=iter(range(1, 701)), rec=MagicMock(),
                   log=lambda s: None, is_main=True).run_voyage()  # fmt: skip
     assert saved == [250, 500, 700]
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+
+def test_the_loop_retunes_even_when_most_steps_are_deferred(monkeypatch, tmp_path):
+    """C3: with the default `sync_every` of 16 most steps return `deferred_sync` and the loop skips them. The retune used to sit
+    after that skip, so it ran only on a sync step that fell on a multiple of 100 (every 400th), and the interval the clock
+    set was never one the engine would sync on."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from nothingup.kernel import trainer as trainer_mod
+
+    now = [1_000_000.0]
+    monkeypatch.setattr(trainer_mod, "time", SimpleNamespace(time=lambda: now[0]))
+    saved: list[int] = []
+    sp = {"checkpoint": {"every_steps": 1000, "every_minutes": 12}, "eval": {"every_steps": 10_000}}
+
+    class DeferringEngine:
+        """Like the torch engine: a step is a sync step only at a multiple of `sync_every`, the last step, or a checkpoint step
+        at the interval in force now (`checkpoint_every`)."""
+
+        def step_item(self, item):
+            now[0] += 2.0
+            sync = item % 16 == 0 or item == 700 or item % T.checkpoint_every(sp) == 0
+            return SimpleNamespace(extras={"step": item, "tokens_seen": item * 1000, **({} if sync else {"deferred_sync": 1.0})}, tokens=1000)
+
+        def run_eval(self, step):
+            return {}
+
+        def save_checkpoint(self, step, tokens_seen, wall, **kw):
+            saved.append(step)
+            return tmp_path / f"step-{step}"
+
+    monkeypatch.setattr(T, "end_finished", lambda *a, **k: {"status": "finished"})
+    monkeypatch.setattr(T, "judge_milestones", lambda *a, **k: None)
+    monkeypatch.setattr(T, "read_voyage", lambda *a, **k: None)
+    TrainerEngine(run_id="r" * 40, spec=sp, engine=DeferringEngine(), total_steps=700, loader=iter(range(1, 701)), rec=MagicMock(),
+                  log=lambda s: None, is_main=True).run_voyage()  # fmt: skip
+    assert saved == [360, 700]  # steps 100 and 200 are deferred steps, and still read the pace
+
+
+def test_the_torch_loop_reads_the_interval_live():
+    """C3: `train_torch` captured `every_steps` once, so `is_sync_step` never knew the interval the clock set. It cannot be
+    imported without torch, so the line is read."""
+    from pathlib import Path
+
+    text = (Path(T.__file__).parent / "train_torch.py").read_text()
+    assert "every_ckpt=train_common.checkpoint_every(spec)" in text and 'int(spec["checkpoint"]["every_steps"])' not in text
+
+
+def test_a_sync_step_falls_on_the_effective_interval():
+    import re
+    from pathlib import Path
+
+    src = (Path(T.__file__).parent / "step_torch.py").read_text()
+    body = src[src.index("def is_sync_step(") :]
+    assert re.search(r"n % every_ckpt == 0", body), "is_sync_step no longer syncs on the checkpoint interval it is given"

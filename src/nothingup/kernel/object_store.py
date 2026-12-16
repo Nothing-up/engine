@@ -115,7 +115,9 @@ class ObjectStore:
         local_dir = Path(local_dir)
         local_dir.mkdir(parents=True, exist_ok=True)
         pfx = prefix.strip("/")
-        keys = self.list_prefix(pfx)
+        # the directory `pfx/`, not the string `pfx`: a listing by raw prefix (Azure, S3, Hugging Face) of `step-100` also
+        # returns every key of `step-1000/` and `step-10000/`, and each of those was downloaded into a stray subfolder
+        keys = [k for k in self.list_prefix(pfx + "/" if pfx else "") if not pfx or k.startswith(pfx + "/")]
         # Check manifest sha256 map if available locally to skip redundant downloads (e.g. cached volume)
         known_sha: dict[str, str] = {}
         mf = local_dir / "manifest.json"
@@ -333,6 +335,17 @@ class S3ObjectStore(ObjectStore):
         k = self._join(key)
         return f"{self.prefix}/{k}" if self.prefix else k
 
+    def delete_keys(self, keys: list[str]) -> None:
+        """Deleted for good, 1,000 to a call (S3's limit); a key already gone is no error. Until 16 December this store had
+        none, so the store check, a stale `_COMPLETE` marker's removal and `cloud_keep_last` all failed on s3:// and R2."""
+        client = self._client()
+        for i in range(0, len(keys), 1000):
+            batch = keys[i : i + 1000]
+            res = client.delete_objects(Bucket=self.bucket, Delete={"Objects": [{"Key": self._key(k)} for k in batch], "Quiet": True})
+            errs = [e for e in (res or {}).get("Errors") or [] if e.get("Code") not in ("NoSuchKey",)]
+            if errs:
+                raise OSError(f"s3 delete failed for {len(errs)} key(s): {errs[0].get('Code')} {errs[0].get('Message')}")
+
     def _client(self):
         if self._s3 is not None:
             return self._s3
@@ -501,7 +514,7 @@ def open_store(uri: str | None = None) -> ObjectStore | None:
 # step at a time.
 
 COMPLETE_MARKER = "_COMPLETE"
-LEGACY_REQUIRED = ("state.json", "optimizer.safetensors")  # a step written before the marker existed
+LEGACY_REQUIRED = ("state.json", "optimizer.safetensors", "model.safetensors")  # a step written before the marker existed
 UPLOAD_FLOOR_BPS = 10e6  # the slowest uplink a flush plans for: 10 MB/s
 UPLOAD_RETRY_DELAYS = (2.0, 8.0, 30.0)  # seconds before each retry of a failed checkpoint upload
 
@@ -621,6 +634,23 @@ def pull_checkpoint(store: ObjectStore, run_id: str, root: Path, log=print, step
     if candidates:
         log("no cloud checkpoint was usable" + ("" if step is not None else ": starting from the beginning"))
     return None
+
+
+def pull_newer_checkpoint(store: ObjectStore, run_id: str, root: Path, local_step: int | None, log=print) -> Path | None:
+    """Bring the bucket's newest committed step into `root` when it is newer than the checkpoint already on this disk
+    (`local_step`, or None for none), and return it; None when the local one is as new or newer, or the bucket has nothing
+    newer. A box resumed after a preemption is carried the home's last checkpoint, which can be thousands of steps older than
+    what the first box committed to the bucket: resuming from it would roll the run back and overwrite newer checkpoints."""
+    try:
+        steps = committed_steps(store, run_id)
+    except Exception as e:  # noqa: BLE001
+        log(f"cloud checkpoint lookup skipped ({e.__class__.__name__}: {e})")
+        return None
+    if not steps or (local_step is not None and steps[-1] <= local_step):
+        return None
+    if local_step is not None:
+        log(f"the bucket holds step-{steps[-1]}, newer than this disk's step-{local_step}: resuming from the bucket's")
+    return pull_checkpoint(store, run_id, root, log, step=steps[-1])
 
 
 def committed_steps(store: ObjectStore, run_id: str) -> list[int]:
