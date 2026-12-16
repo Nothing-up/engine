@@ -128,6 +128,18 @@ def live(*, session=None, now=time.time) -> list[dict]:
     return [{"slot": r[0], "run_id": r[1], "holder": r[2], "expires_at": float(r[3])} for r in rows]
 
 
+def lapsed_since(run_id: str, *, session=None, now=time.time) -> float | None:
+    """When the lease on `run_id` lapsed, if its row is still there (a row stays until another charter takes its slot)
+    and it has lapsed; None for a live lease, or none on record. The S3* sweep's money alarm reads how long a ship has
+    gone unwatched from this."""
+    session = session or _session
+    with session() as s:
+        row = s.execute(text(f"select expires_at from {TABLE} where run_id = :rid"), {"rid": run_id}).first()
+    if row is None or float(row[0]) >= float(now()):
+        return None
+    return float(row[0])
+
+
 def live_run_ids(**kw) -> set[str]:
     return {r["run_id"] for r in live(**kw)}
 

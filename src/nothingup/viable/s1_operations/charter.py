@@ -83,6 +83,7 @@ from nothingup.viable.s1_operations.vast import (
     API_FAULT,
     HostCannotRun,
     NoKey,
+    Vast,  # noqa: F401  (re-exported: the coordinator's orphan check and the S3* sweep build their client from `charter.Vast`)
     VastError,
     VastUnreachable,
 )
@@ -649,6 +650,8 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                     if preemptions > preemption.MAX_PREEMPTIONS:
                         raise failure
                     oid = failure.offer_id or q.get("offer_id")
+                    if getattr(failure, "penalize_host", False):  # a box that failed on its own is set aside, not just re-hired
+                        avoid |= avoid_keys(oid, getattr(failure, "machine_id", None) or q.get("machine_id"))
                     now_ts = time.time()
                     if oid is not None:
                         prev_ts = preempt_times.get(int(oid))
@@ -1045,11 +1048,12 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             trial = sea_trial.Trial(spec, q, p, t, rec, hire, refuse_slow=refuse_slow, log=log)
             status, counts = _watch(
                 box, rid, p["start"], rec, hire, commit, deadline, log, sleep, poll_s,
-                trial=trial, vast=vast, offer_type=str(t.get("offer_type") or "on-demand"),
+                trial=trial, vast=vast, offer_type=str(q.get("offer_type") or "on-demand"),  # the hire's own kind (`auto` is only the term)
                 batch_tokens=int((spec.get("optim") or {}).get("batch_tokens") or 0) or None,
             )
-            if status.startswith("preempted"):
-                raise Preempted(status, offer_id=q.get("offer_id"), machine_id=q.get("machine_id"))
+            if status.startswith(("preempted", "host lost")):
+                cls = preemption.HostLost if status.startswith("host lost") else Preempted
+                raise cls(status, offer_id=q.get("offer_id"), machine_id=q.get("machine_id"))
             if status == "slow host":
                 raise SlowHost(f"its sea trial read {trial.tps:,.0f} tokens/s, under {sea_trial.slow_at():.0%} of "
                                f"{trial.best[0]:,.0f} ({trial.best[1]})")  # fmt: skip

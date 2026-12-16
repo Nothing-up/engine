@@ -28,6 +28,14 @@ class Preempted(RuntimeError):
         self.machine_id = machine_id
 
 
+class HostLost(Preempted):
+    """A box that was not taken back by the market but failed or vanished on its own: an on-demand instance gone offline,
+    stopped or deleted at Vast, or a card reporting a hardware fault. Re-hired like a preemption (the voyage resumes from
+    its last checkpoint), but the host is set aside (`penalize_host`) and avoided for the next hire."""
+
+    penalize_host: bool = True
+
+
 def is_preempted_instance(inst: dict | None, offer_type: str = "bid") -> tuple[bool, str]:
     """Return `(True, reason)` when `vast.show(instance_id)` indicates market eviction / stop."""
     if inst is None:
@@ -42,11 +50,26 @@ def is_preempted_instance(inst: dict | None, offer_type: str = "bid") -> tuple[b
 
 
 def detect_preemption(vast, instance_id: int, offer_type: str = "bid") -> tuple[bool, str]:
-    """Poll `vast.show(instance_id)` safely and classify whether the box was preempted."""
+    """Poll `vast.show(instance_id)` safely and classify whether the box was preempted or lost. A 404 is a definite
+    answer (the instance is gone: released by hand, evicted, or removed for want of credit); any other failure to ask
+    is "not known", and the watch asks again."""
     if vast is None:
         return False, ""
     try:
         inst = vast.show(instance_id)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        from nothingup.viable.s1_operations.vast import http_status
+
+        if http_status(e) == 404:
+            return True, "instance gone at Vast (404)"
         return False, ""
     return is_preempted_instance(inst, offer_type=offer_type)
+
+
+def lost_kind(offer_type: str, reason: str) -> str:
+    """How a lost box is told apart (16 December, audit finding 4). An interruptible box the market took back is the
+    market's doing (`preempted`, the host is not blamed). Anything else is the host's: an on-demand box that went
+    offline, stopped or vanished, or a card that failed (`host lost`, the host is set aside)."""
+    if offer_type == "bid" and not reason.startswith(("gpu fault", "instance gone")):
+        return "preempted"
+    return "host lost"

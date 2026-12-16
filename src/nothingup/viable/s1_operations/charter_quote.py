@@ -344,7 +344,8 @@ def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now:
         slow = str(r.get("status") or "").startswith("slow host")  # its sea trial read it short (26 November)
         said = f"{r.get('why') or ''} {r.get('error') or ''} {r.get('status') or ''}"
         cuda = any(sig in said for sig in host_fault)  # a host-attributable fault, wherever it happened
-        if r.get("event") != "released" or (r.get("failed_in") not in BOX_PHASES and not slow and not cuda):
+        lost = "host lost" in said  # an on-demand box that went away, or a card that failed, at sea (16 December)
+        if r.get("event") != "released" or (r.get("failed_in") not in BOX_PHASES and not slow and not cuda and not lost):
             continue
         if str(r.get("status") or "").startswith(("recalled", "hedged")):  # we stopped it: the host did not fail
             continue

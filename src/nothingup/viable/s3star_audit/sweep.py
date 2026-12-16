@@ -21,6 +21,8 @@ import json
 import sys
 import time
 
+MONEY_ALARM_MIN = 15.0  # minutes a ship may bill with no charter watching it before a person is told
+
 
 def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
     """Run one independent S3* audit sweep across S2, S1 run states, and Vast.ai hires."""
@@ -56,7 +58,9 @@ def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
         if not coord.get("running") and pending:
             msg = f"S3*: no coordinator is holding the leader lock while {len(pending)} line(s) are pending in metasystem.s2_queue_lines"
             log(msg)
-            lanes.alert(msg, kind="coordinator_down", severity="critical")
+            lanes.alert(msg, kind="coordinator_down", severity="critical", dedupe="coordinator_down",
+                        action="check the thorp-coordinator Container App (az containerapp logs show -n thorp-coordinator -g <group>) "
+                               "and restart its revision; the next one re-attaches every ship still out")  # fmt: skip
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"coordinator check: {e}")
 
@@ -76,13 +80,32 @@ def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
             out["orphans"] = list(res.get("orphans") or [])
             out["released"] = list(res.get("released") or [])
             out["ghosts"] = list(res.get("ghosts") or [])
-            for oid in out["orphans"]:
-                verb = "released" if oid in out["released"] else "NOT released (S5 auto_release_orphans is off)"
+            from nothingup.viable.s2_coordination import leases
+
+            for o in res.get("listed") or []:
+                oid = int(o["id"])
+                if oid not in out["orphans"]:
+                    continue
+                verb = "released" if oid in out["released"] else "NOT released (S5 auto_release_orphans is off, or it is inside its deadline)"
+                run = str(o.get("label") or "")[len("thorp:"):]
+                # the money alarm: billing with no live charter for a while. A lapsed lease says since when; a ship with
+                # none is dated from its start. A few minutes without one is a restart being taken up again.
+                since = None
+                with contextlib.suppress(Exception):
+                    since = leases.lapsed_since(run) if leases.available() else None
+                since = since or float(o.get("start_date") or 0.0) or now
+                idle_min = (now - since) / 60
+                if oid not in out["released"] and idle_min < MONEY_ALARM_MIN:
+                    continue
+                dph = float(o.get("dph") or 0.0)
                 lanes.alert(
-                    f"S3*: orphan Vast instance {oid} found with no berth held ({verb})",
+                    f"S3*: instance {oid} ({o.get('label')}) has been billing ${dph:.2f}/h with no charter watching it for "
+                    f"{idle_min:.0f} min ({verb})",
                     kind="orphan",
                     severity="error",
                     lane="vast",
+                    dedupe=f"orphan-{oid}",
+                    action=f"thorp charter attach {run}  (takes the voyage up again), or thorp charter audit --release-orphans",
                 )
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"charter audit: {e}")
@@ -114,6 +137,13 @@ def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
 
         close_reader()
 
+    # the dead man's switch: an uptime monitor expects this every few minutes, so a sweep that has stopped (or a platform
+    # that no longer runs it) is itself an alert. Not sent when the sweep's own steps failed.
+    if not out["errors"]:
+        with contextlib.suppress(Exception):
+            from nothingup.viable.s2_coordination import notifier
+
+            out["heartbeat"] = notifier.heartbeat()
     return out
 
 

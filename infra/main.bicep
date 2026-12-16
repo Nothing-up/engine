@@ -109,6 +109,17 @@ param deploySweepJob bool = true
 @description('Cron schedule (UTC) of the S3* sweep job.')
 param sweepCron string = '*/5 * * * *'
 
+@description('Where the coordinator and the S3* sweep email alerts that need a person (error or critical: an unreleased ship, a paused lane, a coordinator that is down). Needs a mail provider (resendApiKey, acsEmailConnectionString). Empty: no email.')
+param alertEmailTo string = ''
+
+@secure()
+@description('A webhook URL (Slack incoming webhook, Better Stack, ...) that takes the same alerts as a JSON POST. Stored in Key Vault. Empty: no webhook.')
+param alertWebhookUrl string = ''
+
+@secure()
+@description('An uptime monitor heartbeat URL the S3* sweep pings after each run; the monitor alerts when the pings stop. Stored in Key Vault. Empty: no heartbeat.')
+param heartbeatUrl string = ''
+
 @secure()
 @description('Vast.ai API key for cloud GPU chartering (stored in Key Vault when provided; mounted ONLY on thorp-coordinator, never thorp-dash).')
 param vastApiKey string = ''
@@ -183,6 +194,22 @@ resource resendSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empt
   name: 'resend-api-key'
   properties: {
     value: resendApiKey
+  }
+}
+
+resource alertWebhookSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(alertWebhookUrl)) {
+  parent: vault
+  name: 'alert-webhook-url'
+  properties: {
+    value: alertWebhookUrl
+  }
+}
+
+resource heartbeatSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(heartbeatUrl)) {
+  parent: vault
+  name: 'heartbeat-url'
+  properties: {
+    value: heartbeatUrl
   }
 }
 
@@ -435,6 +462,24 @@ var coordinatorSecrets = concat([
     keyVaultUrl: '${vault.properties.vaultUri}secrets/hf-box-token'
     identity: coordinatorIdentity.id
   }
+] : [], !empty(resendApiKey) ? [
+  {
+    name: 'resend-api-key'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/resend-api-key'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(alertWebhookUrl) ? [
+  {
+    name: 'alert-webhook-url'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/alert-webhook-url'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(heartbeatUrl) ? [
+  {
+    name: 'heartbeat-url'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/heartbeat-url'
+    identity: coordinatorIdentity.id
+  }
 ] : [])
 var coordinatorEnv = concat([
   {
@@ -484,6 +529,34 @@ var coordinatorEnv = concat([
   {
     name: 'NOTHINGUP_BOX_HF_TOKEN'
     secretRef: 'hf-box-token'
+  }
+] : [], !empty(alertEmailTo) ? [
+  {
+    name: 'NOTHINGUP_ALERT_EMAIL_TO'
+    value: alertEmailTo
+  }
+  {
+    name: 'THORP_MAIL_PROVIDER'
+    value: mailProvider
+  }
+  {
+    name: 'THORP_MAIL_FROM'
+    value: mailFrom
+  }
+] : [], (!empty(alertEmailTo) && !empty(resendApiKey)) ? [
+  {
+    name: 'RESEND_API_KEY'
+    secretRef: 'resend-api-key'
+  }
+] : [], !empty(alertWebhookUrl) ? [
+  {
+    name: 'NOTHINGUP_ALERT_WEBHOOK_URL'
+    secretRef: 'alert-webhook-url'
+  }
+] : [], !empty(heartbeatUrl) ? [
+  {
+    name: 'NOTHINGUP_HEARTBEAT_URL'
+    secretRef: 'heartbeat-url'
   }
 ] : [])
 // What keeps the coordinator running: a queued line, a voyage at sea, or a hired ship still billing (a hire in the

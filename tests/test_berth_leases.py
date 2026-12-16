@@ -546,8 +546,11 @@ def test_the_leader_lock_probe_gives_the_lock_back():
     assert supervisor.coordinator_up(lambda: (_ for _ in ()).throw(OSError("down"))) is None
 
 
-def test_one_thread_cannot_hold_a_berth_twice(db):
-    """Two charters starting together for different runs each get their own slot."""
+def test_two_charters_starting_together_each_get_their_own_berth(db, request):
+    """Two charters starting together for different runs each get their own slot (the race is Postgres's to settle: a
+    single in-memory SQLite connection is not shared between threads)."""
+    if request.node.callspec.params["db"] != "postgres":
+        pytest.skip("needs Postgres (set NOTHINGUP_TEST_PG)")
     got: list[int] = []
     lock = threading.Lock()
 

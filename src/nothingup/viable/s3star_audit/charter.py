@@ -130,7 +130,7 @@ def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -
     t = s5.terms()
     return {
         "billed": folded,
-        "listed": [{"id": i["id"], "label": i["label"], "status": i.get("actual_status"), "dph": i.get("dph_total")} for i in listed],
+        "listed": [{"id": i["id"], "label": i["label"], "status": i.get("actual_status"), "dph": i.get("dph_total"), "start_date": i.get("start_date")} for i in listed],
         "orphans": [int(o["id"]) for o in orphans],
         "released": released,
         "held_back": held_back,

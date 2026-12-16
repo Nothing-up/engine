@@ -569,7 +569,10 @@ def report_orphans(say, told: set, make_vast=None, now: float | None = None) -> 
                     kind="orphan",
                     severity="error",
                     lane="vast",
-                )
+                    dedupe=f"orphan-{h['instance']}",
+                    action=f"thorp charter attach {h.get('run_id')}  (takes the voyage up again), or "
+                           f"thorp charter audit --release-orphans  (releases instance {h['instance']})",
+                )  # fmt: skip
                 said.append(int(h["instance"]))
         return said
     except Exception as e:  # noqa: BLE001 - a look at the market must never stop the queue

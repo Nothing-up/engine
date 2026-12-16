@@ -1,0 +1,323 @@
+"""The at-sea watchdog (16 December audit, finding 4): a stuck trainer is restarted, then failed; a failing card or a
+vanished box ends the watch; a slow trainer that keeps writing is left alone."""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from nothingup.viable.s1_operations import charter_poll as cp
+from nothingup.viable.s1_operations import preemption, watchdog
+from nothingup.viable.s1_operations.box import Box
+from nothingup.viable.s1_operations.charter_quote import avoided_now
+from nothingup.viable.s1_operations.vast import VastError
+
+# ------------------------------------------------------------------ the pieces
+
+
+def test_health_output_is_read():
+    info = watchdog.parse_health("42|97, 20480;96, 20410;|NVRM: Xid (PCI:0000:3b:00): 79, pid=1, GPU has fallen off the bus.")
+    assert info["log_age_s"] == 42 and info["gpus"] == [(97, 20480), (96, 20410)]
+    assert watchdog.fatal_xid(info["xid_text"]) == 79
+    assert watchdog.parse_health("||") == {"gpus": [], "xid_text": ""}
+    assert watchdog.parse_health("") == {"gpus": [], "xid_text": ""}
+
+
+def test_only_hardware_xids_are_fatal():
+    assert watchdog.fatal_xid("NVRM: Xid (PCI:0000:01:00): 13, Graphics Exception") is None  # the application's own
+    assert watchdog.fatal_xid("NVRM: Xid (PCI:0000:01:00): 31, pid=9, MMU Fault") is None
+    assert watchdog.fatal_xid("NVRM: Xid (PCI:0:1): 13, x\nNVRM: Xid (PCI:0:1): 48, DBE") == 48
+    assert watchdog.fatal_xid("") is None
+
+
+def steady(p: watchdog.Progress, start=1000.0, step_s=2.0, polls=20, every=30.0):
+    t, step = start, 0
+    for _ in range(polls):
+        p.feed(step, t)
+        t += every
+        step += int(every / step_s)
+    return t
+
+
+def test_a_steady_trainer_is_never_stuck():
+    wd = watchdog.Watchdog()
+    t = steady(wd.progress)
+    assert wd.progress.median_step_s() == pytest.approx(2.0) and wd.stalled(t) is None
+
+
+def test_no_step_for_ten_minutes_is_stuck_and_less_is_not():
+    wd = watchdog.Watchdog()
+    t = steady(wd.progress)
+    assert wd.stalled(t + 500) is None
+    why = wd.stalled(t + 700)
+    assert why and "no new step for" in why and "limit 10 min" in why
+
+
+def test_a_trainer_still_writing_its_log_is_slow_not_stuck():
+    wd = watchdog.Watchdog()
+    t = steady(wd.progress)
+    wd.feed_health({"log_age_s": 30, "gpus": [(100, 20000)], "xid_text": ""})
+    assert wd.stalled(t + 5000) is None
+    wd.feed_health({"log_age_s": 5000, "gpus": [(100, 20000)], "xid_text": ""})
+    assert "cards at 100%" in wd.stalled(t + 5000)
+
+
+def test_a_long_save_or_evaluation_widens_the_limit():
+    wd = watchdog.Watchdog()
+    t = steady(wd.progress)
+    wd.progress.feed(wd.progress.step, t + 899)  # seen still
+    wd.progress.feed(wd.progress.step + 15, t + 900)  # and moved on after a 15-minute evaluation
+    assert wd.progress.longest_pause >= 800
+    assert wd.progress.threshold_s() > 800
+    assert wd.stalled(t + 900 + 700) is None  # a pause the run has shown it takes is not called stuck
+
+
+def test_a_restart_restarts_the_clock():
+    wd = watchdog.Watchdog()
+    t = steady(wd.progress)
+    wd.progress.reset(t + 1000)
+    assert wd.stalled(t + 1100) is None and wd.progress.step is None
+    wd.feed_step(10, t + 1200)  # the trainer is back, from an earlier step
+    assert wd.stalled(t + 1300) is None
+
+
+def test_vast_is_asked_every_five_minutes():
+    wd = watchdog.Watchdog(started=1000.0)
+    assert not wd.vast_due(1100) and wd.vast_due(1300)
+    assert not wd.vast_due(1400) and wd.vast_due(1600)
+
+
+def test_a_gpu_fault_is_a_reason_before_any_stall():
+    wd = watchdog.Watchdog()
+    assert wd.feed_health({"xid_text": "NVRM: Xid (PCI:0:1): 79, fell off the bus", "gpus": []}) == "gpu fault: Xid 79 in the kernel log"
+    assert wd.feed_health({"xid_text": "", "gpus": [(0, 0)]}) is None
+
+
+# ------------------------------------------------------------------ what a lost box is called
+
+
+def test_a_taken_back_bid_is_a_preemption_and_anything_else_the_hosts():
+    assert preemption.lost_kind("bid", "actual_status=exited") == "preempted"
+    assert preemption.lost_kind("bid", "intended_status=stopped") == "preempted"
+    assert preemption.lost_kind("on-demand", "actual_status=offline") == "host lost"
+    assert preemption.lost_kind("bid", "instance gone at Vast (404)") == "host lost"
+    assert preemption.lost_kind("bid", "gpu fault: Xid 79 in the kernel log") == "host lost"
+
+
+def test_a_missing_instance_is_gone_and_other_errors_are_not_known():
+    def gone(i):
+        raise VastError("GET /x: 404 not found", status=404)
+
+    def down(i):
+        raise VastError("GET: 503", status=503)
+
+    assert preemption.detect_preemption(SimpleNamespace(show=gone), 1, "on-demand") == (True, "instance gone at Vast (404)")
+    assert preemption.detect_preemption(SimpleNamespace(show=down), 1, "on-demand") == (False, "")
+
+
+def test_the_hire_decides_whether_intended_status_counts_not_the_term():
+    """`offer_type: auto` is a term; a bid hire is `bid`. Until 16 December the term was passed, so a bid's stop request
+    was never read as a preemption."""
+    stopped = {"actual_status": "running", "intended_status": "stopped"}
+    assert preemption.is_preempted_instance(stopped, "bid")[0] is True
+    assert preemption.is_preempted_instance(stopped, "auto")[0] is False
+
+
+def test_a_host_lost_is_set_aside_and_a_preemption_is_not():
+    assert preemption.HostLost.penalize_host is True and preemption.Preempted.penalize_host is False
+    assert issubclass(preemption.HostLost, preemption.Preempted)
+
+
+def test_a_host_lost_at_sea_is_avoided_by_the_next_hire():
+    now = "2026-12-16T10:00:00+00:00"
+    from datetime import datetime
+
+    rows = [
+        {"event": "hired", "instance": 5, "offer": 111, "machine_id": 222, "at": now},
+        {"event": "released", "instance": 5, "failed_in": "train", "status": "failed", "error": "preempted: host lost: instance gone at Vast (404)", "at": now},
+    ]
+    assert avoided_now(rows, now=datetime.fromisoformat(now).timestamp() + 60) == {"o111", "m222"}
+    rows[1]["error"] = "preempted: actual_status=exited"  # a market preemption: the host is not blamed
+    assert avoided_now(rows, now=datetime.fromisoformat(now).timestamp() + 60) == set()
+
+
+# ------------------------------------------------------------------ _watch, over a scripted box and clock
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def time(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class FakeBox(Box):
+    """A box whose step counter, health and exit come from functions of the clock."""
+
+    def __init__(self, clock, step_at, health_at=None, exit_at=None):
+        self.host, self.port = "box", 22
+        self.clock, self.step_at, self.health_at, self.exit_at = clock, step_at, health_at, exit_at
+        self.calls: list[str] = []
+        self.restarted_at: float | None = None
+
+    def sh(self, cmd, **kw):
+        step = self.step_at(self.clock.t, self.restarted_at)
+        out = f" step {step}/9999 loss 3.10 lr 3e-4 51000 tok/s mem 20.1 GB\n" if step is not None else ""
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    def poll_status(self, rid):
+        code = self.exit_at(self.clock.t, self.restarted_at) if self.exit_at else None
+        return {"exit": code, "alive": True, "can_relaunch": True}
+
+    def health(self, rid):
+        return self.health_at(self.clock.t) if self.health_at else {"log_age_s": 5000, "gpus": [(0, 100)], "xid_text": ""}
+
+    def dump_stacks(self, rid):
+        self.calls.append("dump")
+        return "py-spy: MainThread waiting in all_reduce"
+
+    def kill_trainer(self, rid):
+        self.calls.append("kill")
+        return True
+
+    def relaunch(self, rid):
+        self.calls.append("relaunch")
+        self.restarted_at = self.clock.t
+        return True
+
+
+@pytest.fixture
+def at_sea(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(cp, "time", SimpleNamespace(time=clock.time, strftime=time.strftime, localtime=time.localtime))
+    monkeypatch.setattr(cp, "_pull_every_min", lambda: 10_000.0)
+    monkeypatch.setattr(cp, "update_at_sea_phase", lambda *a, **k: True)
+    monkeypatch.setattr(cp, "update_run_live_progress", lambda *a, **k: None)
+    return clock
+
+
+def watch(box, clock, vast=None, offer_type="on-demand", deadline_h=100.0, trial=None):
+    hire = {"instance": 7, "started": clock.t, "gpu": "RTX 4090", "dph": 0.5}
+    return cp._watch(box, "rid", 0, SimpleNamespace(), hire, "abc", clock.t + deadline_h * 3600, lambda *a: None, clock.sleep, 60.0,
+                     trial=trial, vast=vast, offer_type=offer_type, batch_tokens=1000)  # fmt: skip
+
+
+def test_a_trainer_that_hangs_is_restarted_and_the_voyage_carries_on(at_sea, monkeypatch):
+    clock = at_sea
+    hung_from = clock.t + 600
+
+    def step_at(t, restarted):
+        if restarted is not None:
+            return 50 + int((t - restarted) / 2)  # back from a checkpoint
+        return int((min(t, hung_from) - clock.t) / 2)  # steps stop at hung_from
+
+    box = FakeBox(clock, step_at, exit_at=lambda t, restarted: 0 if restarted is not None and t - restarted > 600 else None)
+    status, _ = watch(box, clock)
+    assert status == "home"
+    assert box.calls == ["dump", "kill", "relaunch"]
+    assert 1000 < clock.t - 1_000_000.0 < 2200  # caught about ten minutes after it hung, not at the deadline
+
+
+def test_a_trainer_that_hangs_again_with_no_restarts_left_fails_the_voyage(at_sea, monkeypatch):
+    clock = at_sea
+    monkeypatch.setattr(cp, "MAX_BOX_RESTARTS", 0)
+    box = FakeBox(clock, lambda t, r: 100)  # the step never moves
+    status, _ = watch(box, clock)
+    assert status.startswith("failed (stalled: no new step for") and box.calls == ["dump"]
+
+
+def test_a_trainer_stuck_past_every_restart_is_failed_after_the_third(at_sea):
+    clock = at_sea
+    box = FakeBox(clock, lambda t, r: 100)  # relaunches, and hangs again each time
+    status, _ = watch(box, clock)
+    assert status.startswith("failed (stalled")
+    assert box.calls.count("kill") == cp.MAX_BOX_RESTARTS and box.calls.count("relaunch") == cp.MAX_BOX_RESTARTS
+
+
+def test_a_slow_trainer_that_keeps_writing_is_left_alone(at_sea):
+    clock = at_sea
+    box = FakeBox(
+        clock,
+        lambda t, r: 100,  # no new step ...
+        health_at=lambda t: {"log_age_s": 20, "gpus": [(95, 20000)], "xid_text": ""},  # ... but the log is live
+        exit_at=lambda t, r: 0 if t - 1_000_000.0 > 3 * 3600 else None,
+    )
+    status, _ = watch(box, clock)
+    assert status == "home" and box.calls == []
+
+
+def test_a_card_that_fell_off_the_bus_ends_the_watch_at_once(at_sea):
+    clock = at_sea
+    box = FakeBox(clock, lambda t, r: int((t - 1_000_000.0) / 2),
+                  health_at=lambda t: {"log_age_s": 3, "gpus": [], "xid_text": "NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus."})  # fmt: skip
+    status, _ = watch(box, clock)
+    assert status.startswith("host lost: gpu fault: Xid 79") and box.calls == ["dump"]
+    assert clock.t - 1_000_000.0 < 120
+
+
+def test_vast_saying_the_box_is_gone_ends_the_watch_though_ssh_answers(at_sea):
+    clock = at_sea
+
+    def show(i):
+        if clock.t - 1_000_000.0 > 900:
+            raise VastError("GET /x: 404 not found", status=404)
+        return {"actual_status": "running", "intended_status": "running"}
+
+    box = FakeBox(clock, lambda t, r: int((t - 1_000_000.0) / 2), health_at=lambda t: {"log_age_s": 3, "gpus": [(90, 1)], "xid_text": ""})
+    status, _ = watch(box, clock, vast=SimpleNamespace(show=show))
+    assert status == "host lost: instance gone at Vast (404)"
+    assert 900 < clock.t - 1_000_000.0 < 1300  # within one five-minute ask of it going
+
+
+def test_an_on_demand_box_that_went_offline_is_the_hosts_fault_and_a_taken_bid_is_not(at_sea):
+    clock = at_sea
+    gone = SimpleNamespace(show=lambda i: {"actual_status": "exited", "intended_status": "stopped"})
+    box = FakeBox(clock, lambda t, r: int((t - 1_000_000.0) / 2), health_at=lambda t: {"log_age_s": 3, "gpus": [], "xid_text": ""})
+    assert watch(box, clock, vast=gone, offer_type="on-demand")[0].startswith("host lost:")
+    clock.t = 1_000_000.0
+    assert watch(FakeBox(clock, lambda t, r: int((t - 1_000_000.0) / 2), health_at=lambda t: {"log_age_s": 3, "gpus": [], "xid_text": ""}),
+                 clock, vast=gone, offer_type="bid")[0].startswith("preempted:")  # fmt: skip
+
+
+class Plain:
+    """The simple fakes of older tests: a `finished` method, no `poll_status`, no `health`, no way to restart."""
+
+    def __init__(self, clock, step_at):
+        self.clock, self.step_at, self.polls = clock, step_at, 0
+
+    def finished(self, rid):
+        self.polls += 1
+        return 0 if self.clock.t - 1_000_000.0 > 3600 else None
+
+    def sh(self, cmd, **kw):
+        return SimpleNamespace(returncode=0, stdout=f" step {self.step_at(self.clock.t)}/9999 loss 3.10 lr 3e-4 51000 tok/s mem 20.1 GB\n", stderr="")
+
+
+def test_a_box_without_the_new_probes_is_still_watched_and_a_progressing_one_is_left_alone(at_sea):
+    clock = at_sea
+    box = Plain(clock, lambda t: int((t - 1_000_000.0) / 2))
+    assert watch(box, clock)[0] == "home" and box.polls > 10
+
+
+def test_a_box_that_cannot_be_restarted_is_failed_when_its_steps_stop(at_sea):
+    clock = at_sea
+    status, _ = watch(Plain(clock, lambda t: 5), clock)  # five steps and then nothing
+    assert status.startswith("failed (stalled: no new step for 10 min")
+
+
+def test_the_stall_dump_is_what_the_failure_reports():
+    box = Box.__new__(Box)
+    box.host, box.port = "h", 22
+    seen = []
+    box.sh = lambda cmd, **kw: (seen.append(cmd), SimpleNamespace(returncode=0, stdout="--- nvidia-smi\n...", stderr=""))[1]
+    assert "nvidia-smi" in box.dump_stacks("abc")
+    assert "[c]harter/abc" in seen[0] and "py-spy dump" in seen[0]
+    box.sh = lambda cmd, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("ssh", 5))
+    assert "could not be taken" in box.dump_stacks("abc")

@@ -217,6 +217,12 @@ def group_flags(groups) -> str:
     return " ".join(f"--group {g}" for g in (groups or ("torch",)))
 
 
+def _bracketed(pattern: str) -> str:
+    """`pattern` with its first letter bracketed (`charter/abc` -> `[c]harter/abc`), so a `pgrep -f` or `pkill -f` run in
+    a remote shell never matches that shell's own command line."""
+    return f"[{pattern[0]}]{pattern[1:]}" if pattern else pattern
+
+
 class Box:
     """The hired machine, reached by ssh and rsync as root (Vast.ai's SSH)."""
 
@@ -744,6 +750,53 @@ class Box:
             timeout=60,
         )
         return r.returncode == 0 and "relaunched" in (r.stdout or "")
+
+    def health(self, rid: str) -> dict:
+        """One round trip (16 December, audit finding 4): how long the trainer's log has been quiet, each card's
+        utilisation and memory, and any Xid lines in the kernel log (where the box lets us read it). Raises BoxError
+        when ssh does not reach the box."""
+        from nothingup.viable.s1_operations.watchdog import parse_health
+
+        probe = (
+            f"cd {REMOTE} 2>/dev/null || true; "
+            f"now=$(date +%s); m=$(stat -c %Y data/runs/{rid}.log 2>/dev/null || echo $now); echo $((now-m)); echo '|'; "
+            "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | tr '\\n' ';'; echo '|'; "
+            "dmesg 2>/dev/null | grep -i 'NVRM: Xid' | tail -5; true"
+        )
+        r = self.sh(probe, check=False, timeout=60, quiet=True)
+        if r.returncode != 0:
+            raise BoxError(f"ssh {self.host}:{self.port} exit {r.returncode}: {(r.stderr or '').strip()[-300:]}")
+        return parse_health(r.stdout or "")
+
+    def dump_stacks(self, rid: str) -> str:
+        """What a stuck trainer is doing, written beside its log on the box (`data/charter/<rid>.stall.txt`) and returned
+        (its tail): the card, the processes, each trainer's Python stacks when `py-spy` is there, the log's last lines.
+        Never raises: a box that cannot be asked returns what the failure said."""
+        pat = _bracketed(f"charter/{rid}")
+        probe = (
+            f"cd {REMOTE} 2>/dev/null || true; out=data/charter/{rid}.stall.txt; "
+            "{ date; echo '--- nvidia-smi'; nvidia-smi 2>&1 | head -40; echo '--- processes'; "
+            f"ps -eo pid,etime,pcpu,stat,cmd | grep -E '{pat}|torchrun' | grep -v grep | cut -c1-200; "
+            f"for p in $(pgrep -f '{pat}' | head -8); do echo \"--- py-spy dump $p\"; "
+            "(command -v py-spy >/dev/null 2>&1 && py-spy dump --pid $p 2>&1 | head -60) || echo '(py-spy is not on the box)'; done; "
+            f"echo '--- log tail'; tail -n 40 data/runs/{rid}.log 2>/dev/null; }} > $out 2>&1; tail -c 6000 $out"
+        )
+        try:
+            r = self.sh(probe, check=False, timeout=90, quiet=True)
+            return (r.stdout or r.stderr or "").strip()
+        except Exception as e:  # noqa: BLE001
+            return f"(the stall dump could not be taken: {e.__class__.__name__}: {e})"
+
+    def kill_trainer(self, rid: str) -> bool:
+        """End a stuck trainer and everything of its voyage (the launch script, torchrun, its ranks) with SIGKILL, so the
+        launch script's exit trap never writes an `.exit` that would end the voyage, then clear `.pid` and `.exit`. True
+        when ssh reached the box."""
+        pat = _bracketed(f"charter/{rid}")
+        r = self.sh(
+            f"cd {REMOTE} 2>/dev/null; pkill -9 -f '{pat}'; sleep 3; rm -f data/charter/{rid}.exit data/charter/{rid}.pid; echo killed",
+            check=False, timeout=60, quiet=True,
+        )  # fmt: skip
+        return r.returncode == 0 and "killed" in (r.stdout or "")
 
     def poll_status(self, rid: str) -> dict[str, int | bool | None]:
         """Single-round-trip check of `.exit`, live trainer process (`.pid` or `pgrep`), and `.launch.sh` presence.

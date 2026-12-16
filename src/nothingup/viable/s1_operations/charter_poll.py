@@ -15,7 +15,7 @@ from pathlib import Path
 from nothingup.kernel import paths
 from nothingup.viable import store
 from nothingup.viable.ledger import Ledger, reader
-from nothingup.viable.s1_operations import preemption, sea_trial
+from nothingup.viable.s1_operations import preemption, sea_trial, watchdog
 from nothingup.viable.s1_operations.box import Box, BoxError
 from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport
 from nothingup.viable.s1_operations.warm import KEEP_BOX_ENV, keep_box_limit
@@ -158,7 +158,8 @@ def capture_remote_error_tail(box, rid: str, fallback: str | None = None) -> str
     raw = ""
     if box is not None and hasattr(box, "sh"):
         cmd = (
-            f"for f in {REMOTE}/data/runs/{rid}.log {REMOTE}/data/charter/{rid}.out {REMOTE}/data/charter/env.log; do "
+            f"for f in {REMOTE}/data/charter/{rid}.stall.txt {REMOTE}/data/runs/{rid}.log {REMOTE}/data/charter/{rid}.out "
+            f"{REMOTE}/data/charter/env.log; do "
             'if [ -s "$f" ]; then tail -n 30 "$f"; break; fi; done'
         )
         with contextlib.suppress(Exception):
@@ -491,6 +492,7 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
     last_telemetry = 0.0
     misses, silent_since = 0, 0.0
     restarts = 0
+    wd = watchdog.Watchdog(started=time.time())  # 16 December (audit finding 4): a stuck trainer, a failing card, a vanished box
     until = time.strftime("%d %b %H:%M", time.localtime(deadline))
     if batch_tokens is None and trial is not None:
         batch_tokens = int(((getattr(trial, "spec", None) or {}).get("optim") or {}).get("batch_tokens") or 0) or None
@@ -518,8 +520,9 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             if misses >= 2 and vast is not None and hire.get("instance") is not None:
                 is_evicted, reason = preemption.detect_preemption(vast, hire["instance"], offer_type=offer_type)
                 if is_evicted:
-                    log(f"charter: instance {hire['instance']} was preempted ({reason}); breaking out of watch for re-hire")
-                    return f"preempted: {reason}", counts
+                    kind = preemption.lost_kind(offer_type, reason)
+                    log(f"charter: instance {hire['instance']} is gone ({kind}: {reason}); breaking out of watch for re-hire")
+                    return f"{kind}: {reason}", counts
         if code_ is not None:
             return ("home" if code_ == 0 else f"failed (exit {code_})"), counts
         if st_info is not None and not st_info.get("alive", True):
@@ -543,6 +546,14 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             hours = (deadline - float(hire["started"])) / 3600
             log(f"charter: past its deadline, {hours:.1f} h after the hire (the quote times the overrun): bringing it home")
             return "overran", counts
+        if vast is not None and hire.get("instance") is not None and not misses and wd.vast_due(time.time()):
+            # Vast.ai is asked every five minutes whatever ssh says: a box can answer ssh after it has been stopped,
+            # taken back or deleted, and a 404 is the answer an unreachable-box check never got
+            is_evicted, reason = preemption.detect_preemption(vast, hire["instance"], offer_type=offer_type)
+            if is_evicted:
+                kind = preemption.lost_kind(offer_type, reason)
+                log(f"charter: Vast.ai says instance {hire['instance']} is gone ({kind}: {reason}); breaking out of watch for re-hire")
+                return f"{kind}: {reason}", counts
         box_log_text: str | None = None
         now_ts = time.time()
         if not misses and (trial is not None or now_ts - last_telemetry >= TELEMETRY_EVERY_S):
@@ -552,6 +563,7 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             last_telemetry = now_ts
             telem = parse_latest_step_telemetry(box_log_text)
             if telem is not None:
+                wd.feed_step(int(telem["step"]), now_ts)
                 detail = format_step_phase_detail(telem)
                 update_at_sea_phase(
                     rid,
@@ -577,6 +589,39 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
                 until = time.strftime("%d %b %H:%M", time.localtime(deadline))
                 with contextlib.suppress(Exception):  # the new deadline on record, for an `attach`
                     s3.record("at sea", instance=hire.get("instance"), run_id=rid, deadline=deadline)
+        if not misses and use_poll_status and hasattr(box, "health"):
+            try:
+                fault = wd.feed_health(box.health(rid))
+            except (BoxError, subprocess.TimeoutExpired):
+                fault = None
+            if fault:
+                dump = box.dump_stacks(rid) if hasattr(box, "dump_stacks") else ""
+                log(f"charter: instance {hire.get('instance')}: {fault}; breaking out of watch for re-hire\n{dump[-1500:]}")
+                with contextlib.suppress(Exception):
+                    from nothingup.viable.s2_coordination import lanes
+
+                    lanes.alert(f"[vast] instance {hire.get('instance')}: {fault}", kind="gpu_fault", severity="error", lane="vast")
+                return f"host lost: {fault}", counts
+        stuck = wd.stalled(time.time()) if not misses else None
+        if stuck:
+            dump = box.dump_stacks(rid) if hasattr(box, "dump_stacks") else ""
+            log(f"charter: the trainer on instance {hire.get('instance')} is stuck: {stuck}\n{dump[-2500:]}")
+            update_at_sea_phase(rid, "stalled", sanitize_log_tail(f"{stuck}\n{dump}", max_lines=30, max_bytes=2048),
+                                instance_id=hire.get("instance"), gpu=hire.get("gpu"), dph=hire.get("dph"))  # fmt: skip
+            if restarts < MAX_BOX_RESTARTS and (st_info or {}).get("can_relaunch") and hasattr(box, "kill_trainer") and hasattr(box, "relaunch"):
+                restarts += 1
+                msg = (f"charter: restarting the stuck trainer on instance {hire.get('instance')} from its last checkpoint "
+                       f"(restart {restarts}/{MAX_BOX_RESTARTS}): {stuck}")  # fmt: skip
+                log(msg)
+                with contextlib.suppress(Exception):
+                    from nothingup.viable.s2_coordination import lanes
+
+                    lanes.alert(f"[vast] {msg}", kind="stall", severity="warn", lane="vast")
+                if box.kill_trainer(rid) and box.relaunch(rid):
+                    wd.progress.reset(time.time())
+                    sleep(poll_s)
+                    continue
+            return f"failed (stalled: {stuck})", counts
         if not misses and time.time() - last_pull > _pull_every_min() * 60:
             try:  # a failed mid-run pull must not release the box: the next pull, or the last, takes it
                 try:
@@ -632,7 +677,9 @@ def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None 
             from nothingup.viable.s2_coordination import lanes
 
             lanes.alert(f"[vast] instance {instance} ({hire.get('name') or rid}) was NOT released after retries ({e!r}): "
-                        f"it is still billing - `thorp charter audit --release-orphans`")  # fmt: skip
+                        "it is still billing",
+                        kind="release_failed", severity="critical", lane="vast", dedupe=f"release-{instance}",
+                        action=f"thorp charter audit --release-orphans  (or delete instance {instance} in the Vast console)")  # fmt: skip
     timing: dict = {}
     with contextlib.suppress(Exception):  # where the hire's time went (Phases); never worth the release
         ph = _pop_phases(instance)
