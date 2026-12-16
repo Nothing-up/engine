@@ -539,7 +539,7 @@ def report_orphans(say, told: set, make_vast=None, now: float | None = None) -> 
         warm = [w for w in s3.warm_now() if float(w.get("warm_until") or 0) <= now]
         if warm:
             s1.reap_warm((make_vast or s1.Vast)(), log=say, now=now)
-        out = s3.out_now()
+        out = s3.vast_ships()
         if not out:
             return []
         terms, sailing, late = s5.terms(), s3star.held_berths(), []
@@ -1182,6 +1182,8 @@ def reattach_decision(run_id: str, out_now=None, lease_of=None, show=None) -> tu
         hire = next((h for h in out_now() if h.get("run_id") == run_id), None)
         if hire is None:
             return "none", "no ship is out for it", None
+        if (hire.get("provider") or "vast") != "vast" or hire.get("instance") is None:
+            return "none", f"its ship is on {hire.get('provider')}: `charter attach` is Vast's", hire
         lease = lease_of(run_id) if lease_of else (leases.holder_of(run_id) if leases.available() else None)
         if lease:
             return "wait", f"another charter ({lease['holder']}) still holds its lease", hire

@@ -92,7 +92,7 @@ def not_yet_orphan(hire: dict | None, inst: dict, now: float) -> str | None:
 def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -> dict:
     listed = [i for i in vast.instances() if str(i.get("label") or "").startswith(LABEL)]
     sailing = held_berths()
-    out = s3.out_now(warm=True)
+    out = s3.vast_ships(warm=True)  # Vast's ships only: Vast.ai lists no other provider's
     # 19 November: a box kept warm carries the next voyage under its first voyage's label, so the voyage it serves now
     # is the spend log's, not the label's; and a box kept warm and still in its time is not an orphan (the reaper,
     # s1 charter.reap_warm, releases it when its time runs out)
@@ -104,7 +104,7 @@ def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -
     ghosts = [h for h in out if int(h["instance"]) not in ids]
     for g in ghosts:  # the log closed: Vast.ai no longer has it, so it costs no more
         _found("ghost", int(g["instance"]), g.get("run_id"), "closed in the spend log", s3.cost_of(g))
-        s3.record("released", instance=g["instance"], run_id=g.get("run_id"), gpu=g.get("gpu"), dph=g.get("dph"),
+        s3.record("released", instance=g["instance"], provider="vast", run_id=g.get("run_id"), gpu=g.get("gpu"), dph=g.get("dph"),
                   started=g["started"], ended=time.time(), cost=s3.cost_of(g), status="gone (found by the audit)")  # fmt: skip
     released = []
     held_back: dict[int, str] = {}
@@ -120,7 +120,7 @@ def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -
             vast.release(int(o["id"]))
             started = float(hire["started"]) if hire else float(o.get("start_date") or time.time())
             dph = float(o.get("dph_total") or (hire or {}).get("dph") or 0.0)
-            s3.record("released", instance=int(o["id"]), run_id=str(o["label"])[len(LABEL):], gpu=o.get("gpu_name"), dph=dph,
+            s3.record("released", instance=int(o["id"]), provider="vast", run_id=str(o["label"])[len(LABEL):], gpu=o.get("gpu_name"), dph=dph,
                       started=started, ended=time.time(), cost=max(0.0, (time.time() - started) / 3600) * dph,
                       status="orphan released by the audit")  # fmt: skip
             released.append(int(o["id"]))

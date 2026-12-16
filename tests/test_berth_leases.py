@@ -324,7 +324,7 @@ def run_audit(monkeypatch, *, force, deadline_in):
 
     monkeypatch.setattr(time, "time", lambda: NOW)
     monkeypatch.setattr(s3star, "held_berths", lambda: set())  # no charter holds it: every container's is gone
-    monkeypatch.setattr(s3, "out_now", lambda warm=False: [hire(name="x")])
+    monkeypatch.setattr(s3, "out_now", lambda rows=None, warm=False: [hire(name="x")])
     monkeypatch.setattr(s3, "record", lambda *a, **k: None)
     monkeypatch.setattr(s3, "fold_billed", lambda: 0)
     monkeypatch.setattr(s3, "week_spent", lambda: 0.0)
@@ -567,3 +567,80 @@ def test_two_charters_starting_together_each_get_their_own_berth(db):
     for t in ts:
         t.join()
     assert sorted(got) == [0, 1]
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+
+def racy_session(db):
+    """A session whose insert loses a race for the run's unique lease: another process took it a moment earlier."""
+    from sqlalchemy.exc import IntegrityError
+
+    @contextlib.contextmanager
+    def session():
+        with db() as s:
+            real = s.execute
+
+            def execute(stmt, params=None):
+                if "insert into" in str(stmt):
+                    raise IntegrityError(str(stmt), params, Exception("duplicate key value violates unique constraint s2_berth_leases_run_id"))
+                return real(stmt, params)
+
+            s.execute = execute  # type: ignore[method-assign]
+            yield s
+
+    return session
+
+
+def test_losing_the_race_for_a_run_is_a_held_lease_not_a_database_error(db):
+    """H3: the run id is unique, so two processes taking it at once left one with an IntegrityError that `best_effort` swallowed,
+    sailing the voyage on a lock file: two containers, one voyage."""
+    with pytest.raises(leases.LeaseHeld, match="already sailing"):
+        leases.acquire(2, "run-a", "h:1:x", session=racy_session(db))
+
+
+def test_a_lost_race_refuses_the_voyage_rather_than_sailing_it_on_a_lock_file(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(leases, "available", lambda: True)
+    monkeypatch.setattr(leases, "_session", racy_session(db))
+    monkeypatch.setattr(s2, "lock_dir", lambda: tmp_path)
+    with pytest.raises(s2.NoBerth), s2.berth(2, "run-a"):
+        pytest.fail("the voyage must not sail")
+
+
+def test_no_berth_does_not_commit_the_delete_of_the_runs_lapsed_row(db):
+    """H3: `NoBerth` was raised outside the transaction, so the delete of this run's own lapsed lease was committed even though
+    no berth was taken."""
+    clock = Clock()
+    with db() as s:
+        s.execute(text("insert into metasystem.s2_berth_leases (slot, run_id, holder, acquired_at, expires_at) values (5, 'run-a', 'old:1:x', 1, 2)"))
+    leases.acquire(1, "other", "o:1:y", session=db, now=clock)  # the only berth, live
+    with pytest.raises(leases.NoBerth):
+        leases.acquire(1, "run-a", "new:2:z", session=db, now=clock)
+    with db() as s:
+        assert s.execute(text("select count(*) from metasystem.s2_berth_leases where run_id = 'run-a'")).scalar() == 1
+
+
+def test_a_lease_taken_again_on_another_berth_is_the_one_renewed_and_released(db):
+    """H3: the renewer threw away the slot `acquire` gave it back, so after a lapse it renewed and released the wrong berth."""
+    clock = Clock()
+    with leases.hold(2, "run-a", ttl=100, renew_s=0.01, session=db, now=clock, log=lambda m: None) as slot:
+        assert slot == 0
+        with db() as s:  # a rival takes berth 0 from under it
+            s.execute(text("delete from metasystem.s2_berth_leases"))
+            s.execute(text("insert into metasystem.s2_berth_leases (slot, run_id, holder, acquired_at, expires_at) values (0, 'run-b', 'rival:1:r', 1, :e)"),
+                      {"e": clock.t + 10_000})  # fmt: skip
+
+        def mine():
+            return next((r for r in leases.live(session=db, now=clock) if r["run_id"] == "run-a"), None)
+
+        end = time.time() + 3
+        while time.time() < end and not (mine() and mine()["slot"] == 1):
+            time.sleep(0.01)
+        assert mine() and mine()["slot"] == 1, "it did not take berth 1"
+        first = mine()["expires_at"]
+        clock.t += 50
+        end = time.time() + 3
+        while time.time() < end and mine()["expires_at"] <= first:
+            time.sleep(0.01)
+        assert mine()["expires_at"] > first, "berth 1 was not renewed"
+    assert [r["run_id"] for r in leases.live(session=db, now=clock)] == ["run-b"]  # released its own berth, left the rival's

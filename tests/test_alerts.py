@@ -310,3 +310,44 @@ def test_the_charter_module_gives_the_coordinator_and_the_sweep_their_vast_clien
     assert charter.Vast is vast.Vast
     client = charter.Vast(transport=lambda *a, **k: {})  # the form `(make_vast or s1.Vast)()` builds, given a transport
     assert client.call is not None
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+
+def test_an_alert_that_could_not_be_sent_gives_its_claim_back(monkeypatch, capsys):
+    """H6: the half-hour dedupe was claimed before sending, and a failed send was swallowed: a critical alert's retry was then
+    silenced for 30 minutes though nobody had been told."""
+    monkeypatch.setenv("NOTHINGUP_ALERT_EMAIL_TO", "ops@example.com")
+    monkeypatch.setenv("NOTHINGUP_ALERT_WEBHOOK_URL", "https://hooks.example/abc")
+    unclaimed: list[str] = []
+
+    def down(*a, **k):
+        raise ConnectionError("no route")
+
+    got = notifier.external("m", kind="orphan", severity="critical", lane="vast", dedupe="orphan-7", post=down, email=down,
+                            claim_fn=lambda k, n: True, unclaim_fn=unclaimed.append)  # fmt: skip
+    assert got == [] and unclaimed == ["orphan|vast|orphan-7"]
+    err = capsys.readouterr().err
+    assert "could not send 'orphan'" in err and "webhook: ConnectionError" in err and "email: ConnectionError" in err  # said, not swallowed
+
+
+def test_one_channel_getting_through_keeps_the_claim(monkeypatch):
+    monkeypatch.setenv("NOTHINGUP_ALERT_EMAIL_TO", "ops@example.com")
+    monkeypatch.setenv("NOTHINGUP_ALERT_WEBHOOK_URL", "https://hooks.example/abc")
+    s, unclaimed = Sent(), []
+
+    def down(*a, **k):
+        raise ConnectionError("webhook is down")
+
+    got = notifier.external("m", kind="k", severity="error", post=down, email=s.email, claim_fn=lambda k, n: True, unclaim_fn=unclaimed.append)
+    assert got == ["email"] and unclaimed == [] and len(s.emails) == 1
+
+
+def test_a_given_back_claim_lets_the_next_alert_send(db):
+    t = [1_000.0]
+    now = lambda: t[0]  # noqa: E731
+    assert notifier.claim("k", now, window_s=1800, session=db) is True
+    assert notifier.claim("k", now, window_s=1800, session=db) is False
+    notifier.unclaim("k", session=db)
+    assert notifier.claim("k", now, window_s=1800, session=db) is True

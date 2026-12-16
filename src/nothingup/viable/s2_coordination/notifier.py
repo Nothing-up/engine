@@ -132,6 +132,20 @@ def claim(key: str, now=time.time, window_s: float | None = None, session=None) 
         return True
 
 
+def unclaim(key: str, session=None) -> None:
+    """Give a claim back: nothing was sent, so the next alert of this kind may try again at once. Never raises."""
+    _memory_sent.pop(key, None)
+    with contextlib.suppress(Exception):
+        from sqlalchemy import text
+
+        if session is None:
+            from nothingup.viable import store
+
+            session = store.session
+        with session() as s:
+            s.execute(text("delete from metasystem.s5_alert_dedupe where key = :k"), {"k": key[:300]})
+
+
 def _post_json(url: str, body: dict, timeout: float = 10.0) -> None:
     req = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"), method="POST",
@@ -152,7 +166,7 @@ def _send_email(to: str, subject: str, text: str) -> None:
 
 
 def external(msg: str, *, kind: str = "general", severity: str = "warn", lane: str | None = None, line: str | None = None,
-             dedupe: str | None = None, now=time.time, post=_post_json, email=_send_email, claim_fn=None) -> list[str]:  # fmt: skip
+             dedupe: str | None = None, now=time.time, post=_post_json, email=_send_email, claim_fn=None, unclaim_fn=None) -> list[str]:  # fmt: skip
     """Send an alert to a person, if it is bad enough and has not just been sent. Returns the channels used
     (`webhook`, `email`). Never raises: a channel that fails is skipped, and the next one still goes."""
     if SEVERITIES.get(severity, 1) < _min_severity():
@@ -166,14 +180,25 @@ def external(msg: str, *, kind: str = "general", severity: str = "warn", lane: s
         return []
     subject = f"[thorp {severity}] {kind}" + (f" ({lane})" if lane else "")
     used: list[str] = []
+    failed: list[str] = []
     if webhook:
-        with contextlib.suppress(Exception):
+        try:
             post(webhook, {"text": f"*{subject}*\n{msg}", "kind": kind, "severity": severity, "lane": lane, "line": line, "message": msg})
             used.append("webhook")
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"webhook: {e.__class__.__name__}: {e}")
     if to:
-        with contextlib.suppress(Exception):
+        try:
             email(to, subject, msg)
             used.append("email")
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"email: {e.__class__.__name__}: {e}")
+    if failed:
+        print(f"[alert] could not send {kind!r} ({'; '.join(failed)[:300]})", file=sys.stderr, flush=True)
+    if not used:
+        # nothing went out: the claim that keeps a persistent fault to one alert every half hour must not be spent on an
+        # alert nobody got (it was, and a critical alert's retry was then silenced for 30 minutes)
+        (unclaim_fn or unclaim)(key)
     return used
 
 

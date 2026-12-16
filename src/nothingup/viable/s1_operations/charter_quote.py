@@ -363,7 +363,8 @@ def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now:
     except Exception:  # noqa: BLE001
         return set()
     now = time.time() if now is None else now
-    hires = {r.get("instance"): r for r in rows if r.get("event") == "hired"}
+    hires = {s3.ship_key(r): r for r in rows if r.get("event") == "hired"}  # by provider and id: two providers' ids may be equal
+    by_instance = {r["instance"]: r for r in rows if r.get("event") == "hired" and r.get("instance") is not None}  # a release written without a provider
     host_fault = ("CUDA_ERROR", "unspecified launch failure", "Sticky error", "cudaError", "Xid", "ECC error")
     out: set[str] = set()
     for r in rows:
@@ -385,7 +386,7 @@ def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now:
             continue
         if now - at > hours * 3600:
             continue
-        h = hires.get(r.get("instance")) or {}
+        h = hires.get(s3.ship_key(r)) or by_instance.get(r.get("instance")) or {}
         out |= avoid_keys(h.get("offer"), h.get("machine_id"), h.get("provider") or "vast")
     return out
 

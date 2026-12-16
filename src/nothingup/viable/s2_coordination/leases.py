@@ -23,6 +23,7 @@ import time
 import uuid
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 TABLE = "metasystem.s2_berth_leases"
 TTL_S = 180.0  # a lease nobody renews lapses this long after its last renewal
@@ -82,19 +83,26 @@ def acquire(max_slots: int, run_id: str, holder: str, *, ttl: float = TTL_S, ses
                 raise LeaseHeld(run_id, str(mine[1]), float(mine[2]))
             s.execute(text(f"delete from {TABLE} where run_id = :rid"), {"rid": run_id})
         for slot in range(max(1, int(max_slots))):
-            got = s.execute(
-                text(
-                    f"insert into {TABLE} (slot, run_id, holder, acquired_at, expires_at) "
-                    "values (:slot, :rid, :h, :t, :exp) "
-                    "on conflict (slot) do update set run_id = excluded.run_id, holder = excluded.holder, "
-                    f"acquired_at = excluded.acquired_at, expires_at = excluded.expires_at "
-                    f"where {TABLE}.expires_at < :t returning slot"
-                ),
-                {"slot": slot, "rid": run_id, "h": holder, "t": t, "exp": t + ttl},
-            ).first()
+            try:
+                got = s.execute(
+                    text(
+                        f"insert into {TABLE} (slot, run_id, holder, acquired_at, expires_at) "
+                        "values (:slot, :rid, :h, :t, :exp) "
+                        "on conflict (slot) do update set run_id = excluded.run_id, holder = excluded.holder, "
+                        f"acquired_at = excluded.acquired_at, expires_at = excluded.expires_at "
+                        f"where {TABLE}.expires_at < :t returning slot"
+                    ),
+                    {"slot": slot, "rid": run_id, "h": holder, "t": t, "exp": t + ttl},
+                ).first()
+            except IntegrityError as e:
+                # another process took this run's lease between our look at it and our insert (the run id is unique): a charter
+                # is sailing it. Raised as such, not as a database error `best_effort` would swallow and sail on a lock file
+                raise LeaseHeld(run_id, "another charter (taken as this one asked)", t + ttl) from e
             if got is not None:
                 return int(got[0])
-    raise NoBerth(f"every berth is taken ({max_slots} ship(s) hired at once is the limit)")
+        # inside the `with`: the session rolls back, so the delete of this run's own lapsed row above is not committed when
+        # no berth was taken after all
+        raise NoBerth(f"every berth is taken ({max_slots} ship(s) hired at once is the limit)")
 
 
 def renew(slot: int, holder: str, *, ttl: float = TTL_S, session=None, now=time.time) -> bool:
@@ -169,14 +177,15 @@ def hold(max_slots: int, run_id: str, *, ttl: float = TTL_S, renew_s: float = RE
     deleted when the block ends, however it ends."""
     holder = holder_id()
     slot = acquire(max_slots, run_id, holder, ttl=ttl, session=session, now=now)
+    held = {"slot": slot}  # the berth it is on now: a lapsed lease taken again may come back on another one
     stop = threading.Event()
 
     def beat() -> None:
         while not stop.wait(renew_s):
             try:
-                if not renew(slot, holder, ttl=ttl, session=session, now=now):
+                if not renew(held["slot"], holder, ttl=ttl, session=session, now=now):
                     try:  # it lapsed while the store was away: take the same run's berth again if nobody has
-                        acquire(max_slots, run_id, holder, ttl=ttl, session=session, now=now)
+                        held["slot"] = acquire(max_slots, run_id, holder, ttl=ttl, session=session, now=now)
                         log(f"charter: the berth lease for {run_id[:12]} had lapsed and was taken again")
                     except NoBerth as e:
                         log(f"charter: LEASE LOST for {run_id[:12]}: {e}")
@@ -191,7 +200,7 @@ def hold(max_slots: int, run_id: str, *, ttl: float = TTL_S, renew_s: float = RE
         stop.set()
         th.join(timeout=2)
         with contextlib.suppress(Exception):
-            release(slot, holder, session=session)
+            release(held["slot"], holder, session=session)
 
 
 @contextlib.contextmanager

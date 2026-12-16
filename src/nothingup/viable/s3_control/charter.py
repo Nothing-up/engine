@@ -190,6 +190,13 @@ def out_now(rows: list[dict] | None = None, warm: bool = False) -> list[dict]:
     return [r for r in open_.values() if warm or not r.get("warm")]
 
 
+def vast_ships(rows: list[dict] | None = None, warm: bool = False) -> list[dict]:
+    """`out_now` for Vast's ships alone, each with an integer `instance`: what the audit, the orphan check and a re-attach read
+    from Vast.ai's own list. Another provider's hires (au-dc writes `provider="au-dc"` to this same log) are not in that list,
+    and were read as ghosts: released over and over, without a provider, so they never closed."""
+    return [h for h in out_now(rows, warm=warm) if (h.get("provider") or "vast") == "vast" and h.get("instance") is not None]
+
+
 def ship_key(r: dict) -> tuple[str, str]:
     """What names one hired ship across providers: the provider and its own id as text. Lines from before 16 December carry
     neither, and are Vast's, by integer `instance`."""
@@ -326,7 +333,8 @@ def fold_billed(charges: list[dict] | None = None, now: float | None = None) -> 
     try:
         with store.session() as s:
             rows = s.scalars(
-                select(SpendEvent).where(SpendEvent.event == "released").order_by(SpendEvent.id).with_for_update()
+                select(SpendEvent).where(SpendEvent.event == "released", SpendEvent.provider == "vast")  # Vast's bill, Vast's hires
+                .order_by(SpendEvent.id).with_for_update()
             ).all()
             # 19 November: a box kept warm carries several voyages under one instance, and Vast.ai bills the instance.
             # Each release then takes its share of the bill by what the log reckoned it (a warm spell another voyage

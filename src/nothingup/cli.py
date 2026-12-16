@@ -488,7 +488,11 @@ def _cmd_charter(args: argparse.Namespace) -> int:
     if action == "attach":
         res = charter.attach(args.target)
         print(json.dumps(res, indent=2, default=str))
-        return 0
+        # a re-attached voyage that failed, or whose box was lost, used to exit 0: the coordinator reset its breaker and
+        # raised no alert (16 December review). Non-zero says it ended badly, as a failed `sail` does by raising.
+        from nothingup.viable.s1_operations.charter_poll import ended_well
+
+        return 0 if ended_well(res.get("status")) else 1
     if action == "audit":
         # until 16 December this called `s3_control.charter.orphans`, which does not exist, and printed an empty list
         from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport

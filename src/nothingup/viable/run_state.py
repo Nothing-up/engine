@@ -317,7 +317,10 @@ def sweep(covered_ids: set, covered_names: set, after_s: float = LOST_AFTER_S, s
                 st = state_of(status)
                 if st and st[0] != "running":
                     write(rid, st[0], st[1], session=s)
-                continue
+                    continue
+                # `sailing` and `chartered` mean running (state_of): a voyage whose heartbeat has stopped is lost like any other.
+                # Until 16 December this `continue` sat outside the test, so once `sailing` stopped reading as failed an
+                # abandoned one was never swept
             if rid in covered_ids or (name and name in covered_names):
                 continue
             if quiet is None or float(quiet) < after_s:
@@ -328,7 +331,7 @@ def sweep(covered_ids: set, covered_names: set, after_s: float = LOST_AFTER_S, s
             )
             write(rid, "lost", why, session=s)
             s.execute(
-                text("update fleet.runs set status = 'stopped' where run_id = :r and status = 'running'"), {"r": rid}
+                text("update fleet.runs set status = 'stopped' where run_id = :r and status in ('running', 'sailing', 'chartered')"), {"r": rid}
             )
             lost.append(rid)
     if lost and say:
@@ -351,7 +354,7 @@ def reap_legacy_runs(covered_ids: set, covered_names: set, older_than_s: float =
         stated = s.scalar(text("select to_regclass('fleet.run_state') is not null"))
         rows = s.execute(
             text(
-                "select run_id, name, started from fleet.runs r where status='running'"
+                "select run_id, name, started from fleet.runs r where status in ('running', 'sailing')"
                 + (" and not exists (select 1 from fleet.run_state t where t.run_id = r.run_id)" if stated else "")
             )
         ).fetchall()
