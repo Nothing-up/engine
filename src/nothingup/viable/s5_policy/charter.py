@@ -41,6 +41,9 @@ DEFAULTS: dict = {
     # whether the object store is proved with the box's own credentials before each hire, and the Vast lane held while it
     # refuses them (s1 store_preflight, 16 December). Off only if the check itself is wrong.
     "store_preflight": True,
+    # the GPU providers to quote, in order of preference (s1 gpu_provider): the first with an offer inside the terms is
+    # hired from, so a second provider takes over when the first has nothing. Only `vast` has an adapter today.
+    "providers": ["vast"],
     # fit-out speed-ups, both off until a box has run a voyage with them (16 December, audit finding 7):
     # `ssh_multiplex` shares one ssh connection per box between every command and poll; `overlap_cargo` sends a small data
     # cargo (up to `overlap_cargo_max_mb` on the wire) while the box's kernel and Node checks run, instead of after them

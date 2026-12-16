@@ -147,6 +147,10 @@ class SpendEvent(Base):
     instance: Mapped[int | None] = mapped_column(BigInteger)
     run_id: Mapped[str | None] = mapped_column(Text)
     detail: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
+    # 16 December (audit finding 10): which provider hired it, and its own id as text (Vast's `instance` is an integer; another
+    # provider's is not). Existing rows are Vast's, with `instance_ref` the integer as text.
+    provider: Mapped[str] = mapped_column(Text, default="vast", server_default="vast")
+    instance_ref: Mapped[str | None] = mapped_column(Text)
 
 
 class Allocation(Base):

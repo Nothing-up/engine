@@ -275,7 +275,28 @@ def effective_disk_gb(terms: dict | None, spec: dict | None = None) -> int:
 
 
 def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) -> list[dict]:
-    """The market's quotes for this voyage, each with what the gate reads beside it (the week's spend, the
+    """The market's quotes for this voyage, from the first provider (S5's `providers`, in order; `vast` is the client
+    already in hand for the provider it names) that has an offer inside the terms; each quote says which (`provider`).
+    A provider with nothing inside the terms hands over to the next; with only one, as today, its quotes stand whatever
+    they break, for the gate to refuse in words."""
+    from nothingup.viable.s1_operations import gpu_provider
+
+    first = getattr(vast, "name", None) or "vast"
+    names = gpu_provider.order(t)
+    held = None
+    for name in names:
+        client = vast if name == first else gpu_provider.get(name)
+        qs = _priced_from(client, spec, prep, p, t, gpu, avoid)
+        for q in qs:
+            q.setdefault("provider", name)
+        if any(not q.get("breaks") for q in qs):
+            return qs
+        held = qs if held is None else held
+    return held if held is not None else []
+
+
+def _priced_from(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) -> list[dict]:
+    """One provider's quotes for this voyage, each with what the gate reads beside it (the week's spend, the
     credit, the ships out) and the terms it breaks: for the first hire and for a hire again after a dead box."""
     cards = sea_trial.cards_of(spec)
     disk = effective_disk_gb(t, spec)
@@ -319,9 +340,12 @@ def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) ->
     return qs
 
 
-def avoid_keys(offer_id=None, machine_id=None) -> set[str]:
-    """What `Vast.search` avoids for one host: its offer and, when known, its machine."""
-    return ({f"o{offer_id}"} if offer_id is not None else set()) | ({f"m{machine_id}"} if machine_id is not None else set())
+def avoid_keys(offer_id=None, machine_id=None, provider: str = "vast") -> set[str]:
+    """What a provider's search avoids for one host: its offer and, when known, its machine. Vast's keys are `o<offer>` and
+    `m<machine>` as they have always been (they are on record in the spend log); another provider's carry its name
+    (`runpod:o<offer>`), so an offer id from one cannot ban a different host on another."""
+    pre = "" if provider in (None, "", "vast") else f"{provider}:"
+    return ({f"{pre}o{offer_id}"} if offer_id is not None else set()) | ({f"{pre}m{machine_id}"} if machine_id is not None else set())
 
 
 def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now: float | None = None) -> set[str]:
@@ -362,7 +386,7 @@ def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now:
         if now - at > hours * 3600:
             continue
         h = hires.get(r.get("instance")) or {}
-        out |= avoid_keys(h.get("offer"), h.get("machine_id"))
+        out |= avoid_keys(h.get("offer"), h.get("machine_id"), h.get("provider") or "vast")
     return out
 
 
@@ -393,6 +417,8 @@ def hedge_rival(qs: list[dict], q: dict, rate: float | None, t: dict, out_now: i
             continue
         if q.get("machine_id") is not None and r.get("machine_id") == q.get("machine_id"):
             continue
+        if (r.get("provider") or "vast") != (q.get("provider") or "vast"):
+            continue  # a hedge's two boxes race on one provider: one client hires, waits for and releases both
         return r
     return None
 
@@ -460,6 +486,16 @@ def gate(spec: dict, q: dict) -> None:
 # before the hire: what it finds wrong refuses the voyage with the reason, and nothing is spent.
 
 VRAM_GB = {"RTX 4090": 24.0, "RTX 5090": 32.0, "H100 SXM": 80.0, "H100 PCIE": 80.0}  # the smoke test's 23.5, 31.4, 79.2
+
+
+def vram_of(q) -> float:
+    """A card's memory in GB for a quote (or a bare class name): the class's table entry where there is one (tuned against
+    what each class held in the smoke test), else the offer's own `vram_gb`, else 0.0. A class with neither fits nothing.
+    Until 16 December an unknown class read as 1e9 GB, so a provider's new card passed every memory check unseen."""
+    gpu = q if isinstance(q, str) else q.get("gpu")
+    if gpu in VRAM_GB:
+        return VRAM_GB[gpu]
+    return float(q.get("vram_gb") or 0.0) if isinstance(q, dict) else 0.0
 VRAM_MARGIN_GB = 1.0  # a measured peak this close to a class's memory is too close
 EVAL_SHARE_MAX = 1.0  # readings measured to take longer than the whole quote refuse the voyage: it cannot come in on time
 EVAL_SHARE_WARN = 0.5  # past this share the rehearsal says so, and the voyage sails (voyage E, read every 640 steps, sat at 56%
@@ -679,7 +715,7 @@ def rehearse(spec: dict, prep, p: dict, quotes: list[dict], rec, log=print, code
     chosen = quotes[0] if quotes else None
     over = overflowed(spec, rec)
     if over and quotes:
-        roomier = [q for q in quotes if VRAM_GB.get(q["gpu"], 1e9) > over[0]]
+        roomier = [q for q in quotes if vram_of(q) > over[0]]
         if not roomier:
             problems.append(f"a voyage of this shape ran out of memory on a {over[1]} ({over[0]:.0f} GB, {over[2]}); no class "
                             f"quoted ({', '.join(q['gpu'] for q in quotes)}) is larger: split the step (optim.micro_batch) "
@@ -692,12 +728,12 @@ def rehearse(spec: dict, prep, p: dict, quotes: list[dict], rec, log=print, code
             chosen = quotes[0]
     peak = measured_peak_gb(spec, rec)
     if peak and quotes:
-        fit = [q for q in quotes if VRAM_GB.get(q["gpu"], 1e9) - VRAM_MARGIN_GB >= peak[0]]
+        fit = [q for q in quotes if vram_of(q) - VRAM_MARGIN_GB >= peak[0]]
         if not fit:
             problems.append(f"a voyage of this shape peaked at {peak[0]:.1f} GB on a hired box ({peak[1]}); no class quoted "
                             f"({', '.join(q['gpu'] for q in quotes)}) holds that with {VRAM_MARGIN_GB:.0f} GB to spare")  # fmt: skip
         elif fit[0] is not quotes[0]:
-            log(f"charter: rehearsal: {quotes[0]['gpu']} holds {VRAM_GB.get(quotes[0]['gpu'])} GB and this shape peaked at "
+            log(f"charter: rehearsal: {quotes[0]['gpu']} holds {vram_of(quotes[0])} GB and this shape peaked at "
                 f"{peak[0]:.1f} GB ({peak[1]}): hiring {fit[0]['gpu']} instead")  # fmt: skip
             chosen = fit[0]
     secs = eval_seconds(spec, rec)

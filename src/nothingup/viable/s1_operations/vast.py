@@ -158,6 +158,10 @@ def required_cuda(lock: Path | None = None) -> float:
 
 
 class Vast:
+    """The Vast.ai client, and the first adapter of `gpu_provider.GpuProvider`."""
+
+    name = "vast"
+
     def __init__(self, transport: Transport | None = None):
         self.call = transport or http_transport()
         self._held: set[int] = set()  # the instances this client has hired and not released
@@ -284,6 +288,19 @@ class Vast:
         if isinstance(inst, list):
             inst = inst[0] if inst else {}
         return inst or {}
+
+    def status(self, instance: int, offer_type: str = "on-demand"):
+        """The instance's state in the provider-neutral words (`gpu_provider.status_of`). A 404 is `gone`, not an error;
+        any other failure to ask is raised, for the caller to retry."""
+        from nothingup.viable.s1_operations.gpu_provider import InstanceStatus, status_of
+
+        try:
+            inst = self.show(instance)
+        except VastError as e:
+            if http_status(e) == 404:
+                return InstanceStatus("gone", "instance gone at Vast (404)")
+            raise
+        return status_of(inst, offer_type)
 
     def instances(self) -> list[dict]:
         out, token = [], None
@@ -524,6 +541,9 @@ def offer(o: dict, gpu: str, terms: dict | None = None) -> dict:
         "inet_up": float(o.get("inet_up", 0.0) or 0.0),
         "cuda": float(o.get("cuda_max_good", 0.0) or 0.0),
         "disk_gb": float(o.get("disk_space", 0.0) or 0.0),
+        # a card's memory as the offer states it (`gpu_ram`, MB a card): the charter reads this for a class it has no table
+        # entry for, instead of assuming such a class always fits
+        "vram_gb": float(o.get("gpu_ram", 0.0) or 0.0) / 1024.0,
         "geolocation": o.get("geolocation", ""),
         "machine_id": o.get("machine_id"),
         # billed apart from `dph` (12 November): the disk a GB a month, the line a GB each way

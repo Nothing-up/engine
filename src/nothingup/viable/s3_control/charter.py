@@ -102,11 +102,18 @@ def insert(line: dict) -> None:
     from nothingup.viable import store
     from nothingup.viable.records import SpendEvent
 
-    rest = {k: v for k, v in line.items() if k not in ("at", "event", "instance", "run_id")}
+    rest = {k: v for k, v in line.items() if k not in ("at", "event", "instance", "run_id", "provider", "instance_ref")}
+    inst = line.get("instance")
+    ref = line.get("instance_ref")
+    if ref is None and inst is not None:
+        ref = str(inst)  # Vast's id as text: the one key that holds for every provider
+    if inst is not None and not str(inst).lstrip("-").isdigit():
+        inst, ref = None, ref or str(line.get("instance"))  # another provider's id is not an integer: it lives in `instance_ref`
     with store.session() as s:
         s.add(SpendEvent(at=datetime.fromisoformat(line["at"]), event=line["event"],
-                         instance=None if line.get("instance") is None else int(line["instance"]),
-                         run_id=line.get("run_id"), detail=json.loads(json.dumps(rest, default=str))))  # fmt: skip
+                         instance=None if inst is None else int(inst), run_id=line.get("run_id"),
+                         provider=str(line.get("provider") or "vast"), instance_ref=None if ref is None else str(ref),
+                         detail=json.loads(json.dumps(rest, default=str))))  # fmt: skip
 
 
 def hire_lock(session) -> None:
@@ -160,7 +167,9 @@ def log() -> list[dict]:
         return [
             {"at": r.at.astimezone(UTC).isoformat(timespec="seconds"), "event": r.event,
              **({"instance": r.instance} if r.instance is not None else {}),
-             **({"run_id": r.run_id} if r.run_id is not None else {}), **(r.detail or {})}  # fmt: skip
+             **({"run_id": r.run_id} if r.run_id is not None else {}),
+             "provider": r.provider or "vast",
+             **({"instance_ref": r.instance_ref} if r.instance_ref is not None else {}), **(r.detail or {})}  # fmt: skip
             for r in s.scalars(select(SpendEvent).order_by(SpendEvent.at, SpendEvent.id))
         ]
 
@@ -173,11 +182,21 @@ def out_now(rows: list[dict] | None = None, warm: bool = False) -> list[dict]:
     rows = log() if rows is None else rows
     open_: dict = {}
     for r in rows:
+        key = ship_key(r)
         if r["event"] == "hired":
-            open_[r["instance"]] = r
+            open_[key] = r
         elif r["event"] == "released":
-            open_.pop(r["instance"], None)
+            open_.pop(key, None)
     return [r for r in open_.values() if warm or not r.get("warm")]
+
+
+def ship_key(r: dict) -> tuple[str, str]:
+    """What names one hired ship across providers: the provider and its own id as text. Lines from before 16 December carry
+    neither, and are Vast's, by integer `instance`."""
+    ref = r.get("instance_ref")
+    if ref is None and r.get("instance") is not None:
+        ref = str(r["instance"])
+    return (str(r.get("provider") or "vast"), str(ref))
 
 
 def warm_now(rows: list[dict] | None = None) -> list[dict]:

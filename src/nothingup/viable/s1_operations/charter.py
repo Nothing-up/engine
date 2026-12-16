@@ -61,6 +61,7 @@ from nothingup.viable.ledger import Ledger, reader
 from nothingup.viable.s1_operations import box as box_mod
 from nothingup.viable.s1_operations import (
     ckpt_home,
+    gpu_provider,
     preemption,
     sea_trial,
     shard_bucket,
@@ -456,6 +457,7 @@ from nothingup.viable.s1_operations.charter_quote import (  # noqa: E402, F401
     rehearse,
     rehires_for,
     tar_problems,
+    vram_of,
 )
 
 # ---------------------------------------------------------------- a box kept warm between voyages (19 November)
@@ -494,6 +496,15 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
     q0 = quote(spec_path, gpu=gpu, vast=vast, resolver=resolver, log=log)
     spec, p, t, vast = q0["spec"], q0["plan"], q0["terms"], q0["vast"]
     gpu = gpu or class_of(spec)  # a hire again after a dead box keeps to the class the voyage needs
+    clients = {getattr(vast, "name", "vast"): vast}
+
+    def client_for(quote_: dict):
+        """The client of the provider that quoted this offer (S5's `providers`: a second provider takes over when the first has nothing)."""
+        name = quote_.get("provider") or getattr(vast, "name", "vast")
+        if name not in clients:
+            clients[name] = gpu_provider.get(name)
+        return clients[name]
+
     rid = p["run_id"]
     if (rec.get_run(rid) or {}).get("status") == "finished":
         log(f"charter: {rid[:12]} has finished; nothing to sail")
@@ -548,10 +559,10 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             if rate is not None and rate >= HEDGE_RATE and not warm:
                 with contextlib.suppress(Exception):  # the market quotes a class's cheapest offer: ask it for the next, elsewhere
                     others = _priced(vast, spec, q0["prep"], p, t, gpu or q.get("gpu"),
-                                     avoid | avoid_keys(q.get("offer_id"), q.get("machine_id")))  # fmt: skip
+                                     avoid | avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q)))  # fmt: skip
                     rival = hedge_rival(others, q, rate, t, len(s3.out_now()))
             try:
-                hire, status, ended, counts, failure = _sail_one(spec, q0["prep"], q, p, t, rid, commit, rec, vast,
+                hire, status, ended, counts, failure = _sail_one(spec, q0["prep"], q, p, t, rid, commit, rec, client_for(q),
                                                                   box_factory, log, sleep, poll_s, rival=rival, warm=warm,
                                                                   refuse_slow=never_boarded < rehires)  # fmt: skip
                 warm = None  # a box that failed is not taken again: the next try hires
@@ -561,7 +572,7 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                 log(f"charter: offer {q['offer_id']} was taken before it could be hired ({gone} of {OFFERS_GONE + 1}); nothing is hired")
                 if gone > OFFERS_GONE:
                     raise
-                avoid |= avoid_keys(q.get("offer_id"))
+                avoid |= avoid_keys(q.get("offer_id"), None, prov(q))
                 why = "the last offer was taken"
             else:
                 if failure is None:
@@ -572,12 +583,12 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                         raise failure
                     oid = failure.offer_id or q.get("offer_id")
                     if getattr(failure, "penalize_host", False):  # a box that failed on its own is set aside, not just re-hired
-                        avoid |= avoid_keys(oid, getattr(failure, "machine_id", None) or q.get("machine_id"))
+                        avoid |= avoid_keys(oid, getattr(failure, "machine_id", None) or q.get("machine_id"), prov(q))
                     now_ts = time.time()
                     if oid is not None:
                         prev_ts = preempt_times.get(int(oid))
                         if prev_ts is not None and (now_ts - prev_ts) <= preemption.DOUBLE_PREEMPT_WINDOW_S:
-                            avoid |= avoid_keys(oid)
+                            avoid |= avoid_keys(oid, None, prov(q))
                         preempt_times[int(oid)] = now_ts
                     # Re-plan remaining steps/hours from latest cloud/local checkpoint before hiring replacement
                     with contextlib.suppress(Exception):
@@ -595,9 +606,9 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                     if never_boarded > rehires:
                         raise failure
                     # the host, not only the offer: the box that was kept, which a hedge may have swapped
-                    avoid |= getattr(failure, "avoid", None) or avoid_keys(q.get("offer_id"), q.get("machine_id"))
+                    avoid |= getattr(failure, "avoid", None) or avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q))
                     if rival:
-                        avoid |= avoid_keys(rival.get("offer_id"), rival.get("machine_id"))
+                        avoid |= avoid_keys(rival.get("offer_id"), rival.get("machine_id"), prov(rival))
                     why = (f"the last box was a slow host ({never_boarded} of {rehires + 1})" if isinstance(failure, SlowHost)
                            else f"the line to the last box was slow ({never_boarded} of {rehires + 1}; its host is not set aside)"
                            if isinstance(failure, SlowLine)
@@ -606,7 +617,7 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             # the market read again without what failed, and the new quote gated as the first was
             # never a smaller card than the rehearsal chose (19 November: it may have moved past one this shape overflows)
             qs = [x for x in _priced(vast, spec, q0["prep"], p, t, gpu, avoid)
-                  if VRAM_GB.get(x["gpu"], 1e9) >= VRAM_GB.get(q["gpu"], 0.0)]  # fmt: skip
+                  if vram_of(x) >= vram_of(q)]  # fmt: skip
             if not qs:
                 log(f"charter: no other offer keeps the terms; giving up: {why}")
                 raise last
@@ -657,6 +668,11 @@ def start_background(fn, name: str = "thorp-background") -> _Background:
     return _Background(fn, name)
 
 
+def prov(q: dict | None) -> str:
+    """The provider a quote or a hire is on (Vast, for every line from before 16 December)."""
+    return str((q or {}).get("provider") or "vast")
+
+
 def expected_words(q: dict) -> str:
     """What a quote costs once risk is counted, beside its sticker price, and why (the log line and `charter quote`)."""
     risk = q.get("risk")
@@ -692,7 +708,7 @@ def _hire_rival(vast, rival: dict, image: str, t: dict, rid: str, spec: dict, p:
                          preset=spec["model"]["preset"], start_step=p["start"], offer=rival["offer_id"],
                          machine_id=rival.get("machine_id"), storage_dph=rival.get("storage_dph"), started=started,
                          quote=rival["cost"], quote_hours=rival["hours"], commit=commit, setup_assumed_h=rival.get("setup_hours"),
-                         offer_type=rival.get("offer_type") or "on-demand", hedge=True)  # fmt: skip
+                         offer_type=rival.get("offer_type") or "on-demand", provider=prov(rival), hedge=True)  # fmt: skip
         _PHASES[int(instance)] = Phases(started)
         if key:
             with contextlib.suppress(Exception):
@@ -802,7 +818,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
     s2.note(rid, event="hired", instance=instance, gpu=q["gpu"], dph=q["dph"], **({"warm": True} if warm else {}))
     hire = {"instance": instance, "run_id": rid, "name": spec.get("name"), "gpu": q["gpu"], "dph": q["dph"],
             "started": float(warm["started"]) if warm else time.time(), "preset": spec["model"]["preset"],
-            "start_step": p["start"]}  # fmt: skip
+            "start_step": p["start"], "provider": prov(q)}  # fmt: skip
     status, counts, error, failure, error_tail = "lost", {}, None, None, None
     rival_hire = None
     update_at_sea_phase(
@@ -850,7 +866,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                     nb.api_fault = True
                 else:
                     nb = NeverBoarded(f"the host cannot pull its image: {e}" if isinstance(e, HostCannotRun) else str(e))
-                    nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"))
+                    nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q))
                 raise nb from e
             actual = float(inst.get("dph_total") or 0.0)
             if actual > 0 and abs(actual - float(hire.get("dph") or 0.0)) > 1e-9:

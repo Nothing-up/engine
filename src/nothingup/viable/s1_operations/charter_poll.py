@@ -687,7 +687,7 @@ def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None 
             timing = ph.record(ended)
     if released:
         rate = _measured_rate(rec, rid, int(hire.get("start_step") or 0))
-        s3.record("released", instance=instance, run_id=rid, gpu=hire.get("gpu"), dph=hire["dph"], preset=hire.get("preset"),
+        s3.record("released", instance=instance, run_id=rid, provider=hire.get("provider") or "vast", gpu=hire.get("gpu"), dph=hire["dph"], preset=hire.get("preset"),
                   started=hire["started"], ended=ended, cost=s3.cost_of(hire, ended), status=status, tokens_per_s=rate,
                   name=hire.get("name"), **timing,
                   **({"error": error[:600]} if error else {}),

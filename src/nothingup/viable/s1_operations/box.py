@@ -218,6 +218,16 @@ def group_flags(groups) -> str:
     return " ".join(f"--group {g}" for g in (groups or ("torch",)))
 
 
+def train_command(spec_path: str, num_gpus: int = 1, remote: str = REMOTE) -> str:
+    """The command that runs a voyage on a box: the baked virtualenv's `nothingup.cli train`, under `torchrun` for several
+    cards. `Box.launch` runs it (with fall-backs for a box without the baked venv), and every provider's `launch_command`
+    is this same one: until 16 December `compute_providers.torchrun_command` still said `thorp run --project backend`."""
+    n = max(1, int(num_gpus))
+    if n > 1:
+        return f"{remote}/.venv/bin/torchrun --standalone --nproc_per_node={n} -m nothingup.cli train {spec_path}"
+    return f"{remote}/.venv/bin/python -m nothingup.cli train {spec_path}"
+
+
 def _bracketed(pattern: str) -> str:
     """`pattern` with its first letter bracketed (`charter/abc` -> `[c]harter/abc`), so a `pgrep -f` or `pkill -f` run in
     a remote shell never matches that shell's own command line."""
@@ -713,7 +723,7 @@ class Box:
         if n > 1:
             cmd = (
                 f"if [ -x {REMOTE}/.venv/bin/torchrun ]; then "
-                f"{REMOTE}/.venv/bin/torchrun --standalone --nproc_per_node={n} -m nothingup.cli train data/charter/{rid}.yaml; "
+                f"{train_command(f'data/charter/{rid}.yaml', n)}; "
                 f"elif [ -x {REMOTE}/backend/.venv/bin/torchrun ]; then "
                 f"{REMOTE}/backend/.venv/bin/torchrun --standalone --nproc_per_node={n} -m thorp run data/charter/{rid}.yaml; "
                 f"else UV=$(command -v uv || echo ~/.local/bin/uv); \"$UV\" run --no-sync {group_flags(self.groups)} "
@@ -722,7 +732,7 @@ class Box:
         else:
             cmd = (
                 f"if [ -x {REMOTE}/.venv/bin/python ]; then "
-                f"{REMOTE}/.venv/bin/python -m nothingup.cli train data/charter/{rid}.yaml; "
+                f"{train_command(f'data/charter/{rid}.yaml', 1)}; "
                 f"elif [ -x {REMOTE}/backend/.venv/bin/thorp ]; then "
                 f"{REMOTE}/backend/.venv/bin/thorp run data/charter/{rid}.yaml; "
                 f"else UV=$(command -v uv || echo ~/.local/bin/uv); \"$UV\" run --no-sync {group_flags(self.groups)} "
