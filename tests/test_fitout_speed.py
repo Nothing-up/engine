@@ -18,6 +18,9 @@ from nothingup.viable.s1_operations.box import Box, BoxError
 from nothingup.viable.s5_policy import charter as s5
 
 REPO = Path(__file__).resolve().parents[1]
+posix_only = pytest.mark.skipif(not hasattr(os, "getuid"), reason="ssh multiplexing (ControlMaster sockets) is POSIX only")
+IN_REPO = all((REPO / f).exists() for f in ("pyproject.toml", "uv.lock", "Dockerfile", "Dockerfile.cuda", ".dockerignore", ".github/workflows/cuda-image.yml"))
+needs_repo = pytest.mark.skipif(not IN_REPO, reason="the repository's build files are not here (the container job mounts only tests/)")
 
 # ------------------------------------------------------------------ the image's name
 
@@ -71,11 +74,13 @@ def test_an_unreadable_lock_is_no_tag_not_an_error(tmp_path):
     assert tags.cuda_lock_tag(tmp_path / "p.toml", tmp_path / "l.lock", tmp_path / "Dockerfile.cuda") is None
 
 
+@needs_repo
 def test_the_charter_and_the_workflows_script_name_the_image_alike():
     assert charter.cuda_lock_tag() == tags.cuda_lock_tag(REPO / "pyproject.toml", REPO / "uv.lock", REPO / "Dockerfile.cuda")
     assert charter.lock_tag() == tags.lock_tag(REPO / "uv.lock")
 
 
+@needs_repo
 def test_the_script_the_workflow_runs_prints_the_tag(capsys):
     assert tags.main(["cuda"]) == 0 and capsys.readouterr().out.strip() == charter.cuda_lock_tag()
     assert tags.main(["lock"]) == 0 and capsys.readouterr().out.strip() == charter.lock_tag()
@@ -96,18 +101,21 @@ def test_box_image_asks_for_the_cuda_tag_first_and_takes_the_first_that_exists()
     assert got.endswith(":cu128") and asked[0].endswith(charter.cuda_lock_tag()) and asked[1].endswith(charter.lock_tag())
 
 
+@needs_repo
 def test_the_workflow_publishes_the_tag_the_charter_asks_for():
     wf = (REPO / ".github/workflows/cuda-image.yml").read_text()
     assert "box_image_tag.py" in wf and "steps.lock.outputs.cuda" in wf  # `cuda-<hash>` was never published before
     assert "setup-python" in wf  # tomllib needs 3.11 or later
 
 
+@needs_repo
 def test_the_coordinators_image_holds_what_it_needs_to_name_the_box_image():
     df = (REPO / "Dockerfile").read_text()
     assert "uv.lock" in df and "Dockerfile.cuda" in df  # without them both tags were None in Azure
     assert not any(line.strip() in ("uv.lock", "Dockerfile.cuda") for line in (REPO / ".dockerignore").read_text().splitlines())
 
 
+@needs_repo
 def test_the_box_image_base_is_an_argument_whose_default_is_unchanged():
     df = (REPO / "Dockerfile.cuda").read_text()
     assert "ARG CUDA_BASE=nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04" in df and "FROM ${CUDA_BASE}" in df
@@ -139,6 +147,7 @@ def res(code, out="", err=""):
     return SimpleNamespace(returncode=code, stdout=out, stderr=err)
 
 
+@posix_only
 def test_multiplexing_adds_a_short_socket_path_and_a_short_persist():
     b = box(Runner([]), mux=True)
     joined = " ".join(b.opts)
@@ -156,6 +165,7 @@ def test_a_box_without_it_is_as_it_was():
     assert b.sh("true", check=False).returncode == 255 and len(r.calls) == 1  # no reset, no second try
 
 
+@posix_only
 def test_a_dead_shared_connection_is_reset_and_the_command_tried_once_more():
     r = Runner([res(255, err="mux_client_request_session: read from master failed"), res(0), res(0, out="ok")])  # the middle one answers `ssh -O exit`
     b = box(r, mux=True)
@@ -163,11 +173,13 @@ def test_a_dead_shared_connection_is_reset_and_the_command_tried_once_more():
     assert len(r.calls) == 3 and "-O" in r.calls[1] and "exit" in r.calls[1] and r.calls[2][-1] == "echo ok"
 
 
+@posix_only
 def test_a_hung_shared_connection_is_reset_too():
     r = Runner([subprocess.TimeoutExpired("ssh", 5), res(0), res(0, out="ok")])
     assert box(r, mux=True).sh("echo ok", timeout=5).stdout == "ok" and "-O" in r.calls[1]
 
 
+@posix_only
 def test_a_second_failure_is_the_boxs_and_is_raised():
     r = Runner([res(255, err="no route"), res(0), res(255, err="no route")])
     with pytest.raises(BoxError, match="exit 255"):
@@ -178,6 +190,7 @@ def test_a_second_failure_is_the_boxs_and_is_raised():
         box(r2, mux=True).sh("true", timeout=5)
 
 
+@posix_only
 def test_a_failed_command_that_is_not_a_connection_error_is_not_retried():
     r = Runner([res(1, err="no such file")])
     b = box(r, mux=True)

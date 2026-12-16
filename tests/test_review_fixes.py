@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import signal
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +49,7 @@ class Box:
         self.multiplexed = True
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="a recalled voyage is SIGTERM/SIGHUP: POSIX only")
 def test_attach_watches_vast_and_the_hires_own_kind_as_sail_does(monkeypatch):
     """C6: `attach` called `_watch` without `vast=` or `offer_type=`, switching off both Vast checks (a 404 and a taken-back bid), and
     left the box's scoped store credentials behind."""

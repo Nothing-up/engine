@@ -253,7 +253,7 @@ def test_pulling_step_100_does_not_drag_in_step_1000(home):
     root = home / "dst"
     got = O.pull_checkpoint(store, RID, root, log=lambda *_: None, step=100)
     assert got.name == "step-100"
-    files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+    files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
     assert files == ["step-100/model.safetensors", "step-100/optimizer.safetensors", "step-100/state.json"], files
 
 

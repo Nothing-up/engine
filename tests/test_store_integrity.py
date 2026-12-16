@@ -155,6 +155,7 @@ def test_probe_failures_are_worded(monkeypatch):
     assert "could not run" in P.check("", run=fake_run(exc=OSError("no python")))
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="file modes and euid are POSIX")
 def test_the_real_probe_passes_on_a_writable_store_and_fails_on_a_read_only_one(tmp_path, monkeypatch):
     good = tmp_path / "good"
     monkeypatch.setenv("NOTHINGUP_OBJECT_STORE", f"file://{good}")
