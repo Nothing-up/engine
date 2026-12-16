@@ -14,9 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
 from nothingup.viable.s2_coordination import charter as s2
 from nothingup.viable.s2_coordination import lanes, leases
@@ -24,10 +23,9 @@ from nothingup.viable.s3star_audit import charter as s3star
 
 PG = os.environ.get("NOTHINGUP_TEST_PG", "").strip()
 SQLITE_DDL = [
-    "ATTACH DATABASE ':memory:' AS metasystem",
-    "CREATE TABLE metasystem.s2_berth_leases (slot INTEGER PRIMARY KEY, run_id TEXT NOT NULL, holder TEXT NOT NULL, "
+    "CREATE TABLE IF NOT EXISTS metasystem.s2_berth_leases (slot INTEGER PRIMARY KEY, run_id TEXT NOT NULL, holder TEXT NOT NULL, "
     "acquired_at DOUBLE PRECISION NOT NULL, expires_at DOUBLE PRECISION NOT NULL)",
-    "CREATE UNIQUE INDEX metasystem.s2_berth_leases_run_id ON s2_berth_leases (run_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS metasystem.s2_berth_leases_run_id ON s2_berth_leases (run_id)",
 ]
 PG_DDL = [
     "CREATE SCHEMA IF NOT EXISTS metasystem",
@@ -39,9 +37,16 @@ PG_DDL = [
 
 
 @pytest.fixture(params=["sqlite", *(["postgres"] if PG else [])])
-def db(request):
+def db(request, tmp_path):
     if request.param == "sqlite":
-        engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        # a file per test and a connection per thread (the lease renewer runs on its own thread), with the `metasystem`
+        # schema attached to every connection, as Postgres has it for all of them
+        engine = create_engine(f"sqlite:///{tmp_path / 'main.db'}", connect_args={"check_same_thread": False, "timeout": 30})
+
+        @event.listens_for(engine, "connect")
+        def attach(conn, _):
+            conn.execute(f"ATTACH DATABASE '{tmp_path / 'meta.db'}' AS metasystem")
+
         ddl = SQLITE_DDL
     else:
         engine, ddl = create_engine(PG), PG_DDL
@@ -546,11 +551,8 @@ def test_the_leader_lock_probe_gives_the_lock_back():
     assert supervisor.coordinator_up(lambda: (_ for _ in ()).throw(OSError("down"))) is None
 
 
-def test_two_charters_starting_together_each_get_their_own_berth(db, request):
-    """Two charters starting together for different runs each get their own slot (the race is Postgres's to settle: a
-    single in-memory SQLite connection is not shared between threads)."""
-    if request.node.callspec.params["db"] != "postgres":
-        pytest.skip("needs Postgres (set NOTHINGUP_TEST_PG)")
+def test_two_charters_starting_together_each_get_their_own_berth(db):
+    """Two charters starting together for different runs each get their own slot."""
     got: list[int] = []
     lock = threading.Lock()
 
