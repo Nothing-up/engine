@@ -37,7 +37,7 @@ PG_DDL = [
 
 
 @pytest.fixture(params=["sqlite", *(["postgres"] if PG else [])])
-def db(request, tmp_path):
+def db(request, tmp_path, pg_url):
     if request.param == "sqlite":
         # a file per test and a connection per thread (the lease renewer runs on its own thread), with the `metasystem`
         # schema attached to every connection, as Postgres has it for all of them
@@ -49,7 +49,7 @@ def db(request, tmp_path):
 
         ddl = SQLITE_DDL
     else:
-        engine, ddl = create_engine(PG), PG_DDL
+        engine, ddl = create_engine(pg_url), PG_DDL
     with engine.begin() as c:
         for stmt in ddl:
             c.exec_driver_sql(stmt)

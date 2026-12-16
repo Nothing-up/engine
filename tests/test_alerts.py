@@ -30,13 +30,13 @@ def clean(monkeypatch):
 
 
 @pytest.fixture(params=["sqlite", *(["postgres"] if PG else [])])
-def db(request):
+def db(request, pg_url):
     if request.param == "sqlite":
         engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
         ddl = ["ATTACH DATABASE ':memory:' AS metasystem",
                "CREATE TABLE metasystem.s5_alert_dedupe (key TEXT PRIMARY KEY, sent_at DOUBLE PRECISION NOT NULL)"]  # fmt: skip
     else:
-        engine = create_engine(PG)
+        engine = create_engine(pg_url)
         ddl = ["CREATE SCHEMA IF NOT EXISTS metasystem", "DROP TABLE IF EXISTS metasystem.s5_alert_dedupe",
                "CREATE TABLE metasystem.s5_alert_dedupe (key TEXT PRIMARY KEY, sent_at DOUBLE PRECISION NOT NULL)"]  # fmt: skip
     with engine.begin() as c:
