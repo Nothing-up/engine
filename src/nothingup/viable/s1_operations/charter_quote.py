@@ -295,7 +295,9 @@ def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) ->
             by_gpu: dict[str, dict] = {q["gpu"]: q for q in probe_qs}
             for bq in bid_qs:
                 cur = by_gpu.get(bq["gpu"])
-                if cur is None or float(bq["cost"]) <= float(cur["cost"]):
+                # a bid wins only where its expected cost (failures and what a preemption loses counted) beats on-demand's:
+                # until 16 December it won on the sticker price alone, with no allowance for being taken back
+                if cur is None or float(bq.get("expected_cost", bq["cost"])) < float(cur.get("expected_cost", cur["cost"])):
                     by_gpu[bq["gpu"]] = bq
             qs = list(by_gpu.values())
         else:
@@ -313,7 +315,7 @@ def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) ->
         if home is not None:  # the voyage's own shape and cards, where they have sailed (sea_trial.rate, 26 November)
             qs[i] = q = sea_trial.reprice(q, spec, home, float(disk))
         q["breaks"] = s3.violations(q, t_eff)
-    qs.sort(key=lambda q: q["cost"])
+    qs.sort(key=lambda q: float(q.get("expected_cost", q["cost"])))
     return qs
 
 

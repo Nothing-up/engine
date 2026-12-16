@@ -542,7 +542,8 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             if warm:
                 log(f"charter: {q['gpu']} instance {warm['instance']}, kept warm, at ${q['dph']:.3f}/h, about {q['hours']:.1f} h")
             else:
-                log(f"charter: {q['gpu']} offer {q['offer_id']} at ${q['dph']:.3f}/h, about {q['hours']:.1f} h, ${q['cost']:.2f} ({q['speed']})")
+                log(f"charter: {q['gpu']} offer {q['offer_id']} at ${q['dph']:.3f}/h, about {q['hours']:.1f} h, ${q['cost']:.2f} ({q['speed']}); "
+                    f"{expected_words(q)}")
             rival = None
             if rate is not None and rate >= HEDGE_RATE and not warm:
                 with contextlib.suppress(Exception):  # the market quotes a class's cheapest offer: ask it for the next, elsewhere
@@ -656,6 +657,16 @@ def start_background(fn, name: str = "thorp-background") -> _Background:
     return _Background(fn, name)
 
 
+def expected_words(q: dict) -> str:
+    """What a quote costs once risk is counted, beside its sticker price, and why (the log line and `charter quote`)."""
+    risk = q.get("risk")
+    if not risk or q.get("expected_cost") is None:
+        return "no history to price risk from"
+    return (f"expected ${float(q['expected_cost']):.2f} counting a {float(risk['failure_rate']):.0%} chance its fit-out fails "
+            f"(+${float(risk['failing']):.2f}" + (f", a preemption allowance +${float(risk['preempting']):.2f}" if risk.get("preempting") else "")
+            + f"; {risk['host_sailed']} of {risk['host_hires']} hire(s) of this machine sailed)")
+
+
 def bid_words(q: dict) -> dict:
     """`Vast.hire`'s `price` for a quote read from the interruptible market (the term `offer_type: bid`, 27 November);
     nothing for an on-demand quote, so every hire before this date, and every fake market, is called as it was."""
@@ -681,7 +692,7 @@ def _hire_rival(vast, rival: dict, image: str, t: dict, rid: str, spec: dict, p:
                          preset=spec["model"]["preset"], start_step=p["start"], offer=rival["offer_id"],
                          machine_id=rival.get("machine_id"), storage_dph=rival.get("storage_dph"), started=started,
                          quote=rival["cost"], quote_hours=rival["hours"], commit=commit, setup_assumed_h=rival.get("setup_hours"),
-                         hedge=True)  # fmt: skip
+                         offer_type=rival.get("offer_type") or "on-demand", hedge=True)  # fmt: skip
         _PHASES[int(instance)] = Phases(started)
         if key:
             with contextlib.suppress(Exception):
@@ -809,6 +820,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                              offer=src.get("offer") if warm else q["offer_id"], machine_id=src.get("machine_id"),
                              storage_dph=src.get("storage_dph"), started=hire["started"], quote=q["cost"],
                              quote_hours=q["hours"], commit=commit, setup_assumed_h=q.get("setup_hours"),
+                             offer_type=q.get("offer_type") or "on-demand", expected_cost=q.get("expected_cost"),
                              **({"from_warm": warm.get("from_run")} if warm else {}))  # fmt: skip
             _PHASES[int(instance)] = Phases(hire["started"])  # provision runs from the hire
             key = _public_key(t)
