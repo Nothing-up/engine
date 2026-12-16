@@ -910,7 +910,14 @@ def prune_checkpoints(rid: str, keep_last: int, keep_every: int, apply: bool = F
     hand, else the reader). Each is first renamed out of the `step-*` pattern, so a half-deleted one is never
     read as a checkpoint."""
 
-    pinned = pinned_steps(rid, name) | unscored_steps(rid, look if look is not None else reader())
+    # a step whose upload to the bucket is not committed is the only copy: it stays until it is (audit finding 2)
+    from nothingup.kernel import object_store
+
+    pinned = (
+        pinned_steps(rid, name)
+        | unscored_steps(rid, look if look is not None else reader())
+        | object_store.unconfirmed_steps(rid)
+    )
     doomed = prune_plan(rid, keep_last, keep_every, pinned)
     if apply:
         for d in doomed:

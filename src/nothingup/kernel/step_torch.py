@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from nothingup.kernel import protocols
+from nothingup.kernel import object_store, protocols
 from nothingup.kernel import train_common as T
 from nothingup.kernel.models import registry
 from nothingup.kernel.spec import (
@@ -465,31 +465,44 @@ def save_checkpoint(rid: str, step: int, master: dict, opt: AdamW, state: dict, 
 
 
 def _maybe_pull_cloud_checkpoint(rid: str, cloud_store, log):
-    """If no local checkpoint exists, check Azure Blob / S3 for `checkpoints/<rid>/step-*/state.json` and sync the newest."""
+    """If no local checkpoint exists, take the newest usable one from the bucket (`checkpoints/<rid>/step-N/`).
+
+    Only a committed step counts (`_COMPLETE` written after every file was up): it is downloaded beside the real
+    name, checked against the manifest's sizes and sha256, and renamed into place. One that fails is skipped and the
+    next older one tried, so a preemption mid-upload costs one checkpoint interval, never the run. Steps written
+    before the marker existed are used only when no committed step is there."""
     if cloud_store is None:
         return None
-    prefix = f"checkpoints/{rid}/"
     try:
-        keys = cloud_store.list_prefix(prefix)  # was `.list`, which no store has: every resume from a store was skipped
+        candidates = object_store.resume_candidates(cloud_store, rid)  # `list_prefix`: every store has it
     except Exception as e:  # noqa: BLE001
         log(f"cloud checkpoint lookup skipped ({e.__class__.__name__}: {e})")
         return None
-    steps: list[int] = []
-    for k in keys:
-        rel = k[len(prefix) :] if k.startswith(prefix) else k
-        parts = rel.split("/")
-        if len(parts) == 2 and parts[0].startswith("step-") and parts[1] == "state.json":
-            try:
-                steps.append(int(parts[0].split("-", 1)[1]))
-            except ValueError:
-                pass
-    if not steps:
-        return None
-    best = max(steps)
-    dst = T.checkpoint_root(rid) / f"step-{best}"
-    cloud_store.sync_down(f"{prefix}step-{best}", dst)
-    log(f"pulled latest cloud checkpoint {dst.name} from {cloud_store.uri}")
-    return dst if (dst / "state.json").is_file() else None
+    prefix = f"checkpoints/{rid}/"
+    root = T.checkpoint_root(rid)
+    for step, committed in candidates:
+        dst = root / f"step-{step}"
+        tmp = root / f".step-{step}.pulling"
+        try:
+            manifest = object_store.read_manifest(cloud_store, rid, step) if committed else None
+            shutil.rmtree(tmp, ignore_errors=True)
+            cloud_store.sync_down(f"{prefix}step-{step}", tmp)
+            (tmp / object_store.COMPLETE_MARKER).unlink(missing_ok=True)
+            why = object_store.verify_checkpoint_dir(tmp, manifest)
+            if why is not None:
+                raise ValueError(why)
+            if dst.exists():
+                shutil.rmtree(dst)  # a local copy that failed `latest_checkpoint`
+            root.mkdir(parents=True, exist_ok=True)
+            tmp.rename(dst)
+            log(f"pulled cloud checkpoint {dst.name} from {cloud_store.uri}" + ("" if committed else " (no marker: written before commits)"))
+            return dst
+        except Exception as e:  # noqa: BLE001
+            shutil.rmtree(tmp, ignore_errors=True)
+            log(f"cloud checkpoint step-{step} skipped ({e.__class__.__name__}: {e}); trying an older one")
+    if candidates:
+        log("no cloud checkpoint was usable: starting from the beginning")
+    return None
 
 
 # ---------------------------------------------------------------- the optimiser (MLX's, exactly)

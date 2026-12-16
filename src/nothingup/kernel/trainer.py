@@ -219,8 +219,8 @@ class TrainerEngine:
                 # cap trained past 38,147 steps because only the stream's 173,700 ended it)
                 break
 
-        if self.ckpt_uploader is not None:
-            self.ckpt_uploader.flush()
+        if self.ckpt_uploader is not None and not self.ckpt_uploader.flush():
+            self.log("final checkpoint is NOT committed to the bucket: the charter must bring it home by rsync")
         if self.is_main:
             self._flush_metrics(strict=True)
         return train_common.end_finished(

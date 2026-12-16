@@ -12,12 +12,16 @@ Configured via `NOTHINGUP_OBJECT_STORE`, e.g.:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import os
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -465,18 +469,132 @@ def open_store(uri: str | None = None) -> ObjectStore | None:
     raise ValueError(f"unsupported NOTHINGUP_OBJECT_STORE scheme: {target!r} (expected az://, s3://, hf://, or file://)")
 
 
-class AsyncCheckpointUploader:
-    """Non-blocking background uploader streaming checkpoints directly from GPU nodes to Azure Blob / S3."""
+# --------------------------------------------------------------------------- committed checkpoints
+#
+# A checkpoint in the bucket is a directory of files uploaded in parallel, so `state.json` (small) lands long before
+# `model.safetensors` and `optimizer.safetensors` (GB). A preemption mid-upload left a step that looked complete to
+# a resume (it has a `state.json`) and was not, and the trainer then restarted from step 0 (16 December audit,
+# finding 2). A step is committed once every file is up and its size checked: `_COMPLETE` is written last and lists
+# each file's size and sha256. A resume trusts only committed steps, verifies them on download, and falls back one
+# step at a time.
 
-    def __init__(self, store: ObjectStore, run_id: str, log=print):
+COMPLETE_MARKER = "_COMPLETE"
+LEGACY_REQUIRED = ("state.json", "optimizer.safetensors")  # a step written before the marker existed
+UPLOAD_FLOOR_BPS = 10e6  # the slowest uplink a flush plans for: 10 MB/s
+UPLOAD_RETRY_DELAYS = (2.0, 8.0, 30.0)  # seconds before each retry of a failed checkpoint upload
+
+
+def checkpoint_files(ckpt_dir: Path) -> list[Path]:
+    """The files of a checkpoint directory that are uploaded: everything but dot-files and the marker itself."""
+    ckpt_dir = Path(ckpt_dir)
+    return sorted(
+        f for f in ckpt_dir.rglob("*") if f.is_file() and not f.name.startswith(".") and f.name != COMPLETE_MARKER
+    )
+
+
+def build_manifest(ckpt_dir: Path, step: int) -> dict:
+    """What `_COMPLETE` holds: the step and, for every file, its size and sha256."""
+    ckpt_dir = Path(ckpt_dir)
+    files = {
+        str(f.relative_to(ckpt_dir)).replace("\\", "/"): {"bytes": f.stat().st_size, "sha256": _sha256(f)}
+        for f in checkpoint_files(ckpt_dir)
+    }
+    return {"version": 1, "step": int(step), "files": files}
+
+
+def step_of(name: str) -> int | None:
+    """N of a directory name `step-N`; None for anything else (`step-N.tmp`, `.step-N.pruned`)."""
+    if name.startswith("step-") and name[5:].isdigit():
+        return int(name[5:])
+    return None
+
+
+def verify_checkpoint_dir(local: Path, manifest: dict | None) -> str | None:
+    """Why a local checkpoint directory is not usable (None when it is). With a manifest: every file it lists is
+    there with its size and sha256. Without one (a step written before the marker): the files a resume reads."""
+    local = Path(local)
+    if manifest is None:
+        missing = [n for n in LEGACY_REQUIRED if not (local / n).is_file()]
+        return f"missing {', '.join(missing)}" if missing else None
+    for rel, meta in (manifest.get("files") or {}).items():
+        f = local / rel
+        if not f.is_file():
+            return f"{rel} is missing"
+        if f.stat().st_size != int(meta["bytes"]):
+            return f"{rel} is {f.stat().st_size} bytes, the manifest says {meta['bytes']}"
+        if _sha256(f) != meta["sha256"]:
+            return f"{rel} does not match its sha256"
+    for n in LEGACY_REQUIRED:
+        if n not in (manifest.get("files") or {}):
+            return f"the manifest lists no {n}"
+    return None
+
+
+def resume_candidates(store: ObjectStore, run_id: str) -> list[tuple[int, bool]]:
+    """`(step, committed)` for the checkpoints of a run in the bucket, the ones to try first first: every committed
+    step, newest first, then (only when none is committed) steps written before the marker existed whose required
+    files are all there, newest first. A newer step without the marker beside a committed one is a half upload and
+    is never offered."""
+    prefix = f"checkpoints/{run_id}/"
+    by_step: dict[int, set[str]] = {}
+    for k in store.list_prefix(prefix):
+        rel = k[len(prefix) :] if k.startswith(prefix) else k
+        parts = rel.split("/")
+        n = step_of(parts[0]) if len(parts) == 2 else None
+        if n is not None:
+            by_step.setdefault(n, set()).add(parts[1])
+    committed = sorted((n for n, f in by_step.items() if COMPLETE_MARKER in f), reverse=True)
+    if committed:
+        return [(n, True) for n in committed]
+    legacy = sorted((n for n, f in by_step.items() if all(r in f for r in LEGACY_REQUIRED)), reverse=True)
+    return [(n, False) for n in legacy]
+
+
+def read_manifest(store: ObjectStore, run_id: str, step: int) -> dict:
+    """The `_COMPLETE` of a committed step. Raises when it cannot be read."""
+    key = f"checkpoints/{run_id}/step-{step}/{COMPLETE_MARKER}"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / COMPLETE_MARKER
+        store.download_file(key, tmp)
+        return json.loads(tmp.read_text(encoding="utf-8"))
+
+
+# Checkpoints queued or uploading, or whose upload failed: a local copy of one is the only copy, so retention
+# must not prune it. Keyed by run id; read by `unconfirmed_steps`.
+_UNCONFIRMED: dict[str, dict[str, Path]] = {}
+_UNCONFIRMED_LOCK = threading.Lock()
+
+
+def unconfirmed_steps(run_id: str) -> set[int]:
+    """The steps of a run whose upload to the bucket is not yet committed."""
+    with _UNCONFIRMED_LOCK:
+        names = list((_UNCONFIRMED.get(run_id) or {}).keys())
+    return {n for n in (step_of(x) for x in names) if n is not None}
+
+
+class AsyncCheckpointUploader:
+    """Non-blocking background uploader streaming checkpoints directly from GPU nodes to Azure Blob / S3.
+
+    A checkpoint counts as uploaded only when `_COMPLETE` is in the bucket: every file is sent (retried with back-off
+    when the line drops), each size is checked, and the marker is written last. Until then the local copy is
+    protected from retention (`unconfirmed_steps`), and a failed one is queued again with the next checkpoint."""
+
+    def __init__(self, store: ObjectStore, run_id: str, log=print, sleep=time.sleep, retry_delays=UPLOAD_RETRY_DELAYS):
         self.store = store
         self.run_id = run_id
         self.log = log
+        self._sleep = sleep
+        self._delays = tuple(retry_delays)
         self._q: queue.Queue[tuple[Path, str] | None] = queue.Queue()
+        self._cv = threading.Condition()
+        self._inflight = 0  # queued or uploading
+        self._failed: dict[str, Path] = {}  # out of retries; queued again on the next enqueue
         self.errors: list[str] = []
+        self.committed: list[str] = []
         self._th = threading.Thread(target=self._run, daemon=True, name="thorp-ckpt-upload")
         self._th.start()
 
+    # ---- the worker
     def _run(self) -> None:
         while True:
             item = self._q.get()
@@ -484,20 +602,130 @@ class AsyncCheckpointUploader:
                 self._q.task_done()
                 break
             ckpt_dir, name = item
+            ok = False
             try:
-                pfx = f"checkpoints/{self.run_id}/{name}"
-                self.store.sync_up(ckpt_dir, pfx)
-                self.log(f"checkpoint uploaded to {self.store.uri}/{pfx}")
-            except Exception as e:  # noqa: BLE001
-                msg = f"async checkpoint upload failed for {name}: {e}"
+                ok = self._upload(ckpt_dir, name)
+            except Exception as e:  # noqa: BLE001 - never takes the voyage down
+                msg = f"async checkpoint upload failed for {name}: {e.__class__.__name__}: {e}"
                 self.errors.append(msg)
                 self.log(msg)
             finally:
+                with self._cv:
+                    self._inflight -= 1
+                    if ok:
+                        self._failed.pop(name, None)
+                        self._forget(name)
+                    else:
+                        self._failed[name] = ckpt_dir
+                    self._cv.notify_all()
                 self._q.task_done()
 
-    def enqueue(self, ckpt_dir: Path) -> None:
-        self._q.put((Path(ckpt_dir), Path(ckpt_dir).name))
+    def _upload(self, ckpt_dir: Path, name: str) -> bool:
+        step = step_of(name)
+        pfx = f"checkpoints/{self.run_id}/{name}"
+        marker = f"{pfx}/{COMPLETE_MARKER}"
+        if step is None or not Path(ckpt_dir).is_dir():
+            raise FileNotFoundError(f"{ckpt_dir} is not a checkpoint directory")
+        # a marker left by an earlier voyage over the same step would call half-sent files complete
+        with contextlib.suppress(Exception):
+            self.store.delete_keys([marker])
+        manifest = build_manifest(ckpt_dir, step)
+        files = checkpoint_files(ckpt_dir)
+        sent: set[str] = set()
+        last: Exception | None = None
+        for attempt in range(len(self._delays) + 1):
+            try:
+                todo = [(f, f"{pfx}/{str(f.relative_to(ckpt_dir)).replace(chr(92), '/')}") for f in files]
+                todo = [(f, k) for f, k in todo if k not in sent]
+                self.store.upload_files(todo, workers=8)
+                sent.update(k for _, k in todo)
+                self._check_sizes(manifest, pfx)
+                self._write_marker(ckpt_dir, manifest, marker)
+                self.committed.append(name)
+                self.log(f"checkpoint committed to {self.store.uri}/{pfx} ({len(files)} files)")
+                return True
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if attempt < len(self._delays):
+                    delay = self._delays[attempt]
+                    self.log(f"checkpoint upload of {name} failed ({e.__class__.__name__}: {e}); retrying in {delay:.0f}s")
+                    sent.clear()  # a failed size check means a file is not what was sent: send them all again
+                    self._sleep(delay)
+        msg = f"async checkpoint upload failed for {name} after {len(self._delays) + 1} tries: {last}"
+        self.errors.append(msg)
+        self.log(msg)
+        return False
 
-    def flush(self, timeout: float = 300.0) -> None:
+    def _check_sizes(self, manifest: dict, pfx: str) -> None:
+        for rel, meta in manifest["files"].items():
+            try:
+                got = self.store.size(f"{pfx}/{rel}")
+            except NotImplementedError:
+                return  # a store that cannot say: its upload raising is all there is to go on
+            if got != int(meta["bytes"]):
+                raise OSError(f"{rel} is {got} bytes in the bucket, {meta['bytes']} here")
+
+    def _write_marker(self, ckpt_dir: Path, manifest: dict, key: str) -> None:
+        tmp = Path(ckpt_dir).parent / f".{Path(ckpt_dir).name}.{COMPLETE_MARKER}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
+            self.store.upload_file(tmp, key)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    # ---- the caller's side
+    def _forget(self, name: str) -> None:
+        with _UNCONFIRMED_LOCK:
+            (_UNCONFIRMED.get(self.run_id) or {}).pop(name, None)
+
+    def enqueue(self, ckpt_dir: Path) -> None:
+        ckpt_dir = Path(ckpt_dir)
+        with self._cv:
+            again = [(d, n) for n, d in self._failed.items() if n != ckpt_dir.name and d.is_dir()]
+            self._failed.clear()
+        for d, n in [*again, (ckpt_dir, ckpt_dir.name)]:
+            with _UNCONFIRMED_LOCK:
+                _UNCONFIRMED.setdefault(self.run_id, {})[n] = d
+            with self._cv:
+                self._inflight += 1
+            self._q.put((d, n))
+
+    def pending_bytes(self) -> int:
+        with _UNCONFIRMED_LOCK:
+            dirs = list((_UNCONFIRMED.get(self.run_id) or {}).values())
+        total = 0
+        for d in dirs:
+            try:
+                total += sum(f.stat().st_size for f in checkpoint_files(d))
+            except OSError:
+                pass
+        return total
+
+    def flush_timeout(self) -> float:
+        """Seconds a flush waits: the bytes still to send at 10 MB/s, doubled, and a minute, never under 5 min."""
+        return max(300.0, 2 * self.pending_bytes() / UPLOAD_FLOOR_BPS + 60.0)
+
+    def flush(self, timeout: float | None = None) -> bool:
+        """Wait until every queued checkpoint is committed. True when all are; False when one failed or the wait
+        ran out (it is logged, and its local copy stays). The worker keeps running: a later `enqueue` still works."""
+        wait = self.flush_timeout() if timeout is None else timeout
+        deadline = time.monotonic() + wait
+        with self._cv:
+            while self._inflight > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._cv.wait(left)
+            ok = self._inflight == 0 and not self._failed
+            failed = sorted(self._failed)
+            busy = self._inflight
+        if not ok:
+            self.log(
+                f"checkpoint flush: not committed ({'still uploading' if busy else 'failed: ' + ', '.join(failed)}); "
+                "their local copies stay"
+            )
+        return ok
+
+    def close(self) -> None:
         self._q.put(None)
-        self._th.join(timeout=timeout)
+        self._th.join(timeout=5)
