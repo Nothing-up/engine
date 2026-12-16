@@ -53,6 +53,27 @@ def _is_preempted(r: dict) -> bool:
     return "preempt" in f"{r.get('status') or ''} {r.get('why') or ''}".lower()
 
 
+def _not_the_hosts_fault(r: dict) -> bool:
+    """A hire that did not sail for a reason that is not the machine's: stopped by us (a recall, a reconcile at a deploy, a
+    hand release), the loser of a hedge, a slow line (this side's uplink), or Vast's API not answering."""
+    said = f"{r.get('status') or ''} {r.get('why') or ''}".lower()
+    return (str(r.get("status") or "").startswith(("recalled", "reconciled", "hedged", "released by hand"))
+            or "slow line" in said or "vast api unreachable" in said or _is_preempted(r))  # fmt: skip
+
+
+def fitout_failed(r: dict) -> bool:
+    """A voyage hire that died before training and was the host's doing, however soon: a host that cannot pull its image or
+    whose card is busy fails in seconds. Until 16 December a failure needed five minutes of hire to count, so every fail-fast
+    failure was a hire that could never have failed: a machine that failed four times in a minute each had a LOWER rate than
+    one nobody had hired."""
+    return r.get("kind") == "voyage" and not r.get("sailed") and not _not_the_hosts_fault(r)
+
+
+def counts_as_hire(r: dict) -> bool:
+    """A voyage hire a failure rate is read over: one that sailed, or one the host failed."""
+    return r.get("kind") == "voyage" and (bool(r.get("sailed")) or fitout_failed(r))
+
+
 def windowed(rows: list[dict], now: float, days: float = WINDOW_DAYS, last: int = WINDOW_HIRES) -> list[dict]:
     """The rows to read rates from: those that ended in the last `days` days, or the last `last` rows if that is more.
     A class that failed often before a fix no longer carries that record for ever (it kept a class above the hedge
@@ -72,12 +93,13 @@ def records(rows: list[dict]) -> dict[int, HostRecord]:
             continue
         h = out.setdefault(int(mid), HostRecord(int(mid)))
         sailed = bool(r.get("sailed"))
+        h.preempted += _is_preempted(r)
+        h.last_at = max(h.last_at or 0.0, float(r.get("ended") or 0.0))
+        if not counts_as_hire(r):
+            continue  # a hand stop, a hedge's loser or an API fault says nothing of the machine
         h.hires += 1
         h.sailed += sailed
-        h.preempted += _is_preempted(r)
-        if not sailed and not _is_preempted(r) and float(r.get("total_s") or 0.0) >= 300.0:
-            h.failed += 1
-        h.last_at = max(h.last_at or 0.0, float(r.get("ended") or 0.0))
+        h.failed += not sailed
     for mid, h in out.items():
         setups = [float(r["setup_s"]) for r in rows if r.get("machine_id") == mid and r.get("sailed") and r.get("setup_s") is not None]
         h.setup_s = median(setups) if setups else None
@@ -93,8 +115,8 @@ def shrunk(failed: float, hires: float, prior_rate: float, strength: float = STR
 def class_rate(rows: list[dict], gpu: str | None) -> float:
     """A class's fit-out failure rate, shrunk toward the global prior, over the window."""
     a0, b0 = PRIOR
-    mine = [r for r in rows if r.get("kind") == "voyage" and (gpu is None or r.get("gpu") == gpu) and (r.get("sailed") or float(r.get("total_s") or 0) >= 300.0)]
-    failed = sum(1 for r in mine if not r.get("sailed") and not _is_preempted(r))
+    mine = [r for r in rows if (gpu is None or r.get("gpu") == gpu) and counts_as_hire(r)]
+    failed = sum(1 for r in mine if not r.get("sailed"))
     return min(RATE_CAP, (failed + a0) / (len(mine) + a0 + b0))
 
 
@@ -116,8 +138,7 @@ def preempt_rate(rows: list[dict]) -> float:
 
 def failed_setup_cost(rows: list[dict], gpu: str | None, dph: float) -> float:
     """What a fit-out that fails costs: the class's median, where any has failed; else a quarter hour of this offer."""
-    costs = [float(r["cost"]) for r in rows if r.get("kind") == "voyage" and (gpu is None or r.get("gpu") == gpu)
-             and not r.get("sailed") and r.get("cost") is not None and float(r.get("total_s") or 0.0) >= 300.0 and not _is_preempted(r)]  # fmt: skip
+    costs = [float(r["cost"]) for r in rows if (gpu is None or r.get("gpu") == gpu) and fitout_failed(r) and r.get("cost") is not None]
     return median(costs) if costs else FAILED_SETUP_H * float(dph)
 
 

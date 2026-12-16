@@ -194,7 +194,9 @@ def failures(gpu: str | None = None, rows: list[dict] | None = None, window: boo
     used to be all history, so a class that had failed often before a fix stayed above the hedge rate for good and every
     voyage on it hired two boxes and paid two setups."""
     rows = timings() if rows is None else rows
-    v = [r for r in _voyages(rows, gpu) if r["sailed"] or r["total_s"] >= MIN_FAILED_S]
+    from nothingup.viable.s4_intelligence import hosts as _hosts
+
+    v = [r for r in _voyages(rows, gpu) if _hosts.counts_as_hire(r)]  # a host's fail-fast failure counts, a hand stop does not
     if window and v:
         import time as _time
 

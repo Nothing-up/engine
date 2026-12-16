@@ -22,8 +22,8 @@ def test_health_output_is_read():
     info = watchdog.parse_health("42|97, 20480;96, 20410;|NVRM: Xid (PCI:0000:3b:00): 79, pid=1, GPU has fallen off the bus.")
     assert info["log_age_s"] == 42 and info["gpus"] == [(97, 20480), (96, 20410)]
     assert watchdog.fatal_xid(info["xid_text"]) == 79
-    assert watchdog.parse_health("||") == {"gpus": [], "xid_text": ""}
-    assert watchdog.parse_health("") == {"gpus": [], "xid_text": ""}
+    assert watchdog.parse_health("||") == {"gpus": [], "xid_text": "", "buses": set()}
+    assert watchdog.parse_health("") == {"gpus": [], "xid_text": "", "buses": set()}
 
 
 def test_only_hardware_xids_are_fatal():
@@ -211,12 +211,13 @@ def watch(box, clock, vast=None, offer_type="on-demand", deadline_h=100.0, trial
 
 def test_a_trainer_that_hangs_is_restarted_and_the_voyage_carries_on(at_sea, monkeypatch):
     clock = at_sea
-    hung_from = clock.t + 600
+    start = clock.t
+    hung_from = start + 600
 
     def step_at(t, restarted):
         if restarted is not None:
             return 50 + int((t - restarted) / 2)  # back from a checkpoint
-        return int((min(t, hung_from) - clock.t) / 2)  # steps stop at hung_from
+        return int((min(t, hung_from) - start) / 2)  # trains for ten minutes, then the steps stop
 
     box = FakeBox(clock, step_at, exit_at=lambda t, restarted: 0 if restarted is not None and t - restarted > 600 else None)
     status, _ = watch(box, clock)
@@ -309,7 +310,9 @@ def test_a_box_without_the_new_probes_is_still_watched_and_a_progressing_one_is_
 def test_a_box_that_cannot_be_restarted_is_failed_when_its_steps_stop(at_sea):
     clock = at_sea
     status, _ = watch(Plain(clock, lambda t: 5), clock)  # five steps and then nothing
-    assert status.startswith("failed (stalled: no new step for 10 min")
+    # no step line was ever seen to move: it is still loading and compiling as far as the watch can tell, so it gets the
+    # startup grace (30 min) before it is called stuck
+    assert status.startswith("failed (stalled: no new step for 30 min")
 
 
 def test_the_stall_dump_is_what_the_failure_reports():
@@ -321,3 +324,107 @@ def test_the_stall_dump_is_what_the_failure_reports():
     assert "[c]harter/abc" in seen[0] and "py-spy dump" in seen[0]
     box.sh = lambda cmd, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("ssh", 5))
     assert "could not be taken" in box.dump_stacks("abc")
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+STEP_LINES_EVERY_S = 750.0  # a slow shape: 15 s a step, a step line every 50 steps
+
+
+def test_a_trainer_that_writes_a_step_line_every_50_steps_is_not_stuck_between_them():
+    """C2: the trainer logs every `METRICS_EVERY` (50th) step, and the limit was 10 minutes or five median step times, so a shape
+    at over 12 s a step was called stuck between two perfectly good lines."""
+    wd = watchdog.Watchdog()
+    t = 0.0
+    for k in range(6):  # six step lines, 750 s apart
+        wd.feed_step(1 + 50 * k, t)
+        assert wd.stalled(t + 700) is None
+        t += STEP_LINES_EVERY_S
+    last = t - STEP_LINES_EVERY_S  # when the sixth line was written
+    assert wd.progress.threshold_s() >= 4 * STEP_LINES_EVERY_S - 1  # the limit follows the gap between lines
+    assert wd.stalled(last + 2900) is None  # nearly four gaps of silence
+    assert wd.stalled(last + 3100) is not None  # a real stall is still caught
+
+
+def test_the_first_step_line_is_not_followed_by_a_ten_minute_limit():
+    """C2: step 1 is logged after the compile, step 50 only after 49 more steps: with no second line yet there is no gap to
+    judge by, so the limit is the startup grace, not 10 minutes."""
+    wd = watchdog.Watchdog()
+    wd.feed_step(1, 0.0)
+    assert wd.stalled(1500.0) is None
+    assert wd.stalled(1900.0) is not None
+
+
+def test_a_restarted_trainer_gets_time_to_load_and_compile():
+    wd = watchdog.Watchdog()
+    t = 0.0
+    for k in range(5):
+        wd.feed_step(1 + 50 * k, t)
+        t += 60.0
+    wd.progress.reset(t)
+    wd.feed_step(None, t)
+    assert wd.stalled(t + 1700) is None  # downloading the checkpoint and compiling (the old reset restarted a 10-minute clock)
+    wd.feed_step(250, t + 1750)
+    assert wd.stalled(t + 1750 + 400) is None
+
+
+def test_busy_cards_make_the_limit_three_times_longer_and_idle_ones_do_not():
+    """C2: a first full evaluation or a recompile keeps the cards at 100% for longer than 10 minutes. A hung all-reduce spins
+    at 100% too, so it is still caught, later."""
+    def mk(util):
+        wd = watchdog.Watchdog()
+        t = steady(wd.progress)
+        wd.feed_health({"log_age_s": 99_999, "gpus": [(util, 20000)], "xid_text": ""})
+        return wd, t
+
+    busy, t = mk(100)
+    assert busy.stalled(t + 900) is None and busy.stalled(t + 1500) is None
+    assert busy.stalled(t + 1900) is not None  # three times 600 s
+    idle, t = mk(0)
+    assert idle.stalled(t + 700) is not None
+
+
+NEW_XID = "NVRM: Xid (PCI:0000:3b:00): 79, pid=1, GPU has fallen off the bus."
+OTHER_CARD = "NVRM: Xid (PCI:0000:af:00): 79, pid=9, another renter's card"
+
+
+def test_only_this_boxs_cards_xids_count():
+    """C1: a Vast container reads the host's kernel log, with other renters' cards' faults in it."""
+    mine = {watchdog.norm_bus("00000000:3B:00.0")}
+    assert watchdog.fatal_xid(NEW_XID, mine) == 79
+    assert watchdog.fatal_xid(OTHER_CARD, mine) is None
+    assert watchdog.fatal_xid(f"{OTHER_CARD}\n{NEW_XID}", mine) == 79
+    assert watchdog.fatal_xid(OTHER_CARD, None) == 79  # no card list could be read: as before
+
+
+def test_bus_ids_are_compared_in_one_form():
+    assert watchdog.norm_bus("00000000:3B:00.0") == watchdog.norm_bus("0000:3b:00") == "0000:3b:00"
+    assert watchdog.norm_bus("00000000:AF:00.0") == "0000:af:00"
+
+
+def test_health_output_carries_the_boxs_card_ids():
+    info = watchdog.parse_health(f"5|10, 100;|{OTHER_CARD}|00000000:3B:00.0;00000000:3C:00.0;")
+    assert info["buses"] == {"0000:3b:00", "0000:3c:00"}
+    wd = watchdog.Watchdog()
+    assert wd.feed_health(info) is None  # another renter's card fell off the bus: not this voyage's
+    info["xid_text"] = NEW_XID
+    assert wd.feed_health(info) == "gpu fault: Xid 79 in the kernel log"
+
+
+def test_the_health_probe_reads_only_xid_lines_new_since_the_launch_and_asks_for_the_cards():
+    box = Box.__new__(Box)
+    box.host, box.port = "h", 22
+    seen = []
+    box.sh = lambda cmd, **kw: (seen.append(cmd), SimpleNamespace(returncode=0, stdout="3|0, 10;||", stderr=""))[1]
+    box.health("abc")
+    cmd = seen[0]
+    assert "abc.xid.base" in cmd and "tail -n +$((base + 1))" in cmd and "pci.bus_id" in cmd
+
+
+def test_the_launch_writes_the_xid_baseline_before_the_trainer_starts():
+    box = Box.__new__(Box)
+    box.host, box.port, box.user, box.env, box.groups = "h", 22, "root", {}, ("torch",)
+    sent = []
+    box.sh = lambda cmd, **kw: sent.append(cmd)
+    box.launch("abc")
+    assert sent[0].index("abc.xid.base") < sent[0].index("nohup ./data/charter/abc.launch.sh")

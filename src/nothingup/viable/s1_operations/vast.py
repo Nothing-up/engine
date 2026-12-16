@@ -197,7 +197,9 @@ class Vast:
             ("min_bid" if bid else "dph_total"): {"lte": ceiling},
             "order": [["min_bid" if bid else "dph_total", "asc"]],
             "type": "bid" if bid else "ondemand",
-            "limit": max(20, limit + len(avoid)),
+            # the country and CUDA terms are applied below, to what comes back: ask for more than `limit`, so a run of excluded
+            # hosts among the cheapest (mainland China's) does not leave nothing after the filter
+            "limit": (max(20, limit + len(avoid)) * 3 if (terms.get("exclude_countries") or min_cuda) else max(20, limit + len(avoid))),
         }
         if terms.get("verified"):
             q["verified"] = {"eq": True}

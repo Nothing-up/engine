@@ -777,7 +777,8 @@ class Box:
         )
         self.sh(
             f"cd {REMOTE}; cat > {launch_sh} << 'NOTHINGUP_LAUNCH_EOF'\n{script}NOTHINGUP_LAUNCH_EOF\n"
-            f"chmod 700 {launch_sh}; nohup ./{launch_sh} > /dev/null 2>&1 < /dev/null &",
+            f"chmod 700 {launch_sh}; (dmesg 2>/dev/null | grep -ci 'NVRM: Xid' || true) > data/charter/{rid}.xid.base; "
+            f"nohup ./{launch_sh} > /dev/null 2>&1 < /dev/null &",
             timeout=120,
         )
 
@@ -802,7 +803,11 @@ class Box:
             f"cd {REMOTE} 2>/dev/null || true; "
             f"now=$(date +%s); m=$(stat -c %Y data/runs/{rid}.log 2>/dev/null || echo $now); echo $((now-m)); echo '|'; "
             "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | tr '\\n' ';'; echo '|'; "
-            "dmesg 2>/dev/null | grep -i 'NVRM: Xid' | tail -5; true"
+            # only the Xid lines that appeared since this voyage launched (the count was written then: the kernel's ring buffer
+            # is the HOST's, and holds old faults and other renters' cards'), and this box's own cards' PCI ids to filter them by
+            f"base=$(cat data/charter/{rid}.xid.base 2>/dev/null || echo 0); "
+            "dmesg 2>/dev/null | grep -i 'NVRM: Xid' | tail -n +$((base + 1)) | tail -5; echo '|'; "
+            "nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr '\\n' ';'; true"
         )
         r = self.sh(probe, check=False, timeout=60, quiet=True)
         if r.returncode != 0:

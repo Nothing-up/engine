@@ -107,3 +107,24 @@ def test_problems_name_every_stale_override():
 def test_clean_terms_have_no_problems():
     got = s5.terms_problems(t=terms(), over={})
     assert got == {"errors": [], "warnings": []}
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+
+def test_a_run_of_excluded_hosts_among_the_cheapest_does_not_empty_the_search():
+    """H10: the country filter runs on what comes back, after Vast.ai's `limit` cheapest offers: thirty excluded hosts at the
+    bottom of the price list left nothing for a limit of twenty-five."""
+    cn = [offer(i, "Shanghai, CN", dph=0.20 + i / 1000) for i in range(1, 31)]
+    se = [offer(100 + i, "Stockholm, SE", dph=0.45 + i / 1000) for i in range(5)]
+    asked = []
+
+    def transport(method, path, body=None, query=None):
+        asked.append(body["limit"])
+        return {"offers": sorted(cn + se, key=lambda o: o["dph_total"])[: body["limit"]]}
+
+    got = V.Vast(transport=transport).search("RTX 4090", terms(), limit=5)
+    assert [o["offer_id"] for o in got] == [100, 101, 102, 103, 104] and asked[0] >= 60
+    asked.clear()
+    V.Vast(transport=transport).search("RTX 4090", terms(exclude_countries=[], min_cuda=0.0), limit=5)
+    assert asked[0] == 20  # nothing to filter after the fact: the query is as it was

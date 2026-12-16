@@ -16,9 +16,9 @@ NOW = 5_000_000.0
 
 
 def row(machine=1, *, sailed=True, gpu="RTX 4090", ended=NOW - DAY, total_s=2400.0, setup_s=420.0, cost=0.4, kind="voyage",
-        status="home", why=None, offer_type=None):  # fmt: skip
+        status=None, why=None, offer_type=None):  # fmt: skip
     return {"machine_id": machine, "kind": kind, "gpu": gpu, "sailed": sailed, "ended": ended, "total_s": total_s,
-            "setup_s": setup_s if sailed else None, "cost": cost, "status": status if sailed else "failed (never boarded)",
+            "setup_s": setup_s if sailed else None, "cost": cost, "status": status or ("home" if sailed else "failed (never boarded)"),
             "why": why, "offer_type": offer_type}  # fmt: skip
 
 
@@ -62,7 +62,8 @@ def test_a_class_with_no_history_is_the_prior():
 def test_smokes_hedges_and_preemptions_are_not_fit_out_failures():
     rows = [row(1, kind="smoke", sailed=False), row(2, kind="hedge", sailed=False), row(3, sailed=False, status="failed (preempted: x)", why="preempted"),
             row(4, sailed=True)]  # fmt: skip
-    assert hosts.class_rate(rows, "RTX 4090") == pytest.approx((0 + 1) / (2 + 4))
+    # a preemption is neither a success nor the host's failure, so it is not one of the hires the rate is read over
+    assert hosts.class_rate(rows, "RTX 4090") == pytest.approx((0 + 1) / (1 + 4))
 
 
 # ------------------------------------------------------------------ the window
@@ -99,10 +100,12 @@ def test_a_class_that_failed_before_a_fix_stops_carrying_it():
 
 def test_a_machines_record_counts_its_hires_failures_and_setup():
     rows = [row(5, setup_s=300), row(5, setup_s=500), row(5, sailed=False, total_s=1000), row(5, sailed=False, total_s=30),
+            row(5, sailed=False, total_s=30, status="released by hand"),
             row(5, sailed=False, status="failed (preempted)", why="preempted: exited", total_s=4000), row(6), row(None), row(7, kind="smoke")]  # fmt: skip
     rec = hosts.records(rows)
     h = rec[5]
-    assert (h.hires, h.sailed, h.failed, h.preempted, h.setup_s) == (5, 2, 1, 1, 400.0)  # a 30 s hire is not a failed fit-out; a preemption is not one
+    # a 30 s hire that never sailed is a host that failed fast and counts; a hand stop and a preemption say nothing of the machine
+    assert (h.hires, h.sailed, h.failed, h.preempted, h.setup_s) == (4, 2, 2, 1, 400.0)
     assert 6 in rec and 7 not in rec and None not in rec
 
 
@@ -248,3 +251,34 @@ def test_a_released_hire_names_its_machine_and_kind_in_the_timings():
            "phases": {"provision": 100.0}, "at": "2026-12-16T11:00:00+00:00"}  # fmt: skip
     r = hires._timings([hired, rel], {}, None)[0]
     assert r["machine_id"] == 222 and r["offer_type"] == "bid"
+
+
+# ------------------------------------------------------------------ the review's findings (PR #1)
+
+
+def test_a_machine_that_fails_fast_is_not_rewarded_with_a_lower_rate():
+    """H8: a failure needed five minutes of hire to count while every hire did, so a machine that failed four times inside a
+    minute each had `hires=4, failed=0` and half its class's rate: ranked above a machine nobody had hired."""
+    rows = [row(5, sailed=False, total_s=45.0, ended=NOW - i * 600) for i in range(4)]
+    rec = hosts.records(rows)[5]
+    assert (rec.hires, rec.failed) == (4, 4)
+    f = hosts.failure_rate(rec, 0.30)
+    assert f > 0.30 and f == pytest.approx((4 + 4 * 0.30) / 8)
+    unknown = quote_(machine=99)
+    failing = quote_(machine=5)
+    hosts.annotate([unknown, failing], rows, now=NOW)
+    assert failing["expected_cost"] > unknown["expected_cost"]  # the fast failer ranks below a stranger
+
+
+def test_the_class_rate_sees_fail_fast_failures_and_ignores_hand_stops_and_api_faults():
+    fast = [row(i, sailed=False, total_s=20.0) for i in range(6)]
+    stopped = [row(10 + i, sailed=False, total_s=20.0, status="recalled (SIGTERM)") for i in range(6)]
+    api = [row(20 + i, sailed=False, total_s=900.0, why="never boarded: Vast API unreachable while instance 5 came up") for i in range(6)]
+    slow = [row(30 + i, sailed=False, total_s=90.0, why="slow line: 0.4 MB/s") for i in range(6)]
+    assert hosts.class_rate(fast + stopped + api + slow + [row(99)], "RTX 4090") == pytest.approx((6 + 1) / (7 + 4))
+
+
+def test_hires_failures_counts_the_same_hires():
+    rows = timing_rows([row(i, sailed=False, total_s=20.0, ended=NOW - DAY + i) for i in range(5)] + [row(50, ended=NOW - DAY)])
+    f = hires.failures("RTX 4090", rows=rows, now=NOW)
+    assert (f["hires"], f["failed"]) == (6, 5)  # five fail-fast failures were not hires at all before
