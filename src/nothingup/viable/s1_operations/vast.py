@@ -18,6 +18,7 @@ were ambiguous (the gpu_name spelling, "RTX 4090" or "RTX_4090"; the credit fiel
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
 from collections.abc import Callable
@@ -49,6 +50,41 @@ class VastUnreachable(VastError):
     accepted it, so the caller must look for what it made; for a DELETE or a GET it may simply be sent again."""
 
 
+API_FAULT = "Vast API unreachable"  # what a release row says when no host was seen to fail
+
+
+class VastGone(VastError):
+    """Vast.ai says the instance is not there (a 404): released by hand, or by Vast.ai for want of credit."""
+
+
+class HostCannotRun(VastError):
+    """The instance can never come up: Vast.ai's status message says its image cannot be pulled (a registry that
+    refuses the host, a missing manifest, a full disk) or the pull has stalled. It is the host that failed, and
+    waiting out the rest of the provision limit finds nothing more (16 December audit, finding 11)."""
+
+
+# Idempotent calls (a GET, a DELETE, the market search) are sent again when the line drops or Vast.ai fails; a hire is
+# not (an unanswered PUT may have made an instance: `Vast.hire` looks for it by its label). Jittered back-off, and
+# `Retry-After` when Vast.ai sends one (16 December audit, finding 3).
+RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0, 16.0)
+RETRY_AFTER_MAX_S = 60.0
+
+
+def idempotent(method: str, path: str) -> bool:
+    return method in ("GET", "DELETE") or (method == "POST" and path.startswith("/api/v0/bundles"))
+
+
+def retry_delay(attempt: int, retry_after: str | None = None, jitter=random.random) -> float:
+    """Seconds before try `attempt` + 1: `Retry-After` when sent (capped), else 1, 2, 4, 8, 16 s, each within 25%."""
+    if retry_after:
+        try:
+            return min(max(float(retry_after), 0.0), RETRY_AFTER_MAX_S)
+        except ValueError:
+            pass
+    base = RETRY_DELAYS_S[min(attempt, len(RETRY_DELAYS_S) - 1)]
+    return base * (0.75 + 0.5 * jitter())
+
+
 def key_path():
     return paths.data_dir() / "secrets" / "vast-api-key"
 
@@ -62,14 +98,18 @@ def api_key() -> str:
     return k
 
 
-def http_transport(key: str | None = None, retries: int = 4) -> Transport:
+def http_transport(key: str | None = None, retries: int = 4, sleep=time.sleep, request=None, jitter=random.random) -> Transport:
     import httpx
+
+    send = request or httpx.request
 
     def call(method: str, path: str, body: dict | None = None, query: dict | None = None) -> dict:
         headers = {"Authorization": f"Bearer {key or api_key()}", "Accept": "application/json"}
-        for attempt in range(retries + 1):
+        safe = idempotent(method, path)
+        tries = max(retries, len(RETRY_DELAYS_S)) if safe else retries
+        for attempt in range(tries + 1):
             try:
-                r = httpx.request(
+                r = send(
                     method,
                     BASE + path,
                     json=body,
@@ -80,10 +120,18 @@ def http_transport(key: str | None = None, retries: int = 4) -> Transport:
                 )
             except httpx.HTTPError as e:
                 # 18 November (the audit): a connection error or a timeout escaped as a bare `requests` exception that
-                # nothing above caught as a VastError; now it is one, and `Vast.release` sends it again
+                # nothing above caught as a VastError; now it is one, and `Vast.release` sends it again. 16 December:
+                # a call that can be sent again is, here, with a back-off, so one dropped connection is not the
+                # caller's failure.
+                if safe and attempt < tries:
+                    sleep(retry_delay(attempt, jitter=jitter))
+                    continue
                 raise VastUnreachable(f"{method} {path}: {type(e).__name__}: {str(e)[:200]}") from e
-            if r.status_code == 429 and attempt < retries:  # "API requests too frequent"
-                time.sleep(2 * (attempt + 1))
+            if r.status_code == 429 and attempt < tries:  # "API requests too frequent"
+                sleep(retry_delay(attempt, r.headers.get("Retry-After"), jitter) if safe else 2 * (attempt + 1))
+                continue
+            if safe and r.status_code >= 500 and attempt < tries:
+                sleep(retry_delay(attempt, r.headers.get("Retry-After"), jitter))
                 continue
             if r.status_code >= 400:
                 raise VastError(f"{method} {path}: {r.status_code} {r.text[:300]}", status=r.status_code)
@@ -110,6 +158,10 @@ def required_cuda(lock: Path | None = None) -> float:
 
 
 class Vast:
+    """The Vast.ai client, and the first adapter of `gpu_provider.GpuProvider`."""
+
+    name = "vast"
+
     def __init__(self, transport: Transport | None = None):
         self.call = transport or http_transport()
         self._held: set[int] = set()  # the instances this client has hired and not released
@@ -145,7 +197,9 @@ class Vast:
             ("min_bid" if bid else "dph_total"): {"lte": ceiling},
             "order": [["min_bid" if bid else "dph_total", "asc"]],
             "type": "bid" if bid else "ondemand",
-            "limit": max(20, limit + len(avoid)),
+            # the country and CUDA terms are applied below, to what comes back: ask for more than `limit`, so a run of excluded
+            # hosts among the cheapest (mainland China's) does not leave nothing after the filter
+            "limit": (max(20, limit + len(avoid)) * 3 if (terms.get("exclude_countries") or min_cuda) else max(20, limit + len(avoid))),
         }
         if terms.get("verified"):
             q["verified"] = {"eq": True}
@@ -158,6 +212,7 @@ class Vast:
             q["gpu_lanes"] = {"gte": int(terms.get("min_gpu_lanes", 8))}
             q["cpu_cores_effective"] = {"gte": float(terms.get("min_cpu_cores_per_gpu", 4.0)) * n}
             q["cpu_ram"] = {"gte": int(float(terms.get("min_cpu_ram_gb_per_gpu", 16.0)) * n * 1024)}
+        excluded = {str(c).upper() for c in terms.get("exclude_countries") or ()}
         for name in dict.fromkeys((gpu, gpu.replace(" ", "_"))):  # the docs spell it both ways
             res = self.call("POST", "/api/v0/bundles/", {**q, "gpu_name": {"eq": name}}, None)
             offers = res.get("offers") or []
@@ -167,7 +222,9 @@ class Vast:
                 kept = [
                     x
                     for x in (offer(o, gpu, terms if bid else None) for o in offers)
-                    if not avoided(x, avoid) and float(x.get("cuda") or 0.0) >= min_cuda
+                    if not avoided(x, avoid)
+                    and float(x.get("cuda") or 0.0) >= min_cuda
+                    and country_code(x.get("geolocation")) not in excluded
                 ]
                 if bid:  # never a bid over the ceiling, whatever the market answered; cheapest bid first, and of
                     # two bids at the ceiling the one with more room over its minimum
@@ -234,6 +291,19 @@ class Vast:
             inst = inst[0] if inst else {}
         return inst or {}
 
+    def status(self, instance: int, offer_type: str = "on-demand"):
+        """The instance's state in the provider-neutral words (`gpu_provider.status_of`). A 404 is `gone`, not an error;
+        any other failure to ask is raised, for the caller to retry."""
+        from nothingup.viable.s1_operations.gpu_provider import InstanceStatus, status_of
+
+        try:
+            inst = self.show(instance)
+        except VastError as e:
+            if http_status(e) == 404:
+                return InstanceStatus("gone", "instance gone at Vast (404)")
+            raise
+        return status_of(inst, offer_type)
+
     def instances(self) -> list[dict]:
         out, token = [], None
         while True:
@@ -288,16 +358,101 @@ class Vast:
                 return float(u[k])
         return None
 
-    def wait_running(self, instance: int, timeout: float = 900, every: float = 10, sleep=time.sleep) -> dict:
-        """Until the instance is running with an SSH address (pulling a large image takes minutes)."""
-        t0 = time.time()
+    def wait_running(self, instance: int, timeout: float = 900, every: float = 10, sleep=time.sleep, clock=time.time) -> dict:
+        """Until the instance is running with an SSH address (pulling a large image takes minutes).
+
+        A poll that fails the way a call can (the line dropped, Vast.ai answered 5xx or 429) is passed over and tried
+        again; only a definite answer ends the wait early: the instance exited, went offline or is gone (404), or its
+        status message says it can never pull its image (`HostCannotRun`). Out of time with the last polls failing
+        raises `VastUnreachable`, so the caller knows it never saw the host fail."""
+        t0 = clock()
+        watch = UpWatch(clock, frozen_limit(timeout))
+        inst: dict = {}
         while True:
-            inst = self.show(instance)
-            if inst.get("actual_status") == "running" and inst.get("ssh_host") and inst.get("ssh_port"):
-                return inst
-            if inst.get("actual_status") in ("exited", "offline") or time.time() - t0 > timeout:
-                raise VastError(f"instance {instance} did not come up: {inst.get('actual_status')!r} {inst.get('status_msg', '')}")
+            try:
+                inst = self.show(instance)
+            except VastError as e:
+                if http_status(e) == 404:
+                    raise VastGone(f"instance {instance} is gone at Vast.ai ({e})") from e
+                if not transient(e):
+                    raise
+                watch.api_failed(e)
+            else:
+                watch.api_ok()
+                if inst.get("actual_status") == "running" and inst.get("ssh_host") and inst.get("ssh_port"):
+                    return inst
+                if inst.get("actual_status") in ("exited", "offline"):
+                    raise VastError(f"instance {instance} did not come up: {inst.get('actual_status')!r} {inst.get('status_msg', '')}")
+                watch.read(instance, inst)
+            if clock() - t0 > timeout:
+                raise watch.timed_out(instance, timeout, inst)
             sleep(every)
+
+
+# What Vast.ai's `status_msg` says of a host that can never pull the box image. Matched case-insensitively. In
+# production, hosts in mainland China answered "[ERROR] 外部镜像源未获授权" (GHCR is blocked there) in seconds and were
+# waited on for the full 15 minutes (15 December).
+FATAL_STATUS = (
+    "unauthorized", "not authorized", "denied", "manifest unknown", "no matching manifest", "name unknown",
+    "repository does not exist", "no space left", "toomanyrequests", "未获授权",
+)  # fmt: skip
+PULL_STALL_S = 180.0  # the same "Retrying in N seconds" this long: the pull is going nowhere
+PULL_FROZEN_S = 600.0  # the very same status message this long while loading, at the least ...
+PULL_FROZEN_SHARE = 0.8  # ... or this share of the wait's own timeout: what a healthy pull's message does is not known (see below)
+RETRYING = re.compile(r"retrying in \d+ seconds?", re.I)
+
+
+def frozen_limit(timeout: float) -> float:
+    """How long one status message may stand while an instance loads before its host is called stuck. The two signals that
+    were seen on 32 lost hires, a fatal text and a pull retrying for ever, are caught on their own; a message that merely stands
+    still is not known to be a hung pull: the box image is 12 GB, a pull on the slowest allowed line (100 Mb/s) takes over 15
+    minutes, and whether Vast.ai's message moves through it has not been read from a real pull. So this only trims the tail of
+    the wait, and a healthy host is never banned for seven days on a guess."""
+    return max(PULL_FROZEN_S, PULL_FROZEN_SHARE * float(timeout))
+
+
+class UpWatch:
+    """What a wait for `running` remembers between polls of one instance: the status message's history, and
+    whether the last polls reached Vast.ai at all."""
+
+    def __init__(self, clock=time.time, frozen_s: float = PULL_FROZEN_S):
+        self.clock = clock
+        self.frozen_s = float(frozen_s)
+        self.msg = ""
+        self.since = clock()
+        self.retry_since: float | None = None
+        self.api_error: Exception | None = None
+        self.api_failures = 0
+
+    def api_failed(self, e: Exception) -> None:
+        self.api_error, self.api_failures = e, self.api_failures + 1
+
+    def api_ok(self) -> None:
+        self.api_error = None
+
+    def read(self, instance: int, inst: dict) -> None:
+        """Raises `HostCannotRun` when the status message is fatal, or the pull has stalled."""
+        msg = str(inst.get("status_msg") or "")
+        low = msg.lower()
+        for bad in FATAL_STATUS:
+            if bad in low:
+                raise HostCannotRun(f"instance {instance} cannot pull its image: {msg.strip()[:300]}")
+        now = self.clock()
+        if msg != self.msg:
+            self.msg, self.since = msg, now
+        if RETRYING.search(msg):
+            self.retry_since = self.retry_since if self.retry_since is not None else now
+            if now - self.retry_since >= PULL_STALL_S:
+                raise HostCannotRun(f"instance {instance}: its image pull has been retrying for {now - self.retry_since:.0f} s: {msg.strip()[:200]}")
+        else:
+            self.retry_since = None
+        if msg and now - self.since >= self.frozen_s and inst.get("actual_status") in ("loading", "created"):
+            raise HostCannotRun(f"instance {instance}: status unchanged for {now - self.since:.0f} s while loading: {msg.strip()[:200]}")
+
+    def timed_out(self, instance: int, timeout: float, inst: dict) -> VastError:
+        if self.api_error is not None:
+            return VastUnreachable(f"{API_FAULT} while instance {instance} came up ({self.api_failures} failed polls in {timeout:.0f} s): {self.api_error}")
+        return VastError(f"instance {instance} did not come up: {inst.get('actual_status')!r} {inst.get('status_msg', '')}")
 
 
 def http_status(e: Exception) -> int | None:
@@ -316,6 +471,13 @@ def transient(e: Exception) -> bool:
         return True
     status = http_status(e)
     return status is not None and (status == 429 or status >= 500)
+
+
+def country_code(geolocation) -> str:
+    """The country of an offer's `geolocation` ("Shanghai, CN", "CN", "Sweden, SE"): the text after the last comma,
+    upper-cased; empty when the offer gives none."""
+    g = str(geolocation or "").strip()
+    return g.rsplit(",", 1)[-1].strip().upper() if g else ""
 
 
 def avoided(o: dict, avoid) -> bool:
@@ -392,6 +554,9 @@ def offer(o: dict, gpu: str, terms: dict | None = None) -> dict:
         "inet_up": float(o.get("inet_up", 0.0) or 0.0),
         "cuda": float(o.get("cuda_max_good", 0.0) or 0.0),
         "disk_gb": float(o.get("disk_space", 0.0) or 0.0),
+        # a card's memory as the offer states it (`gpu_ram`, MB a card): the charter reads this for a class it has no table
+        # entry for, instead of assuming such a class always fits
+        "vram_gb": float(o.get("gpu_ram", 0.0) or 0.0) / 1024.0,
         "geolocation": o.get("geolocation", ""),
         "machine_id": o.get("machine_id"),
         # billed apart from `dph` (12 November): the disk a GB a month, the line a GB each way

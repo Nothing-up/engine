@@ -44,11 +44,16 @@ What an outage on this Mac may and may not do to a ship (11 November, the archit
 from __future__ import annotations
 
 import contextlib
-import fcntl
+
+try:  # POSIX only: the home-uplink and warm-pool locks are flocks. Windows can import this module, not sail from it
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import shlex
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -58,7 +63,14 @@ from nothingup.kernel import paths
 from nothingup.viable import coordinated, store
 from nothingup.viable.ledger import Ledger, reader
 from nothingup.viable.s1_operations import box as box_mod
-from nothingup.viable.s1_operations import preemption, sea_trial, shard_bucket
+from nothingup.viable.s1_operations import (
+    ckpt_home,
+    gpu_provider,
+    preemption,
+    sea_trial,
+    shard_bucket,
+    store_preflight,  # noqa: E402
+)
 from nothingup.viable.s1_operations.box import (  # noqa: F401
     Box,
     BoxError,
@@ -74,8 +86,12 @@ from nothingup.viable.s1_operations.box import (  # noqa: F401
 )
 from nothingup.viable.s1_operations.preemption import Preempted  # noqa: E402  (it imports this module only inside its functions)
 from nothingup.viable.s1_operations.vast import (
+    API_FAULT,
+    HostCannotRun,
     NoKey,
+    Vast,  # noqa: F401  (re-exported: the coordinator's orphan check and the S3* sweep build their client from `charter.Vast`)
     VastError,
+    VastUnreachable,
 )
 from nothingup.viable.s2_coordination import charter as s2
 from nothingup.viable.s3_control import charter as s3
@@ -98,6 +114,8 @@ REHIRES = 1  # a box that never boards is released and this many more are hired,
 # seconds between the reading and the hire (12 November, 21:12: `no_such_ask ... is not available` for
 # 1m-control). Nothing is hired then, so nothing is spent: the next offer is tried, up to this many times.
 OFFERS_GONE = 3
+BID_CHECKPOINT_MIN = 12  # minutes between checkpoints on an interruptible hire, unless the spec says otherwise
+API_FAULT_RETRIES = 2  # boxes hired again after Vast's API did not answer while one came up, before the voyage gives up
 
 
 # host's side before training (it never came up, refused ssh, or stalled the cargo or the environment). Every box that
@@ -201,116 +219,34 @@ FITOUT_MINUTES = 30.0
 TAR_MINUTES = 30.0
 
 
+from nothingup.viable.s1_operations import box_image_tag as _tags  # noqa: E402
+
+
 def _default_lock_path() -> Path:
-    root_lock = paths.ROOT / "uv.lock"
-    return root_lock if root_lock.exists() else (paths.ROOT / "backend" / "uv.lock")
+    return _tags.default_lock_path(paths.ROOT)
 
 
 def _default_pyproject_path() -> Path:
-    root_py = paths.ROOT / "pyproject.toml"
-    return root_py if root_py.exists() else (paths.ROOT / "backend" / "pyproject.toml")
+    return _tags.default_pyproject_path(paths.ROOT)
 
 
 def _default_cuda_dockerfile_path() -> Path:
-    root_df = paths.ROOT / "Dockerfile.cuda"
-    return root_df if root_df.exists() else (paths.ROOT / "backend" / "box" / "Dockerfile")
+    return _tags.default_cuda_dockerfile_path(paths.ROOT)
 
 
 def lock_tag(lock: Path | None = None) -> str | None:
     """The box image's tag for this lock: `lock-` and the first 12 hex of uv.lock's sha256, as the workflow
     that builds it (.github/workflows/cuda-image.yml) names it. None when the lock cannot be read."""
-    import hashlib
-
-    try:
-        return "lock-" + hashlib.sha256((lock or _default_lock_path()).read_bytes()).hexdigest()[:12]
-    except OSError:
-        return None
+    return _tags.lock_tag(lock or _default_lock_path())
 
 
-def _norm_pkg_name(raw: str) -> str:
-    import re
-
-    base = re.split(r"[<>=!~;\[\s@]", raw.strip(), maxsplit=1)[0]
-    return re.sub(r"[-_.]+", "-", base).lower()
-
-
-def cuda_lock_tag(
-    pyproject: Path | None = None,
-    lock: Path | None = None,
-    dockerfile: Path | None = None,
-) -> str | None:
-    """Canonical `cuda-<hash12>` tag hashing ONLY `[project.dependencies]`, `[dependency-groups.cuda]`,
-    `[dependency-groups.cloud]`, `backend/box/Dockerfile`, and their transitive resolved packages in `uv.lock`.
-
-    Edits to `web`, `corpus`, or `tagger` dependency groups never invalidate the CUDA box image.
-    """
-    import hashlib
-    import tomllib
-
-    py_path = pyproject or _default_pyproject_path()
-    lk_path = lock or _default_lock_path()
-    df_path = dockerfile or _default_cuda_dockerfile_path()
-    try:
-        py = tomllib.loads(py_path.read_text(encoding="utf-8"))
-        lk = tomllib.loads(lk_path.read_text(encoding="utf-8"))
-        df_bytes = df_path.read_bytes() if df_path.exists() else b""
-    except (OSError, ValueError):
-        return None
-
-    proj_deps = sorted(str(x) for x in (py.get("project") or {}).get("dependencies") or [])
-    groups = py.get("dependency-groups") or {}
-    cuda_deps = sorted(str(x) for x in groups.get("cuda") or [])
-    cloud_deps = sorted(str(x) for x in groups.get("cloud") or [])
-
-    # Build transitive closure over `uv.lock` [[package]] entries starting from project + cuda + cloud roots
-    by_name: dict[str, list[dict]] = {}
-    for pkg in lk.get("package") or []:
-        n = _norm_pkg_name(str(pkg.get("name") or ""))
-        if n:
-            by_name.setdefault(n, []).append(pkg)
-
-    proj_name = _norm_pkg_name(str((py.get("project") or {}).get("name") or ""))
-    queue_names = {_norm_pkg_name(d) for d in (proj_deps + cuda_deps + cloud_deps)}
-    if proj_name:
-        queue_names.add(proj_name)
-    visited: set[str] = set()
-    resolved_pkgs: list[dict] = []
-    while queue_names:
-        cur = queue_names.pop()
-        if not cur or cur in visited:
-            continue
-        visited.add(cur)
-        entries = by_name.get(cur) or []
-        for ent in entries:
-            resolved_pkgs.append(
-                {
-                    "name": ent.get("name"),
-                    "version": ent.get("version"),
-                    "source": ent.get("source"),
-                }
-            )
-            for dep in ent.get("dependencies") or []:
-                dn = _norm_pkg_name(str(dep.get("name") if isinstance(dep, dict) else dep))
-                if dn and dn not in visited:
-                    queue_names.add(dn)
-            if cur == proj_name:
-                dev_deps = ent.get("dev-dependencies") or {}
-                for grp in ("cuda", "cloud"):
-                    for dep in dev_deps.get(grp) or []:
-                        dn = _norm_pkg_name(str(dep.get("name") if isinstance(dep, dict) else dep))
-                        if dn and dn not in visited:
-                            queue_names.add(dn)
-
-    resolved_pkgs.sort(key=lambda d: (str(d.get("name") or ""), str(d.get("version") or "")))
-    payload = {
-        "project_dependencies": proj_deps,
-        "cuda_group": cuda_deps,
-        "cloud_group": cloud_deps,
-        "resolved": resolved_pkgs,
-        "dockerfile_sha256": hashlib.sha256(df_bytes).hexdigest(),
-    }
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return "cuda-" + hashlib.sha256(blob).hexdigest()[:12]
+def cuda_lock_tag(pyproject: Path | None = None, lock: Path | None = None, dockerfile: Path | None = None) -> str | None:
+    """Canonical `cuda-<hash12>` tag (`box_image_tag.cuda_lock_tag`): only the dependencies the CUDA box installs, and
+    the Dockerfile, so edits to `web`, `corpus` or `tagger` never invalidate the box image. The workflow computes the
+    same tag by running that module."""
+    return _tags.cuda_lock_tag(
+        pyproject or _default_pyproject_path(), lock or _default_lock_path(), dockerfile or _default_cuda_dockerfile_path()
+    )
 
 
 def image_exists(ref: str, get=None) -> bool:
@@ -525,6 +461,7 @@ from nothingup.viable.s1_operations.charter_quote import (  # noqa: E402, F401
     rehearse,
     rehires_for,
     tar_problems,
+    vram_of,
 )
 
 # ---------------------------------------------------------------- a box kept warm between voyages (19 November)
@@ -563,6 +500,15 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
     q0 = quote(spec_path, gpu=gpu, vast=vast, resolver=resolver, log=log)
     spec, p, t, vast = q0["spec"], q0["plan"], q0["terms"], q0["vast"]
     gpu = gpu or class_of(spec)  # a hire again after a dead box keeps to the class the voyage needs
+    clients = {getattr(vast, "name", "vast"): vast}
+
+    def client_for(quote_: dict):
+        """The client of the provider that quoted this offer (S5's `providers`: a second provider takes over when the first has nothing)."""
+        name = quote_.get("provider") or getattr(vast, "name", "vast")
+        if name not in clients:
+            clients[name] = gpu_provider.get(name)
+        return clients[name]
+
     rid = p["run_id"]
     if (rec.get_run(rid) or {}).get("status") == "finished":
         log(f"charter: {rid[:12]} has finished; nothing to sail")
@@ -591,9 +537,11 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
         aboard_pre = data_cargo(spec, q0["prep"], rid, rec)
         if aboard_pre:
             packed(paths.data_dir(), aboard_pre, log)
+    if os.environ.get("NOTHINGUP_SKIP_STORE_PREFLIGHT") != "1":
+        store_preflight.require(log)  # a store that refuses the box's credentials refuses the voyage before a hire
     commit = train.git_commit()
     avoid = set(q0.get("avoid") or ())
-    never_boarded, gone, preemptions = 0, 0, 0
+    never_boarded, gone, preemptions, api_faults = 0, 0, 0, 0
     preempt_times: dict[int, float] = {}
     rate = class_failure_rate(gpu or q.get("gpu"))
     rehires = rehires_for(rate)
@@ -609,15 +557,16 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             if warm:
                 log(f"charter: {q['gpu']} instance {warm['instance']}, kept warm, at ${q['dph']:.3f}/h, about {q['hours']:.1f} h")
             else:
-                log(f"charter: {q['gpu']} offer {q['offer_id']} at ${q['dph']:.3f}/h, about {q['hours']:.1f} h, ${q['cost']:.2f} ({q['speed']})")
+                log(f"charter: {q['gpu']} offer {q['offer_id']} at ${q['dph']:.3f}/h, about {q['hours']:.1f} h, ${q['cost']:.2f} ({q['speed']}); "
+                    f"{expected_words(q)}")
             rival = None
             if rate is not None and rate >= HEDGE_RATE and not warm:
                 with contextlib.suppress(Exception):  # the market quotes a class's cheapest offer: ask it for the next, elsewhere
                     others = _priced(vast, spec, q0["prep"], p, t, gpu or q.get("gpu"),
-                                     avoid | avoid_keys(q.get("offer_id"), q.get("machine_id")))  # fmt: skip
+                                     avoid | avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q)))  # fmt: skip
                     rival = hedge_rival(others, q, rate, t, len(s3.out_now()))
             try:
-                hire, status, ended, counts, failure = _sail_one(spec, q0["prep"], q, p, t, rid, commit, rec, vast,
+                hire, status, ended, counts, failure = _sail_one(spec, q0["prep"], q, p, t, rid, commit, rec, client_for(q),
                                                                   box_factory, log, sleep, poll_s, rival=rival, warm=warm,
                                                                   refuse_slow=never_boarded < rehires)  # fmt: skip
                 warm = None  # a box that failed is not taken again: the next try hires
@@ -627,7 +576,7 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                 log(f"charter: offer {q['offer_id']} was taken before it could be hired ({gone} of {OFFERS_GONE + 1}); nothing is hired")
                 if gone > OFFERS_GONE:
                     raise
-                avoid |= avoid_keys(q.get("offer_id"))
+                avoid |= avoid_keys(q.get("offer_id"), None, prov(q))
                 why = "the last offer was taken"
             else:
                 if failure is None:
@@ -637,24 +586,33 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                     if preemptions > preemption.MAX_PREEMPTIONS:
                         raise failure
                     oid = failure.offer_id or q.get("offer_id")
+                    if getattr(failure, "penalize_host", False):  # a box that failed on its own is set aside, not just re-hired
+                        avoid |= avoid_keys(oid, getattr(failure, "machine_id", None) or q.get("machine_id"), prov(q))
                     now_ts = time.time()
                     if oid is not None:
                         prev_ts = preempt_times.get(int(oid))
                         if prev_ts is not None and (now_ts - prev_ts) <= preemption.DOUBLE_PREEMPT_WINDOW_S:
-                            avoid |= avoid_keys(oid)
+                            avoid |= avoid_keys(oid, None, prov(q))
                         preempt_times[int(oid)] = now_ts
                     # Re-plan remaining steps/hours from latest cloud/local checkpoint before hiring replacement
                     with contextlib.suppress(Exception):
                         p = plan(spec, q0["prep"])
                     why = f"spot box was preempted ({preemptions} of {preemption.MAX_PREEMPTIONS})"
+                elif getattr(failure, "api_fault", False):
+                    # Vast.ai's API did not answer while the box came up: the host was not seen to fail, so it is not set
+                    # aside and no rehire is spent; a few of these in a row is an outage, which ends the voyage
+                    api_faults, last = api_faults + 1, failure
+                    if api_faults > API_FAULT_RETRIES:
+                        raise failure
+                    why = f"Vast's API did not answer while the last box came up ({api_faults} of {API_FAULT_RETRIES})"
                 else:
                     never_boarded, last = never_boarded + 1, failure
                     if never_boarded > rehires:
                         raise failure
                     # the host, not only the offer: the box that was kept, which a hedge may have swapped
-                    avoid |= getattr(failure, "avoid", None) or avoid_keys(q.get("offer_id"), q.get("machine_id"))
+                    avoid |= getattr(failure, "avoid", None) or avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q))
                     if rival:
-                        avoid |= avoid_keys(rival.get("offer_id"), rival.get("machine_id"))
+                        avoid |= avoid_keys(rival.get("offer_id"), rival.get("machine_id"), prov(rival))
                     why = (f"the last box was a slow host ({never_boarded} of {rehires + 1})" if isinstance(failure, SlowHost)
                            else f"the line to the last box was slow ({never_boarded} of {rehires + 1}; its host is not set aside)"
                            if isinstance(failure, SlowLine)
@@ -663,17 +621,71 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             # the market read again without what failed, and the new quote gated as the first was
             # never a smaller card than the rehearsal chose (19 November: it may have moved past one this shape overflows)
             qs = [x for x in _priced(vast, spec, q0["prep"], p, t, gpu, avoid)
-                  if VRAM_GB.get(x["gpu"], 1e9) >= VRAM_GB.get(q["gpu"], 0.0)]  # fmt: skip
+                  if vram_of(x) >= vram_of(q)]  # fmt: skip
             if not qs:
                 log(f"charter: no other offer keeps the terms; giving up: {why}")
                 raise last
             q = qs[0]
             log(f"charter: hiring again on another offer: {why}")
             gate(spec, q)
+    ckpt_home.fetch_home(rid, log)  # the ship is released: what home reads comes down from the bucket, off the GPU's clock
     out = _close(rec, hire, status, ended, counts, log)
     if status == "home":
         passport_at_home(rid, q0["prep"], log)
     return out
+
+def unfinished_why(rec, rid: str, counts: dict | None) -> str:
+    """Why a voyage whose box exited cleanly is not `finished` at home: the box's ledger was never folded in (nothing
+    was brought home: a ledger the box wrote elsewhere, or a pull that found none), or the folded run says otherwise.
+    Until 16 December both were the same silent "came in unfinished"."""
+    row = rec.get_run(rid) or {}
+    if not counts:
+        return "the box's ledger was not brought home (nothing was folded in), so its rows and its end are unknown"
+    return f"the folded run says {row.get('status')!r} after {counts}"
+
+
+class _Background:
+    """A call running on a thread, whose outcome (result or exception) is read once with `result()`."""
+
+    def __init__(self, fn, name: str):
+        self._out: list = []
+        self._err: list = []
+
+        def run() -> None:
+            try:
+                self._out.append(fn())
+            except BaseException as e:  # noqa: BLE001 - handed to whoever reads `result()`
+                self._err.append(e)
+
+        self._th = threading.Thread(target=run, daemon=True, name=name)
+        self._th.start()
+
+    def result(self):
+        """Wait for the call; its result, or its exception raised here."""
+        self._th.join()
+        if self._err:
+            raise self._err[0]
+        return self._out[0] if self._out else None
+
+
+def start_background(fn, name: str = "thorp-background") -> _Background:
+    return _Background(fn, name)
+
+
+def prov(q: dict | None) -> str:
+    """The provider a quote or a hire is on (Vast, for every line from before 16 December)."""
+    return str((q or {}).get("provider") or "vast")
+
+
+def expected_words(q: dict) -> str:
+    """What a quote costs once risk is counted, beside its sticker price, and why (the log line and `charter quote`)."""
+    risk = q.get("risk")
+    if not risk or q.get("expected_cost") is None:
+        return "no history to price risk from"
+    return (f"expected ${float(q['expected_cost']):.2f} counting a {float(risk['failure_rate']):.0%} chance its fit-out fails "
+            f"(+${float(risk['failing']):.2f}" + (f", a preemption allowance +${float(risk['preempting']):.2f}" if risk.get("preempting") else "")
+            + f"; {risk['host_sailed']} of {risk['host_hires']} hire(s) of this machine sailed)")
+
 
 def bid_words(q: dict) -> dict:
     """`Vast.hire`'s `price` for a quote read from the interruptible market (the term `offer_type: bid`, 27 November);
@@ -700,7 +712,7 @@ def _hire_rival(vast, rival: dict, image: str, t: dict, rid: str, spec: dict, p:
                          preset=spec["model"]["preset"], start_step=p["start"], offer=rival["offer_id"],
                          machine_id=rival.get("machine_id"), storage_dph=rival.get("storage_dph"), started=started,
                          quote=rival["cost"], quote_hours=rival["hours"], commit=commit, setup_assumed_h=rival.get("setup_hours"),
-                         hedge=True)  # fmt: skip
+                         offer_type=rival.get("offer_type") or "on-demand", provider=prov(rival), hedge=True)  # fmt: skip
         _PHASES[int(instance)] = Phases(started)
         if key:
             with contextlib.suppress(Exception):
@@ -746,14 +758,7 @@ def _allow_for_cargo(box, mb: float, line_mb_s: float | None, log) -> None:
             box.deadline = need
 
 
-# the settings S5's `box_env` term may give a box. 27 November (the 0.5B speed plan): the FP8 recipe, the gradient
-# all-reduce's dtype, Liger's fused cross-entropy, evaluations left to `thorp score`, the GPU->CPU sync interval,
-# Muon's Newton-Schulz shared over the cards, one compiled graph a block, and the doc-mask attention's kernels.
-BOX_ENV_KEYS = frozenset({
-    "NOTHINGUP_GRAD_OVERLAP", "NOTHINGUP_TORCH_COMPILE_MODE", "NOTHINGUP_FP8_RECIPE", "NOTHINGUP_GRAD_DTYPE", "NOTHINGUP_LIGER",
-    "NOTHINGUP_DEFER_ABROAD", "NOTHINGUP_DEFER_ALL_EVALS", "NOTHINGUP_SYNC_EVERY", "NOTHINGUP_MUON_SHARD", "NOTHINGUP_COMPILE_BLOCKS",
-    "NOTHINGUP_FLASH_VARLEN", "NOTHINGUP_FLEX_COMPILE", "NOTHINGUP_DIST_STRATEGY", "NOTHINGUP_EMA_CPU",
-})  # fmt: skip
+from nothingup.viable.s5_policy.charter import BOX_ENV_KEYS  # noqa: E402  (S5 owns what a `box_env` term may set)
 
 
 def _carry_box_env(box, t: dict, log) -> None:
@@ -817,7 +822,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
     s2.note(rid, event="hired", instance=instance, gpu=q["gpu"], dph=q["dph"], **({"warm": True} if warm else {}))
     hire = {"instance": instance, "run_id": rid, "name": spec.get("name"), "gpu": q["gpu"], "dph": q["dph"],
             "started": float(warm["started"]) if warm else time.time(), "preset": spec["model"]["preset"],
-            "start_step": p["start"]}  # fmt: skip
+            "start_step": p["start"], "provider": prov(q)}  # fmt: skip
     status, counts, error, failure, error_tail = "lost", {}, None, None, None
     rival_hire = None
     update_at_sea_phase(
@@ -835,6 +840,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                              offer=src.get("offer") if warm else q["offer_id"], machine_id=src.get("machine_id"),
                              storage_dph=src.get("storage_dph"), started=hire["started"], quote=q["cost"],
                              quote_hours=q["hours"], commit=commit, setup_assumed_h=q.get("setup_hours"),
+                             offer_type=q.get("offer_type") or "on-demand", expected_cost=q.get("expected_cost"),
                              **({"from_warm": warm.get("from_run")} if warm else {}))  # fmt: skip
             _PHASES[int(instance)] = Phases(hire["started"])  # provision runs from the hire
             key = _public_key(t)
@@ -858,14 +864,22 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 else:
                     inst = vast.wait_running(instance, timeout=provision_s, sleep=sleep)
             except VastError as e:  # it never came up: the host's failure, as a refused ssh is
-                nb = NeverBoarded(str(e))
-                nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"))
+                if isinstance(e, VastUnreachable):
+                    # Vast.ai's API never answered: no host was seen to fail, so none is set aside (16 December)
+                    nb = NeverBoarded(str(e) if API_FAULT in str(e) else f"{API_FAULT}: {e}")
+                    nb.api_fault = True
+                else:
+                    nb = NeverBoarded(f"the host cannot pull its image: {e}" if isinstance(e, HostCannotRun) else str(e))
+                    nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q))
                 raise nb from e
             actual = float(inst.get("dph_total") or 0.0)
             if actual > 0 and abs(actual - float(hire.get("dph") or 0.0)) > 1e-9:
                 s3.reprice(instance, actual)
                 hire["dph"] = actual
             box = (box_factory or (lambda i: Box(i["ssh_host"], i["ssh_port"])))(inst)
+            if t.get("ssh_multiplex") and hasattr(box, "enable_multiplex"):
+                box.enable_multiplex()
+                log("charter: one shared ssh connection per box (S5 `ssh_multiplex`)")
             try:
                 box.log = log
                 limit = fitout_limit()
@@ -920,6 +934,31 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 box.put(st, [f"{rid}.yaml", f"{rid}.json", f"{rid}.papers.json"], "data/charter")  # the pass trial reads the spec
                 _carry_compile_cache(box, spec, q, log)  # the last box's compiled graphs, before the trial compiles
                 _carry_box_env(box, t, log)  # S5's box settings (NOTHINGUP_GRAD_OVERLAP), before the trial runs
+                if q.get("offer_type") == "bid" and isinstance(getattr(box, "env", None), dict):  # a bid can be taken back at any minute
+                    box.env.setdefault("NOTHINGUP_CHECKPOINT_EVERY_MIN", str(BID_CHECKPOINT_MIN))  # lose at most about this long (audit finding 8)
+            def put_cargo(max_mb: float | None = None) -> bool:
+                """The voyage's data, the ship's papers and the ledger, aboard. With `max_mb`, a cargo bigger than that on
+                the wire is not sent and False is returned (the caller sends it after the pass trial, as before)."""
+                with _uplink_lock(log):
+                    with contextlib.suppress(Exception):
+                        limit = fitout_limit()
+                        box.deadline = time.time() + limit if limit else None  # the cargo's window, as the code's had
+                    aboard = data_cargo(spec, prep, rid, rec)
+                    wire = _wire_mb(paths.data_dir(), aboard)
+                    if max_mb is not None and wire > max_mb:
+                        log(f"charter: the cargo is {wire:,.0f} MB on the wire, over the {max_mb:,.0f} MB sent beside the checks: it goes after the pass trial")
+                        return False
+                    _allow_for_cargo(box, wire, line_mb_s, log)
+                    _phase(instance, "data", _size(paths.data_dir(), aboard) / 1e6)
+                    box.put_tar(paths.data_dir(), aboard, "data", codec="zstd")  # the data too, as one zstd stream (16 November)
+                    _phase(instance, "board")
+                    s2.papers(st / "ledger.sqlite", spec, rid, rec)
+                    box.put(st, sorted(f.name for f in st.glob("*.sqlite") if f.name != "ledger.sqlite"), "data")
+                    box.put(st, ["ledger.sqlite"])
+                    with contextlib.suppress(OSError):  # the box has them; no 200 MB SQLite copy stays at home
+                        shutil.rmtree(st)
+                return True
+
             _phase(instance, "env")
             update_at_sea_phase(
                 rid,
@@ -942,6 +981,11 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 mg = sea_trial.multi_gpu_check(box, cards, log)
                 if mg.get("env") and hasattr(box, "env") and isinstance(box.env, dict):
                     box.env.update(mg["env"])
+            cargo = None
+            if t.get("overlap_cargo"):
+                # a small cargo goes up while the box's own checks run (network and card do not compete); a big one waits
+                # for the pass trial as it always did, because a bad host is found out before hours of upload (26 November)
+                cargo = start_background(lambda: put_cargo(float(t.get("overlap_cargo_max_mb") or 400)), "thorp-cargo")
             sea_trial.node_check(box, rid, spec, log)  # the js sandbox's Node, for a voyage that reads browser_tools aboard
             _phase(instance, "trial")
             update_at_sea_phase(
@@ -953,6 +997,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 dph=hire["dph"],
             )
             sea_trial.kernel_check(box, rid, spec, log)  # a Triton kernel only where it is held to the PyTorch path here
+            cargo_sent = cargo.result() if cargo is not None else False  # raises the cargo's own failure, here
             update_at_sea_phase(
                 rid,
                 "pass_trial",
@@ -962,20 +1007,8 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 dph=hire["dph"],
             )
             micro = sea_trial.box_trial(box, rid, spec, q, rec, hire=hire, refuse_slow=refuse_slow, log=log)
-            with _uplink_lock(log):
-                with contextlib.suppress(Exception):
-                    limit = fitout_limit()
-                    box.deadline = time.time() + limit if limit else None  # the cargo's window, as the code's had
-                aboard = data_cargo(spec, prep, rid, rec)
-                _allow_for_cargo(box, _wire_mb(paths.data_dir(), aboard), line_mb_s, log)
-                _phase(instance, "data", _size(paths.data_dir(), aboard) / 1e6)
-                box.put_tar(paths.data_dir(), aboard, "data", codec="zstd")  # the data too, as one zstd stream (16 November)
-                _phase(instance, "board")
-                s2.papers(st / "ledger.sqlite", spec, rid, rec)
-                box.put(st, sorted(f.name for f in st.glob("*.sqlite") if f.name != "ledger.sqlite"), "data")
-                box.put(st, ["ledger.sqlite"])
-                with contextlib.suppress(OSError):  # the box has them; no 200 MB SQLite copy stays at home
-                    shutil.rmtree(st)
+            if not cargo_sent:
+                put_cargo()
             ms_cfg = str((spec.get("data") or {}).get("megashards") or "")
             uses_rolling = bool(
                 ms_cfg
@@ -1017,11 +1050,12 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             trial = sea_trial.Trial(spec, q, p, t, rec, hire, refuse_slow=refuse_slow, log=log)
             status, counts = _watch(
                 box, rid, p["start"], rec, hire, commit, deadline, log, sleep, poll_s,
-                trial=trial, vast=vast, offer_type=str(t.get("offer_type") or "on-demand"),
+                trial=trial, vast=vast, offer_type=str(q.get("offer_type") or "on-demand"),  # the hire's own kind (`auto` is only the term)
                 batch_tokens=int((spec.get("optim") or {}).get("batch_tokens") or 0) or None,
             )
-            if status.startswith("preempted"):
-                raise Preempted(status, offer_id=q.get("offer_id"), machine_id=q.get("machine_id"))
+            if status.startswith(("preempted", "host lost")):
+                cls = preemption.HostLost if status.startswith("host lost") else Preempted
+                raise cls(status, offer_id=q.get("offer_id"), machine_id=q.get("machine_id"))
             if status == "slow host":
                 raise SlowHost(f"its sea trial read {trial.tps:,.0f} tokens/s, under {sea_trial.slow_at():.0%} of "
                                f"{trial.best[0]:,.0f} ({trial.best[1]})")  # fmt: skip
@@ -1034,6 +1068,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             counts = _last_pull(box, rid, p["start"], rec, hire, commit, log, sleep)
             _register_home(rec, rid, log)
             if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
+                log(f"charter: the run is not `finished` at home: {unfinished_why(rec, rid, counts)}")
                 status = "came in unfinished"  # the box's voyage stopped short (its checkpoint is home: sail again)
             if status == "home":
                 _drop_queued_home(hire, log)

@@ -35,14 +35,17 @@ def state_of(status: str | None) -> tuple[str, str] | None:
     """The state a `fleet.runs.status` string means, with the reason (the string itself). None for no status.
 
     The strings found in the store on 11 November: `finished`, `running`, `stopped`, `killed`, `recalled: <why>`,
-    `failed: <ExceptionClass>`, `failed: stopped by hand ...` (a person stopped it: stopped, not failed), and the
+    `sailing` (a voyage at sea), `failed: <ExceptionClass>`, `failed: stopped by hand ...` (a person stopped it: stopped, not failed), and the
     charter's `chartered: overran` (brought home at its deadline: stopped) or `chartered: failed (exit N)`. A bare
     `chartered` is the papers row a box sails under: running. Anything else is a failure, said in its own words."""
     s = str(status or "").strip()
     if not s:
         return None
     low = s.lower()
-    if low in ("running", "chartered"):
+    if low in ("running", "chartered", "sailing"):
+        # `sailing` is what the charter writes to `fleet.runs.status` while a voyage is at sea (charter_poll's live
+        # progress). Until 16 December it fell through to "failed", and the sweep marked healthy arms failed with the
+        # reason "sailing".
         return "running", s
     if low == "finished":
         return "finished", s
@@ -314,7 +317,10 @@ def sweep(covered_ids: set, covered_names: set, after_s: float = LOST_AFTER_S, s
                 st = state_of(status)
                 if st and st[0] != "running":
                     write(rid, st[0], st[1], session=s)
-                continue
+                    continue
+                # `sailing` and `chartered` mean running (state_of): a voyage whose heartbeat has stopped is lost like any other.
+                # Until 16 December this `continue` sat outside the test, so once `sailing` stopped reading as failed an
+                # abandoned one was never swept
             if rid in covered_ids or (name and name in covered_names):
                 continue
             if quiet is None or float(quiet) < after_s:
@@ -325,7 +331,7 @@ def sweep(covered_ids: set, covered_names: set, after_s: float = LOST_AFTER_S, s
             )
             write(rid, "lost", why, session=s)
             s.execute(
-                text("update fleet.runs set status = 'stopped' where run_id = :r and status = 'running'"), {"r": rid}
+                text("update fleet.runs set status = 'stopped' where run_id = :r and status in ('running', 'sailing', 'chartered')"), {"r": rid}
             )
             lost.append(rid)
     if lost and say:
@@ -348,7 +354,7 @@ def reap_legacy_runs(covered_ids: set, covered_names: set, older_than_s: float =
         stated = s.scalar(text("select to_regclass('fleet.run_state') is not null"))
         rows = s.execute(
             text(
-                "select run_id, name, started from fleet.runs r where status='running'"
+                "select run_id, name, started from fleet.runs r where status in ('running', 'sailing')"
                 + (" and not exists (select 1 from fleet.run_state t where t.run_id = r.run_id)" if stated else "")
             )
         ).fetchall()

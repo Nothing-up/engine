@@ -488,12 +488,23 @@ def _cmd_charter(args: argparse.Namespace) -> int:
     if action == "attach":
         res = charter.attach(args.target)
         print(json.dumps(res, indent=2, default=str))
-        return 0
-    if action == "audit":
-        from nothingup.viable.s3_control import charter as s3_charter
+        # a re-attached voyage that failed, or whose box was lost, used to exit 0: the coordinator reset its breaker and
+        # raised no alert (16 December review). Non-zero says it ended badly, as a failed `sail` does by raising.
+        from nothingup.viable.s1_operations.charter_poll import ended_well
 
-        orphans = s3_charter.orphans(release=bool(args.release_orphans)) if hasattr(s3_charter, "orphans") else []
-        print(json.dumps({"orphans": orphans, "released": bool(args.release_orphans)}, indent=2, default=str))
+        return 0 if ended_well(res.get("status")) else 1
+    if action == "audit":
+        # until 16 December this called `s3_control.charter.orphans`, which does not exist, and printed an empty list
+        from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport
+        from nothingup.viable.s3star_audit import charter as s3star
+
+        res = s3star.audit(
+            Vast(http_transport(api_key())),
+            release_orphans=bool(args.release_orphans),
+            force=bool(args.release_orphans),  # a person asking to release orphans is not made to wait for a deadline
+            log=print,
+        )
+        print(json.dumps(res, indent=2, default=str))
         return 0
     return 1
 
@@ -521,8 +532,14 @@ def _cmd_coordinator(args: argparse.Namespace) -> int:
     old_term = signal.signal(signal.SIGTERM, _on_term)
     try:
         with lanes.one_coordinator():
-            alert(f"coordinator up (pid {os.getpid()}{', --keep' if args.keep else ''})", notify=False)
-            lanes.run(until_empty=not bool(args.keep), poll_s=float(args.poll_seconds))
+            try:
+                alert(f"coordinator up (pid {os.getpid()}{', --keep' if args.keep else ''})", notify=False)
+                lanes.run(until_empty=not bool(args.keep), poll_s=float(args.poll_seconds))
+            finally:
+                # Only the coordinator that holds the leader lock may lapse the leases: a second one started in the same replica
+                # (`az containerapp exec`, a rollout overlap) is refused above, and used to lapse the live coordinator's leases
+                # on its way out, which deferred every ship at sea into `pending_reattach`.
+                _lapse_leases_in_container()
     except lanes.AlreadyRunning as exc:
         print(f"[coordinator] {exc}", flush=True)
         return 1
@@ -531,6 +548,22 @@ def _cmd_coordinator(args: argparse.Namespace) -> int:
     finally:
         signal.signal(signal.SIGTERM, old_term)
     return 0
+
+
+def _lapse_leases_in_container() -> None:
+    """In a container the charters die with the coordinator (its exit takes the whole process tree), so their berth
+    leases are lapsed here, at once, and the coordinator that follows takes their ships up again without waiting out
+    the lease's time-to-live (audit finding 1). On a Mac, where a charter outlives the coordinator, nothing is lapsed."""
+    if os.getpid() != 1 and not os.environ.get("CONTAINER_APP_NAME"):
+        return
+    try:
+        from nothingup.viable.s2_coordination import leases
+
+        if leases.available():
+            n = leases.expire_host()
+            print(f"[coordinator] container exiting: {n} berth lease(s) lapsed for the next coordinator to take up", flush=True)
+    except Exception as e:  # noqa: BLE001 - the leases lapse by themselves in a few minutes
+        print(f"[coordinator] could not lapse the berth leases ({e})", flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:

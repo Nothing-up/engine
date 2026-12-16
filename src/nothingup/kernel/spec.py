@@ -710,8 +710,14 @@ class EvalSpec(SpecModel):
 
 class CheckpointSpec(SpecModel):
     every_steps: StrictInt | None = spec_field(None)
+    # a checkpoint is also due when this many minutes of wall time have passed since the last (16 December, audit
+    # finding 8): the work a preemption loses depends on the clock, not on how many steps a card makes in it
+    every_minutes: StrictInt | None = spec_field(None)
     keep_last: StrictInt | None = spec_field(None)
     keep_every: StrictInt | None = spec_field(None)
+    # the newest N committed checkpoints stay in the bucket (plus every plateau, phase boundary and `keep_every`
+    # step); older ones are deleted after each commit. Unset (the default): nothing is ever deleted from the bucket
+    cloud_keep_last: StrictInt | None = spec_field(None)
     save_plateau: StrictBool | None = spec_field(None)
 
 

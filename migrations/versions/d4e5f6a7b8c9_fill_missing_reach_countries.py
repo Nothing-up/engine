@@ -8,6 +8,7 @@ Create Date: 2026-11-30 10:25:00.000000
 from __future__ import annotations
 
 import json
+
 from alembic import op
 from sqlalchemy import text
 

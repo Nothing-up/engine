@@ -8,7 +8,13 @@ on:
       - pyproject.toml
       - uv.lock
       - .github/workflows/cuda-image.yml
+      - src/nothingup/viable/s1_operations/box_image_tag.py
   workflow_dispatch:
+    inputs:
+      slim:
+        description: "Also build and publish the slim variant (nvidia/cuda base, no bundled cuDNN) and report both sizes"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,11 +35,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
-      - name: Compute uv.lock tag
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compute the image's tags
         id: lock
+        # The charter looks the image up as cuda-<hash> first, then lock-<hash>, cu128, latest (charter.box_image). Both hashes
+        # come from the same code the charter runs (box_image_tag.py, stdlib only), so the workflow can never name an image
+        # differently from the way the charter asks for it. Until 16 December cuda-<hash> was never published.
         run: |
-          HASH=$(sha256sum uv.lock | awk '{print substr($1, 1, 12)}')
-          echo "tag=lock-${HASH}" >> "$GITHUB_OUTPUT"
+          echo "tag=$(python3 src/nothingup/viable/s1_operations/box_image_tag.py lock)" >> "$GITHUB_OUTPUT"
+          echo "cuda=$(python3 src/nothingup/viable/s1_operations/box_image_tag.py cuda)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -43,5 +55,53 @@ jobs:
             ghcr.io/nothing-up/nothingup-cuda:cu128
             ghcr.io/nothing-up/nothingup-cuda:latest
             ghcr.io/nothing-up/nothingup-cuda:${{ steps.lock.outputs.tag }}
+            ghcr.io/nothing-up/nothingup-cuda:${{ steps.lock.outputs.cuda }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Report the image's size
+        run: |
+          docker pull ghcr.io/nothing-up/nothingup-cuda:cu128
+          SIZE=$(docker image inspect ghcr.io/nothing-up/nothingup-cuda:cu128 --format '{{.Size}}')
+          echo "### Box image" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`cu128\` (cuDNN runtime base): $((SIZE / 1000000)) MB" >> "$GITHUB_STEP_SUMMARY"
+
+  # The pull is most of a hire's `provision` step, and the cuDNN-runtime base carries its own copies of the CUDA libraries
+  # that torch's wheels already bundle. This builds the same image on the slimmer base and says how much smaller it is.
+  # It is published as `cu128-slim` and is NOT used by the charter until a box has run a voyage on it.
+  build-cuda-slim:
+    if: github.event_name == 'workflow_dispatch' && inputs.slim
+    needs: build-cuda
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space for CUDA wheel layers
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.cuda
+          build-args: |
+            CUDA_BASE=nvidia/cuda:12.8.0-base-ubuntu24.04
+          push: true
+          tags: ghcr.io/nothing-up/nothingup-cuda:cu128-slim
+          cache-from: type=gha,scope=slim
+          cache-to: type=gha,mode=max,scope=slim
+      - name: Compare sizes
+        run: |
+          docker pull ghcr.io/nothing-up/nothingup-cuda:cu128
+          docker pull ghcr.io/nothing-up/nothingup-cuda:cu128-slim
+          A=$(docker image inspect ghcr.io/nothing-up/nothingup-cuda:cu128 --format '{{.Size}}')
+          B=$(docker image inspect ghcr.io/nothing-up/nothingup-cuda:cu128-slim --format '{{.Size}}')
+          echo "### Box image sizes" >> "$GITHUB_STEP_SUMMARY"
+          echo "| image | size |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| cu128 (cuDNN runtime base) | $((A / 1000000)) MB |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| cu128-slim (CUDA base) | $((B / 1000000)) MB |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| saved | $(( (A - B) / 1000000 )) MB |" >> "$GITHUB_STEP_SUMMARY"

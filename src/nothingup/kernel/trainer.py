@@ -85,6 +85,7 @@ class TrainerEngine:
         barrier_fn: Callable[[], None] | None = None,
         ckpt_uploader: Any = None,
         retain_fn: Callable[[], None] | None = None,
+        sync_scalar: Callable[[float], float] | None = None,
     ):
         self.run_id = run_id
         self.spec = spec
@@ -115,6 +116,27 @@ class TrainerEngine:
         self.barrier_fn = barrier_fn
         self.ckpt_uploader = ckpt_uploader
         self.retain_fn = retain_fn
+        self.sync_scalar = sync_scalar  # the main card's number on every card (a collective)
+        self.ckpt_minutes = train_common.checkpoint_minutes(spec)
+        self._pace_mark: tuple[float, int] | None = None
+
+    def _retune_checkpoint_every(self, step: int, now: float) -> None:
+        """At every `CKPT_RETUNE_STEPS`th step (all cards reach it together): measure the seconds a step took since the last
+        mark, fit `every_minutes` to it, and give every card the main card's answer."""
+        if self._pace_mark is None:
+            self._pace_mark = (now, step)
+            return
+        t0, s0 = self._pace_mark
+        self._pace_mark = (now, step)
+        step_s = (now - t0) / (step - s0) if step > s0 else None
+        configured = int(self.spec["checkpoint"]["every_steps"])
+        eff = train_common.steps_for_minutes(float(self.ckpt_minutes or 0), step_s, configured) if self.is_main else None
+        said = self.sync_scalar(float(eff or 0)) if self.sync_scalar is not None else float(eff or 0)
+        eff = int(said) or None
+        if eff != train_common._EFFECTIVE_CKPT_EVERY["steps"]:
+            self.log(f"checkpoints: every {eff or configured} steps now (every_minutes {self.ckpt_minutes:g}, "
+                     f"{step_s:.2f} s a step)" if step_s else f"checkpoints: every {eff or configured} steps now")  # fmt: skip
+        train_common.set_effective_checkpoint_every(eff)
 
     def _flush_metrics(self, strict: bool = False) -> None:
         if self.is_main and self.metrics_sink is not None and hasattr(self.metrics_sink, "flush"):
@@ -140,6 +162,11 @@ class TrainerEngine:
             res = self.engine.step_item(item)  # type: ignore[attr-defined]
             step = int(res.extras.get("step", step + 1))
             tokens_seen = int(res.extras.get("tokens_seen", tokens_seen + int(res.tokens)))
+            # before the deferred-sync skip: with `sync_every` > 1 most steps are skipped below, and a retune left after the skip
+            # ran only where a sync step fell on a multiple of 100 (every 400th with the default 16). Every card reaches this
+            # line at the same step, so the broadcast inside it is safe
+            if self.ckpt_minutes and step % train_common.CKPT_RETUNE_STEPS == 0:
+                self._retune_checkpoint_every(step, time.time())
             if res.extras.get("deferred_sync"):
                 continue
             latest = self.engine.run_eval(step)
@@ -219,8 +246,8 @@ class TrainerEngine:
                 # cap trained past 38,147 steps because only the stream's 173,700 ended it)
                 break
 
-        if self.ckpt_uploader is not None:
-            self.ckpt_uploader.flush()
+        if self.ckpt_uploader is not None and not self.ckpt_uploader.flush():
+            self.log("final checkpoint is NOT committed to the bucket: the charter must bring it home by rsync")
         if self.is_main:
             self._flush_metrics(strict=True)
         return train_common.end_finished(

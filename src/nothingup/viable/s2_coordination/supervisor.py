@@ -373,6 +373,28 @@ def _open_leader_connection():
     )
 
 
+def coordinator_up(conn_factory=None) -> bool | None:
+    """Whether a coordinator, in any container, holds the cluster-wide leader lock now; None when Postgres cannot say.
+    `coordinator()` reads a lock file, which only the coordinator's own container can see: a sweep that runs as a job
+    of its own asks this instead. The look takes the lock when it is free and gives it back at once (a starting
+    coordinator retries every few seconds, so it never notices)."""
+    try:
+        conn = (conn_factory or _open_leader_connection)()
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        row = conn.execute("SELECT pg_try_advisory_lock(hashtext(%s))", (COORDINATOR_PG_LOCK_KEY,)).fetchone()
+        if row and bool(row[0]):
+            conn.execute("SELECT pg_advisory_unlock(hashtext(%s))", (COORDINATOR_PG_LOCK_KEY,))
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+
 @contextlib.contextmanager
 def coordinator_leader_lock(
     *,

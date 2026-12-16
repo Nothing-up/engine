@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # the house's week (23 November, Justin: the weekly cap should reset on Brisbane's Monday, not UTC's)
-BRISBANE = ZoneInfo("Australia/Brisbane")
+try:
+    BRISBANE = ZoneInfo("Australia/Brisbane")
+except ZoneInfoNotFoundError:  # a machine with no timezone database (Windows without tzdata): Brisbane keeps no daylight saving, so UTC+10 is the same clock
+    BRISBANE = timezone(timedelta(hours=10), "AEST")  # type: ignore[assignment]
 
 OVERHEAD = 1.15  # the evaluators, the scaffold's attending passes, checkpoints: over the training FLOPs
 
@@ -102,11 +105,18 @@ def insert(line: dict) -> None:
     from nothingup.viable import store
     from nothingup.viable.records import SpendEvent
 
-    rest = {k: v for k, v in line.items() if k not in ("at", "event", "instance", "run_id")}
+    rest = {k: v for k, v in line.items() if k not in ("at", "event", "instance", "run_id", "provider", "instance_ref")}
+    inst = line.get("instance")
+    ref = line.get("instance_ref")
+    if ref is None and inst is not None:
+        ref = str(inst)  # Vast's id as text: the one key that holds for every provider
+    if inst is not None and not str(inst).lstrip("-").isdigit():
+        inst, ref = None, ref or str(line.get("instance"))  # another provider's id is not an integer: it lives in `instance_ref`
     with store.session() as s:
         s.add(SpendEvent(at=datetime.fromisoformat(line["at"]), event=line["event"],
-                         instance=None if line.get("instance") is None else int(line["instance"]),
-                         run_id=line.get("run_id"), detail=json.loads(json.dumps(rest, default=str))))  # fmt: skip
+                         instance=None if inst is None else int(inst), run_id=line.get("run_id"),
+                         provider=str(line.get("provider") or "vast"), instance_ref=None if ref is None else str(ref),
+                         detail=json.loads(json.dumps(rest, default=str))))  # fmt: skip
 
 
 def hire_lock(session) -> None:
@@ -160,7 +170,9 @@ def log() -> list[dict]:
         return [
             {"at": r.at.astimezone(UTC).isoformat(timespec="seconds"), "event": r.event,
              **({"instance": r.instance} if r.instance is not None else {}),
-             **({"run_id": r.run_id} if r.run_id is not None else {}), **(r.detail or {})}  # fmt: skip
+             **({"run_id": r.run_id} if r.run_id is not None else {}),
+             "provider": r.provider or "vast",
+             **({"instance_ref": r.instance_ref} if r.instance_ref is not None else {}), **(r.detail or {})}  # fmt: skip
             for r in s.scalars(select(SpendEvent).order_by(SpendEvent.at, SpendEvent.id))
         ]
 
@@ -173,11 +185,28 @@ def out_now(rows: list[dict] | None = None, warm: bool = False) -> list[dict]:
     rows = log() if rows is None else rows
     open_: dict = {}
     for r in rows:
+        key = ship_key(r)
         if r["event"] == "hired":
-            open_[r["instance"]] = r
+            open_[key] = r
         elif r["event"] == "released":
-            open_.pop(r["instance"], None)
+            open_.pop(key, None)
     return [r for r in open_.values() if warm or not r.get("warm")]
+
+
+def vast_ships(rows: list[dict] | None = None, warm: bool = False) -> list[dict]:
+    """`out_now` for Vast's ships alone, each with an integer `instance`: what the audit, the orphan check and a re-attach read
+    from Vast.ai's own list. Another provider's hires (au-dc writes `provider="au-dc"` to this same log) are not in that list,
+    and were read as ghosts: released over and over, without a provider, so they never closed."""
+    return [h for h in out_now(rows, warm=warm) if (h.get("provider") or "vast") == "vast" and h.get("instance") is not None]
+
+
+def ship_key(r: dict) -> tuple[str, str]:
+    """What names one hired ship across providers: the provider and its own id as text. Lines from before 16 December carry
+    neither, and are Vast's, by integer `instance`."""
+    ref = r.get("instance_ref")
+    if ref is None and r.get("instance") is not None:
+        ref = str(r["instance"])
+    return (str(r.get("provider") or "vast"), str(ref))
 
 
 def warm_now(rows: list[dict] | None = None) -> list[dict]:
@@ -307,7 +336,8 @@ def fold_billed(charges: list[dict] | None = None, now: float | None = None) -> 
     try:
         with store.session() as s:
             rows = s.scalars(
-                select(SpendEvent).where(SpendEvent.event == "released").order_by(SpendEvent.id).with_for_update()
+                select(SpendEvent).where(SpendEvent.event == "released", SpendEvent.provider == "vast")  # Vast's bill, Vast's hires
+                .order_by(SpendEvent.id).with_for_update()
             ).all()
             # 19 November: a box kept warm carries several voyages under one instance, and Vast.ai bills the instance.
             # Each release then takes its share of the bill by what the log reckoned it (a warm spell another voyage

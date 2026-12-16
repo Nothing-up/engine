@@ -95,6 +95,8 @@ def _timings(log: list[dict], from_log: dict[int, dict] | None, run_minutes) -> 
         row = {
             "instance": inst, "run_id": rid, "name": r.get("name") or h.get("name"),
             "gpu": r.get("gpu") or h.get("gpu"), "preset": r.get("preset") or h.get("preset"),
+            "machine_id": h.get("machine_id") if h.get("machine_id") is not None else r.get("machine_id"),
+            "offer_type": h.get("offer_type") or r.get("offer_type"),  # recorded since 16 December (`bid` or `on-demand`)
             # a hedge's second box, released because the other came up first (charter.HEDGE_RATE, 14 November): its
             # cost is real, but it is neither a fit-out that failed nor a voyage's set-up, so the measures leave it out
             "kind": "smoke" if smoke else "hedge" if str(r.get("status") or "").startswith("hedged") else "voyage",
@@ -185,10 +187,22 @@ def setup(gpu: str | None = None, payload_mb: float | None = None, rows: list[di
             "source": source}  # fmt: skip
 
 
-def failures(gpu: str | None = None, rows: list[dict] | None = None) -> dict:
-    """The fit-outs that died before sailing: {hires, failed, rate, wasted_min, wasted_cost, last}."""
+def failures(gpu: str | None = None, rows: list[dict] | None = None, window: bool = True, now: float | None = None) -> dict:
+    """The fit-outs that died before sailing: {hires, failed, rate, wasted_min, wasted_cost, last}.
+
+    Over a window (16 December, audit finding 6): the last 30 days or the last 20 hires, whichever covers more. The rate
+    used to be all history, so a class that had failed often before a fix stayed above the hedge rate for good and every
+    voyage on it hired two boxes and paid two setups."""
     rows = timings() if rows is None else rows
-    v = [r for r in _voyages(rows, gpu) if r["sailed"] or r["total_s"] >= MIN_FAILED_S]
+    from nothingup.viable.s4_intelligence import hosts as _hosts
+
+    v = [r for r in _voyages(rows, gpu) if _hosts.counts_as_hire(r)]  # a host's fail-fast failure counts, a hand stop does not
+    if window and v:
+        import time as _time
+
+        from nothingup.viable.s4_intelligence import hosts
+
+        v = hosts.windowed(v, _time.time() if now is None else now)
     failed = [r for r in v if not r["sailed"]]
     return {
         "hires": len(v), "failed": len(failed), "rate": len(failed) / len(v) if v else None,

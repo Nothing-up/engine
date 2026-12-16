@@ -281,18 +281,17 @@ def _unknown(name: str) -> str:
 
 
 def torchrun_command(spec_path: str, num_gpus: int, *, object_store_uri: str = "") -> str:
-    """Standard single-node multi-GPU launch command shared by Vast, Azure VMs, RunPod, and Lambda."""
-    n = max(1, int(num_gpus))
-    env = ["NOTHINGUP_COORDINATOR=1", "NOTHINGUP_BACKEND=torch", "NOTHINGUP_DEVICE=cuda", "NOTHINGUP_SHIP_LOG=1"]
+    """The launch command every provider shares: the environment a chartered voyage runs under, then `box.train_command`
+    (the one `Box.launch` runs). Until 16 December this built `uv run --project backend ... thorp run`, which no box runs."""
+    from nothingup.viable.s1_operations.box import train_command
+
+    env = ["NOTHINGUP_COORDINATOR=1", "NOTHINGUP_BACKEND=torch", "NOTHINGUP_SHIP_LOG=1"]
+    if int(num_gpus) <= 1:
+        env.append("NOTHINGUP_DEVICE=cuda")  # several cards: each rank binds to cuda:LOCAL_RANK itself
     uri = object_store_uri or os.environ.get("NOTHINGUP_OBJECT_STORE", "")
     if uri:
         env.append(f"NOTHINGUP_OBJECT_STORE={uri}")
-    runner = (
-        f"uv run --project backend --group torch torchrun --standalone --nproc_per_node={n} -m thorp run {spec_path}"
-        if n > 1
-        else f"uv run --project backend --group torch thorp run {spec_path}"
-    )
-    return " ".join(env) + " " + runner
+    return " ".join(env) + " " + train_command(spec_path, num_gpus)
 
 
 def get_provider(name: str, **kwargs) -> ComputeProvider:

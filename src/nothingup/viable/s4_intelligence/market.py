@@ -236,9 +236,15 @@ def quotes(vast, cfg, preset: str, tokens: int, terms: dict, gpus: list[str] | N
                 under = [q for q in priced if float(q.get("storage_cost") or 0.0) <= float(max_sc)]
                 if under:
                     priced = under
-            priced.sort(key=lambda q: (float(q["cost"]), float(q["dph"])))
+            # 16 December (audit finding 6): within a class, the offer with the lowest EXPECTED cost, which counts how often
+            # its machine's fit-outs fail and, on a bid, what a preemption loses; the sticker price breaks ties
+            from nothingup.viable.s4_intelligence import hosts
+
+            hosts.annotate(priced, hosts.read_rows(), now=time.time(), bid=str(terms.get("offer_type") or "").lower() == "bid",
+                           ckpt_h=hosts.CKPT_H)  # fmt: skip
+            priced.sort(key=lambda q: (float(q["expected_cost"]), float(q["cost"]), float(q["dph"])))
             out.append(priced[0])
-    out.sort(key=lambda q: q["cost"])
+    out.sort(key=lambda q: float(q.get("expected_cost", q["cost"])))
     _keep(out)
     return out
 

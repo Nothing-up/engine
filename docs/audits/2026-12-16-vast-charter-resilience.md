@@ -599,3 +599,45 @@ Every file the findings touch, with the findings that change it. Module paths ar
 | `scripts/deploy_azure.sh` | Deploy; rolls the coordinator | 1 |
 | `Dockerfile.cuda` | Box image | 7 |
 | `.github/workflows/cuda-image.yml` | Box image build and tags | 7 |
+
+## Implementation status
+
+All twelve findings are implemented on the branch `audit/vast-resilience`, one commit each (findings 3 and 11, and 4 and 9, share a commit). The suite has 443 tests (459 with `NOTHINGUP_TEST_PG` set, which also runs the lease, alert and spend-log SQL on Postgres). Nothing here has run against a real Vast.ai instance, a real Container Apps rollout, or a built image: the code is tested against fakes, and the SQL, the migrations and the Bicep were run against a local Postgres and `az bicep build`.
+
+| Finding | Commit | State |
+| --- | --- | --- |
+| 1. Survive coordinator restarts | `12ca9a7` | Done. Needs the migration, the Bicep deploy and an operator decision on `auto_release_orphans` |
+| 2. Commit-safe checkpoints | `1d91948` | Done |
+| 3. Retry brief Vast API errors | `d0a8ad1` | Done |
+| 4. At-sea watchdog | `ae3c239` | Done |
+| 5. Bucket as the only checkpoint path | `b9fff77` | Done; the rsync remains the fallback when the bucket cannot stand in |
+| 6. Prefer proven hosts, price in risk | `754bd05` | Done |
+| 7. Faster fit-out | `de60116` | Tags, CI and image contents done. SSH multiplexing and the overlapped cargo are off by default (`ssh_multiplex`, `overlap_cargo`). The slim image is built on demand and not used |
+| 8. Time-based checkpoints | `7b8b8cc` | Done |
+| 9. Alerts that reach a person | `ae3c239` | Done; needs an email address, webhook and heartbeat URL in the deploy parameters |
+| 10. One interface for every provider | `e4cf759` | Interface, contract, spend-log columns and launch command done. Failover is wired through the `providers` term but is not end to end and stays inert while it is `["vast"]`: quoting does not catch a Vast outage, the lane gate and `NoKey` assume a Vast key, `GpuProvider.status()` has no callers, `int(instance)` remains in `charter.py`, `charter_poll.py` and `warm.py`, and KEDA's scale query is not keyed by provider. The audit, orphan report, re-attach and billing fold now read Vast's ships only (`d8291d1`); the warm pool still reads Vast's records directly |
+| 11. Fail fast on bad pulls | `d0a8ad1` | Done in code; the production terms below are not changed |
+| 12. Store, run-state and terms integrity | `73b9d8a` | Done in code; stale terms below are not changed |
+
+Defects found while implementing, beyond the audit:
+
+- `charter.Vast` did not exist, so the coordinator's orphan check and the S3* sweep's audit step raised `AttributeError` on every run. No orphan alert could ever have fired.
+- `thorp charter audit` called `s3_control.charter.orphans`, which does not exist, and printed an empty list.
+- `run_state.state_of` read the `sailing` status the charter writes mid-voyage as `failed`, so the sweep marked healthy runs failed.
+- The coordinator's image held neither `uv.lock` nor `Dockerfile.cuda`, so both box-image tags were `None` in Azure.
+- `compute_providers.torchrun_command` and every provider's `launch_command` were unused and still named the retired `thorp run --project backend`.
+
+### What an operator must do
+
+1. Run the migrations in order: `r5a6b7c8d9e0` (berth leases), `s6b7c8d9e0f1` (alert dedupe), `t7c8d9e0f1a2` (spend-log provider and instance reference). All three are idempotent and were applied to a local Postgres.
+2. Deploy `infra/main.bicep`: the scale rule now counts ships still out, and a `thorp-coordinator-sweep` job runs every 5 minutes. Optionally set `alertEmailTo`, `alertWebhookUrl` and `heartbeatUrl`.
+3. Review the production terms; none was changed from here:
+   - `verified` is `false` (set 22 Nov): unverified hosts are hired.
+   - `min_inet_down_mbps` is 100: a 12 GB image can take over 15 minutes to pull. 500 is the audit's figure.
+   - `box_env` holds legacy `THORP_*` keys that a box drops: rename them to `NOTHINGUP_*`.
+   - `image` is a CUDA 12.4 image under the 12.8 floor: `terms()` now ignores it, and removing the override is cleaner.
+   - `keep_box_min` is 45: three times the default.
+   - `terms_problems()` lists these.
+4. Turn on `auto_release_orphans` only after a deploy has shown re-attach working: the audit now releases only ships past their deadline plus 15 minutes.
+5. Try `ssh_multiplex` and `overlap_cargo` on one voyage before leaving them on.
+6. Push to `main` to publish the `cuda-<hash>` tag (the workflow runs when `Dockerfile.cuda` or the tag module changes), then run it by hand with `slim` to compare image sizes.

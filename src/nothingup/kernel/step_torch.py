@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from nothingup.kernel import protocols
+from nothingup.kernel import object_store, protocols
 from nothingup.kernel import train_common as T
 from nothingup.kernel.models import registry
 from nothingup.kernel.spec import (
@@ -464,32 +464,20 @@ def save_checkpoint(rid: str, step: int, master: dict, opt: AdamW, state: dict, 
     return save_checkpoint_flat(rid, step, master_np, flat, state, ema_np=ema_np)
 
 
-def _maybe_pull_cloud_checkpoint(rid: str, cloud_store, log):
-    """If no local checkpoint exists, check Azure Blob / S3 for `checkpoints/<rid>/step-*/state.json` and sync the newest."""
+def _pull_newer_cloud_checkpoint(rid: str, cloud_store, local, log):
+    """With a checkpoint already on this disk: the bucket's newest committed step when it is newer (`object_store.pull_newer_checkpoint`)."""
     if cloud_store is None:
         return None
-    prefix = f"checkpoints/{rid}/"
-    try:
-        keys = cloud_store.list_prefix(prefix)  # was `.list`, which no store has: every resume from a store was skipped
-    except Exception as e:  # noqa: BLE001
-        log(f"cloud checkpoint lookup skipped ({e.__class__.__name__}: {e})")
+    n = int(local.name.split("-")[1]) if local is not None else None
+    return object_store.pull_newer_checkpoint(cloud_store, rid, T.checkpoint_root(rid), n, log)
+
+
+def _maybe_pull_cloud_checkpoint(rid: str, cloud_store, log):
+    """If no local checkpoint exists, take the newest usable one from the bucket (`object_store.pull_checkpoint`:
+    committed steps only, verified, falling back one step at a time)."""
+    if cloud_store is None:
         return None
-    steps: list[int] = []
-    for k in keys:
-        rel = k[len(prefix) :] if k.startswith(prefix) else k
-        parts = rel.split("/")
-        if len(parts) == 2 and parts[0].startswith("step-") and parts[1] == "state.json":
-            try:
-                steps.append(int(parts[0].split("-", 1)[1]))
-            except ValueError:
-                pass
-    if not steps:
-        return None
-    best = max(steps)
-    dst = T.checkpoint_root(rid) / f"step-{best}"
-    cloud_store.sync_down(f"{prefix}step-{best}", dst)
-    log(f"pulled latest cloud checkpoint {dst.name} from {cloud_store.uri}")
-    return dst if (dst / "state.json").is_file() else None
+    return object_store.pull_checkpoint(cloud_store, rid, T.checkpoint_root(rid), log)
 
 
 # ---------------------------------------------------------------- the optimiser (MLX's, exactly)

@@ -180,8 +180,9 @@ def _run_loop_body(
     last_exp_at = float("-inf")
     EXP_REFRESH_MAX_S = 300.0
     # adopt what the last coordinator left at sea: every at-sea row, then the old pid file
+    pending_reattach: list = []  # charters whose ships wait for another container's lease to lapse (audit finding 1)
     try:
-        _L._adopt(running, specs, done, root, say)
+        _L._adopt(running, specs, done, root, say, deferred=pending_reattach, reattach=not custom)
     except Exception as e:  # noqa: BLE001 - a start that cannot adopt still runs the queue
         say(f"S2: what was at sea could not be adopted: {e}")
     try:
@@ -189,6 +190,11 @@ def _run_loop_body(
     except Exception as e:  # noqa: BLE001 - a cleanup must never stop the queue
         say(f"S2: could not close stale runs: {e}")
     while True:
+        if pending_reattach:
+            try:
+                _L.retry_reattach(pending_reattach, running, done, root, say)
+            except Exception as e:  # noqa: BLE001 - a look at Vast.ai must never stop the queue
+                say(f"S2: waiting charters could not be looked at: {e}")
         for row in list(_L._unsunk):  # rows whose history is written but which the store would not delete
             _L._leave_sea(row)
         # the seats that ended (a lane may hold several now)

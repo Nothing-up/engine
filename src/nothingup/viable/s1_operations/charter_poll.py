@@ -15,7 +15,7 @@ from pathlib import Path
 from nothingup.kernel import paths
 from nothingup.viable import store
 from nothingup.viable.ledger import Ledger, reader
-from nothingup.viable.s1_operations import preemption, sea_trial
+from nothingup.viable.s1_operations import preemption, sea_trial, watchdog
 from nothingup.viable.s1_operations.box import Box, BoxError
 from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport
 from nothingup.viable.s1_operations.warm import KEEP_BOX_ENV, keep_box_limit
@@ -158,7 +158,8 @@ def capture_remote_error_tail(box, rid: str, fallback: str | None = None) -> str
     raw = ""
     if box is not None and hasattr(box, "sh"):
         cmd = (
-            f"for f in {REMOTE}/data/runs/{rid}.log {REMOTE}/data/charter/{rid}.out {REMOTE}/data/charter/env.log; do "
+            f"for f in {REMOTE}/data/charter/{rid}.stall.txt {REMOTE}/data/runs/{rid}.log {REMOTE}/data/charter/{rid}.out "
+            f"{REMOTE}/data/charter/env.log; do "
             'if [ -s "$f" ]; then tail -n 30 "$f"; break; fi; done'
         )
         with contextlib.suppress(Exception):
@@ -210,6 +211,14 @@ def checkpoints_carried(rid: str, spec: dict, rec: Ledger) -> list[str]:
     for r in rids:
         # a seed named at a step carries that step (the plateau), not the parent's latest (26 November)
         ck = (seed_parent.carried_checkpoint(spec, r) if r != rid else None) or train.latest_checkpoint(r)
+        if ck and r == rid:
+            # not the voyage's own checkpoint when the bucket holds a newer committed one: the box resumes from the bucket,
+            # and a stale copy carried from home would roll the run back (the box now prefers the newer, but it need not be sent)
+            from nothingup.viable.s1_operations import ckpt_home
+
+            with contextlib.suppress(Exception):
+                if ckpt_home.home_step(rid) > int(ck.name.split("-")[1]):
+                    ck = None
         if ck:
             out += [str(f.relative_to(paths.data_dir())) for f in sorted(ck.rglob("*")) if f.is_file()]
     return out
@@ -265,7 +274,7 @@ def _remote_checkpoint_plan(box, rid: str) -> tuple[list[str], str | None] | Non
         "key=lambda p: int(p.name.split('-', 1)[1]) if p.name.split('-', 1)[1].isdigit() else -1) if root.exists() else []; "
         "plat = []; "
         "[plat.append(p.name) for p in steps if (p / 'state.json').exists() and "
-        "json.loads((p / 'state.json').read_text()).get('plateau')]; "
+        "(lambda st: st.get('plateau') or st.get('phase_boundary'))(json.loads((p / 'state.json').read_text()))]; "
         "print(json.dumps({'plateau': plat, 'latest': steps[-1].name if steps else None}))"
     )
     try:
@@ -312,8 +321,20 @@ def pull_checkpoints(box, rid: str, dst: Path, *, mid_run: bool = False) -> None
 def bring_home(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, *, mid_run: bool = False) -> dict:
     """The checkpoints, the box's log and the voyage's rows, home."""
     from nothingup.kernel import train_mlx as train
+    from nothingup.viable.s1_operations import ckpt_home
 
-    pull_checkpoints(box, rid, train.checkpoint_root(rid), mid_run=mid_run)
+    say = getattr(box, "_say", None) or _say
+    need, why = ckpt_home.rsync_needed(box, rid, mid_run=mid_run)
+    if need:
+        pull_checkpoints(box, rid, train.checkpoint_root(rid), mid_run=mid_run)
+    else:
+        # 16 December (audit finding 5): the bucket has them. Nothing crosses Vast's line while the GPU waits; what home
+        # reads is fetched from the bucket after the ship is released (`ckpt_home.fetch_home`).
+        say(f"charter: step checkpoints stay in the bucket, none pulled over Vast's line: {why}")
+        # what is not a `step-N` (the deferred evaluators' `eval-<step>` snapshots and the compile cache) is never uploaded
+        # to the bucket, so it still comes home: it is small beside the steps, and `thorp score` and the next hire need it
+        with contextlib.suppress(Exception):
+            _get_with_retries(box, f"data/checkpoints/{rid}/", train.checkpoint_root(rid), exclude=("step-*", "*.tmp"))
     from nothingup.kernel import compile_cache
 
     compile_cache.adopt(rid, log=getattr(box, "_say", None) or _say)  # the box's compiled graphs, for the next hire
@@ -483,6 +504,7 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
     last_telemetry = 0.0
     misses, silent_since = 0, 0.0
     restarts = 0
+    wd = watchdog.Watchdog(started=time.time())  # 16 December (audit finding 4): a stuck trainer, a failing card, a vanished box
     until = time.strftime("%d %b %H:%M", time.localtime(deadline))
     if batch_tokens is None and trial is not None:
         batch_tokens = int(((getattr(trial, "spec", None) or {}).get("optim") or {}).get("batch_tokens") or 0) or None
@@ -510,8 +532,9 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             if misses >= 2 and vast is not None and hire.get("instance") is not None:
                 is_evicted, reason = preemption.detect_preemption(vast, hire["instance"], offer_type=offer_type)
                 if is_evicted:
-                    log(f"charter: instance {hire['instance']} was preempted ({reason}); breaking out of watch for re-hire")
-                    return f"preempted: {reason}", counts
+                    kind = preemption.lost_kind(offer_type, reason)
+                    log(f"charter: instance {hire['instance']} is gone ({kind}: {reason}); breaking out of watch for re-hire")
+                    return f"{kind}: {reason}", counts
         if code_ is not None:
             return ("home" if code_ == 0 else f"failed (exit {code_})"), counts
         if st_info is not None and not st_info.get("alive", True):
@@ -535,6 +558,14 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             hours = (deadline - float(hire["started"])) / 3600
             log(f"charter: past its deadline, {hours:.1f} h after the hire (the quote times the overrun): bringing it home")
             return "overran", counts
+        if vast is not None and hire.get("instance") is not None and not misses and wd.vast_due(time.time()):
+            # Vast.ai is asked every five minutes whatever ssh says: a box can answer ssh after it has been stopped,
+            # taken back or deleted, and a 404 is the answer an unreachable-box check never got
+            is_evicted, reason = preemption.detect_preemption(vast, hire["instance"], offer_type=offer_type)
+            if is_evicted:
+                kind = preemption.lost_kind(offer_type, reason)
+                log(f"charter: Vast.ai says instance {hire['instance']} is gone ({kind}: {reason}); breaking out of watch for re-hire")
+                return f"{kind}: {reason}", counts
         box_log_text: str | None = None
         now_ts = time.time()
         if not misses and (trial is not None or now_ts - last_telemetry >= TELEMETRY_EVERY_S):
@@ -544,6 +575,7 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             last_telemetry = now_ts
             telem = parse_latest_step_telemetry(box_log_text)
             if telem is not None:
+                wd.feed_step(int(telem["step"]), now_ts)
                 detail = format_step_phase_detail(telem)
                 update_at_sea_phase(
                     rid,
@@ -569,6 +601,39 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
                 until = time.strftime("%d %b %H:%M", time.localtime(deadline))
                 with contextlib.suppress(Exception):  # the new deadline on record, for an `attach`
                     s3.record("at sea", instance=hire.get("instance"), run_id=rid, deadline=deadline)
+        if not misses and use_poll_status and hasattr(box, "health"):
+            try:
+                fault = wd.feed_health(box.health(rid))
+            except (BoxError, subprocess.TimeoutExpired):
+                fault = None
+            if fault:
+                dump = box.dump_stacks(rid) if hasattr(box, "dump_stacks") else ""
+                log(f"charter: instance {hire.get('instance')}: {fault}; breaking out of watch for re-hire\n{dump[-1500:]}")
+                with contextlib.suppress(Exception):
+                    from nothingup.viable.s2_coordination import lanes
+
+                    lanes.alert(f"[vast] instance {hire.get('instance')}: {fault}", kind="gpu_fault", severity="error", lane="vast")
+                return f"host lost: {fault}", counts
+        stuck = wd.stalled(time.time()) if not misses else None
+        if stuck:
+            dump = box.dump_stacks(rid) if hasattr(box, "dump_stacks") else ""
+            log(f"charter: the trainer on instance {hire.get('instance')} is stuck: {stuck}\n{dump[-2500:]}")
+            update_at_sea_phase(rid, "stalled", sanitize_log_tail(f"{stuck}\n{dump}", max_lines=30, max_bytes=2048),
+                                instance_id=hire.get("instance"), gpu=hire.get("gpu"), dph=hire.get("dph"))  # fmt: skip
+            if restarts < MAX_BOX_RESTARTS and (st_info or {}).get("can_relaunch") and hasattr(box, "kill_trainer") and hasattr(box, "relaunch"):
+                restarts += 1
+                msg = (f"charter: restarting the stuck trainer on instance {hire.get('instance')} from its last checkpoint "
+                       f"(restart {restarts}/{MAX_BOX_RESTARTS}): {stuck}")  # fmt: skip
+                log(msg)
+                with contextlib.suppress(Exception):
+                    from nothingup.viable.s2_coordination import lanes
+
+                    lanes.alert(f"[vast] {msg}", kind="stall", severity="warn", lane="vast")
+                if box.kill_trainer(rid) and box.relaunch(rid):
+                    wd.progress.reset(time.time())
+                    sleep(poll_s)
+                    continue
+            return f"failed (stalled: {stuck})", counts
         if not misses and time.time() - last_pull > _pull_every_min() * 60:
             try:  # a failed mid-run pull must not release the box: the next pull, or the last, takes it
                 try:
@@ -624,7 +689,9 @@ def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None 
             from nothingup.viable.s2_coordination import lanes
 
             lanes.alert(f"[vast] instance {instance} ({hire.get('name') or rid}) was NOT released after retries ({e!r}): "
-                        f"it is still billing - `thorp charter audit --release-orphans`")  # fmt: skip
+                        "it is still billing",
+                        kind="release_failed", severity="critical", lane="vast", dedupe=f"release-{instance}",
+                        action=f"thorp charter audit --release-orphans  (or delete instance {instance} in the Vast console)")  # fmt: skip
     timing: dict = {}
     with contextlib.suppress(Exception):  # where the hire's time went (Phases); never worth the release
         ph = _pop_phases(instance)
@@ -632,7 +699,7 @@ def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None 
             timing = ph.record(ended)
     if released:
         rate = _measured_rate(rec, rid, int(hire.get("start_step") or 0))
-        s3.record("released", instance=instance, run_id=rid, gpu=hire.get("gpu"), dph=hire["dph"], preset=hire.get("preset"),
+        s3.record("released", instance=instance, run_id=rid, provider=hire.get("provider") or "vast", gpu=hire.get("gpu"), dph=hire["dph"], preset=hire.get("preset"),
                   started=hire["started"], ended=ended, cost=s3.cost_of(hire, ended), status=status, tokens_per_s=rate,
                   name=hire.get("name"), **timing,
                   **({"error": error[:600]} if error else {}),
@@ -750,6 +817,13 @@ def _deadline(hire: dict, t: dict) -> float:
     return float(hire["started"]) + float(hire["quote_hours"]) * float(t["overrun"]) * 3600
 
 
+def ended_well(status: str) -> bool:
+    """Whether a voyage's last words are a good ending for a process exit code: home, or brought home at its deadline. A box
+    that failed, was lost, came in unfinished, or whose voyage was written off is not."""
+    s_ = str(status or "")
+    return s_ in ("home", "overran") or s_.startswith("stopped")
+
+
 def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = None, log=_say, sleep=time.sleep,
            poll_s: float = 60.0) -> dict:  # fmt: skip
     """Take up a ship that is still hired though its charter is gone (11 November): the polling, the pulls,
@@ -782,6 +856,8 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
         deadline = _deadline(hire, t)
         start, commit = int(hire.get("start_step") or 0), hire.get("commit") or train.git_commit()
         box = (box_factory or (lambda i: Box(i["ssh_host"], i["ssh_port"])))(inst)
+        if t.get("ssh_multiplex") and hasattr(box, "enable_multiplex"):
+            box.enable_multiplex()
         with contextlib.suppress(Exception):
             box.log = log
         s2.note(rid, event="attached", instance=instance)
@@ -798,7 +874,8 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
         status, counts = "lost", {}
         with _recallable(log) as guard:
             try:
-                status, counts = _watch(box, rid, start, rec, hire, commit, deadline, log, sleep, poll_s)
+                status, counts = _watch(box, rid, start, rec, hire, commit, deadline, log, sleep, poll_s, vast=vast,
+                                        offer_type=str(hire.get("offer_type") or "on-demand"))  # as `sail` watches: Vast is asked, not only ssh
                 _phase(instance, "home")
                 counts = _last_pull(box, rid, start, rec, hire, commit, log, sleep)
                 _register_home(rec, rid, log)
@@ -812,5 +889,12 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
                 raise
             finally:
                 guard.closing()
+                with contextlib.suppress(Exception):  # the scoped store credentials leave the box with it, as `sail` removes them
+                    from nothingup.viable.s1_operations import box as box_mod
+
+                    box_mod.cleanup_box_store_env(box, rid)
                 ended, _ = _release(vast, hire, status, rec, log)
+    from nothingup.viable.s1_operations import ckpt_home
+
+    ckpt_home.fetch_home(rid, log)  # the ship is released: what home reads comes down from the bucket, off the GPU's clock
     return _close(rec, hire, status, ended, counts, log)

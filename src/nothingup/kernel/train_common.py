@@ -568,8 +568,48 @@ def data_vals(vals: dict, stream, batch, books: BookLoss) -> None:
 # ---- readings, milestones and checkpoints
 
 
+# `checkpoint.every_minutes` (16 December, audit finding 8): the work a preemption loses is the time since the last
+# checkpoint, which `every_steps` fixes only on one card at one speed. The trainer measures the voyage's seconds a step
+# and tightens the steps between checkpoints to fit the minutes; every caller of `checkpoint_due` (the trainer's save, the
+# readings that need the weights, the zero-1 engine's gather) reads the same effective number, and all cards are given the
+# main card's, so none is left at a collective the others walked past.
+_EFFECTIVE_CKPT_EVERY: dict[str, int | None] = {"steps": None}
+CKPT_RETUNE_STEPS = 100  # how often the trainer re-reads the pace
+
+
+def checkpoint_every(spec: dict) -> int:
+    """Steps between checkpoints now: the time rule's, when it has tightened the spec's `every_steps`, else the spec's."""
+    return int(_EFFECTIVE_CKPT_EVERY["steps"] or spec["checkpoint"]["every_steps"])
+
+
+def set_effective_checkpoint_every(n: int | None) -> None:
+    _EFFECTIVE_CKPT_EVERY["steps"] = int(n) if n else None
+
+
+def checkpoint_minutes(spec: dict) -> float | None:
+    """The minutes between checkpoints the voyage asks for: the spec's `checkpoint.every_minutes`, else the box's
+    `NOTHINGUP_CHECKPOINT_EVERY_MIN` (the charter sets it on interruptible hires), else none."""
+    raw = (spec.get("checkpoint") or {}).get("every_minutes")
+    if raw in (None, ""):
+        raw = os.environ.get("NOTHINGUP_CHECKPOINT_EVERY_MIN")
+    try:
+        m = float(raw) if raw not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return None
+    return m if m > 0 else None
+
+
+def steps_for_minutes(minutes: float, step_s: float | None, configured_every: int) -> int | None:
+    """The steps between checkpoints that fit `minutes` at `step_s` seconds a step, when that is fewer than the spec's
+    `every_steps` (the time rule only ever tightens the interval); None when it is not, or the pace is unknown."""
+    if not step_s or step_s <= 0:
+        return None
+    eff = max(1, int(minutes * 60.0 / step_s))
+    return eff if eff < int(configured_every) else None
+
+
 def checkpoint_due(spec: dict, step: int, total: int) -> bool:
-    return step % spec["checkpoint"]["every_steps"] == 0 or step == total
+    return step % checkpoint_every(spec) == 0 or step == total
 
 
 def read_voyage(spec: dict, rid: str, step: int, total: int, model, prep, rec, log, offline: list, master, buf,
@@ -910,7 +950,14 @@ def prune_checkpoints(rid: str, keep_last: int, keep_every: int, apply: bool = F
     hand, else the reader). Each is first renamed out of the `step-*` pattern, so a half-deleted one is never
     read as a checkpoint."""
 
-    pinned = pinned_steps(rid, name) | unscored_steps(rid, look if look is not None else reader())
+    # a step whose upload to the bucket is not committed is the only copy: it stays until it is (audit finding 2)
+    from nothingup.kernel import object_store
+
+    pinned = (
+        pinned_steps(rid, name)
+        | unscored_steps(rid, look if look is not None else reader())
+        | object_store.unconfirmed_steps(rid)
+    )
     doomed = prune_plan(rid, keep_last, keep_every, pinned)
     if apply:
         for d in doomed:

@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -14,6 +15,36 @@ from nothingup.kernel import paths
 from nothingup.viable.s1_operations.vast import ssh_route
 
 REMOTE = "/root/thorp"
+
+# The Xid lines in the kernel log: a Vast container reads the HOST's ring buffer, with old faults and other renters' cards' in it.
+# A voyage counts only the lines that are new since it launched, by the kernel's own timestamp (the count of lines is not safe: the
+# ring wraps and the count falls), falling back to the count for a line with no timestamp.
+_XID_LINES = "dmesg 2>/dev/null | grep -i 'NVRM: Xid'"
+# "<kernel seconds of the last Xid line> <how many Xid lines there are>" now: the baseline a voyage reads past
+XID_STATE_SH = _XID_LINES + r""" | awk '{ n++; if (match($0, /^\[ *[0-9.]+\]/)) t = substr($0, RSTART + 1, RLENGTH - 2) + 0 } END { printf "%.6f %d\n", t + 0, n + 0 }'"""
+# the Xid lines past the baseline in $bt (seconds) and $bn (count), the last five
+XID_NEW_SH = _XID_LINES + r""" | awk -v bt="${bt:-0}" -v bn="${bn:-0}" '{ n++; if (match($0, /^\[ *[0-9.]+\]/)) { if (substr($0, RSTART + 1, RLENGTH - 2) + 0 > bt + 0) print } else if (n > bn + 0) print }' | tail -5"""
+
+
+def launch_baseline_sh(rid: str) -> str:
+    """Written at launch, before the trainer starts: the Xid baseline and the PCI ids of the box's own cards (a card that falls
+    off the bus leaves `nvidia-smi`'s list, and its Xid must still be attributed to this box)."""
+    return (f"{XID_STATE_SH} > data/charter/{rid}.xid.base; "
+            f"(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null || true) > data/charter/{rid}.gpu.buses; ")  # fmt: skip
+
+
+def health_probe(rid: str) -> str:
+    """The health round trip: `<log age s>|<util, mem MiB;...>|<Xid lines new since the launch>|<the box's cards' PCI ids;...>`.
+    A box launched before the baseline existed (a rolling deploy) gets it now, so only faults from here on count."""
+    base, buses = f"data/charter/{rid}.xid.base", f"data/charter/{rid}.gpu.buses"
+    return (
+        f"cd {REMOTE} 2>/dev/null || true; "
+        f"now=$(date +%s); m=$(stat -c %Y data/runs/{rid}.log 2>/dev/null || echo $now); echo $((now-m)); echo '|'; "
+        "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | tr '\\n' ';'; echo '|'; "
+        f"[ -f {base} ] || {{ {XID_STATE_SH} > {base} 2>/dev/null; }}; read bt bn < {base} 2>/dev/null; "
+        f"{XID_NEW_SH}; echo '|'; "
+        f"{{ [ -s {buses} ] && cat {buses} || nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null; }} | tr '\\n' ';'; true"
+    )
 FITOUT_MINUTES = 30.0
 REFRESH_EVERY = 4
 ENV_POLL_S = 15.0
@@ -126,7 +157,12 @@ class BoxError(RuntimeError):
 
 class NeverBoarded(BoxError):
     """The hire never let us aboard: Vast.ai never showed it running, or its ssh never answered. Nothing of the
-    voyage reached it, so it is the host that failed, and the charter may hire another (`REHIRES`)."""
+    voyage reached it, so it is the host that failed, and the charter may hire another (`REHIRES`).
+
+    `api_fault` (16 December): Vast.ai's API never answered while the box came up, so no host was seen to fail: the
+    charter hires again without setting the host aside or spending a rehire, and the breaker does not count it."""
+
+    api_fault = False
 
 
 class SlowHost(NeverBoarded):
@@ -212,6 +248,22 @@ def group_flags(groups) -> str:
     return " ".join(f"--group {g}" for g in (groups or ("torch",)))
 
 
+def train_command(spec_path: str, num_gpus: int = 1, remote: str = REMOTE) -> str:
+    """The command that runs a voyage on a box: the baked virtualenv's `nothingup.cli train`, under `torchrun` for several
+    cards. `Box.launch` runs it (with fall-backs for a box without the baked venv), and every provider's `launch_command`
+    is this same one: until 16 December `compute_providers.torchrun_command` still said `thorp run --project backend`."""
+    n = max(1, int(num_gpus))
+    if n > 1:
+        return f"{remote}/.venv/bin/torchrun --standalone --nproc_per_node={n} -m nothingup.cli train {spec_path}"
+    return f"{remote}/.venv/bin/python -m nothingup.cli train {spec_path}"
+
+
+def _bracketed(pattern: str) -> str:
+    """`pattern` with its first letter bracketed (`charter/abc` -> `[c]harter/abc`), so a `pgrep -f` or `pkill -f` run in
+    a remote shell never matches that shell's own command line."""
+    return f"[{pattern[0]}]{pattern[1:]}" if pattern else pattern
+
+
 class Box:
     """The hired machine, reached by ssh and rsync as root (Vast.ai's SSH)."""
 
@@ -220,6 +272,7 @@ class Box:
         self.user = (user or "root").strip() or "root"
         self.log = log  # every step says when it starts and how long it took (9 November: a silent box looked stuck)
         self.deadline: float | None = None  # the end of fitting out, set by sail; no step may run past it
+        self.multiplexed = False  # one shared ssh connection per box (enable_multiplex)
         self.groups: tuple[str, ...] = ("torch",)  # the dependency groups, set by sail (groups_for)
         self.env: dict[str, str] = {}  # settings of this box for the voyage (the kernel check's, the compile cache's)
         kh = paths.data_dir() / "charter" / "known_hosts"
@@ -228,6 +281,25 @@ class Box:
         self.opts = ["-p", str(self.port), "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={kh}",
                      "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=20",
                      "-o", "BatchMode=yes"] + (["-i", key_file] if key_file else [])  # fmt: skip
+
+    def enable_multiplex(self, persist: str = "3m") -> None:
+        """Share one ssh connection per box between every command, rsync and poll (16 December, audit finding 7): each
+        otherwise pays a handshake through Vast's proxy and risks a proxy hiccup being read as a missed poll. Opt-in (S5's
+        `ssh_multiplex`): Vast's `ssh*.vast.ai` proxies can drop an idle connection without closing it, and a command
+        sharing such a socket would hang. The guards are the existing `ServerAliveInterval=15` x 3, which makes the master
+        notice a dead connection within 45 s and exit, a short `ControlPersist`, and `sh` resetting the master and trying once
+        more on a connection error (exit 255)."""
+        base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())  # a unix socket path is limited to ~104 bytes
+        d = base / f"thorp-cm-{os.getuid()}"
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # %C is a hash of the host, port and user: short enough for a unix socket's 104-byte path limit
+        self.opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/%C", "-o", f"ControlPersist={persist}"]
+        self.multiplexed = True
+
+    def _reset_master(self) -> None:
+        """End this box's shared connection (and with it a socket gone stale), so the next command makes a new one."""
+        with contextlib.suppress(Exception):
+            self.run(["ssh", *self.opts, "-O", "exit", f"{self.user}@{self.host}"], check=False, capture_output=True, text=True, timeout=15)
 
     def _limit(self, default: float) -> float:
         """How long one step may take: its own bound, never past the fitting-out deadline."""
@@ -257,11 +329,21 @@ class Box:
                 self.log = say
         self._say(f"ssh: {cmd[:100]}")
         limit = self._limit(timeout or 600)
-        try:
-            r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", cmd], check=False, capture_output=True, text=True, timeout=limit)
-        except subprocess.TimeoutExpired as e:
-            self._say(f"ssh did not answer in {limit:.0f}s", t0)
-            raise BoxError(f"ssh {self.host}:{self.port} did not answer in {limit:.0f}s (ran: {cmd[:120]})") from e
+        for attempt in (0, 1):
+            try:
+                r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", cmd], check=False, capture_output=True, text=True, timeout=limit)
+            except subprocess.TimeoutExpired as e:
+                if self.multiplexed and attempt == 0:  # a shared connection that hangs: end it and try on a fresh one
+                    self._say("ssh hung on the shared connection: resetting it and trying once more", t0)
+                    self._reset_master()
+                    continue
+                self._say(f"ssh did not answer in {limit:.0f}s", t0)
+                raise BoxError(f"ssh {self.host}:{self.port} did not answer in {limit:.0f}s (ran: {cmd[:120]})") from e
+            if r.returncode == 255 and self.multiplexed and attempt == 0:  # the shared connection died under us
+                self._say("ssh connection error on the shared connection: resetting it and trying once more", t0)
+                self._reset_master()
+                continue
+            break
         self._say(f"ssh done, exit {r.returncode}", t0)
         if r.returncode != 0:
             tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-800:]
@@ -671,7 +753,7 @@ class Box:
         if n > 1:
             cmd = (
                 f"if [ -x {REMOTE}/.venv/bin/torchrun ]; then "
-                f"{REMOTE}/.venv/bin/torchrun --standalone --nproc_per_node={n} -m nothingup.cli train data/charter/{rid}.yaml; "
+                f"{train_command(f'data/charter/{rid}.yaml', n)}; "
                 f"elif [ -x {REMOTE}/backend/.venv/bin/torchrun ]; then "
                 f"{REMOTE}/backend/.venv/bin/torchrun --standalone --nproc_per_node={n} -m thorp run data/charter/{rid}.yaml; "
                 f"else UV=$(command -v uv || echo ~/.local/bin/uv); \"$UV\" run --no-sync {group_flags(self.groups)} "
@@ -680,7 +762,7 @@ class Box:
         else:
             cmd = (
                 f"if [ -x {REMOTE}/.venv/bin/python ]; then "
-                f"{REMOTE}/.venv/bin/python -m nothingup.cli train data/charter/{rid}.yaml; "
+                f"{train_command(f'data/charter/{rid}.yaml', 1)}; "
                 f"elif [ -x {REMOTE}/backend/.venv/bin/thorp ]; then "
                 f"{REMOTE}/backend/.venv/bin/thorp run data/charter/{rid}.yaml; "
                 f"else UV=$(command -v uv || echo ~/.local/bin/uv); \"$UV\" run --no-sync {group_flags(self.groups)} "
@@ -725,7 +807,8 @@ class Box:
         )
         self.sh(
             f"cd {REMOTE}; cat > {launch_sh} << 'NOTHINGUP_LAUNCH_EOF'\n{script}NOTHINGUP_LAUNCH_EOF\n"
-            f"chmod 700 {launch_sh}; nohup ./{launch_sh} > /dev/null 2>&1 < /dev/null &",
+            f"chmod 700 {launch_sh}; {launch_baseline_sh(rid)}"
+            f"nohup ./{launch_sh} > /dev/null 2>&1 < /dev/null &",
             timeout=120,
         )
 
@@ -739,6 +822,48 @@ class Box:
             timeout=60,
         )
         return r.returncode == 0 and "relaunched" in (r.stdout or "")
+
+    def health(self, rid: str) -> dict:
+        """One round trip (16 December, audit finding 4): how long the trainer's log has been quiet, each card's
+        utilisation and memory, and any Xid lines in the kernel log (where the box lets us read it). Raises BoxError
+        when ssh does not reach the box."""
+        from nothingup.viable.s1_operations.watchdog import parse_health
+
+        probe = health_probe(rid)
+        r = self.sh(probe, check=False, timeout=60, quiet=True)
+        if r.returncode != 0:
+            raise BoxError(f"ssh {self.host}:{self.port} exit {r.returncode}: {(r.stderr or '').strip()[-300:]}")
+        return parse_health(r.stdout or "")
+
+    def dump_stacks(self, rid: str) -> str:
+        """What a stuck trainer is doing, written beside its log on the box (`data/charter/<rid>.stall.txt`) and returned
+        (its tail): the card, the processes, each trainer's Python stacks when `py-spy` is there, the log's last lines.
+        Never raises: a box that cannot be asked returns what the failure said."""
+        pat = _bracketed(f"charter/{rid}")
+        probe = (
+            f"cd {REMOTE} 2>/dev/null || true; out=data/charter/{rid}.stall.txt; "
+            "{ date; echo '--- nvidia-smi'; nvidia-smi 2>&1 | head -40; echo '--- processes'; "
+            f"ps -eo pid,etime,pcpu,stat,cmd | grep -E '{pat}|torchrun' | grep -v grep | cut -c1-200; "
+            f"for p in $(pgrep -f '{pat}' | head -8); do echo \"--- py-spy dump $p\"; "
+            "(command -v py-spy >/dev/null 2>&1 && py-spy dump --pid $p 2>&1 | head -60) || echo '(py-spy is not on the box)'; done; "
+            f"echo '--- log tail'; tail -n 40 data/runs/{rid}.log 2>/dev/null; }} > $out 2>&1; tail -c 6000 $out"
+        )
+        try:
+            r = self.sh(probe, check=False, timeout=90, quiet=True)
+            return (r.stdout or r.stderr or "").strip()
+        except Exception as e:  # noqa: BLE001
+            return f"(the stall dump could not be taken: {e.__class__.__name__}: {e})"
+
+    def kill_trainer(self, rid: str) -> bool:
+        """End a stuck trainer and everything of its voyage (the launch script, torchrun, its ranks) with SIGKILL, so the
+        launch script's exit trap never writes an `.exit` that would end the voyage, then clear `.pid` and `.exit`. True
+        when ssh reached the box."""
+        pat = _bracketed(f"charter/{rid}")
+        r = self.sh(
+            f"cd {REMOTE} 2>/dev/null; pkill -9 -f '{pat}'; sleep 3; rm -f data/charter/{rid}.exit data/charter/{rid}.pid; echo killed",
+            check=False, timeout=60, quiet=True,
+        )  # fmt: skip
+        return r.returncode == 0 and "killed" in (r.stdout or "")
 
     def poll_status(self, rid: str) -> dict[str, int | bool | None]:
         """Single-round-trip check of `.exit`, live trainer process (`.pid` or `pgrep`), and `.launch.sh` presence.

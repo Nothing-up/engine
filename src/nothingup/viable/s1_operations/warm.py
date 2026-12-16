@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+
+try:  # POSIX only: the home-uplink and warm-pool locks are flocks. Windows can import this module, not sail from it
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import os
 import time
 
@@ -35,12 +39,6 @@ def _pop_phase(instance: int):
     from nothingup.viable.s1_operations import charter
 
     return charter._PHASES.pop(int(instance), None)
-
-
-def _vram_gb() -> dict[str, float]:
-    from nothingup.viable.s1_operations import charter
-
-    return charter.VRAM_GB
 
 
 def gate(spec: dict, q: dict) -> None:
@@ -222,10 +220,11 @@ def _warm_for(vast, quotes: list[dict], q: dict, spec: dict, rid: str, log) -> d
     warm = s3.warm_now()
     if not warm:
         return None
-    vram = _vram_gb()
-    classes, need, cands = {w.get("gpu") for w in warm}, vram.get(q["gpu"], 0.0), {}
+    from nothingup.viable.s1_operations.charter_quote import vram_of
+
+    classes, need, cands = {w.get("gpu") for w in warm}, vram_of(q), {}
     for x in quotes:
-        if x["gpu"] in cands or x["gpu"] not in classes or vram.get(x["gpu"], 1e9) < need:
+        if x["gpu"] in cands or x["gpu"] not in classes or vram_of(x) < need:
             continue
         try:
             gate(spec, x)

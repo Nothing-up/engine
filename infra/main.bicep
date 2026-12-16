@@ -103,6 +103,23 @@ param coordinatorMemory string = '2Gi'
 @description('Minimum coordinator replicas (0 = KEDA Postgres scale-to-zero when queue & at_sea are empty; 1 = always-on).')
 param coordinatorMinReplicas int = 0
 
+@description('Whether to deploy the S3* sweep (orphan and ghost audit, run-state heartbeats, queue lints, coordinator liveness) as a scheduled Container Apps Job that runs whether or not the coordinator does.')
+param deploySweepJob bool = true
+
+@description('Cron schedule (UTC) of the S3* sweep job.')
+param sweepCron string = '*/5 * * * *'
+
+@description('Where the coordinator and the S3* sweep email alerts that need a person (error or critical: an unreleased ship, a paused lane, a coordinator that is down). Needs a mail provider (resendApiKey, acsEmailConnectionString). Empty: no email.')
+param alertEmailTo string = ''
+
+@secure()
+@description('A webhook URL (Slack incoming webhook, Better Stack, ...) that takes the same alerts as a JSON POST. Stored in Key Vault. Empty: no webhook.')
+param alertWebhookUrl string = ''
+
+@secure()
+@description('An uptime monitor heartbeat URL the S3* sweep pings after each run; the monitor alerts when the pings stop. Stored in Key Vault. Empty: no heartbeat.')
+param heartbeatUrl string = ''
+
 @secure()
 @description('Vast.ai API key for cloud GPU chartering (stored in Key Vault when provided; mounted ONLY on thorp-coordinator, never thorp-dash).')
 param vastApiKey string = ''
@@ -177,6 +194,22 @@ resource resendSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empt
   name: 'resend-api-key'
   properties: {
     value: resendApiKey
+  }
+}
+
+resource alertWebhookSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(alertWebhookUrl)) {
+  parent: vault
+  name: 'alert-webhook-url'
+  properties: {
+    value: alertWebhookUrl
+  }
+}
+
+resource heartbeatSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(heartbeatUrl)) {
+  parent: vault
+  name: 'heartbeat-url'
+  properties: {
+    value: heartbeatUrl
   }
 }
 
@@ -405,6 +438,149 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
 // the public web tier, and KEDA scales replicas 0 -> 1 automatically whenever metasystem.s2_queue_lines or s2_at_sea
 // has rows (returning to 0 when completely idle).
 
+var coordinatorSecrets = concat([
+  {
+    name: 'thorp-pg'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/thorp-pg'
+    identity: coordinatorIdentity.id
+  }
+], !empty(vastApiKey) ? [
+  {
+    name: 'vast-api-key'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/vast-api-key'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(vastSshPrivateKey) ? [
+  {
+    name: 'vast-ssh-private-key'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/vast-ssh-private-key'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(hfBoxToken) ? [
+  {
+    name: 'hf-box-token'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/hf-box-token'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(resendApiKey) ? [
+  {
+    name: 'resend-api-key'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/resend-api-key'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(acsEmailConnectionString) ? [
+  {
+    name: 'acs-email-connection-string'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/acs-email-connection-string'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(alertWebhookUrl) ? [
+  {
+    name: 'alert-webhook-url'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/alert-webhook-url'
+    identity: coordinatorIdentity.id
+  }
+] : [], !empty(heartbeatUrl) ? [
+  {
+    name: 'heartbeat-url'
+    keyVaultUrl: '${vault.properties.vaultUri}secrets/heartbeat-url'
+    identity: coordinatorIdentity.id
+  }
+] : [])
+var coordinatorEnv = concat([
+  {
+    name: 'THORP_MODE'
+    value: thorpMode
+  }
+  {
+    name: 'THORP_PG'
+    secretRef: 'thorp-pg'
+  }
+  {
+    name: 'NOTHINGUP_DATA'
+    value: '/app/data'
+  }
+  {
+    name: 'NOTHINGUP_OBJECT_STORE'
+    value: 'az://thorp-shards'
+  }
+  {
+    name: 'AZURE_STORAGE_ACCOUNT_URL'
+    value: 'https://stnothinguplibrary.blob.core.windows.net'
+  }
+  {
+    name: 'THORP_LOG_LEVEL'
+    value: logLevel
+  }
+  {
+    name: 'THORP_LOG_FORMAT'
+    value: logFormat
+  }
+], !empty(vastApiKey) ? [
+  {
+    name: 'VAST_API_KEY'
+    secretRef: 'vast-api-key'
+  }
+] : [], !empty(vastSshPrivateKey) ? [
+  {
+    name: 'VAST_SSH_PRIVATE_KEY'
+    secretRef: 'vast-ssh-private-key'
+  }
+] : [], !empty(vastSshPublicKey) ? [
+  {
+    name: 'VAST_SSH_PUBLIC_KEY'
+    value: vastSshPublicKey
+  }
+] : [], !empty(hfBoxToken) ? [
+  {
+    name: 'NOTHINGUP_BOX_HF_TOKEN'
+    secretRef: 'hf-box-token'
+  }
+] : [], !empty(alertEmailTo) ? [
+  {
+    name: 'NOTHINGUP_ALERT_EMAIL_TO'
+    value: alertEmailTo
+  }
+  {
+    name: 'THORP_MAIL_PROVIDER'
+    value: mailProvider
+  }
+  {
+    name: 'THORP_MAIL_FROM'
+    value: mailFrom
+  }
+] : [], (!empty(alertEmailTo) && !empty(acsEmailSender)) ? [
+  {
+    name: 'ACS_EMAIL_SENDER'
+    value: acsEmailSender
+  }
+] : [], (!empty(alertEmailTo) && !empty(acsEmailConnectionString)) ? [
+  {
+    name: 'ACS_EMAIL_CONNECTION_STRING'
+    secretRef: 'acs-email-connection-string'
+  }
+] : [], (!empty(alertEmailTo) && !empty(resendApiKey)) ? [
+  {
+    name: 'RESEND_API_KEY'
+    secretRef: 'resend-api-key'
+  }
+] : [], !empty(alertWebhookUrl) ? [
+  {
+    name: 'NOTHINGUP_ALERT_WEBHOOK_URL'
+    secretRef: 'alert-webhook-url'
+  }
+] : [], !empty(heartbeatUrl) ? [
+  {
+    name: 'NOTHINGUP_HEARTBEAT_URL'
+    secretRef: 'heartbeat-url'
+  }
+] : [])
+// What keeps the coordinator running: a queued line, a voyage at sea, or a hired ship still billing (a hire in the
+// spend log with no release after it, `s3_control.charter.out_now`). The last term matters after a restart (16 December,
+// audit finding 1): the at-sea row of a charter that died with its container is gone, but its ship is not, and a
+// coordinator scaled to zero would leave it billing with nothing to re-attach to it or reap it.
+var coordinatorScaleQuery = 'SELECT ((SELECT count(*) FROM metasystem.s2_queue_lines) + (SELECT count(*) FROM metasystem.s2_at_sea) + (SELECT count(*) FROM (SELECT DISTINCT ON (instance) instance, event FROM metasystem.s3_spend_events WHERE event IN (\'hired\', \'released\') AND instance IS NOT NULL AND at > now() - interval \'30 days\' ORDER BY instance, id DESC) last_event WHERE event = \'hired\'))::int'
+
 resource coordinatorIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (deployCoordinator) {
   name: '${coordinatorName}-id'
   location: location
@@ -449,31 +625,7 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
           identity: coordinatorIdentity.id
         }
       ]
-      secrets: concat([
-        {
-          name: 'thorp-pg'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/thorp-pg'
-          identity: coordinatorIdentity.id
-        }
-      ], !empty(vastApiKey) ? [
-        {
-          name: 'vast-api-key'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/vast-api-key'
-          identity: coordinatorIdentity.id
-        }
-      ] : [], !empty(vastSshPrivateKey) ? [
-        {
-          name: 'vast-ssh-private-key'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/vast-ssh-private-key'
-          identity: coordinatorIdentity.id
-        }
-      ] : [], !empty(hfBoxToken) ? [
-        {
-          name: 'hf-box-token'
-          keyVaultUrl: '${vault.properties.vaultUri}secrets/hf-box-token'
-          identity: coordinatorIdentity.id
-        }
-      ] : [])
+      secrets: coordinatorSecrets
     }
     template: {
       terminationGracePeriodSeconds: 60
@@ -492,56 +644,7 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
             cpu: json(coordinatorCpu)
             memory: coordinatorMemory
           }
-          env: concat([
-            {
-              name: 'THORP_MODE'
-              value: thorpMode
-            }
-            {
-              name: 'THORP_PG'
-              secretRef: 'thorp-pg'
-            }
-            {
-              name: 'NOTHINGUP_DATA'
-              value: '/app/data'
-            }
-            {
-              name: 'NOTHINGUP_OBJECT_STORE'
-              value: 'az://thorp-shards'
-            }
-            {
-              name: 'AZURE_STORAGE_ACCOUNT_URL'
-              value: 'https://stnothinguplibrary.blob.core.windows.net'
-            }
-            {
-              name: 'THORP_LOG_LEVEL'
-              value: logLevel
-            }
-            {
-              name: 'THORP_LOG_FORMAT'
-              value: logFormat
-            }
-          ], !empty(vastApiKey) ? [
-            {
-              name: 'VAST_API_KEY'
-              secretRef: 'vast-api-key'
-            }
-          ] : [], !empty(vastSshPrivateKey) ? [
-            {
-              name: 'VAST_SSH_PRIVATE_KEY'
-              secretRef: 'vast-ssh-private-key'
-            }
-          ] : [], !empty(vastSshPublicKey) ? [
-            {
-              name: 'VAST_SSH_PUBLIC_KEY'
-              value: vastSshPublicKey
-            }
-          ] : [], !empty(hfBoxToken) ? [
-            {
-              name: 'NOTHINGUP_BOX_HF_TOKEN'
-              secretRef: 'hf-box-token'
-            }
-          ] : [])
+          env: coordinatorEnv
         }
       ]
       scale: {
@@ -553,7 +656,7 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
             custom: {
               type: 'postgresql'
               metadata: {
-                query: 'SELECT ((SELECT count(*) FROM metasystem.s2_queue_lines) + (SELECT count(*) FROM metasystem.s2_at_sea))::int'
+                query: coordinatorScaleQuery
                 targetQueryValue: '1'
                 activationTargetQueryValue: '0'
               }
@@ -573,9 +676,90 @@ resource coordinator 'Microsoft.App/containerApps@2024-03-01' = if (deployCoordi
     coordinatorKvRole
     pgUri
     coordinatorAcrPull
+    // `keyVaultUrl` is a string built from the vault, so nothing else tells Bicep these secrets must exist first: without
+    // them a first deploy that creates both raced (KeyVaultSecretNotFound)
+    acsSecret
+    resendSecret
+    alertWebhookSecret
+    heartbeatSecret
+    vastApiKeySecret
+    vastSshPrivSecret
+    hfBoxTokenSecret
+  ]
+}
+
+// ---- the S3* sweep: a job of its own, so a coordinator that is down or scaled to zero is still watched --------------------
+//
+// Independent of the S2 coordinator (Beer's S3*): every few minutes it audits Vast.ai's instances against the spend log
+// and the berth leases, closes ghosts, releases orphans past their deadline (when S5's `auto_release_orphans` is on),
+// sweeps run-state heartbeats, lints the queue, and alerts when the coordinator's leader lock is free while lines wait.
+// One replica at a time; the same image, identity, secrets and environment as the coordinator.
+
+resource sweepJob 'Microsoft.App/jobs@2024-03-01' = if (deployCoordinator && deploySweepJob) {
+  name: '${coordinatorName}-sweep'
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${coordinatorIdentity.id}': {}
+    }
+  }
+  properties: {
+    environmentId: env.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Schedule'
+      replicaTimeout: 300
+      replicaRetryLimit: 0
+      scheduleTriggerConfig: {
+        cronExpression: sweepCron
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      registries: [
+        {
+          server: '${acrName}.azurecr.io'
+          identity: coordinatorIdentity.id
+        }
+      ]
+      secrets: coordinatorSecrets
+    }
+    template: {
+      containers: [
+        {
+          name: 'sweep'
+          image: apiImage
+          command: [
+            'python'
+            '-m'
+            'nothingup.viable.s3star_audit.sweep'
+          ]
+          resources: {
+            cpu: json('0.5')
+            memory: '1Gi'
+          }
+          env: coordinatorEnv
+        }
+      ]
+    }
+  }
+  dependsOn: [
+    coordinatorKvRole
+    pgUri
+    coordinatorAcrPull
+    // `keyVaultUrl` is a string built from the vault, so nothing else tells Bicep these secrets must exist first: without
+    // them a first deploy that creates both raced (KeyVaultSecretNotFound)
+    acsSecret
+    resendSecret
+    alertWebhookSecret
+    heartbeatSecret
+    vastApiKeySecret
+    vastSshPrivSecret
+    hfBoxTokenSecret
   ]
 }
 
 output pgHost string = pg.properties.fullyQualifiedDomainName
 output appUrl string = 'https://${api.properties.configuration.ingress.fqdn}'
 output coordinatorAppName string = deployCoordinator ? coordinator.name : ''
+output sweepJobName string = (deployCoordinator && deploySweepJob) ? sweepJob.name : ''

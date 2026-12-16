@@ -20,6 +20,7 @@ forgotten) and S4 (s4_intelligence/market.py: the market read).
 from __future__ import annotations
 
 import json
+import re
 
 from nothingup.kernel.errors import NotFound
 
@@ -33,6 +34,22 @@ DEFAULTS: dict = {
     # the host: datacenter-verified only (unverified hosts run 20-40% over their sticker, verified 3-13%),
     # reliable, with a fast enough line to carry the library up and the checkpoints home
     "verified": True,
+    # countries whose hosts are never hired, by ISO code: from mainland China GHCR is blocked, so a box there answers
+    # "external image source not authorised" and never pulls the image (15 December: 32 hires lost, most of them waiting
+    # out the 15-minute provision limit). Hong Kong and Taiwan keep their own codes.
+    "exclude_countries": ["CN"],
+    # whether the object store is proved with the box's own credentials before each hire, and the Vast lane held while it
+    # refuses them (s1 store_preflight, 16 December). Off only if the check itself is wrong.
+    "store_preflight": True,
+    # the GPU providers to quote, in order of preference (s1 gpu_provider): the first with an offer inside the terms is
+    # hired from, so a second provider takes over when the first has nothing. Only `vast` has an adapter today.
+    "providers": ["vast"],
+    # fit-out speed-ups, both off until a box has run a voyage with them (16 December, audit finding 7):
+    # `ssh_multiplex` shares one ssh connection per box between every command and poll; `overlap_cargo` sends a small data
+    # cargo (up to `overlap_cargo_max_mb` on the wire) while the box's kernel and Node checks run, instead of after them
+    "ssh_multiplex": False,
+    "overlap_cargo": False,
+    "overlap_cargo_max_mb": 400,
     "min_reliability": 0.98,
     "min_inet_down_mbps": 200,
     "min_inet_up_mbps": 100,
@@ -135,6 +152,73 @@ EFFECTIVE_TFLOPS: dict[str, float] = {"RTX 4090": 55.0, "RTX 5090": 80.0, "H100 
 SETUP_HOURS = 0.35  # the ship made ready: image pulled, uv sync of torch, the library carried up, and home again
 
 
+# the settings S5's `box_env` term may give a box. 27 November (the 0.5B speed plan): the FP8 recipe, the gradient
+# all-reduce's dtype, Liger's fused cross-entropy, evaluations left to `thorp score`, the GPU->CPU sync interval,
+# Muon's Newton-Schulz shared over the cards, one compiled graph a block, and the doc-mask attention's kernels.
+BOX_ENV_KEYS = frozenset({
+    "NOTHINGUP_GRAD_OVERLAP", "NOTHINGUP_TORCH_COMPILE_MODE", "NOTHINGUP_FP8_RECIPE", "NOTHINGUP_GRAD_DTYPE", "NOTHINGUP_LIGER",
+    "NOTHINGUP_DEFER_ABROAD", "NOTHINGUP_DEFER_ALL_EVALS", "NOTHINGUP_SYNC_EVERY", "NOTHINGUP_MUON_SHARD", "NOTHINGUP_COMPILE_BLOCKS",
+    "NOTHINGUP_FLASH_VARLEN", "NOTHINGUP_FLEX_COMPILE", "NOTHINGUP_DIST_STRATEGY", "NOTHINGUP_EMA_CPU",
+    "NOTHINGUP_CHECKPOINT_EVERY_MIN",  # the interruptible-hire cadence (audit finding 8); the charter's own default is set after these
+})  # fmt: skip
+
+
+def image_cuda(image: str) -> float | None:
+    """The CUDA version an image name carries (`...-cuda12.8-...` or a `cu128` tag), or None when it says none."""
+    m = re.search(r"cuda[-_]?(\d+)\.(\d+)", image or "", re.I)
+    if m:
+        return float(f"{m.group(1)}.{m.group(2)}")
+    m = re.search(r"(?<![a-z0-9])cu(\d{2})(\d)(?!\d)", image or "", re.I)
+    return float(f"{m.group(1)}.{m.group(2)}") if m else None
+
+
+def validate_term(term: str, value, t: dict | None = None) -> list[str]:
+    """Why a proposed value for `term` should be refused (an empty list when it is fine)."""
+    out: list[str] = []
+    if term == "box_env":
+        if not isinstance(value, dict):
+            return ["box_env must be an object of {KEY: value}"]
+        left = sorted(set(value) - BOX_ENV_KEYS)
+        if left:
+            out.append(f"box_env keys not allowed (a hired box would drop them): {left}; allowed: {sorted(BOX_ENV_KEYS)}")
+    elif term == "image":
+        cuda = image_cuda(str(value))
+        floor = float((t or terms()).get("min_cuda") or 0.0) if cuda is not None else 0.0
+        if cuda is not None and cuda < floor:
+            out.append(f"image {value!r} is CUDA {cuda}, under the terms' min_cuda {floor}: the lock's torch cannot run on it")
+    elif term == "exclude_countries":
+        if not isinstance(value, list) or not all(isinstance(x, str) and len(x) == 2 for x in value):
+            out.append("exclude_countries must be a list of two-letter ISO country codes")
+    return out
+
+
+def terms_problems(t: dict | None = None, over: dict | None = None) -> dict[str, list[str]]:
+    """What is wrong with the terms in force, as `{"errors": [...], "warnings": [...]}`: overrides for terms that no
+    longer exist, a `box_env` key a hired box would drop, an image under the CUDA floor (ignored by `terms()`), and
+    advisories on unverified hosts and a slow line. Never raises."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        over = overrides() if over is None else over
+        t = terms() if t is None else t
+        for k in sorted(set(over) - set(DEFAULTS)):
+            errors.append(f"override for {k!r}: no such term any more; it is ignored")
+        left = sorted(set(over.get("box_env") or {}) - BOX_ENV_KEYS) if isinstance(over.get("box_env"), dict) else []
+        if left:
+            errors.append(f"box_env holds keys a hired box drops: {left}")
+        if "image" in over:
+            cuda = image_cuda(str(over["image"]))
+            if cuda is not None and cuda < float(t.get("min_cuda") or 0.0):
+                errors.append(f"the image override {over['image']!r} is CUDA {cuda}, under min_cuda {t.get('min_cuda')}: ignored")
+        if not t.get("verified"):
+            warnings.append("verified is off: unverified hosts are hired (they run 20 to 40% over sticker and often fail to pull the image)")
+        if float(t.get("min_inet_down_mbps") or 0) < 200:
+            warnings.append(f"min_inet_down_mbps is {t.get('min_inet_down_mbps')}: a 12 GB image takes over 8 min to pull on a 200 Mb/s line")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"the terms could not be read ({e.__class__.__name__}: {e})")
+    return {"errors": errors, "warnings": warnings}
+
+
 def overrides() -> dict:
     """S5's changes in force, {term: value}: the latest row per term in metasystem.s5_charter_terms (a hired box: its papers)."""
     from nothingup.viable import store
@@ -168,6 +252,9 @@ def set_term(term: str, value, words: str = "", *, role: str = "sovereign") -> N
         raise PermissionError(dec.reason)
     if term not in DEFAULTS:
         raise NotFound(f"no charter term {term!r}; the terms: {sorted(DEFAULTS)}")
+    bad = validate_term(term, value)
+    if bad:
+        raise ValueError("; ".join(bad))
     with store.session() as s:
         s.add(CharterTerm(term=term, value=value, words=words))
 
@@ -177,6 +264,9 @@ def terms() -> dict:
     t = json.loads(json.dumps(DEFAULTS))
     for k, v in overrides().items():
         t[k] = {**t[k], **v} if isinstance(t.get(k), dict) and isinstance(v, dict) else v
+    cuda = image_cuda(str(t.get("image") or ""))
+    if cuda is not None and cuda < float(t.get("min_cuda") or 0.0):
+        t["image"] = DEFAULTS["image"]  # a stale override (15 December: CUDA 12.4 under a 12.8 floor) never boots a box
     return t
 
 

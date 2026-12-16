@@ -21,7 +21,20 @@ from nothingup.viable.s1_operations.cargo import (
     voyage_books,
     voyage_lists,
 )
-from nothingup.viable.s1_operations.vast import NoKey, Vast, VastError, api_key, http_transport
+from nothingup.viable.s1_operations.vast import (
+    API_FAULT,
+    HostCannotRun,
+    NoKey,
+    UpWatch,
+    Vast,
+    VastError,
+    VastUnreachable,
+    api_key,
+    frozen_limit,
+    http_status,
+    http_transport,
+    transient,
+)
 from nothingup.viable.s3_control import charter as s3
 from nothingup.viable.s4_intelligence import market
 from nothingup.viable.s5_policy import charter as s5
@@ -88,8 +101,9 @@ def plan(spec: dict, prep) -> dict:
     batch_rows = max(1, int(o["batch_tokens"]) // ctx)
     tokens_per_step = batch_rows * ctx
     rid = train.run_id(spec)
-    ck = train.latest_checkpoint(rid)
-    start = int(ck.name.split("-")[1]) if ck else 0
+    from nothingup.viable.s1_operations import ckpt_home
+
+    start = ckpt_home.home_step(rid)  # this host's newest checkpoint or the bucket's newest committed one (a restart wipes the disk)
 
     # Fast path: megashard manifest-header planning (single pack, stages, or wing mix)
     ms_packs: list[tuple[str, float]] = []
@@ -262,7 +276,43 @@ def effective_disk_gb(terms: dict | None, spec: dict | None = None) -> int:
 
 
 def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) -> list[dict]:
-    """The market's quotes for this voyage, each with what the gate reads beside it (the week's spend, the
+    """The market's quotes for this voyage, from the first provider (S5's `providers`, in order; `vast` is the client
+    already in hand for the provider it names) that has an offer inside the terms; each quote says which (`provider`).
+    A provider with nothing inside the terms hands over to the next; with only one, as today, its quotes stand whatever
+    they break, for the gate to refuse in words."""
+    from nothingup.viable.s1_operations import gpu_provider
+
+    first = getattr(vast, "name", None) or "vast"
+    names = gpu_provider.order(t)
+    held = None
+    for name in names:
+        client = vast if name == first else gpu_provider.get(name)
+        qs = _priced_from(client, spec, prep, p, t, gpu, avoid)
+        for q in qs:
+            q.setdefault("provider", name)
+        if any(not q.get("breaks") for q in qs):
+            return qs
+        held = qs if held is None else held
+    return held if held is not None else []
+
+
+def retimed(q: dict, spec: dict, home, disk_gb: float, history: list[dict] | None, *, bid: bool = False) -> dict:
+    """`q` at the voyage's own rate (`sea_trial.reprice`), with its expected cost reckoned again on the new hours. Until 17
+    December `reprice` changed the hours and the cost and left `expected_cost` at the market's estimate, and the quotes were then
+    ranked on it: a class this shape runs slowly on kept the standing of the faster time it was priced at."""
+    out = sea_trial.reprice(q, spec, home, disk_gb)
+    if out is q:
+        return q  # not re-timed: its expected cost still matches its hours
+    from nothingup.viable.s4_intelligence import hosts
+
+    out.pop("expected_cost", None)
+    out.pop("risk", None)
+    hosts.annotate([out], history, now=time.time(), bid=bid, ckpt_h=hosts.CKPT_H)  # no history readable: the sticker, as in the market
+    return out
+
+
+def _priced_from(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) -> list[dict]:
+    """One provider's quotes for this voyage, each with what the gate reads beside it (the week's spend, the
     credit, the ships out) and the terms it breaks: for the first hire and for a hire again after a dead box."""
     cards = sea_trial.cards_of(spec)
     disk = effective_disk_gb(t, spec)
@@ -282,7 +332,9 @@ def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) ->
             by_gpu: dict[str, dict] = {q["gpu"]: q for q in probe_qs}
             for bq in bid_qs:
                 cur = by_gpu.get(bq["gpu"])
-                if cur is None or float(bq["cost"]) <= float(cur["cost"]):
+                # a bid wins only where its expected cost (failures and what a preemption loses counted) beats on-demand's:
+                # until 16 December it won on the sticker price alone, with no allowance for being taken back
+                if cur is None or float(bq.get("expected_cost", bq["cost"])) < float(cur.get("expected_cost", cur["cost"])):
                     by_gpu[bq["gpu"]] = bq
             qs = list(by_gpu.values())
         else:
@@ -295,18 +347,26 @@ def _priced(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoid) ->
     home = None
     with contextlib.suppress(Exception):
         home = reader()
+    history = None
+    if home is not None:
+        from nothingup.viable.s4_intelligence import hosts as _hosts
+
+        history = _hosts.read_rows()  # once: the spend log is scanned for the fit-out record, not once a quote
     for i, q in enumerate(qs):
         q.update(week_spent=spent, credit=credit, instances_out=out_, tokens=p["tokens_left"], run_id=p["run_id"], cards=cards)
         if home is not None:  # the voyage's own shape and cards, where they have sailed (sea_trial.rate, 26 November)
-            qs[i] = q = sea_trial.reprice(q, spec, home, float(disk))
+            qs[i] = q = retimed(q, spec, home, float(disk), history, bid=str(t_eff.get("offer_type") or "").strip().lower() == "bid")
         q["breaks"] = s3.violations(q, t_eff)
-    qs.sort(key=lambda q: q["cost"])
+    qs.sort(key=lambda q: float(q.get("expected_cost", q["cost"])))
     return qs
 
 
-def avoid_keys(offer_id=None, machine_id=None) -> set[str]:
-    """What `Vast.search` avoids for one host: its offer and, when known, its machine."""
-    return ({f"o{offer_id}"} if offer_id is not None else set()) | ({f"m{machine_id}"} if machine_id is not None else set())
+def avoid_keys(offer_id=None, machine_id=None, provider: str = "vast") -> set[str]:
+    """What a provider's search avoids for one host: its offer and, when known, its machine. Vast's keys are `o<offer>` and
+    `m<machine>` as they have always been (they are on record in the spend log); another provider's carry its name
+    (`runpod:o<offer>`), so an offer id from one cannot ban a different host on another."""
+    pre = "" if provider in (None, "", "vast") else f"{provider}:"
+    return ({f"{pre}o{offer_id}"} if offer_id is not None else set()) | ({f"{pre}m{machine_id}"} if machine_id is not None else set())
 
 
 def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now: float | None = None) -> set[str]:
@@ -324,18 +384,22 @@ def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now:
     except Exception:  # noqa: BLE001
         return set()
     now = time.time() if now is None else now
-    hires = {r.get("instance"): r for r in rows if r.get("event") == "hired"}
+    hires = {s3.ship_key(r): r for r in rows if r.get("event") == "hired"}  # by provider and id: two providers' ids may be equal
+    by_instance = {r["instance"]: r for r in rows if r.get("event") == "hired" and r.get("instance") is not None}  # a release written without a provider
     host_fault = ("CUDA_ERROR", "unspecified launch failure", "Sticky error", "cudaError", "Xid", "ECC error")
     out: set[str] = set()
     for r in rows:
         slow = str(r.get("status") or "").startswith("slow host")  # its sea trial read it short (26 November)
         said = f"{r.get('why') or ''} {r.get('error') or ''} {r.get('status') or ''}"
         cuda = any(sig in said for sig in host_fault)  # a host-attributable fault, wherever it happened
-        if r.get("event") != "released" or (r.get("failed_in") not in BOX_PHASES and not slow and not cuda):
+        lost = "host lost" in said  # an on-demand box that went away, or a card that failed, at sea (16 December)
+        if r.get("event") != "released" or (r.get("failed_in") not in BOX_PHASES and not slow and not cuda and not lost):
             continue
         if str(r.get("status") or "").startswith(("recalled", "hedged")):  # we stopped it: the host did not fail
             continue
         if "slow line" in str(r.get("why") or r.get("error") or ""):  # this Mac's uplink as much as the host (SlowLine)
+            continue
+        if API_FAULT in said:  # Vast.ai's API did not answer: no host was seen to fail (16 December, audit finding 3)
             continue
         try:
             at = datetime.fromisoformat(str(r.get("at"))).timestamp()
@@ -343,8 +407,8 @@ def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now:
             continue
         if now - at > hours * 3600:
             continue
-        h = hires.get(r.get("instance")) or {}
-        out |= avoid_keys(h.get("offer"), h.get("machine_id"))
+        h = hires.get(s3.ship_key(r)) or by_instance.get(r.get("instance")) or {}
+        out |= avoid_keys(h.get("offer"), h.get("machine_id"), h.get("provider") or "vast")
     return out
 
 
@@ -375,24 +439,54 @@ def hedge_rival(qs: list[dict], q: dict, rate: float | None, t: dict, out_now: i
             continue
         if q.get("machine_id") is not None and r.get("machine_id") == q.get("machine_id"):
             continue
+        if (r.get("provider") or "vast") != (q.get("provider") or "vast"):
+            continue  # a hedge's two boxes race on one provider: one client hires, waits for and releases both
         return r
     return None
 
 
 def first_running(vast, instances: list[int], timeout: float, every: float = 10.0, sleep=time.sleep, clock=time.time) -> tuple[int, dict]:
     """The first of several hired instances to be running with an SSH address: (its id, Vast.ai's record of it).
-    One that exits or goes offline drops out; raises VastError when every one has, or none is up by `timeout`."""
+    One that exits, goes offline, is gone, or says it can never pull its image drops out (the other keeps going);
+    a poll that fails as a call can is passed over. Raises VastError when every one has dropped out or none is up by
+    `timeout`; `VastUnreachable` when the last polls never reached Vast.ai (so no host was seen to fail)."""
     t0, left, last = clock(), list(instances), {}
+    watches = {i: UpWatch(clock, frozen_limit(timeout)) for i in instances}
+    out: dict[int, str] = {}
     while True:
         for i in list(left):
-            inst = vast.show(i)
+            try:
+                inst = vast.show(i)
+            except VastError as e:
+                if http_status(e) == 404:
+                    left.remove(i)
+                    out[i] = "gone at Vast.ai"
+                    continue
+                if not transient(e):
+                    raise
+                watches[i].api_failed(e)
+                continue
+            watches[i].api_ok()
             last[i] = inst
             if inst.get("actual_status") == "running" and inst.get("ssh_host") and inst.get("ssh_port"):
                 return i, inst
             if inst.get("actual_status") in ("exited", "offline"):
                 left.remove(i)
+                out[i] = str(inst.get("actual_status"))
+                continue
+            try:
+                watches[i].read(i, inst)
+            except HostCannotRun as e:
+                left.remove(i)
+                out[i] = str(e)
         if not left or clock() - t0 > timeout:
-            said = "; ".join(f"{i}: {v.get('actual_status')!r} {str(v.get('status_msg') or '')[:120]}" for i, v in last.items())
+            said = "; ".join(
+                f"{i}: {out[i] if i in out else repr(v.get('actual_status')) + ' ' + str(v.get('status_msg') or '')[:120]}"
+                for i, v in {**{k: {} for k in instances}, **last}.items()
+            )
+            unseen = [w for i, w in watches.items() if w.api_error is not None and i in (left or instances)]
+            if unseen and not out:
+                raise VastUnreachable(f"no instance of {instances} was seen come up in {timeout:.0f} s: {API_FAULT}: {unseen[0].api_error}")
             raise VastError(f"no instance of {instances} came up in {timeout:.0f} s: {said}")
         sleep(every)
 
@@ -414,6 +508,16 @@ def gate(spec: dict, q: dict) -> None:
 # before the hire: what it finds wrong refuses the voyage with the reason, and nothing is spent.
 
 VRAM_GB = {"RTX 4090": 24.0, "RTX 5090": 32.0, "H100 SXM": 80.0, "H100 PCIE": 80.0}  # the smoke test's 23.5, 31.4, 79.2
+
+
+def vram_of(q) -> float:
+    """A card's memory in GB for a quote (or a bare class name): the class's table entry where there is one (tuned against
+    what each class held in the smoke test), else the offer's own `vram_gb`, else 0.0. A class with neither fits nothing.
+    Until 16 December an unknown class read as 1e9 GB, so a provider's new card passed every memory check unseen."""
+    gpu = q if isinstance(q, str) else q.get("gpu")
+    if gpu in VRAM_GB:
+        return VRAM_GB[gpu]
+    return float(q.get("vram_gb") or 0.0) if isinstance(q, dict) else 0.0
 VRAM_MARGIN_GB = 1.0  # a measured peak this close to a class's memory is too close
 EVAL_SHARE_MAX = 1.0  # readings measured to take longer than the whole quote refuse the voyage: it cannot come in on time
 EVAL_SHARE_WARN = 0.5  # past this share the rehearsal says so, and the voyage sails (voyage E, read every 640 steps, sat at 56%
@@ -633,7 +737,7 @@ def rehearse(spec: dict, prep, p: dict, quotes: list[dict], rec, log=print, code
     chosen = quotes[0] if quotes else None
     over = overflowed(spec, rec)
     if over and quotes:
-        roomier = [q for q in quotes if VRAM_GB.get(q["gpu"], 1e9) > over[0]]
+        roomier = [q for q in quotes if vram_of(q) > over[0]]
         if not roomier:
             problems.append(f"a voyage of this shape ran out of memory on a {over[1]} ({over[0]:.0f} GB, {over[2]}); no class "
                             f"quoted ({', '.join(q['gpu'] for q in quotes)}) is larger: split the step (optim.micro_batch) "
@@ -646,12 +750,12 @@ def rehearse(spec: dict, prep, p: dict, quotes: list[dict], rec, log=print, code
             chosen = quotes[0]
     peak = measured_peak_gb(spec, rec)
     if peak and quotes:
-        fit = [q for q in quotes if VRAM_GB.get(q["gpu"], 1e9) - VRAM_MARGIN_GB >= peak[0]]
+        fit = [q for q in quotes if vram_of(q) - VRAM_MARGIN_GB >= peak[0]]
         if not fit:
             problems.append(f"a voyage of this shape peaked at {peak[0]:.1f} GB on a hired box ({peak[1]}); no class quoted "
                             f"({', '.join(q['gpu'] for q in quotes)}) holds that with {VRAM_MARGIN_GB:.0f} GB to spare")  # fmt: skip
         elif fit[0] is not quotes[0]:
-            log(f"charter: rehearsal: {quotes[0]['gpu']} holds {VRAM_GB.get(quotes[0]['gpu'])} GB and this shape peaked at "
+            log(f"charter: rehearsal: {quotes[0]['gpu']} holds {vram_of(quotes[0])} GB and this shape peaked at "
                 f"{peak[0]:.1f} GB ({peak[1]}): hiring {fit[0]['gpu']} instead")  # fmt: skip
             chosen = fit[0]
     secs = eval_seconds(spec, rec)

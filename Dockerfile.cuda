@@ -7,7 +7,12 @@
 # Or via Azure Container Registry:
 #   az acr build -r acrdemitonstaging -f Dockerfile.cuda -t nothingup-cuda:cu128 .
 
-FROM nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04
+# The base is an argument so the same file builds the slim variant (`--build-arg CUDA_BASE=nvidia/cuda:12.8.0-base-ubuntu24.04`):
+# torch's wheels bundle their own CUDA runtime, cuDNN, cuBLAS and NCCL (the nvidia-* packages), so the cuDNN-runtime base
+# carries copies nothing uses. The default is unchanged until a box has run a voyage on the slim image (the workflow
+# publishes it as cu128-slim and reports both sizes). NOTE: this file's bytes are part of the `cuda-<hash>` tag.
+ARG CUDA_BASE=nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04
+FROM ${CUDA_BASE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
