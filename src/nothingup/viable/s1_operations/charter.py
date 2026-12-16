@@ -49,6 +49,7 @@ import json
 import os
 import shlex
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -213,116 +214,34 @@ FITOUT_MINUTES = 30.0
 TAR_MINUTES = 30.0
 
 
+from nothingup.viable.s1_operations import box_image_tag as _tags  # noqa: E402
+
+
 def _default_lock_path() -> Path:
-    root_lock = paths.ROOT / "uv.lock"
-    return root_lock if root_lock.exists() else (paths.ROOT / "backend" / "uv.lock")
+    return _tags.default_lock_path(paths.ROOT)
 
 
 def _default_pyproject_path() -> Path:
-    root_py = paths.ROOT / "pyproject.toml"
-    return root_py if root_py.exists() else (paths.ROOT / "backend" / "pyproject.toml")
+    return _tags.default_pyproject_path(paths.ROOT)
 
 
 def _default_cuda_dockerfile_path() -> Path:
-    root_df = paths.ROOT / "Dockerfile.cuda"
-    return root_df if root_df.exists() else (paths.ROOT / "backend" / "box" / "Dockerfile")
+    return _tags.default_cuda_dockerfile_path(paths.ROOT)
 
 
 def lock_tag(lock: Path | None = None) -> str | None:
     """The box image's tag for this lock: `lock-` and the first 12 hex of uv.lock's sha256, as the workflow
     that builds it (.github/workflows/cuda-image.yml) names it. None when the lock cannot be read."""
-    import hashlib
-
-    try:
-        return "lock-" + hashlib.sha256((lock or _default_lock_path()).read_bytes()).hexdigest()[:12]
-    except OSError:
-        return None
+    return _tags.lock_tag(lock or _default_lock_path())
 
 
-def _norm_pkg_name(raw: str) -> str:
-    import re
-
-    base = re.split(r"[<>=!~;\[\s@]", raw.strip(), maxsplit=1)[0]
-    return re.sub(r"[-_.]+", "-", base).lower()
-
-
-def cuda_lock_tag(
-    pyproject: Path | None = None,
-    lock: Path | None = None,
-    dockerfile: Path | None = None,
-) -> str | None:
-    """Canonical `cuda-<hash12>` tag hashing ONLY `[project.dependencies]`, `[dependency-groups.cuda]`,
-    `[dependency-groups.cloud]`, `backend/box/Dockerfile`, and their transitive resolved packages in `uv.lock`.
-
-    Edits to `web`, `corpus`, or `tagger` dependency groups never invalidate the CUDA box image.
-    """
-    import hashlib
-    import tomllib
-
-    py_path = pyproject or _default_pyproject_path()
-    lk_path = lock or _default_lock_path()
-    df_path = dockerfile or _default_cuda_dockerfile_path()
-    try:
-        py = tomllib.loads(py_path.read_text(encoding="utf-8"))
-        lk = tomllib.loads(lk_path.read_text(encoding="utf-8"))
-        df_bytes = df_path.read_bytes() if df_path.exists() else b""
-    except (OSError, ValueError):
-        return None
-
-    proj_deps = sorted(str(x) for x in (py.get("project") or {}).get("dependencies") or [])
-    groups = py.get("dependency-groups") or {}
-    cuda_deps = sorted(str(x) for x in groups.get("cuda") or [])
-    cloud_deps = sorted(str(x) for x in groups.get("cloud") or [])
-
-    # Build transitive closure over `uv.lock` [[package]] entries starting from project + cuda + cloud roots
-    by_name: dict[str, list[dict]] = {}
-    for pkg in lk.get("package") or []:
-        n = _norm_pkg_name(str(pkg.get("name") or ""))
-        if n:
-            by_name.setdefault(n, []).append(pkg)
-
-    proj_name = _norm_pkg_name(str((py.get("project") or {}).get("name") or ""))
-    queue_names = {_norm_pkg_name(d) for d in (proj_deps + cuda_deps + cloud_deps)}
-    if proj_name:
-        queue_names.add(proj_name)
-    visited: set[str] = set()
-    resolved_pkgs: list[dict] = []
-    while queue_names:
-        cur = queue_names.pop()
-        if not cur or cur in visited:
-            continue
-        visited.add(cur)
-        entries = by_name.get(cur) or []
-        for ent in entries:
-            resolved_pkgs.append(
-                {
-                    "name": ent.get("name"),
-                    "version": ent.get("version"),
-                    "source": ent.get("source"),
-                }
-            )
-            for dep in ent.get("dependencies") or []:
-                dn = _norm_pkg_name(str(dep.get("name") if isinstance(dep, dict) else dep))
-                if dn and dn not in visited:
-                    queue_names.add(dn)
-            if cur == proj_name:
-                dev_deps = ent.get("dev-dependencies") or {}
-                for grp in ("cuda", "cloud"):
-                    for dep in dev_deps.get(grp) or []:
-                        dn = _norm_pkg_name(str(dep.get("name") if isinstance(dep, dict) else dep))
-                        if dn and dn not in visited:
-                            queue_names.add(dn)
-
-    resolved_pkgs.sort(key=lambda d: (str(d.get("name") or ""), str(d.get("version") or "")))
-    payload = {
-        "project_dependencies": proj_deps,
-        "cuda_group": cuda_deps,
-        "cloud_group": cloud_deps,
-        "resolved": resolved_pkgs,
-        "dockerfile_sha256": hashlib.sha256(df_bytes).hexdigest(),
-    }
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return "cuda-" + hashlib.sha256(blob).hexdigest()[:12]
+def cuda_lock_tag(pyproject: Path | None = None, lock: Path | None = None, dockerfile: Path | None = None) -> str | None:
+    """Canonical `cuda-<hash12>` tag (`box_image_tag.cuda_lock_tag`): only the dependencies the CUDA box installs, and
+    the Dockerfile, so edits to `web`, `corpus` or `tagger` never invalidate the box image. The workflow computes the
+    same tag by running that module."""
+    return _tags.cuda_lock_tag(
+        pyproject or _default_pyproject_path(), lock or _default_lock_path(), dockerfile or _default_cuda_dockerfile_path()
+    )
 
 
 def image_exists(ref: str, get=None) -> bool:
@@ -709,6 +628,34 @@ def unfinished_why(rec, rid: str, counts: dict | None) -> str:
     return f"the folded run says {row.get('status')!r} after {counts}"
 
 
+class _Background:
+    """A call running on a thread, whose outcome (result or exception) is read once with `result()`."""
+
+    def __init__(self, fn, name: str):
+        self._out: list = []
+        self._err: list = []
+
+        def run() -> None:
+            try:
+                self._out.append(fn())
+            except BaseException as e:  # noqa: BLE001 - handed to whoever reads `result()`
+                self._err.append(e)
+
+        self._th = threading.Thread(target=run, daemon=True, name=name)
+        self._th.start()
+
+    def result(self):
+        """Wait for the call; its result, or its exception raised here."""
+        self._th.join()
+        if self._err:
+            raise self._err[0]
+        return self._out[0] if self._out else None
+
+
+def start_background(fn, name: str = "thorp-background") -> _Background:
+    return _Background(fn, name)
+
+
 def bid_words(q: dict) -> dict:
     """`Vast.hire`'s `price` for a quote read from the interruptible market (the term `offer_type: bid`, 27 November);
     nothing for an on-demand quote, so every hire before this date, and every fake market, is called as it was."""
@@ -898,6 +845,9 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 s3.reprice(instance, actual)
                 hire["dph"] = actual
             box = (box_factory or (lambda i: Box(i["ssh_host"], i["ssh_port"])))(inst)
+            if t.get("ssh_multiplex") and hasattr(box, "enable_multiplex"):
+                box.enable_multiplex()
+                log("charter: one shared ssh connection per box (S5 `ssh_multiplex`)")
             try:
                 box.log = log
                 limit = fitout_limit()
@@ -954,6 +904,29 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 _carry_box_env(box, t, log)  # S5's box settings (NOTHINGUP_GRAD_OVERLAP), before the trial runs
                 if q.get("offer_type") == "bid" and isinstance(getattr(box, "env", None), dict):  # a bid can be taken back at any minute
                     box.env.setdefault("NOTHINGUP_CHECKPOINT_EVERY_MIN", str(BID_CHECKPOINT_MIN))  # lose at most about this long (audit finding 8)
+            def put_cargo(max_mb: float | None = None) -> bool:
+                """The voyage's data, the ship's papers and the ledger, aboard. With `max_mb`, a cargo bigger than that on
+                the wire is not sent and False is returned (the caller sends it after the pass trial, as before)."""
+                with _uplink_lock(log):
+                    with contextlib.suppress(Exception):
+                        limit = fitout_limit()
+                        box.deadline = time.time() + limit if limit else None  # the cargo's window, as the code's had
+                    aboard = data_cargo(spec, prep, rid, rec)
+                    wire = _wire_mb(paths.data_dir(), aboard)
+                    if max_mb is not None and wire > max_mb:
+                        log(f"charter: the cargo is {wire:,.0f} MB on the wire, over the {max_mb:,.0f} MB sent beside the checks: it goes after the pass trial")
+                        return False
+                    _allow_for_cargo(box, wire, line_mb_s, log)
+                    _phase(instance, "data", _size(paths.data_dir(), aboard) / 1e6)
+                    box.put_tar(paths.data_dir(), aboard, "data", codec="zstd")  # the data too, as one zstd stream (16 November)
+                    _phase(instance, "board")
+                    s2.papers(st / "ledger.sqlite", spec, rid, rec)
+                    box.put(st, sorted(f.name for f in st.glob("*.sqlite") if f.name != "ledger.sqlite"), "data")
+                    box.put(st, ["ledger.sqlite"])
+                    with contextlib.suppress(OSError):  # the box has them; no 200 MB SQLite copy stays at home
+                        shutil.rmtree(st)
+                return True
+
             _phase(instance, "env")
             update_at_sea_phase(
                 rid,
@@ -976,6 +949,11 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 mg = sea_trial.multi_gpu_check(box, cards, log)
                 if mg.get("env") and hasattr(box, "env") and isinstance(box.env, dict):
                     box.env.update(mg["env"])
+            cargo = None
+            if t.get("overlap_cargo"):
+                # a small cargo goes up while the box's own checks run (network and card do not compete); a big one waits
+                # for the pass trial as it always did, because a bad host is found out before hours of upload (26 November)
+                cargo = start_background(lambda: put_cargo(float(t.get("overlap_cargo_max_mb") or 400)), "thorp-cargo")
             sea_trial.node_check(box, rid, spec, log)  # the js sandbox's Node, for a voyage that reads browser_tools aboard
             _phase(instance, "trial")
             update_at_sea_phase(
@@ -987,6 +965,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 dph=hire["dph"],
             )
             sea_trial.kernel_check(box, rid, spec, log)  # a Triton kernel only where it is held to the PyTorch path here
+            cargo_sent = cargo.result() if cargo is not None else False  # raises the cargo's own failure, here
             update_at_sea_phase(
                 rid,
                 "pass_trial",
@@ -996,20 +975,8 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 dph=hire["dph"],
             )
             micro = sea_trial.box_trial(box, rid, spec, q, rec, hire=hire, refuse_slow=refuse_slow, log=log)
-            with _uplink_lock(log):
-                with contextlib.suppress(Exception):
-                    limit = fitout_limit()
-                    box.deadline = time.time() + limit if limit else None  # the cargo's window, as the code's had
-                aboard = data_cargo(spec, prep, rid, rec)
-                _allow_for_cargo(box, _wire_mb(paths.data_dir(), aboard), line_mb_s, log)
-                _phase(instance, "data", _size(paths.data_dir(), aboard) / 1e6)
-                box.put_tar(paths.data_dir(), aboard, "data", codec="zstd")  # the data too, as one zstd stream (16 November)
-                _phase(instance, "board")
-                s2.papers(st / "ledger.sqlite", spec, rid, rec)
-                box.put(st, sorted(f.name for f in st.glob("*.sqlite") if f.name != "ledger.sqlite"), "data")
-                box.put(st, ["ledger.sqlite"])
-                with contextlib.suppress(OSError):  # the box has them; no 200 MB SQLite copy stays at home
-                    shutil.rmtree(st)
+            if not cargo_sent:
+                put_cargo()
             ms_cfg = str((spec.get("data") or {}).get("megashards") or "")
             uses_rolling = bool(
                 ms_cfg

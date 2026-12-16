@@ -12,6 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir uv
 
 COPY pyproject.toml LICENSE README.md alembic.ini ./
+# the charter names the box image it hires by hashing uv.lock and Dockerfile.cuda (box_image_tag.py); without them in
+# this image both tags were None and every hire fell back to cu128/latest and a uv sync on the box
+COPY uv.lock Dockerfile.cuda ./
 COPY src ./src
 COPY migrations ./migrations
 

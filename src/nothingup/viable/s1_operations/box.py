@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -231,6 +232,7 @@ class Box:
         self.user = (user or "root").strip() or "root"
         self.log = log  # every step says when it starts and how long it took (9 November: a silent box looked stuck)
         self.deadline: float | None = None  # the end of fitting out, set by sail; no step may run past it
+        self.multiplexed = False  # one shared ssh connection per box (enable_multiplex)
         self.groups: tuple[str, ...] = ("torch",)  # the dependency groups, set by sail (groups_for)
         self.env: dict[str, str] = {}  # settings of this box for the voyage (the kernel check's, the compile cache's)
         kh = paths.data_dir() / "charter" / "known_hosts"
@@ -239,6 +241,25 @@ class Box:
         self.opts = ["-p", str(self.port), "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={kh}",
                      "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=20",
                      "-o", "BatchMode=yes"] + (["-i", key_file] if key_file else [])  # fmt: skip
+
+    def enable_multiplex(self, persist: str = "3m") -> None:
+        """Share one ssh connection per box between every command, rsync and poll (16 December, audit finding 7): each
+        otherwise pays a handshake through Vast's proxy and risks a proxy hiccup being read as a missed poll. Opt-in (S5's
+        `ssh_multiplex`): Vast's `ssh*.vast.ai` proxies can drop an idle connection without closing it, and a command
+        sharing such a socket would hang. The guards are the existing `ServerAliveInterval=15` x 3, which makes the master
+        notice a dead connection within 45 s and exit, a short `ControlPersist`, and `sh` resetting the master and trying once
+        more on a connection error (exit 255)."""
+        base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())  # a unix socket path is limited to ~104 bytes
+        d = base / f"thorp-cm-{os.getuid()}"
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # %C is a hash of the host, port and user: short enough for a unix socket's 104-byte path limit
+        self.opts += ["-o", "ControlMaster=auto", "-o", f"ControlPath={d}/%C", "-o", f"ControlPersist={persist}"]
+        self.multiplexed = True
+
+    def _reset_master(self) -> None:
+        """End this box's shared connection (and with it a socket gone stale), so the next command makes a new one."""
+        with contextlib.suppress(Exception):
+            self.run(["ssh", *self.opts, "-O", "exit", f"{self.user}@{self.host}"], check=False, capture_output=True, text=True, timeout=15)
 
     def _limit(self, default: float) -> float:
         """How long one step may take: its own bound, never past the fitting-out deadline."""
@@ -268,11 +289,21 @@ class Box:
                 self.log = say
         self._say(f"ssh: {cmd[:100]}")
         limit = self._limit(timeout or 600)
-        try:
-            r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", cmd], check=False, capture_output=True, text=True, timeout=limit)
-        except subprocess.TimeoutExpired as e:
-            self._say(f"ssh did not answer in {limit:.0f}s", t0)
-            raise BoxError(f"ssh {self.host}:{self.port} did not answer in {limit:.0f}s (ran: {cmd[:120]})") from e
+        for attempt in (0, 1):
+            try:
+                r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", cmd], check=False, capture_output=True, text=True, timeout=limit)
+            except subprocess.TimeoutExpired as e:
+                if self.multiplexed and attempt == 0:  # a shared connection that hangs: end it and try on a fresh one
+                    self._say("ssh hung on the shared connection: resetting it and trying once more", t0)
+                    self._reset_master()
+                    continue
+                self._say(f"ssh did not answer in {limit:.0f}s", t0)
+                raise BoxError(f"ssh {self.host}:{self.port} did not answer in {limit:.0f}s (ran: {cmd[:120]})") from e
+            if r.returncode == 255 and self.multiplexed and attempt == 0:  # the shared connection died under us
+                self._say("ssh connection error on the shared connection: resetting it and trying once more", t0)
+                self._reset_master()
+                continue
+            break
         self._say(f"ssh done, exit {r.returncode}", t0)
         if r.returncode != 0:
             tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-800:]
