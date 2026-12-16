@@ -1709,6 +1709,7 @@ def _train_body(
                 judged_milestones=judged_milestones,
                 is_main=dist_ctx.is_main,
                 sync_stop_recall=_sync_stop_recall,
+                sync_scalar=lambda x: float(distributed.main_says([x], dist_ctx, dev)[0]),
                 barrier_fn=lambda: distributed.barrier(dist_ctx),
                 ckpt_uploader=ckpt_uploader,
                 retain_fn=lambda: T.retain(spec, rid, log, rec),

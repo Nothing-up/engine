@@ -108,6 +108,7 @@ REHIRES = 1  # a box that never boards is released and this many more are hired,
 # seconds between the reading and the hire (12 November, 21:12: `no_such_ask ... is not available` for
 # 1m-control). Nothing is hired then, so nothing is spent: the next offer is tried, up to this many times.
 OFFERS_GONE = 3
+BID_CHECKPOINT_MIN = 12  # minutes between checkpoints on an interruptible hire, unless the spec says otherwise
 API_FAULT_RETRIES = 2  # boxes hired again after Vast's API did not answer while one came up, before the voyage gives up
 
 
@@ -951,6 +952,8 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 box.put(st, [f"{rid}.yaml", f"{rid}.json", f"{rid}.papers.json"], "data/charter")  # the pass trial reads the spec
                 _carry_compile_cache(box, spec, q, log)  # the last box's compiled graphs, before the trial compiles
                 _carry_box_env(box, t, log)  # S5's box settings (NOTHINGUP_GRAD_OVERLAP), before the trial runs
+                if q.get("offer_type") == "bid" and isinstance(getattr(box, "env", None), dict):  # a bid can be taken back at any minute
+                    box.env.setdefault("NOTHINGUP_CHECKPOINT_EVERY_MIN", str(BID_CHECKPOINT_MIN))  # lose at most about this long (audit finding 8)
             _phase(instance, "env")
             update_at_sea_phase(
                 rid,
