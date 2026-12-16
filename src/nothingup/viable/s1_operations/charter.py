@@ -74,8 +74,11 @@ from nothingup.viable.s1_operations.box import (  # noqa: F401
 )
 from nothingup.viable.s1_operations.preemption import Preempted  # noqa: E402  (it imports this module only inside its functions)
 from nothingup.viable.s1_operations.vast import (
+    API_FAULT,
+    HostCannotRun,
     NoKey,
     VastError,
+    VastUnreachable,
 )
 from nothingup.viable.s2_coordination import charter as s2
 from nothingup.viable.s3_control import charter as s3
@@ -98,6 +101,7 @@ REHIRES = 1  # a box that never boards is released and this many more are hired,
 # seconds between the reading and the hire (12 November, 21:12: `no_such_ask ... is not available` for
 # 1m-control). Nothing is hired then, so nothing is spent: the next offer is tried, up to this many times.
 OFFERS_GONE = 3
+API_FAULT_RETRIES = 2  # boxes hired again after Vast's API did not answer while one came up, before the voyage gives up
 
 
 # host's side before training (it never came up, refused ssh, or stalled the cargo or the environment). Every box that
@@ -593,7 +597,7 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             packed(paths.data_dir(), aboard_pre, log)
     commit = train.git_commit()
     avoid = set(q0.get("avoid") or ())
-    never_boarded, gone, preemptions = 0, 0, 0
+    never_boarded, gone, preemptions, api_faults = 0, 0, 0, 0
     preempt_times: dict[int, float] = {}
     rate = class_failure_rate(gpu or q.get("gpu"))
     rehires = rehires_for(rate)
@@ -647,6 +651,13 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                     with contextlib.suppress(Exception):
                         p = plan(spec, q0["prep"])
                     why = f"spot box was preempted ({preemptions} of {preemption.MAX_PREEMPTIONS})"
+                elif getattr(failure, "api_fault", False):
+                    # Vast.ai's API did not answer while the box came up: the host was not seen to fail, so it is not set
+                    # aside and no rehire is spent; a few of these in a row is an outage, which ends the voyage
+                    api_faults, last = api_faults + 1, failure
+                    if api_faults > API_FAULT_RETRIES:
+                        raise failure
+                    why = f"Vast's API did not answer while the last box came up ({api_faults} of {API_FAULT_RETRIES})"
                 else:
                     never_boarded, last = never_boarded + 1, failure
                     if never_boarded > rehires:
@@ -746,14 +757,7 @@ def _allow_for_cargo(box, mb: float, line_mb_s: float | None, log) -> None:
             box.deadline = need
 
 
-# the settings S5's `box_env` term may give a box. 27 November (the 0.5B speed plan): the FP8 recipe, the gradient
-# all-reduce's dtype, Liger's fused cross-entropy, evaluations left to `thorp score`, the GPU->CPU sync interval,
-# Muon's Newton-Schulz shared over the cards, one compiled graph a block, and the doc-mask attention's kernels.
-BOX_ENV_KEYS = frozenset({
-    "NOTHINGUP_GRAD_OVERLAP", "NOTHINGUP_TORCH_COMPILE_MODE", "NOTHINGUP_FP8_RECIPE", "NOTHINGUP_GRAD_DTYPE", "NOTHINGUP_LIGER",
-    "NOTHINGUP_DEFER_ABROAD", "NOTHINGUP_DEFER_ALL_EVALS", "NOTHINGUP_SYNC_EVERY", "NOTHINGUP_MUON_SHARD", "NOTHINGUP_COMPILE_BLOCKS",
-    "NOTHINGUP_FLASH_VARLEN", "NOTHINGUP_FLEX_COMPILE", "NOTHINGUP_DIST_STRATEGY", "NOTHINGUP_EMA_CPU",
-})  # fmt: skip
+from nothingup.viable.s5_policy.charter import BOX_ENV_KEYS  # noqa: E402  (S5 owns what a `box_env` term may set)
 
 
 def _carry_box_env(box, t: dict, log) -> None:
@@ -858,8 +862,13 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 else:
                     inst = vast.wait_running(instance, timeout=provision_s, sleep=sleep)
             except VastError as e:  # it never came up: the host's failure, as a refused ssh is
-                nb = NeverBoarded(str(e))
-                nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"))
+                if isinstance(e, VastUnreachable):
+                    # Vast.ai's API never answered: no host was seen to fail, so none is set aside (16 December)
+                    nb = NeverBoarded(str(e) if API_FAULT in str(e) else f"{API_FAULT}: {e}")
+                    nb.api_fault = True
+                else:
+                    nb = NeverBoarded(f"the host cannot pull its image: {e}" if isinstance(e, HostCannotRun) else str(e))
+                    nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"))
                 raise nb from e
             actual = float(inst.get("dph_total") or 0.0)
             if actual > 0 and abs(actual - float(hire.get("dph") or 0.0)) > 1e-9:

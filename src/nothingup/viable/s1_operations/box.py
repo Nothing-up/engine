@@ -126,7 +126,12 @@ class BoxError(RuntimeError):
 
 class NeverBoarded(BoxError):
     """The hire never let us aboard: Vast.ai never showed it running, or its ssh never answered. Nothing of the
-    voyage reached it, so it is the host that failed, and the charter may hire another (`REHIRES`)."""
+    voyage reached it, so it is the host that failed, and the charter may hire another (`REHIRES`).
+
+    `api_fault` (16 December): Vast.ai's API never answered while the box came up, so no host was seen to fail: the
+    charter hires again without setting the host aside or spending a rehire, and the breaker does not count it."""
+
+    api_fault = False
 
 
 class SlowHost(NeverBoarded):

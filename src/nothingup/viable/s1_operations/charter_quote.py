@@ -21,7 +21,19 @@ from nothingup.viable.s1_operations.cargo import (
     voyage_books,
     voyage_lists,
 )
-from nothingup.viable.s1_operations.vast import NoKey, Vast, VastError, api_key, http_transport
+from nothingup.viable.s1_operations.vast import (
+    API_FAULT,
+    HostCannotRun,
+    NoKey,
+    UpWatch,
+    Vast,
+    VastError,
+    VastUnreachable,
+    api_key,
+    http_status,
+    http_transport,
+    transient,
+)
 from nothingup.viable.s3_control import charter as s3
 from nothingup.viable.s4_intelligence import market
 from nothingup.viable.s5_policy import charter as s5
@@ -337,6 +349,8 @@ def avoided_now(rows: list[dict] | None = None, hours: float = AVOID_HOURS, now:
             continue
         if "slow line" in str(r.get("why") or r.get("error") or ""):  # this Mac's uplink as much as the host (SlowLine)
             continue
+        if API_FAULT in said:  # Vast.ai's API did not answer: no host was seen to fail (16 December, audit finding 3)
+            continue
         try:
             at = datetime.fromisoformat(str(r.get("at"))).timestamp()
         except ValueError:
@@ -381,18 +395,46 @@ def hedge_rival(qs: list[dict], q: dict, rate: float | None, t: dict, out_now: i
 
 def first_running(vast, instances: list[int], timeout: float, every: float = 10.0, sleep=time.sleep, clock=time.time) -> tuple[int, dict]:
     """The first of several hired instances to be running with an SSH address: (its id, Vast.ai's record of it).
-    One that exits or goes offline drops out; raises VastError when every one has, or none is up by `timeout`."""
+    One that exits, goes offline, is gone, or says it can never pull its image drops out (the other keeps going);
+    a poll that fails as a call can is passed over. Raises VastError when every one has dropped out or none is up by
+    `timeout`; `VastUnreachable` when the last polls never reached Vast.ai (so no host was seen to fail)."""
     t0, left, last = clock(), list(instances), {}
+    watches = {i: UpWatch(clock) for i in instances}
+    out: dict[int, str] = {}
     while True:
         for i in list(left):
-            inst = vast.show(i)
+            try:
+                inst = vast.show(i)
+            except VastError as e:
+                if http_status(e) == 404:
+                    left.remove(i)
+                    out[i] = "gone at Vast.ai"
+                    continue
+                if not transient(e):
+                    raise
+                watches[i].api_failed(e)
+                continue
+            watches[i].api_ok()
             last[i] = inst
             if inst.get("actual_status") == "running" and inst.get("ssh_host") and inst.get("ssh_port"):
                 return i, inst
             if inst.get("actual_status") in ("exited", "offline"):
                 left.remove(i)
+                out[i] = str(inst.get("actual_status"))
+                continue
+            try:
+                watches[i].read(i, inst)
+            except HostCannotRun as e:
+                left.remove(i)
+                out[i] = str(e)
         if not left or clock() - t0 > timeout:
-            said = "; ".join(f"{i}: {v.get('actual_status')!r} {str(v.get('status_msg') or '')[:120]}" for i, v in last.items())
+            said = "; ".join(
+                f"{i}: {out[i] if i in out else repr(v.get('actual_status')) + ' ' + str(v.get('status_msg') or '')[:120]}"
+                for i, v in {**{k: {} for k in instances}, **last}.items()
+            )
+            unseen = [w for i, w in watches.items() if w.api_error is not None and i in (left or instances)]
+            if unseen and not out:
+                raise VastUnreachable(f"no instance of {instances} was seen come up in {timeout:.0f} s: {API_FAULT}: {unseen[0].api_error}")
             raise VastError(f"no instance of {instances} came up in {timeout:.0f} s: {said}")
         sleep(every)
 

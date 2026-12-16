@@ -1138,6 +1138,7 @@ def _adopt(running: dict, specs: Path, done: Path, root: Path, say) -> None:
 
 PAUSED = " | paused "  # what a pause adds to a lane's note, and an opening takes off again
 SANK_S = 600.0  # a chartered voyage released within ten minutes of reaching the sea never trained
+API_FAULT_LIMIT = 3  # charters in a row that ended on Vast.ai's API not answering, before the breaker counts them
 SLOW_LINE_LIMIT = 12  # slow-line rejections in a row a lane tolerates before the breaker counts them (22 November)
 FAST_FAIL_S = 300.0  # a line that failed this soon after launching never really sailed (24 November, the audit)
 
@@ -1276,9 +1277,13 @@ def how_it_ended(ln: Line, since_ts: float, log: list[dict] | None = None) -> st
       `Box.line_check`, 8 MB timed before any cargo): a rejection that costs seconds and a banned host, not a dead
       box, so it is retried abroad without counting toward the breaker (22 November: three 5090s in a row failed the
       check and paused the Vast lane for two hours);
+    - `api-fault`: every box it hired was released because Vast.ai's API never answered while it came up (16 December,
+      audit finding 3): no host was seen to fail, so it is retried abroad and not counted by the breaker, until a
+      run of them (`API_FAULT_LIMIT`) says the API is down;
     - `not-hired`: nothing was hired (no offer inside the terms, the charter's gate, no credit)."""
     from datetime import datetime
 
+    from nothingup.viable.s1_operations.vast import API_FAULT
     from nothingup.viable.s3_control import charter as s3
 
     def at(r) -> float:
@@ -1303,6 +1308,8 @@ def how_it_ended(ln: Line, since_ts: float, log: list[dict] | None = None) -> st
         return "voyage-failed"
     if gone and all("slow line" in str(r.get("error") or "") for r in gone):
         return "slow-line"  # every box it hired was turned away by the line check, in seconds, for nothing
+    if gone and all(API_FAULT in str(r.get("error") or r.get("why") or "") for r in gone):
+        return "api-fault"  # Vast.ai's API never answered while its boxes came up: no host was seen to fail
     return "fitout-failed" if any(r["event"] == "hired" for r in mine) else "not-hired"
 
 
@@ -1391,6 +1398,7 @@ def _charter_ended(lane: str, seat: dict, code: int, failures: dict[str, int], s
     if code == 0 or code == "adopted:finished":  # a charter adopted across a restart has no exit code: its run's
         failures[lane] = 0  # status on the ledger says it came home (it was counted a failure before 12 November)
         failures.pop(f"{lane}:slow", None)
+        failures.pop(f"{lane}:api", None)
         _PINNED_RETRIED.discard(ln.text)
         _save_breaker_state(lane, {"box_failures": 0, "slow_failures": 0, "pinned_retried": sorted(_PINNED_RETRIED)})
         return
@@ -1414,9 +1422,21 @@ def _charter_ended(lane: str, seat: dict, code: int, failures: dict[str, int], s
         how = "fitout-failed"  # a whole queue's worth of slow hosts is a bad hour after all: the breaker counts it
         failures.pop(f"{lane}:slow", None)
         _save_breaker_state(lane, {"slow_failures": 0})
+    elif how == "api-fault":
+        api = failures.get(f"{lane}:api", 0) + 1
+        failures[f"{lane}:api"] = api
+        if api < API_FAULT_LIMIT:
+            say(f"[{lane}] {ln.text}: Vast.ai's API did not answer while its boxes came up ({api} of {API_FAULT_LIMIT} in a "
+                "row; no host was seen to fail, so the breaker does not count it): retried abroad")
+            _retry_abroad(ln, say)
+            return
+        how = "fitout-failed"  # a run of them is an outage: the breaker counts it
+        failures.pop(f"{lane}:api", None)
     else:
         failures.pop(f"{lane}:slow", None)
         _save_breaker_state(lane, {"slow_failures": 0})
+    if how != "api-fault":
+        failures.pop(f"{lane}:api", None)
     if how not in ("fitout-failed", "sank-at-once"):
         if how == "voyage-failed":
             failures[lane] = 0  # the box was sound
