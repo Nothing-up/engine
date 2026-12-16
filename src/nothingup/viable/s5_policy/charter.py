@@ -38,6 +38,9 @@ DEFAULTS: dict = {
     # "external image source not authorised" and never pulls the image (15 December: 32 hires lost, most of them waiting
     # out the 15-minute provision limit). Hong Kong and Taiwan keep their own codes.
     "exclude_countries": ["CN"],
+    # whether the object store is proved with the box's own credentials before each hire, and the Vast lane held while it
+    # refuses them (s1 store_preflight, 16 December). Off only if the check itself is wrong.
+    "store_preflight": True,
     "min_reliability": 0.98,
     "min_inet_down_mbps": 200,
     "min_inet_up_mbps": 100,

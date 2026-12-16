@@ -1039,7 +1039,7 @@ def _seat_pid(row: int | None, pid: int, say) -> None:
 ADOPT_GRACE_S = 15 * 60.0  # a row with no pid is held this long before it is recorded lost (24 November, the audit)
 
 
-def _adopt(running: dict, specs: Path, done: Path, root: Path, say) -> None:
+def _adopt(running: dict, specs: Path, done: Path, root: Path, say, deferred: list | None = None, reattach: bool = True) -> None:
     """Take up what the last coordinator left at sea (11 November). Every `metasystem.s2_at_sea` row: a live process
     that is plausibly that line keeps its seat and is watched to its end; a dead one (or a row that never
     got a pid) is written to the history as lost, or as finished when the ledger says the voyage docked
@@ -1051,7 +1051,13 @@ def _adopt(running: dict, specs: Path, done: Path, root: Path, say) -> None:
     is held, still at sea, until the grace ends; the next restart records it lost then, as it always did.
 
     Then the old pid file (data/queue-procs.json), for what a coordinator from before the rows left: the
-    same rule, and a live process is given a row, so the next restart finds it there."""
+    same rule, and a live process is given a row, so the next restart finds it there.
+
+    A charter's process cannot be adopted across containers (its pid is in the old container, which is gone), but its
+    ship is still hired and its voyage still training. 16 December (audit finding 1): such a row is taken up again by a
+    `charter attach` of its own (`reattach_decision`), where the hire is out and its instance is up; if another
+    container's charter still holds the run's lease (the old container is draining), the row waits in `deferred` and
+    `retry_reattach` looks again each poll. Only a ship that is gone is recorded lost."""
     from nothingup.viable.s2_coordination import queue_store
 
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -1079,7 +1085,11 @@ def _adopt(running: dict, specs: Path, done: Path, root: Path, say) -> None:
         _children.add(int(pid))  # ours: not a voyage started outside the queue (outside_voyage)
         say(f"[{lane}] adopted {ln.text} (pid {pid})")
 
-    def lost(lane: str, ln: Line, pid, started, row) -> None:
+    def lost(lane: str, ln: Line, pid, started, row, started_ts=None, seat_no=None) -> None:
+        if reattach and kind_of(lane) == "charter" and ln.run_id and ln.kind == "spec":
+            what = _try_reattach(lane, ln, row, started, started_ts, seat_no, running, say, root, deferred)
+            if what in ("attached", "deferred"):
+                return
         status = _outcome(ln, gone=True, since=started)
         why = f"its process (pid {pid}) is gone" if pid else "it was never given a pid"
         hint = ""
@@ -1124,7 +1134,7 @@ def _adopt(running: dict, specs: Path, done: Path, root: Path, say) -> None:
                 say(f"[{lane}] {ln.text} was at sea with no pid and is younger than {int(ADOPT_GRACE_S // 60)} min: "
                     "held, not recorded lost (its process may be sailing)")  # fmt: skip
         else:
-            lost(lane, ln, r["pid"], r["started"], r["id"])
+            lost(lane, ln, r["pid"], r["started"], r["id"], r.get("started_ts"), r.get("seat"))
     for e in _read_procs(root):
         text, pid = str(e.get("text") or "").strip(), int(e.get("pid") or 0)
         if not text or not pid or (text, pid) in seen or pid in _children:
@@ -1144,6 +1154,128 @@ def _adopt(running: dict, specs: Path, done: Path, root: Path, say) -> None:
             seat(lane, ln, pid, started, e.get("since_ts"), e.get("slot"), row)
         else:
             lost(lane, ln, pid, started, None)
+
+
+
+# ------------------------------------------------------- a charter that lost its process keeps its ship (audit finding 1)
+
+
+def reattach_command(run_id: str) -> list[str]:
+    return [sys.executable, "-m", "nothingup.cli", "charter", "attach", run_id]
+
+
+def reattach_decision(run_id: str, out_now=None, lease_of=None, show=None) -> tuple[str, str, dict | None]:
+    """What to do with a charter line whose process is gone: `("attach", why, hire)` when its ship is out and up at
+    Vast.ai and no live charter holds its lease; `("wait", why, hire)` when another container's charter still holds the
+    lease, or Vast.ai could not be asked; `("none", why, hire)` when no ship is out for it or the instance is gone.
+    Never raises: a store that cannot be read is `none`, the old rule (recorded lost)."""
+    try:
+        from nothingup.viable.s2_coordination import leases
+
+        if out_now is None:
+            from nothingup.viable.s3_control import charter as s3
+
+            out_now = s3.out_now
+        hire = next((h for h in out_now() if h.get("run_id") == run_id), None)
+        if hire is None:
+            return "none", "no ship is out for it", None
+        lease = lease_of(run_id) if lease_of else (leases.holder_of(run_id) if leases.available() else None)
+        if lease:
+            return "wait", f"another charter ({lease['holder']}) still holds its lease", hire
+        if show is None:
+            from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport
+
+            show = Vast(http_transport(api_key())).show
+        from nothingup.viable.s1_operations.vast import VastError, http_status
+
+        try:
+            inst = show(int(hire["instance"]))
+        except VastError as e:
+            if http_status(e) == 404:
+                return "none", "Vast.ai no longer has the instance", hire
+            return "wait", f"Vast.ai could not be asked ({e})", hire
+        if inst.get("actual_status") == "running" and inst.get("ssh_host") and inst.get("ssh_port"):
+            return "attach", f"instance {hire['instance']} is up", hire
+        return "none", f"instance {hire['instance']} is {inst.get('actual_status')!r}", hire
+    except Exception as e:  # noqa: BLE001
+        return "none", f"it could not be decided ({e.__class__.__name__}: {e})", None
+
+
+def _seat_attached(running: dict, lane: str, ln: Line, p, started, started_ts, slot, row, say) -> None:
+    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    running.setdefault(lane, []).append(
+        {
+            "line": ln, "proc": p, "since": started or now, "started": started or now,
+            "since_ts": float(started_ts or time.time()), "slot": int(slot or 0), "row": row,
+        }
+    )  # fmt: skip
+    _children.add(int(p.pid))
+    if row is not None:
+        with contextlib.suppress(Exception):
+            from nothingup.viable.s2_coordination import queue_store
+
+            queue_store.set_pid(row, int(p.pid))  # kept, so a restart of this process finds it on the row
+    say(f"[{lane}] {ln.text}: its charter is gone and its ship is still out: `charter attach` (pid {p.pid}) took it up")
+
+
+def _spawn_attach(ln: Line, lane: str, slot, root: Path, spawn=None):
+    out_path = root / "data" / "runs" / f"attach-{str(ln.run_id)[:12]}.out"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", coordinated.LINE: ln.text, coordinated.LANE: lane, coordinated.SEAT: str(slot or 0)}
+    with out_path.open("a") as out:
+        return (spawn or subprocess.Popen)(
+            reattach_command(str(ln.run_id)), cwd=root, stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True
+        )
+
+
+def _try_reattach(lane, ln, row, started, started_ts, slot, running, say, root, deferred, decide=None, spawn=None) -> str:
+    """Take a charter's ship up again, or leave it waiting. Returns `attached`, `deferred` or `none`."""
+    what, why, _hire = (decide or reattach_decision)(str(ln.run_id))
+    if what == "attach":
+        try:
+            p = _spawn_attach(ln, lane, slot, root, spawn)
+        except Exception as e:  # noqa: BLE001
+            say(f"[{lane}] {ln.text}: `charter attach` could not be started ({e}); recorded as it was before")
+            return "none"
+        _seat_attached(running, lane, ln, p, started, started_ts, slot, row, say)
+        return "attached"
+    if what == "wait" and deferred is not None:
+        deferred.append({"lane": lane, "ln": ln, "row": row, "started": started, "started_ts": started_ts, "slot": slot, "first": time.time()})
+        say(f"[{lane}] {ln.text}: its charter is gone but its ship is out; waiting to take it up ({why})")
+        return "deferred"
+    say(f"[{lane}] {ln.text}: not taken up again ({why})")
+    return "none"
+
+
+def retry_reattach(deferred: list, running: dict, done: Path, root: Path, say, decide=None, spawn=None, now: float | None = None) -> None:
+    """Look again at the charters whose ships waited for a lease to lapse: take each up when it is free, or record it
+    lost as before when its ship is gone. Gives up waiting on a lease that stays live for `REATTACH_WAIT_S`."""
+    t = time.time() if now is None else now
+    for item in list(deferred):
+        lane, ln = item["lane"], item["ln"]
+        what, why, _hire = (decide or reattach_decision)(str(ln.run_id))
+        if what == "attach":
+            try:
+                p = _spawn_attach(ln, lane, item["slot"], root, spawn)
+            except Exception as e:  # noqa: BLE001
+                say(f"[{lane}] {ln.text}: `charter attach` could not be started ({e}); will try again")
+                continue
+            deferred.remove(item)
+            _seat_attached(running, lane, ln, p, item["started"], item["started_ts"], item["slot"], item["row"], say)
+        elif what == "wait" and t - item["first"] < REATTACH_WAIT_S:
+            continue
+        else:
+            deferred.remove(item)
+            status = _outcome(ln, gone=True, since=item["started"])
+            hint = f"; if its box is still hired: thorp charter attach {ln.run_id}" if status == "lost" else ""
+            msg = f"[{lane}] {ln.text} was at sea when the last coordinator stopped and could not be taken up ({why}): recorded as {status}{hint}"
+            say(msg)
+            if status == "lost":
+                alert(msg, kind="lost", severity="error", lane=lane, line=ln.text)
+            _record(done, ln.text, item["started"] or time.strftime("%Y-%m-%dT%H:%M:%S"), status, row=item["row"])
+
+
+REATTACH_WAIT_S = 20 * 60  # a lease that is still live this long after takeover is no dying charter: record the line lost
 
 
 PAUSED = " | paused "  # what a pause adds to a lane's note, and an opening takes off again

@@ -79,18 +79,39 @@ if [ "$WITH_CUDA" -eq 1 ]; then
     .
 fi
 
-echo "==> [3/5] Updating ${DASH_APP} and ${COORD_APP} to ${IMAGE_TAG}..."
+echo "==> [3/5] Updating ${DASH_APP}, ${COORD_APP} and the sweep job to ${IMAGE_TAG}..."
 az containerapp update \
   --name "$DASH_APP" \
   --resource-group "$RESOURCE_GROUP" \
   --image "$IMAGE_TAG" \
   --output none
 
+# Voyages at sea are taken up again by the next coordinator (their berth leases lapse when this container exits, and
+# `charter attach` re-attaches each ship), so a deploy is safe mid-voyage. Say how many there are, when this shell can
+# read the database (THORP_PG and psql), so a person watching knows what to expect in the first minutes.
+if [ -n "${THORP_PG:-}" ] && command -v psql >/dev/null 2>&1; then
+  AT_SEA="$(psql "$THORP_PG" -Atc 'select count(*) from metasystem.s2_at_sea' 2>/dev/null || true)"
+  if [ -n "$AT_SEA" ] && [ "$AT_SEA" != "0" ]; then
+    echo "    ${AT_SEA} voyage(s) at sea: the new coordinator re-attaches each ship within a few minutes of starting."
+  fi
+fi
+
 az containerapp update \
   --name "$COORD_APP" \
   --resource-group "$RESOURCE_GROUP" \
   --image "$IMAGE_TAG" \
   --output none
+
+# The S3* sweep job runs the same image (infra/main.bicep: ${COORD_APP}-sweep); keep it on the release too.
+if az containerapp job show --name "${COORD_APP}-sweep" --resource-group "$RESOURCE_GROUP" --output none 2>/dev/null; then
+  az containerapp job update \
+    --name "${COORD_APP}-sweep" \
+    --resource-group "$RESOURCE_GROUP" \
+    --image "$IMAGE_TAG" \
+    --output none
+else
+  echo "    (no ${COORD_APP}-sweep job yet: deploy infra/main.bicep to create it)"
+fi
 
 wait_single_active_revision() {
   local app="$1"

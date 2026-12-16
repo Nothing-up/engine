@@ -72,8 +72,16 @@ def parse_env(payload: str | None) -> dict[str, str]:
 
 
 def configured() -> bool:
-    """Whether boxes write checkpoints to a store at all (else there is nothing to prove)."""
-    return bool((os.environ.get("NOTHINGUP_OBJECT_STORE") or "").strip())
+    """Whether boxes write checkpoints to a store at all (else there is nothing to prove), and S5's `store_preflight`
+    term has not switched the check off."""
+    if not (os.environ.get("NOTHINGUP_OBJECT_STORE") or "").strip():
+        return False
+    try:
+        from nothingup.viable.s5_policy import charter as s5
+
+        return bool(s5.terms().get("store_preflight", True))
+    except Exception:  # noqa: BLE001 - the terms cannot be read: the check stands
+        return True
 
 
 def probe_env(payload: str | None, base: dict[str, str] | None = None) -> dict[str, str]:

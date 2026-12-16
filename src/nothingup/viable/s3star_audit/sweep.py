@@ -43,11 +43,18 @@ def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
     # 1. Coordinator liveness check
     try:
         coord = lanes.coordinator()
+        # a sweep that runs as a job of its own cannot see the coordinator's lock file: with a store, the cluster-wide
+        # leader lock is the answer (16 December, audit finding 1)
+        from nothingup.viable.s2_coordination import leases, supervisor
+
+        up = supervisor.coordinator_up() if leases.available() else None
+        if up is not None:
+            coord = {**coord, "running": up, "via": "postgres leader lock"}
         pending = queue_store.pending_texts()
         out["coordinator"] = coord
         out["pending"] = len(pending)
         if not coord.get("running") and pending:
-            msg = f"S3*: no coordinator is holding lanes.lock while {len(pending)} line(s) are pending in metasystem.s2_queue_lines"
+            msg = f"S3*: no coordinator is holding the leader lock while {len(pending)} line(s) are pending in metasystem.s2_queue_lines"
             log(msg)
             lanes.alert(msg, kind="coordinator_down", severity="critical")
     except Exception as e:  # noqa: BLE001

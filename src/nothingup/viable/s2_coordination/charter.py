@@ -21,10 +21,7 @@ from pathlib import Path
 
 from nothingup.kernel import paths
 from nothingup.viable.ledger import connect, reader
-
-
-class NoBerth(RuntimeError):
-    pass
+from nothingup.viable.s2_coordination.leases import NoBerth  # noqa: E402,F401  (the one class: a lease or a lock file refuses with it)
 
 
 def lock_dir() -> Path:
@@ -35,8 +32,20 @@ def lock_dir() -> Path:
 
 
 @contextlib.contextmanager
-def berth(max_instances: int, name: str):
-    """Hold one of the berths for the length of a charter; refuse at once when every berth is taken."""
+def berth(max_instances: int, name: str, log=print):
+    """Hold one of the berths for the length of a charter; refuse at once when every berth is taken.
+
+    Two holds, the first where a Postgres store is configured (16 December): a lease row, which every container can
+    see and which lapses by itself if its holder dies (`leases`); then a lock file in this host's temporary folder,
+    as before. `name` is the run id."""
+    from nothingup.viable.s2_coordination import leases
+
+    with leases.best_effort(max_instances, name, log=log), _flock_berth(max_instances, name) as i:
+        yield i
+
+
+@contextlib.contextmanager
+def _flock_berth(max_instances: int, name: str):
     import fcntl
 
     d = lock_dir()

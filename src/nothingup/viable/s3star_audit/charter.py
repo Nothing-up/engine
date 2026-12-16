@@ -12,6 +12,7 @@ instances against S3's spend log and the berths S2 holds:
 
 from __future__ import annotations
 
+import contextlib
 import time
 
 from nothingup.kernel import paths
@@ -19,9 +20,23 @@ from nothingup.viable.s1_operations.charter import LABEL
 from nothingup.viable.s3_control import charter as s3
 from nothingup.viable.s5_policy import charter as s5
 
+ORPHAN_GRACE_S = 15 * 60  # a charter brings its ship home at the deadline; this much longer before a ship is called forgotten
+STRAY_MIN_AGE_S = 15 * 60  # an instance with no hire on record is left alone this long: a charter may be hiring it now
+
 
 def held_berths() -> set[str]:
-    """The run ids whose charters are sailing now (their berth locks held by a live process)."""
+    """The run ids whose charters are sailing now: a live lease in Postgres (any container's), or a berth lock held by
+    a live process on this host."""
+    out = _lock_files_held()
+    with contextlib.suppress(Exception):
+        from nothingup.viable.s2_coordination import leases
+
+        if leases.available():
+            out |= leases.live_run_ids()
+    return out
+
+
+def _lock_files_held() -> set[str]:
     import fcntl
 
     from nothingup.viable.s2_coordination.charter import lock_dir
@@ -51,7 +66,30 @@ def _found(finding: str, instance: int, run_id: str | None, action: str, cost: f
         s.add(Audit(finding=finding, instance=instance, run_id=run_id, action=action, cost=cost))
 
 
-def audit(vast, release_orphans: bool = False, log=print) -> dict:
+def not_yet_orphan(hire: dict | None, inst: dict, now: float) -> str | None:
+    """Why an instance no charter holds is not yet released (None when it may be): a hire on record is a ship with a
+    deadline, which its charter brings it home at, so it is released only once that deadline and `ORPHAN_GRACE_S` have
+    passed; a ship with no hire on record is released only when it is older than `STRAY_MIN_AGE_S` (a charter may be
+    in the middle of hiring it). Until 16 December every ship without a berth held on this host was released, which
+    would have destroyed healthy voyages whose charters were replaced with their container."""
+    if hire is not None:
+        try:
+            from nothingup.viable.s1_operations.charter_poll import _deadline
+
+            deadline = _deadline(hire, s5.terms())
+        except Exception:  # noqa: BLE001 - a hire with no quote has no deadline: the stuck-hire alert covers it, never a release
+            return "its hire has no deadline on record (release it by hand if it is forgotten)"
+        if now <= deadline + ORPHAN_GRACE_S:
+            left = (deadline + ORPHAN_GRACE_S - now) / 60
+            return f"inside its deadline (it has {left:.0f} min to go before it is forgotten)"
+        return None
+    started = float(inst.get("start_date") or 0.0)
+    if started and now - started < STRAY_MIN_AGE_S:
+        return f"started {(now - started) / 60:.0f} min ago, with no hire on record yet: a charter may be hiring it"
+    return None
+
+
+def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -> dict:
     listed = [i for i in vast.instances() if str(i.get("label") or "").startswith(LABEL)]
     sailing = held_berths()
     out = s3.out_now(warm=True)
@@ -69,10 +107,17 @@ def audit(vast, release_orphans: bool = False, log=print) -> dict:
         s3.record("released", instance=g["instance"], run_id=g.get("run_id"), gpu=g.get("gpu"), dph=g.get("dph"),
                   started=g["started"], ended=time.time(), cost=s3.cost_of(g), status="gone (found by the audit)")  # fmt: skip
     released = []
+    held_back: dict[int, str] = {}
     if release_orphans:
+        now = time.time()
         for o in orphans:
-            vast.release(int(o["id"]))
             hire = next((h for h in out if int(h["instance"]) == int(o["id"])), None)
+            why = None if force else not_yet_orphan(hire, o, now)  # a person's own release (`force`) waits for nothing
+            if why:  # 16 December: no charter holds its lease, but its voyage may be sound, sailing on from a container
+                held_back[int(o["id"])] = why  # that was replaced, and the coordinator is about to take it up again
+                log(f"S3*: instance {o['id']} ({o['label']}) not released: {why}")
+                continue
+            vast.release(int(o["id"]))
             started = float(hire["started"]) if hire else float(o.get("start_date") or time.time())
             dph = float(o.get("dph_total") or (hire or {}).get("dph") or 0.0)
             s3.record("released", instance=int(o["id"]), run_id=str(o["label"])[len(LABEL):], gpu=o.get("gpu_name"), dph=dph,
@@ -88,6 +133,7 @@ def audit(vast, release_orphans: bool = False, log=print) -> dict:
         "listed": [{"id": i["id"], "label": i["label"], "status": i.get("actual_status"), "dph": i.get("dph_total")} for i in listed],
         "orphans": [int(o["id"]) for o in orphans],
         "released": released,
+        "held_back": held_back,
         "ghosts": [int(g["instance"]) for g in ghosts],
         "week_spent": s3.week_spent(),
         "weekly_budget": t["weekly_budget"],

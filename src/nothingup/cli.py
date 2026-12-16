@@ -490,10 +490,17 @@ def _cmd_charter(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2, default=str))
         return 0
     if action == "audit":
-        from nothingup.viable.s3_control import charter as s3_charter
+        # until 16 December this called `s3_control.charter.orphans`, which does not exist, and printed an empty list
+        from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport
+        from nothingup.viable.s3star_audit import charter as s3star
 
-        orphans = s3_charter.orphans(release=bool(args.release_orphans)) if hasattr(s3_charter, "orphans") else []
-        print(json.dumps({"orphans": orphans, "released": bool(args.release_orphans)}, indent=2, default=str))
+        res = s3star.audit(
+            Vast(http_transport(api_key())),
+            release_orphans=bool(args.release_orphans),
+            force=bool(args.release_orphans),  # a person asking to release orphans is not made to wait for a deadline
+            log=print,
+        )
+        print(json.dumps(res, indent=2, default=str))
         return 0
     return 1
 
@@ -530,7 +537,24 @@ def _cmd_coordinator(args: argparse.Namespace) -> int:
         return int(exc.code or 0)
     finally:
         signal.signal(signal.SIGTERM, old_term)
+        _lapse_leases_in_container()
     return 0
+
+
+def _lapse_leases_in_container() -> None:
+    """In a container the charters die with the coordinator (its exit takes the whole process tree), so their berth
+    leases are lapsed here, at once, and the coordinator that follows takes their ships up again without waiting out
+    the lease's time-to-live (audit finding 1). On a Mac, where a charter outlives the coordinator, nothing is lapsed."""
+    if os.getpid() != 1 and not os.environ.get("CONTAINER_APP_NAME"):
+        return
+    try:
+        from nothingup.viable.s2_coordination import leases
+
+        if leases.available():
+            n = leases.expire_host()
+            print(f"[coordinator] container exiting: {n} berth lease(s) lapsed for the next coordinator to take up", flush=True)
+    except Exception as e:  # noqa: BLE001 - the leases lapse by themselves in a few minutes
+        print(f"[coordinator] could not lapse the berth leases ({e})", flush=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
