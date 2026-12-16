@@ -498,14 +498,22 @@ def _cmd_charter(args: argparse.Namespace) -> int:
         from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport
         from nothingup.viable.s3star_audit import charter as s3star
 
+        if getattr(args, "force", False) and not args.release_orphans:
+            print("thorp charter audit: --force only goes with --release-orphans", file=sys.stderr)
+            return 2
+        # By default `--release-orphans` honours `not_yet_orphan` (a ship inside its deadline and grace, or too young to be a stray,
+        # is left alone), as the sweep's own alerts say it will. `--force` is the person's say-so to release them anyway.
         res = s3star.audit(
             Vast(http_transport(api_key())),
             release_orphans=bool(args.release_orphans),
-            force=bool(args.release_orphans),  # a person asking to release orphans is not made to wait for a deadline
+            force=bool(getattr(args, "force", False)),
             log=print,
         )
         print(json.dumps(res, indent=2, default=str))
-        return 0
+        if res.get("held_back"):
+            print(f"thorp charter audit: {len(res['held_back'])} instance(s) held back (listed above); --force releases them anyway, "
+                  "which can destroy a voyage that is sound", file=sys.stderr)  # fmt: skip
+        return 1 if res.get("release_errors") else 0
     return 1
 
 
@@ -832,7 +840,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_ca.add_argument("target", help="Run ID, instance ID, or name")
     s_ca.set_defaults(fn=_cmd_charter)
     s_cau = s_charter_sub.add_parser("audit", help="Audit active Vast.ai hires for orphans")
-    s_cau.add_argument("--release-orphans", action="store_true")
+    s_cau.add_argument("--release-orphans", action="store_true",
+                       help="release the instances no charter is sailing, once they are past their deadline and grace")  # fmt: skip
+    s_cau.add_argument("--force", action="store_true",
+                       help="with --release-orphans: release them even inside their deadline or when too young to be sure they are strays")  # fmt: skip
     s_cau.set_defaults(fn=_cmd_charter)
 
     s_coord = sub.add_parser("coordinator", help="Run the S2 queue coordinator daemon against Postgres")

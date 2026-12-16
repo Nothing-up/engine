@@ -24,6 +24,13 @@ import time
 MONEY_ALARM_MIN = 15.0  # minutes a ship may bill with no charter watching it before a person is told
 
 
+def _num(x) -> float:
+    try:
+        return float(x or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
     """Run one independent S3* audit sweep across S2, S1 run states, and Vast.ai hires."""
     from nothingup.viable import liberty_machine, run_state
@@ -86,16 +93,22 @@ def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
                 oid = int(o["id"])
                 if oid not in out["orphans"]:
                     continue
-                verb = "released" if oid in out["released"] else "NOT released (S5 auto_release_orphans is off, or it is inside its deadline)"
-                run = str(o.get("label") or "")[len("thorp:"):]
+                failed = (res.get("release_errors") or {}).get(oid)
+                verb = ("released" if oid in out["released"] else f"release FAILED: {failed}" if failed
+                        else "NOT released (S5 auto_release_orphans is off, or it is inside its deadline)")  # fmt: skip
+                # the voyage it serves now (a box kept warm carries its second voyage under its first one's label), which is
+                # also whose lease lapsed and what `charter attach` takes up
+                run = str(o.get("run_id") or str(o.get("label") or "")[len("thorp:"):])
                 # the money alarm: billing with no live charter for a while. A lapsed lease says since when; a ship with
                 # none is dated from its start. A few minutes without one is a restart being taken up again.
                 since = None
                 with contextlib.suppress(Exception):
                     since = leases.lapsed_since(run) if leases.available() else None
-                since = since or float(o.get("start_date") or 0.0) or now
+                # Vast.ai may list no start date: the hire's own time then dates it, and only failing both is it "now" (which
+                # reads as no idle time at all and silenced the alarm)
+                since = since or _num(o.get("start_date")) or _num(o.get("hire_started")) or now
                 idle_min = (now - since) / 60
-                if oid not in out["released"] and idle_min < MONEY_ALARM_MIN:
+                if oid not in out["released"] and not failed and idle_min < MONEY_ALARM_MIN:
                     continue
                 dph = float(o.get("dph") or 0.0)
                 lanes.alert(
@@ -105,7 +118,8 @@ def run_sweep(log=print, make_vast=None, now: float | None = None) -> dict:
                     severity="error",
                     lane="vast",
                     dedupe=f"orphan-{oid}",
-                    action=f"thorp charter attach {run}  (takes the voyage up again), or thorp charter audit --release-orphans",
+                    action=f"thorp charter attach {run}  (takes the voyage up again), or thorp charter audit --release-orphans "
+                           "(add --force to release one still inside its deadline)",
                 )
     except Exception as e:  # noqa: BLE001
         out["errors"].append(f"charter audit: {e}")

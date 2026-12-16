@@ -803,12 +803,37 @@ def hired(which: str | int) -> dict:
     return found[0]
 
 
+def sea_marks(hire: dict, rows: list[dict] | None = None) -> list[dict]:
+    """The `at sea` lines of THIS voyage on its ship. A box kept warm carries one voyage after another under one instance id, so
+    the marks of the instance are the marks of every voyage it has carried, and the last of them is the previous voyage's: its
+    deadline had passed (the audit released a box just taken up for a new voyage) or was another's. A mark counts when it names
+    this hire's run; one with no run (before 11 November) counts from this hire's start on."""
+    from datetime import datetime
+
+    rid, started = hire.get("run_id"), float(hire.get("started") or 0.0)
+    out = []
+    for r in s3.log() if rows is None else rows:
+        if r.get("event") != "at sea" or r.get("instance") != hire.get("instance"):
+            continue
+        if r.get("run_id") and rid:
+            if r["run_id"] != rid:
+                continue
+        else:
+            try:
+                if datetime.fromisoformat(str(r.get("at"))).timestamp() < started:
+                    continue
+            except ValueError:
+                continue
+        out.append(r)
+    return out
+
+
 def _deadline(hire: dict, t: dict) -> float:
     """When the ship must be brought home, whatever its state: the deadline its charter recorded when the
     voyage went to sea, else (a charter that died while fitting out, or a hire from before 11 November) the
     hire's own time plus the quote's hours times the terms' overrun, which is earlier and so errs towards
     the budget."""
-    marks = [r for r in s3.log() if r["event"] == "at sea" and r.get("instance") == hire["instance"] and r.get("deadline")]
+    marks = [r for r in sea_marks(hire) if r.get("deadline")]
     if marks:
         return float(marks[-1]["deadline"])
     if not hire.get("quote_hours"):
@@ -864,7 +889,7 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
         with contextlib.suppress(Exception):  # the fit-out's length is the hire to its `at sea` mark, when it left one
             from datetime import datetime
 
-            seas = [r for r in s3.log() if r["event"] == "at sea" and r.get("instance") == instance]
+            seas = sea_marks(hire)
             sea = datetime.fromisoformat(str(seas[-1]["at"])).timestamp() if seas else None
             from nothingup.viable.s1_operations import charter as _c
 

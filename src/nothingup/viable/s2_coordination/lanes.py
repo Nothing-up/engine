@@ -1223,8 +1223,13 @@ def _seat_attached(running: dict, lane: str, ln: Line, p, started, started_ts, s
     say(f"[{lane}] {ln.text}: its charter is gone and its ship is still out: `charter attach` (pid {p.pid}) took it up")
 
 
+def attach_out_path(root: Path, run_id) -> Path:
+    """Where `charter attach` for a run writes its chatter: the one place `_spawn_attach` writes and `_stalled` reads."""
+    return root / "data" / "runs" / f"attach-{str(run_id)[:12]}.out"
+
+
 def _spawn_attach(ln: Line, lane: str, slot, root: Path, spawn=None):
-    out_path = root / "data" / "runs" / f"attach-{str(ln.run_id)[:12]}.out"
+    out_path = attach_out_path(root, ln.run_id)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "PYTHONUNBUFFERED": "1", coordinated.LINE: ln.text, coordinated.LANE: lane, coordinated.SEAT: str(slot or 0)}
     with out_path.open("a") as out:
@@ -1720,6 +1725,9 @@ def _stalled(seat: dict, root: Path) -> bool:
     logs = [root / "data" / "runs" / f"{seat['line'].payload}.out"]
     if seat["line"].run_id:
         logs.append(root / "data" / "runs" / f"{seat['line'].run_id}.log")
+        # a voyage taken up again after a restart is run by `charter attach`, whose chatter is in its own file: the line's own
+        # `.out` is the dead charter's, and was the only log watched, so every re-attached voyage was called stalled after 90 min
+        logs.append(attach_out_path(root, seat["line"].run_id))
     fresh: float | None = None
     for p in logs:
         try:

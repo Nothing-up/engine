@@ -128,7 +128,7 @@ def test_payload_lines_become_an_environment():
 def test_the_probe_has_the_boxs_credentials_and_not_the_coordinators():
     base = {"PATH": "/bin", "AZURE_STORAGE_CONNECTION_STRING": "coordinator-key", "AZURE_STORAGE_KEY": "k", "HOME": "/h"}
     env = P.probe_env("export AZURE_STORAGE_SAS_TOKEN='box-sas'\n", base)
-    assert env == {"PATH": "/bin", "HOME": "/h", "AZURE_STORAGE_SAS_TOKEN": "box-sas"}
+    assert env == {"PATH": "/bin", "HOME": "/h", "AZURE_STORAGE_SAS_TOKEN": "box-sas", "AWS_EC2_METADATA_DISABLED": "true"}
 
 
 def test_nothing_is_probed_when_boxes_write_to_no_store(monkeypatch):
