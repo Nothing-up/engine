@@ -35,14 +35,17 @@ def state_of(status: str | None) -> tuple[str, str] | None:
     """The state a `fleet.runs.status` string means, with the reason (the string itself). None for no status.
 
     The strings found in the store on 11 November: `finished`, `running`, `stopped`, `killed`, `recalled: <why>`,
-    `failed: <ExceptionClass>`, `failed: stopped by hand ...` (a person stopped it: stopped, not failed), and the
+    `sailing` (a voyage at sea), `failed: <ExceptionClass>`, `failed: stopped by hand ...` (a person stopped it: stopped, not failed), and the
     charter's `chartered: overran` (brought home at its deadline: stopped) or `chartered: failed (exit N)`. A bare
     `chartered` is the papers row a box sails under: running. Anything else is a failure, said in its own words."""
     s = str(status or "").strip()
     if not s:
         return None
     low = s.lower()
-    if low in ("running", "chartered"):
+    if low in ("running", "chartered", "sailing"):
+        # `sailing` is what the charter writes to `fleet.runs.status` while a voyage is at sea (charter_poll's live
+        # progress). Until 16 December it fell through to "failed", and the sweep marked healthy arms failed with the
+        # reason "sailing".
         return "running", s
     if low == "finished":
         return "finished", s

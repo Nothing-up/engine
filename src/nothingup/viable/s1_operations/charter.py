@@ -58,7 +58,12 @@ from nothingup.kernel import paths
 from nothingup.viable import coordinated, store
 from nothingup.viable.ledger import Ledger, reader
 from nothingup.viable.s1_operations import box as box_mod
-from nothingup.viable.s1_operations import preemption, sea_trial, shard_bucket
+from nothingup.viable.s1_operations import (
+    preemption,
+    sea_trial,
+    shard_bucket,
+    store_preflight,  # noqa: E402
+)
 from nothingup.viable.s1_operations.box import (  # noqa: F401
     Box,
     BoxError,
@@ -595,6 +600,8 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
         aboard_pre = data_cargo(spec, q0["prep"], rid, rec)
         if aboard_pre:
             packed(paths.data_dir(), aboard_pre, log)
+    if os.environ.get("NOTHINGUP_SKIP_STORE_PREFLIGHT") != "1":
+        store_preflight.require(log)  # a store that refuses the box's credentials refuses the voyage before a hire
     commit = train.git_commit()
     avoid = set(q0.get("avoid") or ())
     never_boarded, gone, preemptions, api_faults = 0, 0, 0, 0
@@ -685,6 +692,16 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
     if status == "home":
         passport_at_home(rid, q0["prep"], log)
     return out
+
+def unfinished_why(rec, rid: str, counts: dict | None) -> str:
+    """Why a voyage whose box exited cleanly is not `finished` at home: the box's ledger was never folded in (nothing
+    was brought home: a ledger the box wrote elsewhere, or a pull that found none), or the folded run says otherwise.
+    Until 16 December both were the same silent "came in unfinished"."""
+    row = rec.get_run(rid) or {}
+    if not counts:
+        return "the box's ledger was not brought home (nothing was folded in), so its rows and its end are unknown"
+    return f"the folded run says {row.get('status')!r} after {counts}"
+
 
 def bid_words(q: dict) -> dict:
     """`Vast.hire`'s `price` for a quote read from the interruptible market (the term `offer_type: bid`, 27 November);
@@ -1043,6 +1060,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             counts = _last_pull(box, rid, p["start"], rec, hire, commit, log, sleep)
             _register_home(rec, rid, log)
             if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
+                log(f"charter: the run is not `finished` at home: {unfinished_why(rec, rid, counts)}")
                 status = "came in unfinished"  # the box's voyage stopped short (its checkpoint is home: sail again)
             if status == "home":
                 _drop_queued_home(hire, log)

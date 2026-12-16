@@ -34,6 +34,22 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+@contextlib.contextmanager
+def atomic_target(local: Path):
+    """A temporary path beside `local` to download into: renamed over `local` when the block ends well, removed when
+    it raises. A failed download used to leave a 0-byte `manifest.json` that the next attempt failed to parse
+    (15 December)."""
+    local = Path(local)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    tmp = local.with_name(f".{local.name}.{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        yield tmp
+        tmp.replace(local)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 class ObjectStore:
     """Minimal uniform interface for content-addressed shard & checkpoint sync."""
 
@@ -161,8 +177,8 @@ class LocalObjectStore(ObjectStore):
         src = self._path(key)
         if not src.is_file():
             raise FileNotFoundError(f"object not found: {self.uri}/{key}")
-        local.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, local)
+        with atomic_target(local) as tmp:
+            shutil.copy2(src, tmp)
 
     def read_range(self, key: str, start: int, length: int) -> bytes:
         with open(self._path(key), "rb") as f:
@@ -257,8 +273,7 @@ class AzureBlobObjectStore(ObjectStore):
 
     def download_file(self, key: str, local: Path) -> None:
         bc = self._container_client().get_blob_client(self._blob_name(key))
-        local.parent.mkdir(parents=True, exist_ok=True)
-        with open(local, "wb") as f:
+        with atomic_target(local) as tmp, open(tmp, "wb") as f:
             bc.download_blob(max_concurrency=8).readinto(f)
 
     def read_range(self, key: str, start: int, length: int) -> bytes:
@@ -337,8 +352,8 @@ class S3ObjectStore(ObjectStore):
         self._client().upload_file(str(local), self.bucket, self._key(key))
 
     def download_file(self, key: str, local: Path) -> None:
-        local.parent.mkdir(parents=True, exist_ok=True)
-        self._client().download_file(self.bucket, self._key(key), str(local))
+        with atomic_target(local) as tmp:
+            self._client().download_file(self.bucket, self._key(key), str(tmp))
 
     def read_range(self, key: str, start: int, length: int) -> bytes:
         got = self._client().get_object(Bucket=self.bucket, Key=self._key(key), Range=f"bytes={start}-{start + length - 1}")
@@ -442,8 +457,8 @@ class HFBucketObjectStore(ObjectStore):
     def download_file(self, key: str, local: Path) -> None:
         from huggingface_hub import download_bucket_files
 
-        local.parent.mkdir(parents=True, exist_ok=True)
-        download_bucket_files(self.bucket_id, [(self._key(key), str(local))], raise_on_missing_files=True, token=self.token)
+        with atomic_target(local) as tmp:
+            download_bucket_files(self.bucket_id, [(self._key(key), str(tmp))], raise_on_missing_files=True, token=self.token)
 
     def list_prefix(self, prefix: str) -> list[str]:
         from huggingface_hub import list_bucket_tree
@@ -451,6 +466,13 @@ class HFBucketObjectStore(ObjectStore):
         full = self._key(prefix) if prefix else (self.prefix or None)
         return sorted(self._strip(f.path) for f in list_bucket_tree(self.bucket_id, prefix=full, recursive=True, token=self.token)
                       if getattr(f, "type", "file") == "file")  # fmt: skip
+
+
+def open_shard_store() -> ObjectStore | None:
+    """The store megashards are read from: `NOTHINGUP_SHARD_STORE`, else `NOTHINGUP_OBJECT_STORE`. The same order
+    everywhere (train_common reads it this way): the entry point that tried the object store first sent manifest reads
+    to a runs container and got 404s (15 December)."""
+    return open_store((os.environ.get("NOTHINGUP_SHARD_STORE") or "").strip() or None)
 
 
 def open_store(uri: str | None = None) -> ObjectStore | None:

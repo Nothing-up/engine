@@ -471,7 +471,9 @@ def ship_out() -> str | None:
     as the terms allow, and no seat of this lane is sailing them (the lane asks only when it has a seat
     free). That is a charter that died with its ship still hired, or one sailed by hand. The gate would
     refuse each line in turn for "already hired" and the lane would write its whole queue to the history
-    as failures; it waits instead, and says what will free it (11 November)."""
+    as failures; it waits instead, and says what will free it (11 November).
+    Also, since 16 December: the object store the boxes write checkpoints to refuses the box's credentials
+    (`store_preflight`), so a hire would be paid for and fail."""
     try:
         from nothingup.viable.s3_control import charter as s3
         from nothingup.viable.s5_policy import charter as s5
@@ -484,6 +486,14 @@ def ship_out() -> str | None:
                 f"thorp charter attach {h.get('run_id')}, or thorp charter audit"
             )
     except Exception:  # noqa: BLE001 - no store, no terms: the gate still stands behind the lane
+        pass
+    try:  # 16 December (audit finding 12): no box is hired while the store it will write to refuses its credentials
+        from nothingup.viable.s1_operations import store_preflight
+
+        why = store_preflight.blocked()
+        if why:
+            return f"the object store is not ready, so no box is hired: {why}"
+    except Exception:  # noqa: BLE001 - a check that cannot run never closes the lane; `sail` asks again before a hire
         return None
     return None
 

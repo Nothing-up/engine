@@ -439,7 +439,7 @@ def prepare(
         if not mf_path.is_file() or need_bins:
             from nothingup.kernel import object_store
 
-            st = object_store.open_store()
+            st = object_store.open_shard_store()
             if st is None:
                 from nothingup.viable.s1_operations import shard_bucket
 
