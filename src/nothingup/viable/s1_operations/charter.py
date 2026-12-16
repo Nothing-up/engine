@@ -59,6 +59,7 @@ from nothingup.viable import coordinated, store
 from nothingup.viable.ledger import Ledger, reader
 from nothingup.viable.s1_operations import box as box_mod
 from nothingup.viable.s1_operations import (
+    ckpt_home,
     preemption,
     sea_trial,
     shard_bucket,
@@ -688,6 +689,7 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             q = qs[0]
             log(f"charter: hiring again on another offer: {why}")
             gate(spec, q)
+    ckpt_home.fetch_home(rid, log)  # the ship is released: what home reads comes down from the bucket, off the GPU's clock
     out = _close(rec, hire, status, ended, counts, log)
     if status == "home":
         passport_at_home(rid, q0["prep"], log)

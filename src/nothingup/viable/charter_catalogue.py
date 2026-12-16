@@ -252,7 +252,9 @@ PARAMS: list[dict] = [
     _p("charter.better", "evaluation", "better is", "enum",
        "Which way the metric runs.", ["higher", "lower"], path=None),
     _p("checkpoint.every_steps", "evaluation", "checkpoint every", "int", "Steps between checkpoints.", None),
+    _p("checkpoint.every_minutes", "evaluation", "checkpoint every N minutes", "int", "A checkpoint is also due when this many minutes have passed since the last: caps the work a preemption loses. Interruptible hires default to 12.", {"min": 1, "max": 600}),
     _p("checkpoint.keep_last", "evaluation", "keep last checkpoints", "int", "How many most-recent checkpoints retention keeps.", {"min": 1, "max": 1000}),
+    _p("checkpoint.cloud_keep_last", "evaluation", "keep last in the bucket", "int", "How many most-recent committed checkpoints stay in the bucket (plateaus, phase boundaries and keep_every steps always stay). Unset: none is ever deleted from the bucket.", {"min": 1, "max": 1000}),
     _p("checkpoint.keep_every", "evaluation", "keep every N steps", "int", "Always retain checkpoints at multiples of this step count.", {"min": 1, "max": 10_000_000}),
     _p("checkpoint.save_plateau", "evaluation", "save WSD plateau", "bool", "Always save and pin the WSD plateau checkpoint before cooldown.", [False, True]),
     # ---- the standard: what the SOP held that is not a value a spec writes (retired into the charters, 14 November; Justin: "reitre the SOP").
@@ -482,7 +484,7 @@ COMPONENTS: list[dict] = [
         "data.first", "data.first_repeats", "optim.name", "optim.lr", "optim.betas", "optim.weight_decay", "optim.grad_clip",
         "optim.precision", "optim.batch_tokens", "optim.micro_batch", "optim.warmup_steps", "optim.min_lr_ratio", "eval.sets", "eval.every_steps",
         "eval.evaluators", "eval.light", "eval.options", "eval.targets", "eval.offline",
-        "checkpoint.every_steps", "checkpoint.keep_last", "checkpoint.keep_every", "checkpoint.save_plateau",
+        "checkpoint.every_steps", "checkpoint.every_minutes", "checkpoint.keep_last", "checkpoint.cloud_keep_last", "checkpoint.keep_every", "checkpoint.save_plateau",
         "run.goal", "run.departures", "run.seed")],
     _c("data.search", ON, "the search mix",
        "Generated, verifiable search tasks — ARC, Sudoku, mazes — with their answers. Tasks, not text, so the period corpus ceiling does not apply.",

@@ -324,7 +324,14 @@ def _train_body(
     )
     model = raw_model
 
-    ckpt_uploader = object_store.AsyncCheckpointUploader(cloud_store, rid, log=log) if cloud_store else None
+    _ck = spec.get("checkpoint") or {}
+    ckpt_uploader = (
+        object_store.AsyncCheckpointUploader(
+            cloud_store, rid, log=log, keep_last=_ck.get("cloud_keep_last"), keep_every=int(_ck.get("keep_every") or 0)
+        )
+        if cloud_store
+        else None
+    )  # `cloud_keep_last` is opt-in: with none, nothing is ever deleted from the bucket
 
     run_state = cast(Any, protocols.get_hook("run_state_mod"))()
 

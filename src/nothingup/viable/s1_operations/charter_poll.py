@@ -312,8 +312,16 @@ def pull_checkpoints(box, rid: str, dst: Path, *, mid_run: bool = False) -> None
 def bring_home(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, *, mid_run: bool = False) -> dict:
     """The checkpoints, the box's log and the voyage's rows, home."""
     from nothingup.kernel import train_mlx as train
+    from nothingup.viable.s1_operations import ckpt_home
 
-    pull_checkpoints(box, rid, train.checkpoint_root(rid), mid_run=mid_run)
+    say = getattr(box, "_say", None) or _say
+    need, why = ckpt_home.rsync_needed(box, rid, mid_run=mid_run)
+    if need:
+        pull_checkpoints(box, rid, train.checkpoint_root(rid), mid_run=mid_run)
+    else:
+        # 16 December (audit finding 5): the bucket has them. Nothing crosses Vast's line while the GPU waits; what home
+        # reads is fetched from the bucket after the ship is released (`ckpt_home.fetch_home`).
+        say(f"charter: checkpoints stay in the bucket, none pulled over Vast's line: {why}")
     from nothingup.kernel import compile_cache
 
     compile_cache.adopt(rid, log=getattr(box, "_say", None) or _say)  # the box's compiled graphs, for the next hire
@@ -813,4 +821,7 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
             finally:
                 guard.closing()
                 ended, _ = _release(vast, hire, status, rec, log)
+    from nothingup.viable.s1_operations import ckpt_home
+
+    ckpt_home.fetch_home(rid, log)  # the ship is released: what home reads comes down from the bucket, off the GPU's clock
     return _close(rec, hire, status, ended, counts, log)

@@ -581,6 +581,67 @@ def read_manifest(store: ObjectStore, run_id: str, step: int) -> dict:
         return json.loads(tmp.read_text(encoding="utf-8"))
 
 
+def pull_checkpoint(store: ObjectStore, run_id: str, root: Path, log=print, step: int | None = None) -> Path | None:
+    """Bring one checkpoint of a run from the bucket into `root/step-N` and return it (None when none is usable).
+
+    With `step`, that step only; else the newest usable one. Only a committed step counts (`_COMPLETE` written after
+    every file): it is downloaded beside the real name, checked against the manifest's sizes and sha256, and renamed
+    into place. One that fails is skipped and the next older one tried (when no `step` was asked for), so a preemption
+    mid-upload costs one checkpoint interval, never the run. Steps written before the marker existed are used only
+    when no committed step is there."""
+    try:
+        candidates = resume_candidates(store, run_id)
+    except Exception as e:  # noqa: BLE001
+        log(f"cloud checkpoint lookup skipped ({e.__class__.__name__}: {e})")
+        return None
+    if step is not None:
+        candidates = [(n, c) for n, c in candidates if n == int(step)]
+    prefix = f"checkpoints/{run_id}/"
+    root = Path(root)
+    for n, committed in candidates:
+        dst = root / f"step-{n}"
+        tmp = root / f".step-{n}.pulling"
+        try:
+            manifest = read_manifest(store, run_id, n) if committed else None
+            shutil.rmtree(tmp, ignore_errors=True)
+            store.sync_down(f"{prefix}step-{n}", tmp)
+            (tmp / COMPLETE_MARKER).unlink(missing_ok=True)
+            why = verify_checkpoint_dir(tmp, manifest)
+            if why is not None:
+                raise ValueError(why)
+            if dst.exists():
+                shutil.rmtree(dst)  # a local copy that was not usable
+            root.mkdir(parents=True, exist_ok=True)
+            tmp.rename(dst)
+            log(f"pulled cloud checkpoint {dst.name} from {store.uri}" + ("" if committed else " (no marker: written before commits)"))
+            return dst
+        except Exception as e:  # noqa: BLE001
+            shutil.rmtree(tmp, ignore_errors=True)
+            log(f"cloud checkpoint step-{n} skipped ({e.__class__.__name__}: {e})" + ("; trying an older one" if step is None else ""))
+    if candidates:
+        log("no cloud checkpoint was usable" + ("" if step is not None else ": starting from the beginning"))
+    return None
+
+
+def committed_steps(store: ObjectStore, run_id: str) -> list[int]:
+    """The committed steps of a run in the bucket, oldest first."""
+    return sorted(n for n, committed in resume_candidates(store, run_id) if committed)
+
+
+def delete_step(store: ObjectStore, run_id: str, step: int) -> int:
+    """Remove one step from the bucket: its marker first, so a half-deleted step never looks committed. Returns the
+    files removed."""
+    pfx = f"checkpoints/{run_id}/step-{int(step)}/"
+    keys = store.list_prefix(pfx)
+    marker = [k for k in keys if k.endswith("/" + COMPLETE_MARKER)]
+    if marker:
+        store.delete_keys(marker)
+    rest = [k for k in keys if k not in marker]
+    if rest:
+        store.delete_keys(rest)
+    return len(keys)
+
+
 # Checkpoints queued or uploading, or whose upload failed: a local copy of one is the only copy, so retention
 # must not prune it. Keyed by run id; read by `unconfirmed_steps`.
 _UNCONFIRMED: dict[str, dict[str, Path]] = {}
@@ -601,7 +662,9 @@ class AsyncCheckpointUploader:
     when the line drops), each size is checked, and the marker is written last. Until then the local copy is
     protected from retention (`unconfirmed_steps`), and a failed one is queued again with the next checkpoint."""
 
-    def __init__(self, store: ObjectStore, run_id: str, log=print, sleep=time.sleep, retry_delays=UPLOAD_RETRY_DELAYS):
+    def __init__(self, store: ObjectStore, run_id: str, log=print, sleep=time.sleep, retry_delays=UPLOAD_RETRY_DELAYS,
+                 keep_last: int | None = None, keep_every: int = 0):  # fmt: skip
+        self.keep_last, self.keep_every = (max(1, int(keep_last)) if keep_last else None), int(keep_every or 0)
         self.store = store
         self.run_id = run_id
         self.log = log
@@ -665,6 +728,7 @@ class AsyncCheckpointUploader:
                 self._write_marker(ckpt_dir, manifest, marker)
                 self.committed.append(name)
                 self.log(f"checkpoint committed to {self.store.uri}/{pfx} ({len(files)} files)")
+                self._prune_cloud(step)
                 return True
             except Exception as e:  # noqa: BLE001
                 last = e
@@ -677,6 +741,37 @@ class AsyncCheckpointUploader:
         self.errors.append(msg)
         self.log(msg)
         return False
+
+    def _prune_cloud(self, newest: int) -> None:
+        """Delete committed steps the spec's cloud retention does not keep, after a step is committed. Opt-in
+        (`checkpoint.cloud_keep_last`): with none set nothing is ever deleted from the bucket. Kept besides the newest
+        `keep_last`: every multiple of `keep_every`, every plateau and phase-boundary step (their `state.json` says), and
+        any step not yet committed. Never raises."""
+        if self.keep_last is None:
+            return
+        try:
+            steps = committed_steps(self.store, self.run_id)
+            keep = set(steps[-self.keep_last :]) | {newest} | unconfirmed_steps(self.run_id)
+            if self.keep_every:
+                keep |= {n for n in steps if n % self.keep_every == 0}
+            for n in [n for n in steps if n not in keep]:
+                if self._special(n):
+                    continue
+                delete_step(self.store, self.run_id, n)
+                self.log(f"checkpoint step-{n} deleted from the bucket (cloud_keep_last {self.keep_last})")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"cloud checkpoint pruning skipped ({e.__class__.__name__}: {e})")
+
+    def _special(self, step: int) -> bool:
+        """A plateau or phase-boundary step: the parents later voyages branch from, never pruned."""
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                f = Path(td) / "state.json"
+                self.store.download_file(f"checkpoints/{self.run_id}/step-{step}/state.json", f)
+                st = json.loads(f.read_text(encoding="utf-8"))
+            return bool(st.get("plateau") or st.get("phase_boundary"))
+        except Exception:  # noqa: BLE001 - what cannot be read is kept
+            return True
 
     def _check_sizes(self, manifest: dict, pfx: str) -> None:
         for rel, meta in manifest["files"].items():

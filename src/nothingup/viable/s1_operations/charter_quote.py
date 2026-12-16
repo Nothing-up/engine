@@ -100,8 +100,9 @@ def plan(spec: dict, prep) -> dict:
     batch_rows = max(1, int(o["batch_tokens"]) // ctx)
     tokens_per_step = batch_rows * ctx
     rid = train.run_id(spec)
-    ck = train.latest_checkpoint(rid)
-    start = int(ck.name.split("-")[1]) if ck else 0
+    from nothingup.viable.s1_operations import ckpt_home
+
+    start = ckpt_home.home_step(rid)  # this host's newest checkpoint or the bucket's newest committed one (a restart wipes the disk)
 
     # Fast path: megashard manifest-header planning (single pack, stages, or wing mix)
     ms_packs: list[tuple[str, float]] = []
