@@ -351,3 +351,55 @@ def test_a_given_back_claim_lets_the_next_alert_send(db):
     assert notifier.claim("k", now, window_s=1800, session=db) is False
     notifier.unclaim("k", session=db)
     assert notifier.claim("k", now, window_s=1800, session=db) is True
+
+
+# ------------------------------------------------------------------ the sweep's money alarm, review round 2 (H7)
+
+
+def audit_returning(ctx, listed, lapsed, **extra):
+    orphans = [int(x["id"]) for x in listed]
+    asked: list[str] = []
+    ctx.monkeypatch.setattr(ctx.s3star, "audit", lambda vast, release_orphans=False, log=print: {
+        "orphans": orphans, "released": [], "ghosts": [], "listed": listed, **extra})  # fmt: skip
+    ctx.monkeypatch.setattr(ctx.leases, "lapsed_since", lambda run_id, **k: asked.append(run_id) or lapsed.get(run_id))
+    return asked
+
+
+def test_a_warm_boxes_alarm_names_the_voyage_it_serves_and_asks_after_its_lease(swept):
+    """H7: the alarm, its `lapsed_since` and the `charter attach` hint used the instance's label, which for a box kept warm is
+    its first voyage's: the lease asked after was not the live voyage's and the hint attached the wrong run."""
+    asked = audit_returning(swept, [{"id": 7, "label": "thorp:run-a", "run_id": "run-b", "dph": 0.5, "start_date": NOW - 7200}], {"run-b": NOW - 20 * 60})
+    sweep.run_sweep(log=lambda *a: None, now=NOW)
+    assert asked == ["run-b"]
+    (msg, kw), = swept.alerts
+    assert "attach run-b" in kw["action"] and "run-a" not in kw["action"] and "--force" in kw["action"]
+
+
+def test_a_missing_start_date_does_not_silence_the_money_alarm(swept):
+    """H7: with no lease record and no `start_date` the ship was dated from `now`, so its idle time read 0 and no alarm was ever
+    raised. The hire's own start dates it."""
+    audit_returning(swept, [{"id": 8, "label": "thorp:run-b", "run_id": "run-b", "dph": 0.5, "start_date": None, "hire_started": NOW - 40 * 60}], {})
+    sweep.run_sweep(log=lambda *a: None, now=NOW)
+    assert [k["dedupe"] for _, k in swept.alerts] == ["orphan-8"] and "for 40 min" in swept.alerts[0][0]
+
+
+def test_a_start_date_that_is_not_a_number_is_not_a_sweep_error(swept):
+    audit_returning(swept, [{"id": 8, "label": "thorp:run-b", "run_id": "run-b", "dph": 0.5, "start_date": "soon", "hire_started": NOW - 40 * 60}], {})
+    out = sweep.run_sweep(log=lambda *a: None, now=NOW)
+    assert out["errors"] == [] and len(swept.alerts) == 1
+
+
+def test_a_ship_with_no_date_at_all_is_still_not_an_instant_alarm(swept):
+    audit_returning(swept, [{"id": 8, "label": "thorp:run-b", "run_id": "run-b", "dph": 0.5}], {})
+    sweep.run_sweep(log=lambda *a: None, now=NOW)
+    assert swept.alerts == []
+
+
+def test_a_failed_release_is_an_alarm_at_once_and_says_so(swept):
+    """M4: the alarm waits a quarter hour for a ship a restart may still be taking up; one the audit tried and failed to release
+    is not that."""
+    audit_returning(swept, [{"id": 7, "label": "thorp:run-a", "run_id": "run-a", "dph": 2.6, "start_date": NOW - 120}], {"run-a": NOW - 60},
+                    release_errors={7: "VastError: Vast.ai answered 503"})  # fmt: skip
+    sweep.run_sweep(log=lambda *a: None, now=NOW)
+    (msg, kw), = swept.alerts
+    assert "release FAILED: VastError: Vast.ai answered 503" in msg and kw["dedupe"] == "orphan-7"

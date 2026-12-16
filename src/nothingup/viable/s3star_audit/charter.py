@@ -83,10 +83,26 @@ def not_yet_orphan(hire: dict | None, inst: dict, now: float) -> str | None:
             left = (deadline + ORPHAN_GRACE_S - now) / 60
             return f"inside its deadline (it has {left:.0f} min to go before it is forgotten)"
         return None
-    started = float(inst.get("start_date") or 0.0)
-    if started and now - started < STRAY_MIN_AGE_S:
+    try:
+        started = float(inst.get("start_date") or 0.0)
+    except (TypeError, ValueError):
+        started = 0.0
+    if started <= 0:
+        # an instance Vast.ai lists with no start date cannot be aged: a charter may have hired it a second ago, and a release
+        # on a guess would destroy a brand-new hire. It waits for a person (`--release-orphans --force`) or for its hire to be
+        # recorded, when the deadline decides.
+        return "no hire on record and no start date to age it by: a charter may be hiring it (release it by hand if it is forgotten)"
+    if now - started < STRAY_MIN_AGE_S:
         return f"started {(now - started) / 60:.0f} min ago, with no hire on record yet: a charter may be hiring it"
     return None
+
+
+def _num(x) -> float:
+    """A number out of whatever Vast.ai or the log gave, 0.0 when it is missing or is not one."""
+    try:
+        return float(x or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -> dict:
@@ -98,8 +114,13 @@ def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -
     # s1 charter.reap_warm, releases it when its time runs out)
     now_run = {int(h["instance"]): h.get("run_id") for h in out}
     warm_ok = {int(h["instance"]) for h in out if h.get("warm") and float(h.get("warm_until") or 0) > time.time()}
-    orphans = [i for i in listed if int(i["id"]) not in warm_ok
-               and (now_run.get(int(i["id"])) or str(i["label"])[len(LABEL):]) not in sailing]  # fmt: skip
+
+    def active_run(i: dict) -> str:
+        """The voyage a ship serves now: the spend log's, and only failing that the label's (a warm box keeps its first voyage's)."""
+        return str(now_run.get(int(i["id"])) or str(i["label"])[len(LABEL):])
+
+    orphans = [i for i in listed if int(i["id"]) not in warm_ok and active_run(i) not in sailing]
+    started_of = {int(h["instance"]): h.get("started") for h in out}  # when the spend log says the ship was hired
     ids = {int(i["id"]) for i in listed}
     ghosts = [h for h in out if int(h["instance"]) not in ids]
     for g in ghosts:  # the log closed: Vast.ai no longer has it, so it costs no more
@@ -108,6 +129,7 @@ def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -
                   started=g["started"], ended=time.time(), cost=s3.cost_of(g), status="gone (found by the audit)")  # fmt: skip
     released = []
     held_back: dict[int, str] = {}
+    release_errors: dict[int, str] = {}  # a release that failed: the ship is still billing, and the next orphan is still released
     if release_orphans:
         now = time.time()
         for o in orphans:
@@ -117,22 +139,33 @@ def audit(vast, release_orphans: bool = False, log=print, force: bool = False) -
                 held_back[int(o["id"])] = why  # that was replaced, and the coordinator is about to take it up again
                 log(f"S3*: instance {o['id']} ({o['label']}) not released: {why}")
                 continue
-            vast.release(int(o["id"]))
-            started = float(hire["started"]) if hire else float(o.get("start_date") or time.time())
-            dph = float(o.get("dph_total") or (hire or {}).get("dph") or 0.0)
-            s3.record("released", instance=int(o["id"]), provider="vast", run_id=str(o["label"])[len(LABEL):], gpu=o.get("gpu_name"), dph=dph,
-                      started=started, ended=time.time(), cost=max(0.0, (time.time() - started) / 3600) * dph,
-                      status="orphan released by the audit")  # fmt: skip
-            released.append(int(o["id"]))
-            _found("orphan", int(o["id"]), str(o["label"])[len(LABEL):], "released", max(0.0, (time.time() - started) / 3600) * dph)
-            log(f"S3*: released orphan instance {o['id']} ({o['label']})")
+            oid, run = int(o["id"]), active_run(o)  # the run it serves now, not the label's (a warm box's second voyage)
+            try:
+                vast.release(oid)
+            except Exception as e:  # noqa: BLE001 - one failed release must not leave the rest billing, or skip the money alarms
+                release_errors[oid] = f"{e.__class__.__name__}: {e}"
+                log(f"S3*: RELEASE FAILED for orphan instance {oid} ({o['label']}): {release_errors[oid]}")
+                continue
+            released.append(oid)
+            try:
+                started = _num(hire["started"]) if hire else _num(o.get("start_date")) or time.time()
+                dph = _num(o.get("dph_total")) or _num((hire or {}).get("dph"))
+                cost = max(0.0, (time.time() - started) / 3600) * dph
+                s3.record("released", instance=oid, provider="vast", run_id=run, gpu=o.get("gpu_name"), dph=dph,
+                          started=started, ended=time.time(), cost=cost, status="orphan released by the audit")  # fmt: skip
+                _found("orphan", oid, run, "released", cost)
+            except Exception as e:  # noqa: BLE001 - the ship is gone; the next audit closes the spend log's line as a ghost
+                log(f"S3*: released orphan instance {oid} ({o['label']}) but could not record it: {e.__class__.__name__}: {e}")
+            log(f"S3*: released orphan instance {oid} ({o['label']})")
     folded = s3.fold_billed()  # each released hire's cost as Vast.ai billed it (12 November)
     t = s5.terms()
     return {
         "billed": folded,
-        "listed": [{"id": i["id"], "label": i["label"], "status": i.get("actual_status"), "dph": i.get("dph_total"), "start_date": i.get("start_date")} for i in listed],
+        "listed": [{"id": i["id"], "label": i["label"], "run_id": active_run(i), "status": i.get("actual_status"), "dph": i.get("dph_total"),
+                    "start_date": i.get("start_date"), "hire_started": started_of.get(int(i["id"]))} for i in listed],
         "orphans": [int(o["id"]) for o in orphans],
         "released": released,
+        "release_errors": release_errors,
         "held_back": held_back,
         "ghosts": [int(g["instance"]) for g in ghosts],
         "week_spent": s3.week_spent(),

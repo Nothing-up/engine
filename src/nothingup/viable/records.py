@@ -139,7 +139,13 @@ class SpendEvent(Base):
     columns; the rest of what was recorded (the quote, the preset, the measured rate) is `detail`."""
 
     __tablename__ = "s3_spend_events"
-    __table_args__ = (Index("spend_events_instance", "instance"), {"schema": METASYSTEM})
+    # `spend_events_provider_ref` is created by migration t7c8d9e0f1a2; without it here the next `alembic revision --autogenerate`
+    # proposes to drop it
+    __table_args__ = (
+        Index("spend_events_instance", "instance"),
+        Index("spend_events_provider_ref", "provider", "instance_ref"),
+        {"schema": METASYSTEM},
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

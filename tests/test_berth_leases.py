@@ -313,7 +313,7 @@ def test_a_hire_with_no_deadline_is_never_released_by_the_audit(monkeypatch):
 def test_a_young_stray_is_left_for_the_charter_that_is_hiring_it():
     assert s3star.not_yet_orphan(None, {"id": 9, "start_date": NOW - 120}, NOW)
     assert s3star.not_yet_orphan(None, {"id": 9, "start_date": NOW - s3star.STRAY_MIN_AGE_S - 1}, NOW) is None
-    assert s3star.not_yet_orphan(None, {"id": 9}, NOW) is None  # no start date: nothing to wait for
+    assert "no start date" in s3star.not_yet_orphan(None, {"id": 9}, NOW)  # no start date: it cannot be aged, so it is held back
 
 
 class AuditVast:

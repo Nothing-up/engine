@@ -86,15 +86,43 @@ az containerapp update \
   --image "$IMAGE_TAG" \
   --output none
 
+# --- begin: functions the tests source (tests/test_orphan_safety.py) ---
 # Voyages at sea are taken up again by the next coordinator (their berth leases lapse when this container exits, and
 # `charter attach` re-attaches each ship), so a deploy is safe mid-voyage. Say how many there are, when this shell can
-# read the database (THORP_PG and psql), so a person watching knows what to expect in the first minutes.
-if [ -n "${THORP_PG:-}" ] && command -v psql >/dev/null 2>&1; then
-  AT_SEA="$(psql "$THORP_PG" -Atc 'select count(*) from metasystem.s2_at_sea' 2>/dev/null || true)"
-  if [ -n "$AT_SEA" ] && [ "$AT_SEA" != "0" ]; then
-    echo "    ${AT_SEA} voyage(s) at sea: the new coordinator re-attaches each ship within a few minutes of starting."
+# read the database (THORP_PG, else NOTHINGUP_PG, and psql), so a person watching knows what to expect in the first minutes.
+# Never fatal, and never waits on an unreachable database.
+at_sea_notice() {
+  local url="${THORP_PG:-${NOTHINGUP_PG:-}}"
+  if [ -n "$url" ] && command -v psql >/dev/null 2>&1; then
+    local n
+    n="$(PGCONNECT_TIMEOUT=5 psql "$url" -Atc 'select count(*) from metasystem.s2_at_sea' 2>/dev/null || true)"
+    if [ -n "$n" ] && [ "$n" != "0" ]; then
+      echo "    ${n} voyage(s) at sea: the new coordinator re-attaches each ship within a few minutes of starting."
+    fi
   fi
-fi
+}
+
+# The S3* sweep job runs the same image (infra/main.bicep: ${COORD_APP}-sweep); keep it on the release too. A job that
+# does not exist yet is said and passed over; any other failure to look it up (a login that lapsed, an ARM error) stops the
+# deploy, because carrying on would leave the sweep running the old image with nothing said.
+update_sweep_job() {
+  local job="${COORD_APP}-sweep" err
+  if err="$(az containerapp job show --name "$job" --resource-group "$RESOURCE_GROUP" --output none 2>&1)"; then
+    az containerapp job update \
+      --name "$job" \
+      --resource-group "$RESOURCE_GROUP" \
+      --image "$IMAGE_TAG" \
+      --output none
+  elif printf '%s' "$err" | grep -qiE 'ResourceNotFound|could not be found|was not found'; then
+    echo "    (no ${job} job yet: deploy infra/main.bicep to create it)"
+  else
+    echo "ERROR: could not look up the ${job} job, so it was not updated to ${IMAGE_TAG}: ${err}" >&2
+    return 1
+  fi
+}
+# --- end ---
+
+at_sea_notice
 
 az containerapp update \
   --name "$COORD_APP" \
@@ -102,16 +130,7 @@ az containerapp update \
   --image "$IMAGE_TAG" \
   --output none
 
-# The S3* sweep job runs the same image (infra/main.bicep: ${COORD_APP}-sweep); keep it on the release too.
-if az containerapp job show --name "${COORD_APP}-sweep" --resource-group "$RESOURCE_GROUP" --output none 2>/dev/null; then
-  az containerapp job update \
-    --name "${COORD_APP}-sweep" \
-    --resource-group "$RESOURCE_GROUP" \
-    --image "$IMAGE_TAG" \
-    --output none
-else
-  echo "    (no ${COORD_APP}-sweep job yet: deploy infra/main.bicep to create it)"
-fi
+update_sweep_job
 
 wait_single_active_revision() {
   local app="$1"
