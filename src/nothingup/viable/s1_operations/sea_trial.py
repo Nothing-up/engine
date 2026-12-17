@@ -186,8 +186,8 @@ def _nccl_probe_script() -> str:
 def _torchrun_probe_argv(
     num_procs: int,
     *,
-    torchrun_bin: str = "/root/thorp/backend/.venv/bin/torchrun",
-    python_bin: str = "/root/thorp/backend/.venv/bin/python",
+    torchrun_bin: str = "/root/thorp/.venv/bin/torchrun",
+    python_bin: str = "/root/thorp/.venv/bin/python",
     local_addr: str = "127.0.0.1",
 ) -> list[str]:
     """Build a valid `torchrun --standalone --nproc_per_node=N --local-addr=127.0.0.1 --no-python <python> -c <probe>` argv."""
@@ -747,8 +747,10 @@ def node_check(box, rid: str, spec: dict, log=print) -> str:
     try:
         r = box.sh(node_install_cmd(), check=False, timeout=600, quiet=True)
         version = ((r.stdout or "").strip().splitlines() or [""])[-1]
-        p = box.sh(f"cd {REMOTE} && PYTHONPATH=backend backend/.venv/bin/python -c {shlex.quote(NODE_PROOF)}",
-                   check=False, timeout=120, quiet=True)  # fmt: skip
+        p = box.sh(
+            f"cd {REMOTE} && $([ -x .venv/bin/python ] && echo .venv/bin/python || echo backend/.venv/bin/python) -c {shlex.quote(NODE_PROOF)}",
+            check=False, timeout=120, quiet=True,
+        )
         proof = ((p.stdout or "").strip().splitlines() or [""])[-1]
     except Exception as e:  # noqa: BLE001
         log(f"charter: NO NODE ABOARD ({e!r}): browser_tools will fail at every reading on this box")
