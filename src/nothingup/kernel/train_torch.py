@@ -463,6 +463,7 @@ def _train_body(
         last_end = int(curriculum_ctrl.phases[-1].end_step)
         if 0 < last_end < total:
             total = last_end
+            log(f"curriculum phases cap voyage to {total} steps ({total * stream.tokens_per_step:,} tokens)")
             qat_start_step = (
                 int(total * float(qat_cfg.get("start_frac", 0.9)))
                 if isinstance(qat_cfg, dict)

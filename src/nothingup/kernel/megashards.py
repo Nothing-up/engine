@@ -827,6 +827,8 @@ class PrefetchedLoader:
 
         def worker():
             try:
+                if is_cuda and self.device is not None:
+                    torch.cuda.set_device(self.device)
                 for batch in self.stream.iter_from(self.start_step):
                     if stop.is_set() or (self.stop_step is not None and batch.step >= self.stop_step):
                         break
@@ -927,6 +929,8 @@ class RollingMegashardStream:
         min_span_tokens: int | None = None,
         max_span_tokens: int | None = None,
         short_replay_frac: float | None = None,
+        coord_rank: int | None = None,
+        coord_world_size: int | None = None,
     ):
         self.remote_store = remote_store
         self.remote_prefix = remote_prefix.strip("/")
@@ -938,6 +942,8 @@ class RollingMegashardStream:
         self.super_block_shards = max(1, int(super_block_shards))
         self.rank = int(rank)
         self.world_size = max(1, int(world_size))
+        self._coord_rank = int(rank) if coord_rank is None else int(coord_rank)
+        self._coord_world_size = max(1, self.world_size if coord_world_size is None else int(coord_world_size))
         self._barrier = barrier_fn or (lambda: None)
         self.min_span_tokens = int(min_span_tokens) if min_span_tokens is not None else None
         self.max_span_tokens = int(max_span_tokens) if max_span_tokens is not None else None
@@ -952,10 +958,16 @@ class RollingMegashardStream:
         self.tokens_per_step = self.batch_size * self.context
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._coord_dir = self.cache_dir / f".coord_{self.context}_{self.batch_size}"
         manifest_local = self.cache_dir / "manifest.json"
-        if self.rank == 0 and not manifest_local.exists():
-            key = f"{self.remote_prefix}/manifest.json" if self.remote_prefix else "manifest.json"
-            self.remote_store.download_file(key, manifest_local)
+        if self._coord_rank == 0:
+            if self._coord_dir.exists():
+                for old_marker in self._coord_dir.iterdir():
+                    old_marker.unlink(missing_ok=True)
+            self._coord_dir.mkdir(parents=True, exist_ok=True)
+            if not manifest_local.exists():
+                key = f"{self.remote_prefix}/manifest.json" if self.remote_prefix else "manifest.json"
+                self.remote_store.download_file(key, manifest_local)
         self._barrier()
         self.manifest = json.loads(manifest_local.read_text(encoding="utf-8"))
         self.dtype = np.uint16 if self.manifest["dtype"] == "uint16" else np.uint32
@@ -1094,7 +1106,7 @@ class RollingMegashardStream:
             tmp.replace(dst)
 
     def _ensure_block_async(self, bid: int) -> None:
-        if self.rank != 0 or bid < 0 or bid >= self.num_blocks:
+        if self._coord_rank != 0 or bid < 0 or bid >= self.num_blocks:
             return
         with self._prefetch_lock:
             if bid in self._prefetch_threads and self._prefetch_threads[bid].is_alive():
@@ -1110,40 +1122,92 @@ class RollingMegashardStream:
             self._prefetch_threads[bid] = th
             th.start()
 
-    def _wait_block(self, bid: int) -> None:
-        if self.rank == 0:
-            th = None
-            with self._prefetch_lock:
-                th = self._prefetch_threads.pop(bid, None)
-            if th is not None:
-                th.join()
-            if self._prefetch_errors:
-                raise self._prefetch_errors.pop(0)
-            self._download_block(bid)
-        self._barrier()
+    @staticmethod
+    def _write_marker(path: Path, text: str = "ok") -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
 
-    def _evict_block(self, bid: int) -> None:
+    def _wait_block(self, sched_idx: int, bid: int) -> None:
+        """Ensure super-block `bid` is downloaded locally before any rank memmaps it.
+
+        Coordinates ranks via atomic marker files in `cache_dir` rather than NCCL `dist.barrier()`
+        because `PrefetchedLoader` invokes `batch()` from a background thread concurrently with
+        main-thread NCCL collectives (calling NCCL from a background thread deadlocks multi-GPU runs
+        and spins GPUs at 100% during multi-GB downloads).
+        """
+        import time
+
+        ready_path = self._coord_dir / f"ready-{sched_idx}-b{bid}"
+        error_path = self._coord_dir / f"error-{sched_idx}-b{bid}"
+        if self._coord_rank == 0:
+            try:
+                th = None
+                with self._prefetch_lock:
+                    th = self._prefetch_threads.pop(bid, None)
+                if th is not None:
+                    th.join()
+                if self._prefetch_errors:
+                    raise self._prefetch_errors.pop(0)
+                self._download_block(bid)
+            except BaseException as exc:
+                if self._coord_world_size > 1:
+                    self._write_marker(error_path, f"{type(exc).__name__}: {exc}")
+                raise
+            if self._coord_world_size > 1:
+                self._write_marker(ready_path, "ok")
+        elif self._coord_world_size > 1:
+            deadline = time.monotonic() + 3600.0
+            while not ready_path.exists():
+                if error_path.exists():
+                    msg = error_path.read_text(encoding="utf-8", errors="replace").strip()
+                    raise RuntimeError(f"Rank 0 failed downloading super-block {bid}: {msg}")
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"Rank {self._coord_rank} timed out waiting for super-block {bid} (sched {sched_idx})"
+                    )
+                time.sleep(0.05)
+
+    def _evict_block(self, sched_idx: int, bid: int) -> None:
+        import time
+
         if bid < 0 or bid >= self.num_blocks:
             return
-        # Barrier ensures all ranks have closed/released memmaps of the old super-block before Rank 0 unlinks
-        self._barrier()
-        if self.rank == 0:
+        if self._coord_world_size > 1:
+            self._write_marker(self._coord_dir / f"closed-{sched_idx}-b{bid}.r{self._coord_rank}", "ok")
+            if self._coord_rank != 0:
+                return
+            deadline = time.monotonic() + 3600.0
+            while True:
+                if all(
+                    (self._coord_dir / f"closed-{sched_idx}-b{bid}.r{r}").exists()
+                    for r in range(self._coord_world_size)
+                ):
+                    break
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.05)
+        if self._coord_rank == 0:
             for sr in self._blocks[bid]:
                 p = self.cache_dir / sr["name"]
                 if p.exists():
                     p.unlink(missing_ok=True)
+            if self._coord_world_size > 1:
+                for r in range(self._coord_world_size):
+                    (self._coord_dir / f"closed-{sched_idx}-b{bid}.r{r}").unlink(missing_ok=True)
 
     def _activate_block(self, sched_idx: int) -> None:
         _, _, _, bid = self._schedule[sched_idx]
         if self._active_bid == bid:
             return
         old_bid = self._active_bid
-        self._wait_block(bid)
-        # Close old memmaps before evicting old block
+        # Close old memmaps first so every rank signals eviction cleanly before Rank 0 unlinks old shards
         self._active_mmaps = []
         self._active_bid = None
         if old_bid is not None and old_bid != bid:
-            self._evict_block(old_bid)
+            self._evict_block(sched_idx, old_bid)
+        self._wait_block(sched_idx, bid)
         self._active_mmaps = [
             np.memmap(self.cache_dir / sr["name"], dtype=self.dtype, mode="r") for sr in self._blocks[bid]
         ]
@@ -1344,6 +1408,8 @@ class MixedRollingMegashardStream:
                 min_span_tokens=min_span_tokens,
                 max_span_tokens=max_span_tokens,
                 short_replay_frac=short_replay_frac,
+                coord_rank=self.rank,
+                coord_world_size=self.world_size,
             )
             self._book_offsets.append(len(self.book_ids))
             self.book_ids.extend(f"{ws.name}:{b}" for b in st.book_ids)
@@ -1422,7 +1488,7 @@ class MixedRollingMegashardStream:
                 bid = st._active_bid
                 st._active_mmaps = []
                 st._active_bid = None
-                st._evict_block(bid)
+                st._evict_block(-1 - idx, bid)
             if self.local_cache_bytes() <= limit_bytes:
                 break
 

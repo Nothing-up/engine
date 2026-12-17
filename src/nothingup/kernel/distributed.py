@@ -536,6 +536,7 @@ class Zero1ShardedOptimizer:
         self._overlap_hooks: list = []
         self._overlap_owned: dict[str, torch.Tensor] | None = None
         self._overlap_weight: float | None = None
+        self._overlap_flush: Any = None
 
         # Hold FP32 master weights and optimizer states ONLY for this rank's owned shard
         self.master: dict[str, torch.Tensor] = {}
@@ -757,7 +758,7 @@ class Zero1ShardedOptimizer:
                             self.params[k].view(-1)[dst_lo:dst_hi].copy_(recv_buf[src_lo:src_hi])
 
     def has_overlap_handles(self) -> bool:
-        return bool(self._overlap_handles)
+        return bool(self._overlap_handles or self._overlap_flush is not None)
 
     def arm_backward_hooks(
         self, into: dict[str, torch.Tensor] | None = None, *, local_weight: float | None = None
@@ -807,6 +808,7 @@ class Zero1ShardedOptimizer:
 
         self._overlap_owned = {}
         self._overlap_handles = []
+        next_bi = [0]
 
         def _launch_bucket(bi: int) -> None:
             owner, ks = buckets[bi]
@@ -831,6 +833,20 @@ class Zero1ShardedOptimizer:
             work = dist.reduce(flat, dst=owner, op=dist.ReduceOp.SUM, async_op=True)
             self._overlap_handles.append((work, owner, ks, flat))
 
+        def _drain_ready() -> None:
+            # Strictly in deterministic bucket order across all ranks so two ranks never issue
+            # dist.reduce(..., dst=owner) in opposite order (which deadlocks NCCL).
+            while next_bi[0] < len(buckets) and remaining[next_bi[0]] == 0:
+                _launch_bucket(next_bi[0])
+                next_bi[0] += 1
+
+        def _flush_remaining() -> None:
+            while next_bi[0] < len(buckets):
+                _launch_bucket(next_bi[0])
+                next_bi[0] += 1
+
+        self._overlap_flush = _flush_remaining
+
         for k, p in self.params.items():
             if not p.requires_grad or k not in key_to_bucket:
                 continue
@@ -847,7 +863,7 @@ class Zero1ShardedOptimizer:
                     param.grad = None
                 remaining[_bi] -= 1
                 if remaining[_bi] == 0:
-                    _launch_bucket(_bi)
+                    _drain_ready()
 
             self._overlap_hooks.append(p.register_post_accumulate_grad_hook(_hook))
 
@@ -857,9 +873,13 @@ class Zero1ShardedOptimizer:
         self._overlap_hooks.clear()
 
     def _finish_overlap_grads(self, *, local_weight: float | None = None) -> dict[str, torch.Tensor] | None:
-        if not self._overlap_handles and self._overlap_owned is None:
+        if not self._overlap_handles and self._overlap_owned is None and self._overlap_flush is None:
             return None
         self._clear_overlap_hooks()
+        if self._overlap_flush is not None:
+            flush_fn = self._overlap_flush
+            self._overlap_flush = None
+            flush_fn()
         w_local = self._overlap_weight if self._overlap_weight is not None else local_weight
         denom: float | torch.Tensor
         if w_local is not None:
@@ -900,6 +920,7 @@ class Zero1ShardedOptimizer:
             self._overlap_handles.clear()
             self._overlap_owned = None
             self._overlap_weight = None
+            self._overlap_flush = None
             owned_grads = self._reduce_scatter_grads(grads, local_weight=local_weight)
         dev = next(iter(self.params.values())).device
         if owned_grads:
