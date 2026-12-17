@@ -140,6 +140,13 @@ def hermes_row(r: dict) -> str | None:
 SOURCES: list[dict] = [
     {"key": "fineweb-edu", "repo": "HuggingFaceFW/fineweb-edu", "files": "sample/10BT/*.parquet", "columns": ["text"],
      "row": text_row, "name": "FineWeb-Edu", "authors": "Hugging Face (FineWeb-Edu); the pages' own authors"},
+    # The full English web sets (17 December 2026, the English-only acquisition list): the 10BT sample above
+    # was only the pilot; these two read every parquet shard of the same ODC-By repositories.
+    {"key": "fineweb-full", "repo": "HuggingFaceFW/fineweb", "files": "data/*/*.parquet", "columns": ["text"],
+     "row": text_row, "name": "FineWeb (full)", "authors": "Hugging Face (FineWeb); the pages' own authors"},
+    {"key": "fineweb-edu-full", "repo": "HuggingFaceFW/fineweb-edu", "files": "data/*/*.parquet",
+     "columns": ["text"], "row": text_row, "name": "FineWeb-Edu (full)",
+     "authors": "Hugging Face (FineWeb-Edu); the pages' own authors"},
     {"key": "finemath", "repo": "HuggingFaceTB/finemath", "files": "finemath-4plus/*.parquet", "columns": ["text"],
      "row": text_row, "name": "FineMath 4+", "authors": "Hugging Face (FineMath); the pages' own authors"},
     # FineMath's score-3 pages (28 November, Justin: "Yes, fetch it", to fetching FineMath 3+ for the 300m's

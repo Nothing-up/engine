@@ -231,6 +231,7 @@ def bulk_sources() -> dict[str, BulkSource]:
         cybernetics,
         dolma3,
         dolma3_clean,
+        english_expansion,
         esafety,
         fadedpage,
         fomc,

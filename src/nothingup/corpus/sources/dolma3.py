@@ -254,6 +254,9 @@ class Dolma3:
 
 SOURCES = (
     Dolma3("dolma3-mix-150b", "d3mix-", "Dolma 3 Mix", MIX, ("data/*/*",), skip=("common_crawl-adult_content",)),
+    # The whole Olmo 3 mix, not the 150B sample (17 December 2026): same folders, same exclusions.
+    Dolma3("dolma3-mix-6t", "d3mix6t-", "Dolma 3 Mix (full)", "allenai/dolma3_mix-6T", ("data/*/*",),
+           skip=("common_crawl-adult_content",)),
     Dolma3("dolma3-cranemath", "d3cm-", "CraneMath", DOLMINO, ("data/cranemath/*",)),
     Dolma3("dolma3-megamatt", "d3mm-", "MegaMatt", DOLMINO, ("data/megamatt/*",)),
     Dolma3("dolma3-wiki-rcqa", "d3rc-", "Wiki to RCQA", DOLMINO, ("data/wiki_to_rcqa-part*/*",)),
