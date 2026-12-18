@@ -106,9 +106,6 @@ class Journey(Base):
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     name: Mapped[str] = mapped_column(Text)
     ship_key: Mapped[str | None] = mapped_column(Text)  # the ship, when one is named; a plan may precede it
-    harbour_key: Mapped[str | None] = mapped_column(
-        Text, ForeignKey(f"{FLEET_SCHEMA}.harbours.key", ondelete="SET NULL")
-    )
     aim: Mapped[str] = mapped_column(Text, default="", server_default="")
     status: Mapped[str] = mapped_column(Text, default="draft", server_default="draft")
     signed_by: Mapped[str | None] = mapped_column(Text)  # the harbourmaster's name
@@ -361,24 +358,6 @@ class LabRecord(Base):
 # "these things shouldn't be hardcoded, we have postgres for a reason"; "a ship has characteristics: size,
 # training content, training methodology, voyages, discoveries"). Read through thorp/ship_store.py.
 SHIP_SCHEMA = FLEET_SCHEMA  # R1 fleet viable system (was `s1` / `ship`)
-
-
-class Harbour(Base):
-    """A harbour: where ships lie, how deep it is, and who signs for the supplies that enter it."""
-
-    __tablename__ = "harbours"
-    __table_args__ = {"schema": SHIP_SCHEMA}
-
-    key: Mapped[str] = mapped_column(Text, primary_key=True)  # phaleron, piraeus, zayton
-    ordinal: Mapped[int] = mapped_column(Integer, unique=True)
-    name: Mapped[str] = mapped_column(Text, unique=True)
-    aka: Mapped[str] = mapped_column(Text, default="", server_default="")
-    lane: Mapped[str] = mapped_column(Text)  # mac, vast, or foreign
-    location: Mapped[str] = mapped_column(Text, default="", server_default="")
-    about: Mapped[str] = mapped_column(Text, default="", server_default="")
-    depth: Mapped[int | None] = mapped_column(BigInteger)  # the most parameters that may lie here; None: no bottom
-    ship_builder: Mapped[str] = mapped_column(Text, default="", server_default="")  # who builds and signs the supplies
-    foreign_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")  # outside models, not ours
 
 
 class Size(Base):

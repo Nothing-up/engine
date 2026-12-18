@@ -2,7 +2,7 @@
 
 Mounted by `nothingup.factory.server.create_app` so `nothingup.org` pages (`/library/museum`, `/library/held-out`,
 `/countries`, `/labs`, `/open-source`, `/market`, `/decisions`, `/leaderboard`, `/leaderboard/records/*`) are served
-directly from Postgres (`museum.*`, `metasystem.s4_*`, `metasystem.s5_*`, `fleet.*`).
+directly from Postgres (`library.museum_*`, `metasystem.s4_*`, `metasystem.s5_*`, `fleet.*`).
 """
 
 from __future__ import annotations
@@ -165,7 +165,6 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
                 "runs": [],
                 "queue": [],
                 "external": [],
-                "harbours": [],
                 "foreign": [],
                 "labs": [],
             }

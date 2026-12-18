@@ -349,18 +349,6 @@ class LadderQueueLine(BaseModel):
     status: str | None = None
 
 
-class LadderHarbour(BaseModel):
-    """One harbour (the training ring, the hired box), as the ladder lists it."""
-
-    model_config = ConfigDict(extra="allow")
-
-    key: str
-    ordinal: int | None = None
-    name: str | None = None
-    lane: str | None = None
-    where: str | None = None
-
-
 class LadderLab(BaseModel):
     """One outside lab on the ladder's field."""
 
@@ -380,7 +368,6 @@ class LadderResponse(BaseModel):
     runs: list[LadderRun]
     queue: list[LadderQueueLine]
     external: list[dict]
-    harbours: list[LadderHarbour]
     foreign: list[dict]
     labs: list[LadderLab]
 

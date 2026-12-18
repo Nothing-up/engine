@@ -15,13 +15,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from nothingup.kernel.errors import NotFound
 from nothingup.viable.s3_control.fitout_store import session
-from nothingup.viable.s3_control.models import (
-    Harbour,
-    Journey,
-    ShipRecord,
-    Size,
-    VoyageRecord,
-)
+from nothingup.viable.s3_control.models import Journey, ShipRecord, Size, VoyageRecord
 
 
 @functools.cache
@@ -106,42 +100,6 @@ def set_goals(preset: str, *, name: str | None = None, role: str | None = None, 
     return next(r for r in sizes() if r["preset"] == preset)
 
 
-@functools.cache
-def _harbours() -> tuple[dict, ...]:
-    from nothingup.viable import store
-
-    if store.papers():
-        return tuple(dict(r) for r in store.read_papers().get("harbours") or ())
-    with session() as s:
-        rows = s.scalars(select(Harbour).order_by(Harbour.ordinal)).all()
-        return tuple(
-            {
-                "key": h.key,
-                "ordinal": h.ordinal,
-                "name": h.name,
-                "aka": h.aka,
-                "lane": h.lane,
-                "where": h.location,
-                "about": h.about,
-                "depth": h.depth,
-                "ship_builder": h.ship_builder,
-                "foreign": bool(h.foreign_only),
-            }
-            for h in rows
-        )
-
-
-def harbours() -> list[dict]:
-    """Every harbour, shallowest first, as the dashboard and `waters.harbour_for` read it. `foreign` is
-    always present: a store's papers row from before the flag is ours, not a foreign harbour."""
-    return [{**dict(h), "foreign": bool(h.get("foreign"))} for h in _harbours()]
-
-
-def harbour(key: str) -> dict | None:
-    h = next((dict(h) for h in _harbours() if h["key"] == key), None)
-    return {**h, "foreign": bool(h.get("foreign"))} if h else None
-
-
 def journeys() -> list[dict]:
     """Every journey as its nested plan: `pretraining` (outbound) and `posttraining` (the return)."""
     with session() as s:
@@ -174,7 +132,6 @@ def _journey_payload(j: Journey) -> dict:
         "key": j.key,
         "name": j.name,
         "ship_key": j.ship_key,
-        "harbour_key": j.harbour_key,
         "aim": j.aim,
         "status": j.status,
         "signed_by": j.signed_by,

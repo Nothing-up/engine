@@ -43,7 +43,7 @@ def _museum_from_pg() -> dict[str, Any]:
             for r in s.execute(
                 text(
                     "select key, ordinal, kind, name, blurb, description, year_from, year_to, sealed, country "
-                    "from museum.wings order by ordinal"
+                    "from library.museum_wings order by ordinal"
                 )
             ).mappings()
         ]
@@ -53,7 +53,7 @@ def _museum_from_pg() -> dict[str, Any]:
                 text(
                     "select key, ordinal, title, register, inscribed, year_from, year_to, dates, medium, "
                     "languages, countries, lenders, themes, label, significance, conservation, access, note, sources "
-                    "from museum.exhibits order by ordinal"
+                    "from library.museum_exhibits order by ordinal"
                 )
             ).mappings()
         ]
@@ -62,7 +62,7 @@ def _museum_from_pg() -> dict[str, Any]:
             for r in s.execute(
                 text(
                     "select key, ordinal, name, city, country, country_name, kind, site, about "
-                    "from museum.lenders order by ordinal"
+                    "from library.museum_lenders order by ordinal"
                 )
             ).mappings()
         ]
@@ -489,7 +489,6 @@ def _ladder_from_pg() -> dict[str, Any]:
         rungs = []
     runs: list[dict[str, Any]] = []
     queue: list[dict[str, Any]] = []
-    harbours: list[dict[str, Any]] = []
     labs: list[dict[str, Any]] = []
     with _session() as s:
         try:
@@ -511,15 +510,6 @@ def _ladder_from_pg() -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             queue = []
         try:
-            harbours = [
-                dict(r)
-                for r in s.execute(
-                    text("select key, ordinal, name, lane, where_text as where from fleet.harbours order by ordinal")
-                ).mappings()
-            ]
-        except Exception:  # noqa: BLE001
-            harbours = []
-        try:
             labs = [
                 {"key": r["key"], "name": r["name"], "flag": r["country"]}
                 for r in s.execute(
@@ -533,7 +523,6 @@ def _ladder_from_pg() -> dict[str, Any]:
         "runs": runs,
         "queue": queue,
         "external": [],
-        "harbours": harbours,
         "foreign": [],
         "labs": labs,
     }
@@ -1117,4 +1106,3 @@ def _decision_one_from_pg(slug: str) -> dict[str, Any] | None:
             {"s": slug},
         ).mappings().first()
     return dict(row) if row else None
-
