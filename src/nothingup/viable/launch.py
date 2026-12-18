@@ -540,14 +540,8 @@ def unsign(param: str, classes: list[str] | None = None) -> bool:
 
 # ---- what the store and the ledger say
 def _goals() -> tuple[list[dict], bool]:
-    """Every goal with its verdict, from the store. The goals are rows there and nowhere else (13 November), so a
-    store that is down gives none, and the second value says so."""
-    try:
-        from nothingup.viable import expedition_goals
-
-        return expedition_goals.read(), True
-    except Exception:  # noqa: BLE001  no store: no goals to show
-        return [], False
+    """Expedition goals are retired; the charter page has none to show."""
+    return [], True
 
 
 def _draft() -> tuple[str, list[str]]:

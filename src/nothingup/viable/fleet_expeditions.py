@@ -66,10 +66,7 @@ class Expedition:
     # finish before a learning ship sails, then the ships themselves (9 November, Justin: "the expedition
     # page should list the ship launching order and the things like spying on Qwen3")
     plan: tuple[dict, ...] = ()
-    # The goals are not stated here: they are rows in `fleet.expedition_goals` (13 November, Justin: "shouldn't it be
-    # going straight to postgres?"), written with `thorp goals add` and read through thorp/expedition_goals.py. A
-    # new expedition may still pass them, {"text", "detail", "why"}, to seed its rows once; after that the store owns
-    # them, and a sync never touches a goal it holds.
+    # Goals are retired with the expedition tables; this field stays for older readers only.
     goals: tuple[dict, ...] = ()
 
 

@@ -856,45 +856,8 @@ def _reach_index_from_pg() -> dict[str, Any]:
 
 
 def _model_approaches_from_pg() -> dict[str, Any]:
-    from sqlalchemy import text
-
-    with _session() as s:
-        rows = list(
-            s.execute(
-                text(
-                    "select model_id, model_name, lab_key, country, params, url, role, note, "
-                    "goal_id, goal_text, goal_status, expedition_key, expedition_name "
-                    "from metasystem.s4_model_approaches"
-                )
-            ).mappings()
-        )
-    grouped: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        mid = str(r["model_id"])
-        entry = grouped.setdefault(
-            mid,
-            {
-                "model_id": r["model_id"],
-                "name": r["model_name"],
-                "lab_key": r["lab_key"],
-                "country": r["country"] or "",
-                "params": r["params"],
-                "url": r["url"] or "",
-                "approaches": [],
-            },
-        )
-        entry["approaches"].append(
-            {
-                "role": r["role"],
-                "note": r["note"],
-                "goal_id": r["goal_id"],
-                "goal_text": r["goal_text"],
-                "goal_status": r["goal_status"],
-                "expedition_key": r["expedition_key"],
-                "expedition_name": r["expedition_name"],
-            }
-        )
-    return {"models": list(grouped.values())}
+    """Expedition goals are retired, so there are no goal-linked model approaches to show."""
+    return {"models": []}
 
 
 def _model_market_from_pg() -> dict[str, Any]:

@@ -14,7 +14,7 @@ import json
 import sys
 
 from nothingup.kernel import paths
-from nothingup.viable import expedition_goals, fleet
+from nothingup.viable import fleet
 
 FT = "eval/hole-cards-unseen/bpb_mean_en"
 
@@ -295,7 +295,7 @@ def summary(key: str) -> dict:
         "learned": v.learned,
         "next_steps": list(v.next_steps),
         "plan": list(getattr(v, "plan", ())),
-        "goals": expedition_goals.stated(v.key),
+        "goals": [],
         "runs": [run_summary(r, v, pre) for r in runs],
         "stars": list(v.stars),
     }

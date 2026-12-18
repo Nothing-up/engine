@@ -171,8 +171,8 @@ def _compute_expedition_states() -> dict[str, str]:
     """The six-state value from the helm and the queue (not the declared status): 'at sea' (its voyage
     holds the helm: at most one), 'under way' (voyages queued), and otherwise its declared state:
     'home' (done), 'in port' (planned), 'paused', or 'awaiting orders' (declared running with nothing at
-    sea and nothing queued: stalled, or finished and not yet closed). The coordinator writes this into
-    fleet.expedition_status; the pages read that column."""
+    sea and nothing queued: stalled, or finished and not yet closed). Computed in memory now the
+    expedition tables are retired."""
 
     from nothingup.viable import fleet
 
@@ -219,26 +219,13 @@ def _compute_expedition_states() -> dict[str, str]:
 
 
 def refresh_expedition_states() -> dict[str, str]:
-    """Compute the states and write them to fleet.expedition_status: the coordinator's one write."""
-    from nothingup.viable import expedition_goals, expedition_status
-
-    states = _compute_expedition_states()
-    expedition_status.write(states)
-    # the goals are rows too (11 November): the words come from fleet.py on every refresh, the
-    # verdicts in the store are kept
-    with contextlib.suppress(Exception):  # a fresh store before the migration still shows states
-        expedition_goals.sync()
-    return states
+    """Compute the states from the helm and queue (kept in memory now the expedition tables are retired)."""
+    return _compute_expedition_states()
 
 
 def expedition_states() -> dict[str, str]:
-    """The stored column, one row per expedition; a fresh or partial table is filled once."""
-    from nothingup.viable import expedition_status, fleet
-
-    stored = expedition_status.read()
-    if set(stored) != set(fleet.EXPEDITIONS):
-        return refresh_expedition_states()
-    return stored
+    """The current states, computed from the helm and queue."""
+    return _compute_expedition_states()
 
 
 def _sailing_without_helm(name: str) -> bool:
@@ -806,4 +793,3 @@ def site_language() -> dict:
     """The language the site speaks (S5, policy 'language'): the choice, who made it, and what translates what the
     shipped files do not hold (PLaMo, in the visitor's browser, when the reader asks)."""
     return {}
-

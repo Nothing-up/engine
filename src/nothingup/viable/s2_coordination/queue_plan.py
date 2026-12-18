@@ -12,7 +12,6 @@ Inside it the queue's lines are read from the store directly, and the command lo
 
 from __future__ import annotations
 
-import contextlib
 import json
 import re
 import time
@@ -129,7 +128,7 @@ def plan() -> dict:
     intelligence audit, which is its own item type (`kind: "intelligence"`, 12 November)."""
     import yaml
 
-    from nothingup.viable import expedition_goals, fleet
+    from nothingup.viable import fleet
 
     root = paths.ROUTER
     all_runs = ledger_read.runs_rows()
@@ -373,9 +372,6 @@ def plan() -> dict:
              "spec": spec_path, "detail": spec_detail(spec, run)}
         r["goal_id"] = sea_goal_by_name.get(name)
         r["lane"] = sea_lane_by_name.get(name) or ("vast" if (spec.get("model") or {}).get("backend") == "torch" else "mac")
-        if not r["goal_id"] and spec_path:  # a voyage sailed outside the queue: its spec's own `goal:`
-            with contextlib.suppress(yaml.YAMLError):  # a spec file that does not parse names no goal
-                r["goal_id"] = expedition_goals.goal_of_spec(spec_path)
         est, source = times.estimate(name, spec)
         h = hire_of.get(name)
         if name in charter_sea:
@@ -676,14 +672,6 @@ def plan() -> dict:
         r["starts_in_min"] = round(start - now)
         r["at_least"] = unknown[lane]
         rows.append(r)
-    # each line's goal in words, for its card (12 November): what it serves and in which expedition
-    from nothingup.viable import expedition_goals as _eg
-
-    words = {g["goal_id"]: {"id": g["goal_id"], "text": g["text"], "status": g["status"], "expedition": g["expedition_key"],
-                            "expedition_name": g["name"]} for g in _eg.read()}
-    for r in rows:
-        if r.get("goal_id") in words:
-            r["serves"] = words[r["goal_id"]]
     # the purser's latest call on each queued line, as the coordinator kept it (metasystem.s3_allocations, 12 November):
     # its waters, the class abroad, both homecomings, the cost and the reason in words
     for r in rows:
@@ -709,4 +697,3 @@ def plan() -> dict:
     return {"rows": rows, "hours_left": round((end - now) / 60, 1), "without_a_time": without_a_time,
             "purser": {"mode": purser_mode, "foreign_expeditions": abroad, "called_foreign": len(foreign)},
             "lanes": lanes_out}
-

@@ -356,8 +356,7 @@ def expedition_of_spec(spec: dict) -> str | None:
 
 
 def unknown_expedition(spec: dict) -> str | None:
-    """Why a spec's `expedition:` is refused (None when it names none, or one that exists): it must be a key of
-    EXPEDITIONS or a row of fleet.expeditions."""
+    """Why a spec's `expedition:` is refused (None when it names none, or one exists): it must be a key of EXPEDITIONS."""
     e = (spec or {}).get("expedition")
     if e is None:
         return None
@@ -365,16 +364,6 @@ def unknown_expedition(spec: dict) -> str | None:
         return f"expedition: {e!r} is not an expedition key"
     if e.strip() in EXPEDITIONS:
         return None
-    try:
-        from sqlalchemy import text
-
-        from nothingup.viable import store
-
-        with store.session() as s:
-            if s.execute(text("select 1 from fleet.expeditions where key = :k"), {"k": e.strip()}).first():
-                return None
-    except Exception:  # noqa: BLE001  (no store: the code's list is the authority)
-        pass
     return f"names expedition {e.strip()!r}, which does not exist (have: {', '.join(sorted(EXPEDITIONS))})"
 
 

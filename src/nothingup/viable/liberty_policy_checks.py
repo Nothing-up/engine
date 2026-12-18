@@ -474,7 +474,7 @@ def _charter_required(spec: dict) -> list[str]:
 
 def _pre_registered(spec: dict) -> list[str]:
     """An operation's voyages belong to an expedition written up in the decision book before they sail: the one the
-    spec names outright (`expedition:`, which must exist: fleet.EXPEDITIONS or fleet.expeditions), else its label's."""
+    spec names outright (`expedition:`, which must exist in fleet.EXPEDITIONS), else its label's."""
     from nothingup.viable import fleet
 
     why = fleet.unknown_expedition(spec)
@@ -780,4 +780,3 @@ def _no_spec_check(spec: dict) -> list[str]:
     """A policy over who edits the queue, not over a voyage's spec: the gate finds nothing to refuse in a spec
     (queue_store.authorise enforces it)."""
     return []
-
