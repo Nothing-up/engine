@@ -140,11 +140,12 @@ def class_charters(size: str, version: int | None = None) -> dict:
     # what the expedition's master charter names for this size (15 November: "I want to see what the current charter
     # says" — the 0.1 in the select is the expedition's version, not a 300k charter version)
     sails = store.rows(
-        "select expedition_version, charter_version from fleet.launch_charters where size = :s order by expedition_version desc",
+        "select charter_version from fleet.runs where charter_key = :s and charter_version is not null "
+        "order by started desc nulls last, run_id desc limit 1",
         s=size,
     )
     d["charter_versions"] = {
-        "sails": [{"expedition": r["expedition_version"], "version": r["charter_version"]} for r in sails],
+        "sails": [{"expedition": "latest", "version": r["charter_version"]} for r in sails],
         "current": cur, "viewing": view, "against": reading["against"],
         "versions": [{**{k: _iso(x[k]) for k in ("version", "parent", "status", "note", "label", "made_by", "made_at")},
                       "voyages": S.voyages_on(size, x["version"]), "arms": len(S.arms(size, x["version"]))} for x in versions],
@@ -496,15 +497,6 @@ def post_clear_signatures(body: dict) -> dict:
     version = int(body["version"])
     n = S.clear_signatures(size, version)
     return {"size": size, "version": version, "cleared": n}
-
-
-@_guard
-def post_sails(body: dict) -> dict:
-    """Name the charter version the expedition's master charter sails at this size (Justin's words)."""
-    size = _need(body, "size", "name the size")
-    ver = int(body["version"])
-    A.set_sails(size, ver, str(body.get("said") or ""))
-    return {"size": size, "sails": ver}
 
 
 @_guard

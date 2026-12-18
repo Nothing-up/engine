@@ -320,9 +320,12 @@ def import_locked_design(
 
 
 def database_has_launch_rows() -> bool:
-    """Whether migration c1h4r7e8n9f0 has been applied. Until it has, there are no launch rows to launch from,
-    so charters are rendered and checked as before."""
-    row = store.one("select to_regclass('fleet.launch_rows') is not null as there")
+    """Whether the launch fields have been folded into fleet.runs. Until they have, charters are rendered
+    and checked as before."""
+    row = store.one(
+        "select exists(select 1 from information_schema.columns "
+        "where table_schema = 'fleet' and table_name = 'runs' and column_name = 'spec_sha1') as there"
+    )
     return bool(row and row["there"])
 
 
@@ -359,13 +362,16 @@ def create_launch_row(
         raise RuntimeError(f"create_launch_row returned no row for {size} v{version} stage {stage_ordinal}")
     if isinstance(row.get("spec"), str):
         row["spec"] = json.loads(row["spec"])
+    row["stage"] = row.get("charter_stage")
     return row
 
 
 def launch_row(launch_id: str) -> dict | None:
-    row = store.one("select * from fleet.launch_rows where launch_id = :id", id=launch_id)
+    row = store.one("select * from fleet.runs where launch_id = :id", id=launch_id)
     if row and isinstance(row.get("spec"), str):
         row["spec"] = json.loads(row["spec"])
+    if row:
+        row["stage"] = row.get("charter_stage")
     return row
 
 

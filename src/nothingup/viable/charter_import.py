@@ -333,10 +333,6 @@ def _round_trips(a: dict, b: dict) -> bool:
 def write(rep: Report, *, made_by: str = "charter_import") -> int:
     """Make version 1 current with the report's values, set each round-tripping arm's version and delta, and name it for
     the expedition. Refuses a size that already has versions or whose base does not round-trip."""
-    from sqlalchemy import text
-
-    from nothingup.viable import store
-
     if rep.problems:
         raise ValueError("; ".join(rep.problems))
     if S.latest_version(rep.size) is not None:
@@ -346,10 +342,6 @@ def write(rep: Report, *, made_by: str = "charter_import") -> int:
     for a in rep.arms:
         if a.ok:
             S.set_arm_version(rep.size, a.key, n, a.delta, a.seeds)
-    with store.session() as s:
-        s.execute(text("insert into fleet.launch_charters (expedition_version, size, charter_version) values (:e, :s, :v) "
-                       "on conflict (expedition_version, size) do update set charter_version = excluded.charter_version"),
-                  {"e": EXPEDITION, "s": rep.size, "v": n})
     rep.version = n
     return n
 

@@ -151,24 +151,24 @@ def test_stage_launch_rows_are_generated_locked_and_run_bound(pg_url) -> None:
                     {"k": key},
                 ).mappings().one()
                 assert row3["parent_checkpoint"] == "stage-one"
-                assert row3["spec"]["seeded_from"] == {"run": "stage-one"}
+                assert row3["spec"]["seeded_from"] == {"run": f"{key}@c1-s1-base-s42"}
                 assert row3["launch_id"] != launch_id
 
                 _refuses(
                     c,
                     "launch rows are immutable",
                     lambda: c.execute(
-                        text("update fleet.launch_rows set seed=99 where launch_id=:i"), {"i": launch_id}
+                        text("update fleet.runs set seed=99 where launch_id=:i"), {"i": launch_id}
                     ),
                 )
                 _refuses(
                     c,
-                    "created only by",
+                    "create_launch_row",
                     lambda: c.execute(
                         text(
-                            "insert into fleet.launch_rows (launch_id,run_id,charter_key,charter_version,stage,"
-                            "variant,seed,spec,spec_sha1) values "
-                            "('x','x',:k,1,1,'base',1,'{}'::jsonb,'x')"
+                            "insert into fleet.runs (run_id,name,status,charter_key,charter_version,"
+                            "charter_stage,launch_id) values "
+                            "('x','x','running',:k,1,1,'x')"
                         ),
                         {"k": key},
                     ),
@@ -182,10 +182,10 @@ def test_stage_launch_rows_are_generated_locked_and_run_bound(pg_url) -> None:
                 )
                 c.execute(
                     text(
-                        "insert into fleet.runs (run_id,name,spec_json,status,charter_key,charter_version,"
-                        "charter_stage,launch_id) values (:r, 'generated run', :s, 'running', :k, 1, 1, :l)"
+                        "update fleet.runs set name='generated run', spec_json=:s, status='running' "
+                        "where run_id=:r"
                     ),
-                    {"r": launch_id, "k": key, "l": launch_id, "s": json.dumps(row["spec"])},
+                    {"r": launch_id, "s": json.dumps(row["spec"])},
                 )
                 legacy_flag = c.execute(
                     text("select legacy from fleet.runs where run_id=:r"), {"r": launch_id}

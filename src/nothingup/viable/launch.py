@@ -551,17 +551,21 @@ def _draft() -> tuple[str, list[str]]:
 
 
 def sailed_versions() -> dict[str, int]:
-    """The charter version this expedition sails at each size (`fleet.launch_charters`); none where the store has none or cannot be
-    read."""
+    """The charter version the latest run of each size sailed under (`fleet.runs`); empty when the store is unavailable."""
     from sqlalchemy import text
 
     from nothingup.viable import store
 
     try:
         with store.session() as s:
-            rows = s.execute(text("select size, charter_version from fleet.launch_charters where expedition_version = :e"),
-                             {"e": VERSION}).all()
-        return {size: int(v) for size, v in rows}
+            rows = s.execute(
+                text(
+                    "select distinct on (charter_key) charter_key, charter_version from fleet.runs "
+                    "where charter_key is not null and charter_version is not null "
+                    "order by charter_key, started desc nulls last, run_id desc"
+                )
+            ).all()
+        return {str(size): int(v) for size, v in rows}
     except Exception:  # noqa: BLE001  no store, or not yet migrated: the charter is read from the draft fitouts, as it was
         return {}
 
@@ -709,7 +713,7 @@ def payload(detail: Callable[[dict], dict]) -> dict:
     except Exception:  # noqa: BLE001  no store: the charter reads unsigned, and says so
         signed, store_up = {}, False
 
-    # ---- the charter: each class's column is the charter version the expedition sails (fleet.launch_charters), rendered
+    # ---- the charter: each class's column is the charter version its latest run sailed under (fleet.runs), rendered
     cols, details, sails = charter_details(detail, specs, draft)
     values = charter_values(details)
     signed = merge_signatures(signed, charter_signatures(sails, values), sails)

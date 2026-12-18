@@ -483,22 +483,6 @@ def snapshot(size: str, *, label: str, note: str = "", made_by: str = "charter s
                           made_by=made_by, status="draft", label=label)
 
 
-def set_sails(size: str, version: int, said: str, expedition: str | None = None) -> None:
-    """Name the charter version an expedition sails at a size (`fleet.launch_charters`): the master charter's column for that size is
-    read from it. Justin's call, so his words are required."""
-    from sqlalchemy import text
-
-    from nothingup.viable import launch, store
-
-    if not (said or "").strip():
-        raise PermissionError("which version the expedition sails is Justin's call: --said \"<his words>\"")
-    S.version_row(size, version)
-    with store.session() as s:
-        s.execute(text("insert into fleet.launch_charters (expedition_version, size, charter_version) values (:e, :s, :v) "
-                       "on conflict (expedition_version, size) do update set charter_version = excluded.charter_version"),
-                  {"e": expedition or launch.VERSION, "s": size, "v": version})
-
-
 def sign_value(size: str, version: int, param: str, said: str) -> None:
     if not (said or "").strip():
         raise PermissionError("a signature is Justin's: --said \"<his words>\"")
@@ -572,12 +556,6 @@ def add_parsers(sub) -> None:
     size(s)
     s.add_argument("--to", type=int, required=True)
     s.set_defaults(fn=_cmd_rebase)
-    s = sub.add_parser("sails", help="name the charter version the expedition sails at a size (Justin's call)")
-    size(s)
-    s.add_argument("version", type=int)
-    s.add_argument("--said", default="")
-    s.add_argument("--expedition", default=None)
-    s.set_defaults(fn=lambda a: (set_sails(a.size, a.version, a.said, a.expedition), print(f"the expedition sails the {a.size} charter's version {a.version}"))[0])
     s = sub.add_parser("sign", help="sign one value of a version")
     size(s)
     s.add_argument("param")

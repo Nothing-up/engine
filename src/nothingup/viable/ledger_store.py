@@ -30,6 +30,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     Text,
     case,
     delete,
@@ -135,6 +136,16 @@ class Run(Base):
     # and every run must still read and write there
     charter_stage: Mapped[int | None] = mapped_column(Integer, deferred=True)
     launch_id: Mapped[str | None] = mapped_column(Text, deferred=True)
+    # folded in from fleet.launch_rows: the immutable launch snapshot on the run itself
+    variant: Mapped[str | None] = mapped_column(Text, deferred=True)
+    seed: Mapped[int | None] = mapped_column(Integer, deferred=True)
+    parent_checkpoint: Mapped[str | None] = mapped_column(Text, deferred=True)
+    token_cap: Mapped[int | None] = mapped_column(BigInteger, deferred=True)
+    spend_cap: Mapped[float | None] = mapped_column(Numeric(14, 2), deferred=True)
+    spec: Mapped[object | None] = mapped_column(JSONB, deferred=True)
+    spec_sha1: Mapped[str | None] = mapped_column(Text, deferred=True)
+    created_at: Mapped[object | None] = mapped_column(DateTime(timezone=True), deferred=True)
+    created_by: Mapped[str | None] = mapped_column(Text, deferred=True)
     legacy: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", deferred=True)
     ship_base_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey(f"{SCHEMA}.ship_bases.id", ondelete="SET NULL"), nullable=True
@@ -317,26 +328,9 @@ def tables() -> list:
 # and, in the dual-write phase, the recorder)
 
 
-def _bind_launch(s, row: dict) -> None:
-    """A run launched from a launch row has that row's id. Its charter, version and stage come from the row, for
-    the foreign keys and the new-run CHECK: the stored spec text cannot say, since `chartered` is not hashed."""
-    for key in ("charter_stage", "launch_id"):
-        if row.get(key) is None:
-            row.pop(key, None)
-    if not row.get("run_id") or not _table(s, "fleet.launch_rows"):
-        return
-    got = s.execute(
-        text("select charter_key, charter_version, stage, launch_id from fleet.launch_rows where launch_id = :id"),
-        {"id": row["run_id"]},
-    ).first()
-    if got:
-        row["charter_key"], row["charter_version"], row["charter_stage"], row["launch_id"] = got
-
-
 def put_run(s, row: dict) -> None:
     """Upsert a runs row: a later call fills only the columns it carries (as SQLite's coalesce-on-conflict)."""
     row = {k: row.get(k) for k in (*RUN_COLUMNS, "ship_base_id", "licence_track")}
-    _bind_launch(s, row)
     row["spec_sha"] = row.get("spec_sha") or row.get("run_id")
     if not row.get("yard_id"):
         try:
