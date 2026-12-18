@@ -289,7 +289,7 @@ class DataSpec(SpecModel):
         hashed=False,
         description="Optional custom domain note when 'other' is selected on the Bench.",
     )
-    # Logged-in user or community-shared HF shard pipeline pack IDs (`fleet.content_pipelines`).
+    # Logged-in user or community-shared HF shard pipeline pack IDs (`public.content_pipelines`).
     user_packs: list[str] | None = spec_field(
         None,
         tier=TIER_BEGINNER,

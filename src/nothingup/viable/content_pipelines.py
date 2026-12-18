@@ -1,4 +1,4 @@
-"""User-authored content & regional domain pipelines -> Hugging Face shard buckets (`fleet.content_pipelines`).
+"""User-authored content & regional domain pipelines -> Hugging Face shard buckets (`public.content_pipelines`).
 
 Enables logged-in builders to create regional or custom domain corpora (for example replacing Nothing Up's
 Australian-centric defaults with a **US Healthcare** pack drawing on OpenFDA, ClinicalTrials.gov, PubMed Central OA,
@@ -698,7 +698,7 @@ def _sync_pg(record: dict[str, Any]) -> None:
             s.execute(
                 text(
                     """
-                    INSERT INTO fleet.content_pipelines (
+                    INSERT INTO public.content_pipelines (
                         pipeline_id, owner_username, slug, name, template_id, vertical, region, wing,
                         licence_id, visibility, target_sizes, custom_hf_uri, sources, status, stats,
                         shard_manifests, error, updated_at, last_run_at
@@ -724,7 +724,7 @@ def _sync_pg(record: dict[str, Any]) -> None:
                         shard_manifests = EXCLUDED.shard_manifests,
                         error = EXCLUDED.error,
                         updated_at = now(),
-                        last_run_at = COALESCE(EXCLUDED.last_run_at, fleet.content_pipelines.last_run_at)
+                        last_run_at = COALESCE(EXCLUDED.last_run_at, public.content_pipelines.last_run_at)
                     """
                 ),
                 {
@@ -762,7 +762,7 @@ def list_pipelines(owner: str | None) -> dict[str, Any]:
             if owner:
                 rows = (
                     s.execute(
-                        text("SELECT * FROM fleet.content_pipelines WHERE owner_username = :o ORDER BY updated_at DESC"),
+                        text("SELECT * FROM public.content_pipelines WHERE owner_username = :o ORDER BY updated_at DESC"),
                         {"o": owner},
                     )
                     .mappings()
@@ -772,7 +772,7 @@ def list_pipelines(owner: str | None) -> dict[str, Any]:
             s_rows = (
                 s.execute(
                     text(
-                        "SELECT * FROM fleet.content_pipelines "
+                        "SELECT * FROM public.content_pipelines "
                         "WHERE visibility = 'shared' AND status = 'sharded' ORDER BY updated_at DESC LIMIT 50"
                     )
                 )
@@ -823,7 +823,7 @@ def get_pipeline(pipeline_id: str, *, caller_username: str | None) -> dict[str, 
         with store.session() as s:
             r = (
                 s.execute(
-                    text("SELECT * FROM fleet.content_pipelines WHERE pipeline_id = :p"),
+                    text("SELECT * FROM public.content_pipelines WHERE pipeline_id = :p"),
                     {"p": pid},
                 )
                 .mappings()
@@ -1160,7 +1160,7 @@ def delete_pipeline(owner: str, pipeline_id: str) -> dict[str, Any]:
     try:
         with store.session() as s:
             s.execute(
-                text("DELETE FROM fleet.content_pipelines WHERE pipeline_id = :p AND owner_username = :o"),
+                text("DELETE FROM public.content_pipelines WHERE pipeline_id = :p AND owner_username = :o"),
                 {"p": pipeline_id, "o": owner},
             )
     except Exception:  # noqa: BLE001

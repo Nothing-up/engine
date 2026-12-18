@@ -516,21 +516,6 @@ class BacklogItem(Base):
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class Crowning(Base):
-    """S1: a ship crowned its size's version n (Nothing Up 9m v2): the ship, its chaining lift, when. Was
-    thorp-versions.json. A version rises only when a new ship beats the last by more than the noise."""
-
-    __tablename__ = "crownings"
-    __table_args__ = (Index("crownings_ship", "ship_key"), {"schema": FLEET})
-
-    preset: Mapped[str] = mapped_column(Text, primary_key=True)
-    v: Mapped[int] = mapped_column(Integer, primary_key=True)
-    ship_key: Mapped[str] = mapped_column(Text)
-    ship: Mapped[str] = mapped_column(Text)
-    chaining_lift: Mapped[float] = mapped_column(Float)
-    crowned: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-
-
 class StoreList(Base):
     """S1: a ship's store, frozen (scripts/make_stores.py): the list it is, its books and tokens, how it was ranked,
     the list's content hash (the stores rule refuses a store changed since). Was stores.json."""
