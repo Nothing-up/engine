@@ -519,6 +519,22 @@ LICENCES_SEED: tuple[LicenceDef, ...] = (
         nuances="Database attribution licence (FineWeb-Edu, FineMath): explicitly permits commercial model training and deployment provided database attribution is published.",
     ),
     LicenceDef(
+        id="cdla-sharing-1.0",
+        spdx="CDLA-Sharing-1.0",
+        name="Community Data License Agreement - Sharing - 1.0",
+        short_label="CDLA-Sharing 1.0",
+        reader_label="CDLA-Sharing 1.0 (credit, share alike)",
+        commercial_allowed=True,
+        requires_attribution=True,
+        share_alike=True,
+        no_derivatives=False,
+        kindle_redistributable=False,
+        readable_on_site=True,
+        posture="commercial_attributed",
+        url="https://cdla.io/sharing-1-0/",
+        nuances="Topical-Chat's Community Data License Agreement: commercial use permitted with credit; shared adaptations stay under CDLA-Sharing 1.0.",
+    ),
+    LicenceDef(
         id="w3c-software-and-document",
         spdx="W3C-20150513",
         name="W3C Software and Document Notice and License",
@@ -1233,7 +1249,8 @@ SOURCE_DEFAULT_LICENCE: dict[str, str] = {
     "taught-health": "apache-2.0",
     # Cuneiform, Trove, gated & utility sources (reconciled so every registered bulk source has a canonical posture)
     "cdli": "public-domain",
-    "etcsl": "noncommercial-archive",  # Oxford ETCSL: free for research and teaching
+    "etcsl": "cc-by-nc-sa",  # Oxford ETCSL: CC BY-NC-SA 3.0, research and teaching only
+    "annomi": "pending-legal-read",  # repository ships no license; transcript rights need a legal read
     "trove": "pending-legal-read",     # NLA API terms (research-only / non-commercial)
     "institutional-books": "pending-legal-read",
     "folder": "unprovenanced",

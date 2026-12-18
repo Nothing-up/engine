@@ -102,6 +102,21 @@ def test_english_expansion_sources_have_a_home():
     assert "dolma3-mix-6t" in library_tree.DOLMA_SOURCES
 
 
+def test_cdla_sharing_and_unrecorded_archive_defaults():
+    from nothingup.corpus import licences
+
+    cdla = licences.LICENCES_BY_ID["cdla-sharing-1.0"]
+    assert cdla.posture == "commercial_attributed"
+    assert cdla.commercial_allowed is True
+    assert cdla.requires_attribution is True
+    assert cdla.share_alike is True
+    assert "cdla-sharing-1.0" in licences.GROUP_MEMBERS_SEED["commercial"]
+    assert "cdla-sharing-1.0" in licences.GROUP_MEMBERS_SEED["research"]
+    assert "cdla-sharing-1.0" not in licences.GROUP_MEMBERS_SEED["commercial_clean"]
+    assert licences.SOURCE_DEFAULT_LICENCE["etcsl"] == "cc-by-nc-sa"
+    assert licences.SOURCE_DEFAULT_LICENCE["annomi"] == "pending-legal-read"
+
+
 def test_subject_classifier_places_textbooks_and_local_lessons():
     cases = [
         ("Calculus Volume 1", "OpenStax", "openstax-calc-1", "skills/mathematics/maths-textbooks"),
