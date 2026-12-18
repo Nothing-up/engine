@@ -146,7 +146,12 @@ def upgrade() -> None:
                 COALESCE(m.elem->>'text', m.elem->>'content', '') AS content,
                 NULLIF(m.elem->>'model', '') AS model,
                 NULLIF(m.elem->>'step', '') AS step,
-                NULLIF(m.elem->>'reasoning', '') AS reasoning,
+                -- The console's message type calls this field `thinking`; older messages
+                -- use `reasoning`.  Read both or the backfill throws the text away.
+                COALESCE(
+                    NULLIF(m.elem->>'reasoning', ''),
+                    NULLIF(m.elem->>'thinking', '')
+                ) AS reasoning,
                 CASE WHEN jsonb_typeof(m.elem->'meta') = 'object' THEN m.elem->'meta' ELSE NULL END AS meta,
                 CASE WHEN jsonb_typeof(m.elem->'audit') = 'object' THEN m.elem->'audit' ELSE NULL END AS audit,
                 t.created_at + ((m.ord - 1) * interval '1 millisecond') AS created_at
