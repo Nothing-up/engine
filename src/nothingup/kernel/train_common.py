@@ -1533,7 +1533,7 @@ def offline_plan(rid: str, look) -> dict[int, list[str]]:
     """step -> the evaluators the loop deferred there (its `eval_offline` artifacts), in the loop's order."""
     plan: dict[int, list[str]] = {}
     for r in look.query(
-        "select step, text from artifacts where run_id=:rid and kind='eval_offline' order by step", {"rid": rid}
+        "select step, text from run_artifacts where run_id=:rid and kind='eval_offline' order by step", {"rid": rid}
     ):
         names = plan.setdefault(int(r["step"]), [])
         names += [n for n in json.loads(r["text"] or "{}").get("evaluators") or [] if n not in names]

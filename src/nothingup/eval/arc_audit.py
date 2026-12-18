@@ -93,8 +93,8 @@ def ingest(log=print) -> int:
     with store.session() as s:
         rows = s.execute(
             text(
-                "select r.name, a.step, a.text from fleet.artifacts a join fleet.runs r using (run_id) "
-                "where a.kind = 'arc_ai2_questions' and a.step = (select max(b.step) from fleet.artifacts b "
+                "select r.name, a.step, a.text from fleet.run_artifacts a join fleet.runs r using (run_id) "
+                "where a.kind = 'arc_ai2_questions' and a.step = (select max(b.step) from fleet.run_artifacts b "
                 "where b.run_id = a.run_id and b.kind = 'arc_ai2_questions') order by r.name"
             )
         ).all()

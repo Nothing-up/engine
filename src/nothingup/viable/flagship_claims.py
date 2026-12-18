@@ -86,7 +86,7 @@ def claims_of(spec: dict, receipt: dict | None) -> list[dict]:
 
 def _receipt(run_id: str) -> dict | None:
     row = store.one(
-        "select text from fleet.artifacts where run_id=:r and kind='receipt' order by step desc, id desc limit 1",
+        "select text from fleet.run_artifacts where run_id=:r and kind='receipt' order by step desc, id desc limit 1",
         r=run_id,
     )
     return json.loads(row["text"]) if row and row.get("text") else None

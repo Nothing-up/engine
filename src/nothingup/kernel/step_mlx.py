@@ -1291,11 +1291,11 @@ def pending_offline(look, at_sea: set[str] | frozenset[str] = frozenset()) -> di
 
     is_pg = isinstance(look, ledger_store.PgLedger)
     by_run: dict[str, dict[int, list[str]]] = {}
-    for r in look.query("select run_id, step, text from artifacts where kind='eval_offline'", []):
+    for r in look.query("select run_id, step, text from run_artifacts where kind='eval_offline'", []):
         with contextlib.suppress(ValueError, TypeError):
             names = json.loads(r["text"] or "{}").get("evaluators") or []
             by_run.setdefault(r["run_id"], {}).setdefault(int(r["step"]), []).extend(names)
-    waived = {r["run_id"] for r in look.query(f"select run_id from artifacts where kind='{WAIVED_KIND}'", [])}
+    waived = {r["run_id"] for r in look.query(f"select run_id from run_artifacts where kind='{WAIVED_KIND}'", [])}
     out: dict[str, int] = {}
     for rid, plan in by_run.items():
         if rid in at_sea or rid in waived or (look.get_run(rid) or {}).get("status") in (None, "running"):
@@ -1397,4 +1397,3 @@ def score(
                 shutil.rmtree(snap, ignore_errors=True)
                 log(f"step {s}: {snap.name} removed")
     return list(todo)
-

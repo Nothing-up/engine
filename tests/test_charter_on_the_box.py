@@ -71,7 +71,7 @@ def _rows(box, sql: str) -> list[dict]:
 
 
 def _receipts(box) -> list[dict]:
-    return [json.loads(r["text"]) for r in _rows(box, "select text from artifacts where kind='receipt' order by rowid")]
+    return [json.loads(r["text"]) for r in _rows(box, "select text from run_artifacts where kind='receipt' order by rowid")]
 
 
 def _without_muon(monkeypatch) -> None:
@@ -96,7 +96,7 @@ def test_muon_disabled_in_code_is_stopped_before_step_one(box, monkeypatch) -> N
     with pytest.raises(R.ReceiptMismatch, match="built no Muon tensors"):
         train_torch.train(_spec(box), box.prep, rec=box.rec)
     assert _rows(box, "select * from metrics where name like 'loss%'") == []
-    assert _rows(box, "select * from artifacts where kind='checkpoint'") == []
+    assert _rows(box, "select * from run_artifacts where kind='checkpoint'") == []
     assert len(_receipts(box)) == 1  # the evidence comes home with the refusal
 
 
@@ -159,7 +159,7 @@ def test_a_first_checkpoint_without_muon_buffers_is_set_aside(box, monkeypatch) 
         train_torch.train(spec, box.prep, rec=box.rec)
     steps = box.path / "data" / "checkpoints" / run_id(spec)
     assert sorted(p.name for p in steps.iterdir()) == ["step-3.rejected"]
-    assert _rows(box, "select * from artifacts where kind='checkpoint'") == []
+    assert _rows(box, "select * from run_artifacts where kind='checkpoint'") == []
 
 
 def test_a_resume_writes_a_second_receipt_and_both_come_home(box) -> None:
@@ -172,10 +172,10 @@ def test_a_resume_writes_a_second_receipt_and_both_come_home(box) -> None:
 
     home = ShipLog(box.path / "home.sqlite", create=True)
     s2.bring_home(box.path / "ledger.sqlite", rid, leg_start=3, rec=home)
-    came = home.query("select step from artifacts where kind='receipt' order by step", [])
+    came = home.query("select step from run_artifacts where kind='receipt' order by step", [])
     assert [r["step"] for r in came] == [0, 3]  # step 3 is the leg's own start, outside `step > 3`
     s2.bring_home(box.path / "ledger.sqlite", rid, leg_start=3, rec=home)  # folding twice changes nothing
-    assert len(home.query("select * from artifacts where kind='receipt'", [])) == 2
+    assert len(home.query("select * from run_artifacts where kind='receipt'", [])) == 2
 
 
 def test_a_changed_copy_of_the_spec_is_refused(tmp_path) -> None:

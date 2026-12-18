@@ -289,7 +289,7 @@ def table(rows: list[dict], a: str, b: str) -> str:
 
 
 class StoreSource:
-    """The Postgres store (fleet.evals, fleet.artifacts, fleet.metrics)."""
+    """The Postgres store (fleet.evals, fleet.run_artifacts, fleet.metrics)."""
 
     def eval_rows(self, run_id, step, prefix):
         from sqlalchemy import func, select

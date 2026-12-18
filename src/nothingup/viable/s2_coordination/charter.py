@@ -128,16 +128,16 @@ def papers(dst: Path, spec: dict, rid: str, rec=None) -> list[str]:
     if own:  # its newest checkpoint on record: the box's proof that this run has trained before
         kinds = ", ".join(f"'{k}'" for k in train_common.CHECKPOINT_KINDS)
         last = rec.query(
-            f"select * from artifacts where run_id=:rid and kind in ({kinds}) order by step desc limit 1", {"rid": rid}
+            f"select * from run_artifacts where run_id=:rid and kind in ({kinds}) order by step desc limit 1", {"rid": rid}
         )
-        _insert(out, "artifacts", last)
+        _insert(out, "run_artifacts", last)
     for r in related_rows(spec, rec):
         _insert(out, "runs", [r])
         _insert(
             out,
-            "artifacts",
+            "run_artifacts",
             rec.query(
-                "select * from artifacts where run_id=:rid and kind!='checkpoint'", {"rid": r["run_id"]}
+                "select * from run_artifacts where run_id=:rid and kind!='checkpoint'", {"rid": r["run_id"]}
             ),
         )
         carried.append(r["run_id"])
@@ -168,7 +168,7 @@ def _insert(con: sqlite3.Connection, table: str, rows: list[dict]) -> None:
 FOLDED = {  # the tables a fold brings home, with the columns copied (the box's SQLite schema, thorp/ledger.py)
     "metrics": ("run_id", "step", "name", "value", "ts"),
     "evals": ("run_id", "step", "set", "book_id", "ce_nats", "bpb", "tokens", "bytes"),
-    "artifacts": ("run_id", "step", "kind", "path", "sha1", "text"),
+    "run_artifacts": ("run_id", "step", "kind", "path", "sha1", "text"),
 }
 
 
@@ -176,7 +176,7 @@ def _leg_rows(src: sqlite3.Connection, t: str, rid: str, lo: int) -> list[tuple]
     """The leg's rows of one table on the box, each (rowid, *FOLDED[t]), in rowid order (the order they were written,
     which is the order they keep at home: the later row at one step stands)."""
     cols = ", ".join(f'"{c}"' for c in FOLDED[t])
-    not_receipts = " and kind!='receipt'" if t == "artifacts" else ""  # they come home whole (`_receipt_rows`)
+    not_receipts = " and kind!='receipt'" if t == "run_artifacts" else ""  # they come home whole (`_receipt_rows`)
     q = f"select rowid, {cols} from {t} where run_id=? and step>?{not_receipts} order by rowid"
     return [tuple(r) for r in src.execute(q, (rid, lo))]
 
@@ -184,9 +184,9 @@ def _leg_rows(src: sqlite3.Connection, t: str, rid: str, lo: int) -> list[tuple]
 def _receipt_rows(src: sqlite3.Connection, rid: str) -> list[dict]:
     """Every receipt the box holds for the run. A resume writes its receipt at the step it set out from,
     which the leg (`step > lo`) does not cover."""
-    cols = FOLDED["artifacts"]
+    cols = FOLDED["run_artifacts"]
     names = ", ".join(f'"{c}"' for c in cols)
-    q = f"select {names} from artifacts where run_id=? and kind='receipt' order by rowid"
+    q = f"select {names} from run_artifacts where run_id=? and kind='receipt' order by rowid"
     return [dict(zip(cols, tuple(r), strict=True)) for r in src.execute(q, (rid,))]
 
 
@@ -205,7 +205,7 @@ def _fold_sqlite(con: sqlite3.Connection, src: sqlite3.Connection, rid: str, lo:
     counts = {}
     with con:
         for t, cols in FOLDED.items():
-            not_receipts = " and kind!='receipt'" if t == "artifacts" else ""
+            not_receipts = " and kind!='receipt'" if t == "run_artifacts" else ""
             con.execute(f"delete from {t} where run_id=? and step>?{not_receipts}", (rid, lo))
             rows = _leg_rows(src, t, rid, lo)
             con.executemany(
@@ -214,8 +214,8 @@ def _fold_sqlite(con: sqlite3.Connection, src: sqlite3.Connection, rid: str, lo:
             )
             counts[t] = len(rows)
         for r in _receipt_rows(src, rid):
-            con.execute("delete from artifacts where run_id=? and kind='receipt' and step=?", (rid, r["step"]))
-            con.execute(f"insert into artifacts ({', '.join(r)}) values ({', '.join('?' for _ in r)})", list(r.values()))
+            con.execute("delete from run_artifacts where run_id=? and kind='receipt' and step=?", (rid, r["step"]))
+            con.execute(f"insert into run_artifacts ({', '.join(r)}) values ({', '.join('?' for _ in r)})", list(r.values()))
     return counts
 
 
@@ -231,7 +231,7 @@ def _fold_pg(src: sqlite3.Connection, rid: str, lo: int, run_row: dict) -> tuple
     from nothingup.viable import ledger_store as ls
     from nothingup.viable import store
 
-    classes = {"metrics": ls.Metric, "evals": ls.Eval, "artifacts": ls.Artifact}
+    classes = {"metrics": ls.Metric, "evals": ls.Eval, "run_artifacts": ls.Artifact}
     counts, done = {}, {}
     with store.session() as s:
         # one fold of a run at a time (a mid-run pull and an attach's), held to the end of this transaction
@@ -246,14 +246,14 @@ def _fold_pg(src: sqlite3.Connection, rid: str, lo: int, run_row: dict) -> tuple
             new = None
             if mark is not None and int(mark.leg_start) == lo:
                 upto = [r for r in rows if r[0] <= mark.last_id]
-                theirs = [cls.run_id == rid, cls.step > lo] + ([cls.kind != "receipt"] if t == "artifacts" else [])
+                theirs = [cls.run_id == rid, cls.step > lo] + ([cls.kind != "receipt"] if t == "run_artifacts" else [])
                 at_home = s.scalar(select(sa_func.count()).select_from(cls).where(*theirs))
                 if t == "metrics":
                     at_home += ls.count_book_losses(s, rid, after_step=lo)
                 if len(upto) == mark.rows == at_home and _digest(upto) == mark.digest:
                     new = rows[len(upto):]
             if new is None:  # first fold of the leg, a new box, or a box resumed past a truncation: the leg again
-                gone = [cls.run_id == rid, cls.step > lo] + ([cls.kind != "receipt"] if t == "artifacts" else [])
+                gone = [cls.run_id == rid, cls.step > lo] + ([cls.kind != "receipt"] if t == "run_artifacts" else [])
                 deleted = s.execute(delete(cls).where(*gone)).rowcount
                 if t == "metrics":
                     deleted += ls.delete_book_losses(s, rid, after_step=lo)
@@ -339,6 +339,7 @@ def bring_home(box_ledger: Path, rid: str, leg_start: int, rec=None, **run_field
     (Before, it went through PgLedger's SQLite-shaped `con`, whose delete raised ResourceClosedError: no fold into
     Postgres could have succeeded since the cut-over.) Into a SQLite ledger it replaces the leg, as before."""
     from nothingup.viable.ledger import ShipLog
+    from nothingup.viable.ledger import connect as connect_ledger
 
     rec = rec or reader()
     box_ledger = Path(box_ledger)
@@ -348,7 +349,7 @@ def bring_home(box_ledger: Path, rid: str, leg_start: int, rec=None, **run_field
         if recovered is not None:
             print(f"[charter] {box_ledger.name} was malformed; recovered it from its dump for the fold", flush=True)
             box_ledger = recovered
-    src = sqlite3.connect(f"file:{box_ledger}?mode=ro", uri=True)
+    src = connect_ledger(box_ledger, readonly=True)
     try:
         src.row_factory = sqlite3.Row
         lo = leg_start if leg_start > 0 else -1

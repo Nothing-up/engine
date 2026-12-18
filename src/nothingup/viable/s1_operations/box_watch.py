@@ -50,7 +50,7 @@ def forward_box_alerts(box, rid: str, log) -> str | None:
 
 def _data_changed(rec, rid: str) -> list[str]:
     """Hires of one run, in the same phase, must have read the same data manifest."""
-    rows = rec.query("select text from artifacts where run_id=:r and kind='receipt' order by step", {"r": rid})
+    rows = rec.query("select text from run_artifacts where run_id=:r and kind='receipt' order by step", {"r": rid})
     seen: dict = {}
     for row in rows:
         r = json.loads(row["text"])

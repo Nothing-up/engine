@@ -52,7 +52,7 @@ def _artifact(run: str, kind: str, latest=True):
 
         return ledger_store.artifact(run, kind, latest)
     r = ledger_read.rows(
-        f"select step, path, sha1, text from artifacts where run_id=? and kind=?"
+        f"select step, path, sha1, text from run_artifacts where run_id=? and kind=?"
         f" order by step {'desc' if latest else 'asc'}, rowid desc limit 1",
         [run, kind],
     )
@@ -74,7 +74,7 @@ def _artifact_rows(run_id: str, kind: str) -> list[dict]:
         from nothingup.viable import ledger_store
 
         return ledger_store.artifacts_of_kind(run_id, kind)
-    return ledger_read.rows("select step, path, sha1, text from artifacts where run_id=? and kind=? order by step, rowid", [run_id, kind])
+    return ledger_read.rows("select step, path, sha1, text from run_artifacts where run_id=? and kind=? order by step, rowid", [run_id, kind])
 
 
 def _metric_series_gated(run_id: str, name: str) -> list[list]:

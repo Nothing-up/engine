@@ -454,7 +454,7 @@ def stored_provenance(rid: str, rec=None) -> dict | None:
 
     order = "rowid" if isinstance(getattr(rec, "con", None), sqlite3.Connection) else "id"
     rows = rec.query(
-        f"select text from artifacts where run_id=:rid and kind='provenance' order by step asc, {order} asc limit 1",
+        f"select text from run_artifacts where run_id=:rid and kind='provenance' order by step asc, {order} asc limit 1",
         {"rid": rid},
     )
     return json.loads(rows[0]["text"]) if rows and rows[0].get("text") else None

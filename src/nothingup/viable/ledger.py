@@ -24,10 +24,10 @@ create table if not exists evals (
     ce_nats real, bpb real, tokens integer, bytes integer
 );
 create index if not exists evals_run on evals(run_id, step);
-create table if not exists artifacts (
+create table if not exists run_artifacts (
     run_id text, step integer, kind text, path text, sha1 text, text text
 );
-create index if not exists artifacts_run on artifacts(run_id, kind, step);
+create index if not exists run_artifacts_run on run_artifacts(run_id, kind, step);
 -- a ship's run is a voyage (2026-11-07, Justin); the table keeps its name, the view gives the new one
 create view if not exists voyages as select run_id as voyage_id, * from runs;
 """
@@ -72,11 +72,22 @@ def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connect
     else:
         con = sqlite3.connect(path, timeout=30)
         con.execute("pragma journal_mode=wal")
+        # a ledger written before the rename has `artifacts`: rename it before SCHEMA adds `run_artifacts`, keep every row
+        tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+        if "artifacts" in tables and "run_artifacts" not in tables:
+            con.execute("alter table artifacts rename to run_artifacts")
+            con.execute("drop index if exists artifacts_run")
+            con.commit()
         con.executescript(SCHEMA)
         # a ledger written before 2026-11-06 has no ship column: add it, keep every row
         if "ship" not in {r[1] for r in con.execute("pragma table_info(runs)")}:
             con.execute("alter table runs add column ship text")
             con.commit()
+    if readonly:
+        # an old ship log only has the old table name: let the reader see it as run_artifacts without writing to the file
+        tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'")}
+        if "artifacts" in tables and "run_artifacts" not in tables:
+            con.execute("create temp view run_artifacts as select * from main.artifacts")
     con.row_factory = sqlite3.Row
     return con
 
@@ -152,15 +163,15 @@ class ShipLog:
     def artifact(self, run_id, step, kind, path="", sha1="", text="") -> None:
         with self.con:
             self.con.execute(
-                "insert into artifacts values (?,?,?,?,?,?)", (run_id, step, kind, path, sha1, text)
+                "insert into run_artifacts values (?,?,?,?,?,?)", (run_id, step, kind, path, sha1, text)
             )
 
     def truncate_after(self, run_id: str, step: int) -> None:
         """On resume, forget anything recorded after the checkpoint being resumed. Receipts stay: what a
         hire built is a fact about that hire, whatever is trained again."""
         with self.con:
-            for t in ("metrics", "evals", "artifacts"):
-                keep = " and kind!='receipt'" if t == "artifacts" else ""
+            for t in ("metrics", "evals", "run_artifacts"):
+                keep = " and kind!='receipt'" if t == "run_artifacts" else ""
                 self.con.execute(f"delete from {t} where run_id=? and step>?{keep}", (run_id, step))
 
     def clear_step(self, run_id: str, step: int, tables=("evals",), sets=None) -> None:
@@ -209,7 +220,7 @@ class ShipLog:
 
     def latest_artifact_text(self, run_id: str, kind: str) -> str | None:
         r = self.con.execute(
-            "select text from artifacts where run_id=? and kind=? order by step desc, rowid desc limit 1",
+            "select text from run_artifacts where run_id=? and kind=? order by step desc, rowid desc limit 1",
             (run_id, kind),
         ).fetchone()
         return r[0] if r else None

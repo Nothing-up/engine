@@ -238,12 +238,12 @@ class Eval(Base):
 class Artifact(Base):
     """A checkpoint (kind `checkpoint`: a path and sha1) or a reading (every other kind: JSON in `text`)."""
 
-    __tablename__ = "artifacts"
+    __tablename__ = "run_artifacts"
     # One artifact of a kind at a path per step (2 December audit: 923 duplicate rows); a later write replaces it,
     # except `eval_error`, which keeps every error said at that step (`put_artifact_rows`).
     __table_args__ = (
-        Index("artifacts_key", "run_id", "kind", "step", "path", unique=True),
-        Index("artifacts_kind_run_step", "kind", "run_id", "step"),
+        Index("run_artifacts_key", "run_id", "kind", "step", "path", unique=True),
+        Index("run_artifacts_kind_run_step", "kind", "run_id", "step"),
         {"schema": SCHEMA},
     )
 
@@ -855,9 +855,9 @@ def put_artifact_rows(s, rows: list[dict]) -> int:
     for rid, kind in sorted(latest_pairs):
         s.execute(
             text(
-                "delete from fleet.artifacts a"
+                "delete from fleet.run_artifacts a"
                 " where a.run_id = :rid and a.kind = :kind"
-                "   and a.step < (select max(b.step) from fleet.artifacts b where b.run_id = :rid and b.kind = :kind)"
+                "   and a.step < (select max(b.step) from fleet.run_artifacts b where b.run_id = :rid and b.kind = :kind)"
             ),
             {"rid": rid, "kind": kind},
         )
@@ -878,14 +878,12 @@ def backfill(only: list[str] | None = None, source: Path | None = None, log=prin
     never disturbs a voyage at sea. A run already copied is deleted and copied again, so it is idempotent. Returns
     per-table counts copied, for the caller to check against SQLite.
     """
-    import sqlite3
-
     from nothingup.kernel import paths
     from nothingup.viable import store
+    from nothingup.viable.ledger import connect as connect_ledger
 
     src = source or paths.ledger_path()
-    con = sqlite3.connect(f"file:{src}?mode=ro", uri=True, check_same_thread=False, timeout=2.0)
-    con.row_factory = sqlite3.Row
+    con = connect_ledger(src, readonly=True)
 
     runs = [dict(r) for r in con.execute("select * from runs order by started")]
     counts = {"runs": 0, "metrics": 0, "evals": 0, "artifacts": 0}
@@ -951,7 +949,7 @@ def _copy_evals(s, con, rid: str) -> int:
 def _copy_artifacts(s, con, rid: str) -> int:
     n = 0
     cur = con.execute(
-        "select step, kind, path, sha1, text from artifacts where run_id=? order by rowid", [rid]
+        "select step, kind, path, sha1, text from run_artifacts where run_id=? order by rowid", [rid]
     )
     while True:
         batch = cur.fetchmany(_BATCH)
@@ -967,16 +965,15 @@ def _copy_artifacts(s, con, rid: str) -> int:
 
 def verify(only: list[str] | None = None, source: Path | None = None, log=print) -> bool:
     """Per run, compare row counts between SQLite and Postgres. True when all match."""
-    import sqlite3
-
     from nothingup.kernel import paths
     from nothingup.viable import store
+    from nothingup.viable.ledger import connect as connect_ledger
 
     src = source or paths.ledger_path()
-    con = sqlite3.connect(f"file:{src}?mode=ro", uri=True, check_same_thread=False, timeout=2.0)
+    con = connect_ledger(src, readonly=True)
     runs = list(con.execute("select run_id, status from runs"))
     ok = True
-    classes = {"metrics": Metric, "evals": Eval, "artifacts": Artifact}
+    classes = {"metrics": Metric, "evals": Eval, "run_artifacts": Artifact}
     with store.session() as s:
         for rid, status in runs:
             if only:
@@ -1200,7 +1197,7 @@ class PgLedger:
         self._commit()
 
     def clear_step(self, run_id: str, step: int, tables: tuple[str, ...] = ("evals",), sets=None) -> None:
-        classes = {"metrics": Metric, "evals": Eval, "artifacts": Artifact}
+        classes = {"metrics": Metric, "evals": Eval, "run_artifacts": Artifact, "artifacts": Artifact}
         for t in tables:
             q = delete(classes[t]).where(classes[t].run_id == run_id, classes[t].step == step)
             if t == "evals" and sets is not None:

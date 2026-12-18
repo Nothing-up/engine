@@ -355,7 +355,7 @@ def metric_max_ts(run_id: str, name: str) -> float | None:
 
 
 def artifacts_of_kind(run_id: str, kind: str) -> list[dict]:
-    """Every artifact of a kind, ordered by step then id (as `select ... from artifacts where kind=? order by step, rowid`)."""
+    """Every artifact of a kind, ordered by step then id (as `select ... from run_artifacts where kind=? order by step, rowid`)."""
     from nothingup.viable import store
 
     with store.session() as s:
@@ -651,7 +651,7 @@ def first_artifacts(run_ids: list[str], kind: str) -> dict[str, dict]:
     with store.session() as s:
         rows = s.execute(
             text(
-                "select distinct on (run_id) run_id, step, path, sha1, text from fleet.artifacts"
+                "select distinct on (run_id) run_id, step, path, sha1, text from fleet.run_artifacts"
                 " where run_id = any(:runs) and kind = :kind order by run_id, step, id"
             ),
             {"runs": list(run_ids), "kind": kind},
@@ -679,7 +679,7 @@ def recipe_book_counts(run_ids: list[str]) -> dict[str, int]:
                 "   when text like '[%' then jsonb_array_length(text::jsonb)"
                 "   else null"
                 " end as n_books"
-                " from fleet.artifacts"
+                " from fleet.run_artifacts"
                 " where run_id = any(:runs) and kind = 'recipe' and text <> ''"
                 " order by run_id, step, id"
             ),
@@ -715,7 +715,7 @@ def artifacts_of_kind_many(run_ids: list[str], kind: str) -> dict[str, list[dict
         return out
     with store.session() as s:
         for r in s.execute(
-            text("select run_id, step, text from fleet.artifacts where run_id = any(:runs) and kind = :kind order by run_id, step, id"),
+            text("select run_id, step, text from fleet.run_artifacts where run_id = any(:runs) and kind = :kind order by run_id, step, id"),
             {"runs": list(run_ids), "kind": kind},
         ).mappings():
             out.setdefault(r["run_id"], []).append({"step": r["step"], "text": r["text"]})

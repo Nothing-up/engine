@@ -37,7 +37,7 @@ def export(run_id: str) -> dict:
     metrics = [latest[k] for k in sorted(latest)]
     evals = r.query("select * from evals where run_id=:run_id order by step", {"run_id": run_id})
     # the hashes only: the content is content-addressed, so a verifier fetches it by hash
-    artifacts = r.query("select kind, sha1 from artifacts where run_id=:run_id order by kind, sha1", {"run_id": run_id})
+    artifacts = r.query("select kind, sha1 from run_artifacts where run_id=:run_id order by kind, sha1", {"run_id": run_id})
     artifact_root = hashlib.sha256(_canon(artifacts).encode()).hexdigest()
     yid = yard.ensure()
     bundle = {

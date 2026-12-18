@@ -84,7 +84,7 @@ def _shared_series(run_id: str, star: fleet.Star, pre: dict | None = None) -> li
         return pts
     out = {}
     for a in pre["arts"].get(run_id, []) if pre is not None else _rows(
-        "select step, text from artifacts where run_id=:run_id and kind='stars' order by step, id",
+        "select step, text from run_artifacts where run_id=:run_id and kind='stars' order by step, id",
         {"run_id": run_id},
     ):
         m = json.loads(a["text"] or "{}").get(star.key)
