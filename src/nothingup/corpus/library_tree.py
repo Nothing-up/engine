@@ -1158,7 +1158,8 @@ def _insert(s, where_sql: str, params: dict, puts: list[Put], how: str) -> int:
         r = s.execute(
             text(
                 "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
-                f"select d.id, :bc, :pri, :how, :conf from library.documents d where {where_sql} "
+                f"select d.id, :bc, :pri, :how, :conf from library.documents d "
+                f"where ({where_sql}) and coalesce(d.set, '') <> 'repacked-legacy' "
                 "on conflict (document_id, bookcase_key) do nothing"
             ),
             {**params, "bc": put.bookcase, "pri": put.primary, "how": how, "conf": put.confidence},
@@ -1296,7 +1297,8 @@ def _place_collection_lists(s) -> int:
                         "insert into library.document_bookcases (document_id, bookcase_key, is_primary, how, confidence) "
                         "select d.id, :bc, not exists (select 1 from library.document_bookcases x "
                         "where x.document_id = d.id and x.is_primary), 'collection', 0.8 "
-                        "from library.documents d where d.id = any(:ids) on conflict (document_id, bookcase_key) do nothing"
+                        "from library.documents d where d.id = any(:ids) and coalesce(d.set, '') <> 'repacked-legacy' "
+                        "on conflict (document_id, bookcase_key) do nothing"
                     ),
                     {"bc": bc, "ids": chunk},
                 )
@@ -1364,7 +1366,7 @@ def classify_literature(s) -> dict[str, int]:
         text(
             "select d.id, d.title, d.author from library.documents d "
             "join library.document_bookcases b on b.document_id = d.id "
-            "where b.bookcase_key = :general and b.is_primary"
+            "where b.bookcase_key = :general and b.is_primary and coalesce(d.set, '') <> 'repacked-legacy'"
         ),
         {"general": f"{LIT}/general-shelf"},
     ).mappings().all()
@@ -1469,7 +1471,8 @@ def classify_history(s) -> dict[str, int]:
     rows = s.execute(
         text(
             "select d.id, d.title from library.documents d "
-            "where d.source = any(:sources) and d.title is not null"
+            "where d.source = any(:sources) and d.title is not null "
+            "and coalesce(d.set, '') <> 'repacked-legacy'"
         ),
         {"sources": list(BOOK_SOURCES)},
     ).mappings().all()
@@ -1618,7 +1621,8 @@ def classify_character(s) -> dict[str, int]:
     rows = s.execute(
         text(
             "select d.id, d.title, d.author from library.documents d "
-            "where d.source = any(:sources) and d.title is not null"
+            "where d.source = any(:sources) and d.title is not null "
+            "and coalesce(d.set, '') <> 'repacked-legacy'"
         ),
         {"sources": list(CHARACTER_BOOK_SOURCES)},
     ).mappings().all()
@@ -1888,6 +1892,7 @@ def classify_unplaced(s, *, sources: tuple[str, ...] = CLASSIFIABLE_AWAITING) ->
             text(
                 "select d.id, d.source, d.title, d.author from library.documents d "
                 "where d.source = any(:sources) "
+                "and coalesce(d.set, '') <> 'repacked-legacy' "
                 "and not exists (select 1 from library.document_bookcases x where x.document_id = d.id and x.is_primary)"
             ),
             {"sources": src_list},
