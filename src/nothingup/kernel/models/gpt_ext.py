@@ -380,6 +380,27 @@ def delta_rule_reference(q, k, v, g, beta):
     return mx.stack(out, axis=1)
 
 
+def unit_lower_inverse(A):
+    """(I + A)^-1 for a strictly lower-triangular A (..., C, C), built up from diagonal blocks of doubling size.
+
+    With D the inverses of the blocks of size s and M the part of A that joins them in pairs, the blocks of size 2s
+    are D - D M D. Until 18 December this was the product of (I + (-A)^(2^m)), exact on paper: but with a write
+    strength near 2 (`allow_neg_eigval`) on keys alike, the powers of A reach 1e13 inside a chunk while the inverse
+    stays small, so float32 kept only their rounding, and the state overflowed from one chunk to the next (the 100M's
+    layer 3: 15 of 173 held-out windows read NaN, others read a little wrong). Here nothing larger than the inverse is
+    ever formed."""
+    C = A.shape[-1]
+    at = mx.arange(C)
+    inv = mx.eye(C, dtype=A.dtype)
+    s = 1
+    while s < C:
+        block, pair = at // s, at // (2 * s)
+        joins = (pair[:, None] == pair[None, :]) & (block[:, None] > block[None, :])
+        inv = inv - inv @ (A * joins) @ inv
+        s *= 2
+    return inv
+
+
 def delta_rule(q, k, v, g, beta, chunk: int = 32, *, doc_ids=None):
     """The gated delta rule, chunked (with O(T/C) `<eos>` reset when `doc_ids` is set)."""
     B, T, H, Dk = q.shape
@@ -399,18 +420,11 @@ def delta_rule(q, k, v, g, beta, chunk: int = 32, *, doc_ids=None):
     g = g.reshape(B, n, C, H).transpose(0, 3, 1, 2)
     beta = beta.reshape(B, n, C, H).transpose(0, 3, 1, 2)
     G = mx.cumsum(g, axis=-1)  # (B,H,n,C)
-    eye = mx.eye(C)
     strict = mx.tril(mx.ones((C, C)), k=-1)
     diff = G[..., :, None] - G[..., None, :]
     decay = mx.exp(mx.where(mx.tril(mx.ones((C, C), dtype=mx.bool_)), diff, -mx.inf))  # lower triangle incl. the diagonal
     A = (beta[..., None] * (k @ k.swapaxes(-1, -2)) * decay) * strict
-    inv = eye - A
-    P = -A
-    m = 1
-    while m < C:
-        P = P @ P
-        inv = inv @ (eye + P)
-        m *= 2
+    inv = unit_lower_inverse(A)
     vb = v * beta[..., None]
     value = inv @ vb  # (B,H,n,C,Dv)
     k_cum = inv @ (k * (beta * mx.exp(G))[..., None])  # (B,H,n,C,Dk)
@@ -459,16 +473,11 @@ def delta_rule_channel(q, k, v, g, beta, chunk: int = 16, *, doc_ids=None):
     q, k, v, g = sh(q), sh(k), sh(v), sh(g)
     beta = beta.reshape(B, n, C, H).transpose(0, 3, 1, 2)
     G = mx.cumsum(g, axis=-2)  # (B,H,n,C,Dk)
-    eye = mx.eye(C)
     strict = mx.tril(mx.ones((C, C)), k=-1)
     incl = mx.tril(mx.ones((C, C)))
     ke, kn, qe = k * mx.exp(G), k * mx.exp(-G), q * mx.exp(G)
     A = ((ke * beta[..., None]) @ kn.swapaxes(-1, -2)) * strict
-    inv, P, m = eye - A, -A, 1
-    while m < C:
-        P = P @ P
-        inv = inv @ (eye + P)
-        m *= 2
+    inv = unit_lower_inverse(A)
     value = inv @ (v * beta[..., None])
     k_cum = inv @ (ke * beta[..., None])
     qk = (qe @ kn.swapaxes(-1, -2)) * incl

@@ -306,6 +306,27 @@ def l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(-1, keepdim=True) + eps)
 
 
+def unit_lower_inverse(A: torch.Tensor) -> torch.Tensor:
+    """(I + A)^-1 for a strictly lower-triangular A (..., C, C), built up from diagonal blocks of doubling size.
+
+    With D the inverses of the blocks of size s and M the part of A that joins them in pairs, the blocks of size 2s
+    are D - D M D. Until 18 December this was the product of (I + (-A)^(2^m)), exact on paper: but with a write
+    strength near 2 (`allow_neg_eigval`) on keys alike, the powers of A reach 1e13 inside a chunk while the inverse
+    stays small, so float32 kept only their rounding, and the state overflowed from one chunk to the next (the 100M's
+    layer 3: 15 of 173 held-out windows read NaN, others read a little wrong). Here nothing larger than the inverse is
+    ever formed."""
+    C = A.shape[-1]
+    at = torch.arange(C, device=A.device)
+    inv = torch.eye(C, device=A.device, dtype=A.dtype)
+    s = 1
+    while s < C:
+        block, pair = at // s, at // (2 * s)
+        joins = (pair[:, None] == pair[None, :]) & (block[:, None] > block[None, :])
+        inv = inv - inv @ (A * joins) @ inv
+        s *= 2
+    return inv
+
+
 def delta_rule_torch(
     q,
     k,
@@ -366,19 +387,12 @@ def delta_rule_torch(
     g = g.reshape(B, n, C, H).permute(0, 3, 1, 2)
     beta = beta.reshape(B, n, C, H).permute(0, 3, 1, 2)
     G = torch.cumsum(g, dim=-1)
-    eye = torch.eye(C, device=q.device, dtype=torch.float32)
     strict = torch.tril(torch.ones((C, C), device=q.device, dtype=torch.float32), diagonal=-1)
     incl = torch.tril(torch.ones((C, C), device=q.device, dtype=torch.bool))
     diff = G[..., :, None] - G[..., None, :]
     decay = torch.exp(torch.where(incl, diff, torch.full_like(diff, -float("inf"))))
     A = (beta[..., None] * (k @ k.transpose(-1, -2)) * decay) * strict
-    inv = eye - A
-    P = -A
-    m = 1
-    while m < C:
-        P = P @ P
-        inv = inv @ (eye + P)
-        m *= 2
+    inv = unit_lower_inverse(A)
     value = inv @ (v * beta[..., None])
     k_cum = inv @ (k * (beta * torch.exp(G))[..., None])
     qk = (q @ k.transpose(-1, -2)) * decay
@@ -415,16 +429,11 @@ def delta_rule_channel_torch(q, k, v, g, beta, chunk: int = 16, *, doc_ids: torc
     q, k, v, g = sh(q), sh(k), sh(v), sh(g)
     beta = beta.reshape(B, n, C, H).permute(0, 3, 1, 2)
     G = torch.cumsum(g, dim=-2)
-    eye = torch.eye(C, device=q.device, dtype=torch.float32)
     strict = torch.tril(torch.ones((C, C), device=q.device, dtype=torch.float32), diagonal=-1)
     incl = torch.tril(torch.ones((C, C), device=q.device, dtype=torch.float32))
     ke, kn, qe = k * torch.exp(G), k * torch.exp(-G), q * torch.exp(G)
     A = ((ke * beta[..., None]) @ kn.transpose(-1, -2)) * strict
-    inv, P, m = eye - A, -A, 1
-    while m < C:
-        P = P @ P
-        inv = inv @ (eye + P)
-        m *= 2
+    inv = unit_lower_inverse(A)
     value = inv @ (v * beta[..., None])
     k_cum = inv @ (ke * beta[..., None])
     qk = (qe @ kn.transpose(-1, -2)) * incl
