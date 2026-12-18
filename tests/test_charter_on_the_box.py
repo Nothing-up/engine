@@ -424,8 +424,8 @@ def test_data_that_changes_between_hires_is_found_at_home(box) -> None:
 def test_a_setting_no_trainer_reads_is_refused() -> None:
     from nothingup.kernel.rl_settings import unread_settings
 
-    assert unread_settings({"rl": {"mode": "simpo", "simpo_beta": 2.0, "group_size": 8}}) == [
-        "rl.simpo_beta is set and no trainer reads it"
+    assert unread_settings({"rl": {"mode": "simpo", "rft_warmup_steps": 5, "simpo_beta": 2.0}}) == [
+        "rl.rft_warmup_steps is set and no trainer reads it"
     ]
     assert unread_settings({"rl": {"mode": "grpo"}}) == [] == unread_settings({})
 
@@ -550,7 +550,9 @@ def _rl_spec(box) -> dict:
     spec = _spec(box, muon=False)
     spec["optim"].update(name="adamw", lr=1e-4, qat={"bits": 4, "group_size": 8})
     spec["model"]["ffn_ratio"] = 2.0
-    spec["rl"] = {"mode": "simpo", "steps": 2, "group_size": 2}
+    pairs = box.path / "rl_pairs.jsonl"
+    pairs.write_text("".join(json.dumps({"prompt": f"q{i}", "chosen": "yes", "rejected": "no"}) + "\n" for i in range(4)))
+    spec["rl"] = {"mode": "simpo", "steps": 2, "group_size": 2, "prompts_path": str(pairs)}
     return spec
 
 
@@ -647,3 +649,51 @@ def test_a_launch_carries_the_hardware_without_changing_the_recipe(monkeypatch) 
     assert (written[0]["gpu"], written[0]["cards"]) == ("RTX 5090", 1) and "gpu" not in row["spec"]
     assert charter_stages.verify_launch_spec(written[0]) == []
     assert charter_stages.allowed_machine_differences(written[0]) == ["gpu", "cards"]
+
+
+def test_the_locked_stages_are_corrected_at_import() -> None:
+    from nothingup.viable import charter_stages
+
+    def stage(name, **extra):
+        return {"name": name, "optim": {"batch_tokens": 262144, "warmup_steps": 0}, "model": {},
+                "checkpoint": {"keep_every": 38000}, "eval": {"evaluators": ["arc_easy", "bfcl"]}, **extra}  # fmt: skip
+
+    stages = [stage("s1"), stage("s1-50b-validation-gate"), stage("s2"),
+              stage("pairs", rl={"mode": "simpo", "prompts_per_step": 32, "steps": 450}),
+              stage("drills", rl={"mode": "grpo", "prompts_per_step": 16})]  # fmt: skip
+    said = charter_stages.apply_decisions(stages)
+    one, gate, two, pairs, drills = stages
+    assert one["optim"]["warmup_steps"] == 2000 and one["model"]["doc_mask"] and gate["model"] == {}
+    assert gate["_parent"] == "s1@190000" and two["_parent"] == "s1" and pairs["_parent"] == "s2"
+    assert all(s["eval"]["evaluators"] == ["arc_ai2", "bfcl"] for s in stages)
+    assert pairs["rl"]["steps"] == 469 and pairs["rl"]["max_sequence_tokens"] == 1152
+    assert drills["rl"]["max_think_tokens"] == 90 and len(drills["rl"]["prompts_sha256"]) == 64
+    assert said
+
+
+def test_a_kept_checkpoint_is_written_whatever_the_cadence() -> None:
+    spec = {"checkpoint": {"every_steps": 7000, "keep_every": 38000}}
+    assert train_common.checkpoint_due(spec, 190000, 300000)
+    assert not train_common.checkpoint_due(spec, 190001, 300000)
+
+
+def test_every_drill_is_seen_once_before_any_repeats() -> None:
+    from nothingup.kernel import grpo_torch
+
+    queue = grpo_torch.DifficultyPromptQueue([{}] * 10, seed=1)
+    assert sorted(i for step in range(3) for i in queue.next_indices(step, 4))[:10] == [0, 0, 1, 1, 2, 3, 4, 5, 6, 7]
+    assert {i for step in range(3) for i in queue.next_indices(step, 4)} == set(range(10))
+
+
+def test_a_simpo_pair_is_never_filled_in_or_cut(box) -> None:
+    from nothingup.kernel import rl_runner
+
+    with pytest.raises(ValueError, match="missing"):
+        rl_runner._simpo_pairs([{"prompt": "p", "chosen": "c"}], 0, 1)
+    box.prep.tokeniser = _Chars()
+    spec = _rl_spec(box)
+    spec["rl"].update(max_sequence_tokens=16, prompts_path=str(box.path / "pairs.jsonl"), prompts_per_step=1)
+    spec["chartered"] = {"size": "100m", "version": 3, "stage": 1, "arm": "base", "seed": 42, "launch_id": "e" * 40}
+    (box.path / "pairs.jsonl").write_text(json.dumps({"prompt": "p" * 40, "chosen": "yes", "rejected": "no"}))
+    with pytest.raises(ValueError, match="none is cut"):
+        train_torch.train(spec, box.prep, rec=box.rec)

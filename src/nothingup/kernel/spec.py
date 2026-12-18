@@ -910,6 +910,9 @@ class RLSpec(SpecModel):
     )
     prompts_path: str | None = spec_field(None)
     prompt_source: str | None = spec_field(None)
+    prompts_sha256: str | None = spec_field(None, min_length=64)
+    max_sequence_tokens: StrictInt | None = spec_field(None, ge=16)
+    max_think_tokens: StrictInt | None = spec_field(None, ge=1)
     verifiers: list[str] = spec_field(
         default_factory=lambda: [
             "v8_sandbox",

@@ -84,7 +84,56 @@ def _complete_muon(optim: dict) -> dict:
     return out
 
 
-def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool = False) -> list[dict]:
+# Justin, 18 December 2026: corrections to the locked 100M file, made at import and named in the draft's note.
+RL_FILES = "az://thorp-shards/sources/mcp-100m-v2"  # where rented boxes will read them; nothing is there until uploaded
+SIMPO_FILE = ("stage4_dpo_15k.jsonl", "e076b77f6bfd0f9db2444ae58cc1e9d1a6dbd6499ec1d7db1a6bb40b27d88c87", 15_000)
+DRILLS_FILE = ("rlvr_100m_pack_10k.jsonl", "4436f8b293ea7ba748fcc98437e95bcaf04982119eba418f4703cd0ffad3dce6", 10_000)
+SFT_FILE = ("stage4_sft_300m.jsonl", "c2bd7603ecab9eee8f59b4477b6544f7178fbbe106856ded0b923b40726f7281", 344_613)
+SIMPO_MAX_TOKENS = 1152  # the longest pair in the file is 1,097 tokens: none is cut
+GATE_AT_TOKENS = 50_000_000_000
+
+
+def apply_decisions(stages: list[dict]) -> list[str]:
+    """Correct the locked stages in place; returns what was changed, for the draft's note."""
+    said: list[str] = []
+    main = None  # the last stage on the main line: a gate is a side branch nothing continues from
+    for ordinal, st in enumerate(stages, 1):
+        ev = st.get("eval") or {}
+        if "arc_easy" in (ev.get("evaluators") or []):
+            st["eval"] = {**ev, "evaluators": ["arc_ai2" if x == "arc_easy" else x for x in ev["evaluators"]]}
+            said.append(f"stage {ordinal} arc_easy -> arc_ai2")
+        if ordinal == 1:
+            st["optim"] = {**st["optim"], "warmup_steps": 2000,
+                           "ema": {"decay": 0.9999, "start_frac": 0.90, "every_steps": 1}}  # fmt: skip
+            st["model"] = {**st["model"], "doc_mask": True}
+            said.append("stage 1 warm-up 2000, EMA 0.9999, doc_mask on")
+        gate = "validation-gate" in str(st.get("name")) or "validation_gate" in str(st.get("name"))
+        parent, step = main, None
+        if gate and main is not None:
+            keep = int((main.get("checkpoint") or {}).get("keep_every") or 0)
+            batch = int(main["optim"]["batch_tokens"])
+            if not keep or keep * batch > GATE_AT_TOKENS:
+                raise ValueError("the gate has no kept checkpoint of the first stage to start from")
+            step = GATE_AT_TOKENS // batch // keep * keep
+            said.append(f"stage {ordinal} is a side branch from step {step:,} of {main['name']}")
+        st["_parent"] = None if parent is None else parent["name"] + (f"@{step}" if step else "")
+        if not gate:
+            main = st
+        rl = st.get("rl")
+        if isinstance(rl, dict) and rl.get("mode") == "simpo":
+            name, sha, pairs = SIMPO_FILE
+            per = int(rl.get("prompts_per_step") or 1)
+            st["rl"] = {**rl, "prompts_path": f"{RL_FILES}/{name}", "prompts_sha256": sha,
+                        "steps": -(-pairs // per), "max_sequence_tokens": SIMPO_MAX_TOKENS}  # fmt: skip
+            said.append(f"stage {ordinal} pairs file and hash, {st['rl']['steps']} steps, {SIMPO_MAX_TOKENS} tokens")
+        elif isinstance(rl, dict) and "grpo" in str(rl.get("mode")):
+            name, sha, _drills = DRILLS_FILE
+            st["rl"] = {**rl, "prompts_path": f"{RL_FILES}/{name}", "prompts_sha256": sha, "max_think_tokens": 90}
+            said.append(f"stage {ordinal} drills file and hash, thinking capped at 90")
+    return said
+
+
+def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool = False, decisions: bool = False) -> list[dict]:
     """The locked JSON's stages, validated as RunSpecs, with parent links and complete Muon.
 
     Settings the data path would discard stay in (and block the launch) unless `drop_unsupported` asks for their
@@ -99,6 +148,13 @@ def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool =
         raise ValueError("the locked design has no stages")
     if not raw_stages:
         raise ValueError("the locked design has no stages")
+    said: list[str] = []
+    if decisions:
+        raw_stages = copy.deepcopy(raw_stages)
+        for i, stage_in in enumerate(raw_stages, 1):
+            stage_in.setdefault("name", f"stage-{i}")
+            stage_in["optim"] = _complete_muon(stage_in.get("optim") or {})
+        said = apply_decisions(raw_stages)
     out: list[dict] = []
     previous_name: str | None = None
     carried_qat: dict | None = None  # once a stage trains with QAT, every later one keeps it to release
@@ -106,6 +162,7 @@ def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool =
         if not isinstance(original, dict):
             raise ValueError(f"stage {ordinal} is not an object")
         st = copy.deepcopy(original)
+        parent_ref = st.pop("_parent", None) if decisions else previous_name
         st["seed"] = int(st.get("seed") or 42)
         st["optim"] = _complete_muon(st.get("optim") or {})
         st["phases"] = st.get("phases") or []
@@ -130,7 +187,7 @@ def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool =
         if ordinal > 1:
             if not previous_name:
                 raise ValueError("a stage after the first must name its parent checkpoint")
-            st["seeded_from"] = {"run": previous_name}
+            st["seeded_from"] = {"run": str(parent_ref or previous_name).split("@")[0]}
         st["chartered"] = {
             "size": size,
             "version": version,
@@ -145,7 +202,8 @@ def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool =
         except Exception as e:  # noqa: BLE001 - name the stage with the schema's reason
             raise ValueError(f"stage {ordinal} ({st['name']}) is not a valid RunSpec: {e}") from e
         # private keys go on after validation: RunSpec forbids unknown fields
-        st["_parent_checkpoint"] = previous_name
+        st["_parent_checkpoint"] = parent_ref if ordinal > 1 else None
+        st["_decided"] = said
         st["_removed_settings"] = removed
         st["_qat_kept_on"] = kept_on
         st["_two_updates"] = twice
@@ -161,7 +219,7 @@ def import_locked_design(
     label: str | None = None,
     note: str = "",
     made_by: str = "locked-design import",
-    drop_unsupported: bool = False,
+    drop_unsupported: bool = True,
 ) -> dict:
     """Import the locked flagship JSON as a new draft charter version.
 
@@ -179,7 +237,9 @@ def import_locked_design(
     source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
     with store.session() as s:
         version = S.next_version(s, key)
-        prepared = _stage_specs(raw, size=size, version=version, drop_unsupported=drop_unsupported)
+        prepared = _stage_specs(raw, size=size, version=version, drop_unsupported=drop_unsupported, decisions=True)
+        if unknown := sorted({x for st in prepared for x in (st.get("eval") or {}).get("evaluators") or []} - set(evaluator_names())):
+            raise ValueError(f"the locked design names evaluators that do not exist: {', '.join(unknown)}")
         version_note = note or f"imported from {path.name} ({source_hash[:12]}) for approval"
         dropped = "; ".join(
             f"stage {st['chartered']['stage']} {', '.join(st['_removed_settings'])}"
@@ -192,6 +252,9 @@ def import_locked_design(
         twice = [str(st["chartered"]["stage"]) for st in prepared if st["_two_updates"]]
         if twice:
             version_note += f" · rl.ppo_epochs set to 2 in stage(s) {', '.join(twice)} (decided 18 December 2026)"
+        if decided := prepared[0]["_decided"]:
+            version_note += f" · DECIDED 18 December 2026: {'; '.join(decided)}"
+        version_note += f" · SFT file {SFT_FILE[0]} sha256 {SFT_FILE[1][:16]} is not packed yet"
         if dropped:  # in the note, so whoever approves the draft sees what is no longer in it
             version_note += f" · REMOVED as unsupported by the data path: {dropped}"
         s.execute(
@@ -261,6 +324,12 @@ def database_has_launch_rows() -> bool:
     so charters are rendered and checked as before."""
     row = store.one("select to_regclass('fleet.launch_rows') is not null as there")
     return bool(row and row["there"])
+
+
+def evaluator_names() -> tuple[str, ...]:
+    from nothingup.eval.evaluators import NAMES
+
+    return tuple(NAMES)
 
 
 def create_launch_row(

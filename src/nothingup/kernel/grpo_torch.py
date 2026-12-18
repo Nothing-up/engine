@@ -1382,6 +1382,13 @@ class DifficultyPromptQueue:
             return 0.1  # down-weight saturated / impossible items while keeping occasional exploration
         return 0.5 + 2.0 * pr * (1.0 - pr)  # peaks at pass_rate = 0.5
 
+    def next_indices(self, step: int, k: int) -> list[int]:
+        """Every drill once in file order, then by difficulty. Counted from the step, so a resume keeps its place."""
+        n = len(self.items)
+        if n and step * k < n:
+            return [(step * k + i) % n for i in range(k)]
+        return self.sample_indices(k)
+
     def sample_indices(self, k: int) -> list[int]:
         if not self.items:
             return []

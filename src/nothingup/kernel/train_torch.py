@@ -946,8 +946,10 @@ def _train_body(
     light_every = int((spec["eval"].get("light") or {}).get("every_steps") or 0)
     pending: list[dict] = []  # the steps taken since the last sync, their scalars still on the GPU
 
+    keep_every = int((spec.get("checkpoint") or {}).get("keep_every") or 0)
+
     def sync_step(n: int) -> bool:
-        if n in boundary_steps:
+        if n in boundary_steps or (keep_every and n % keep_every == 0):
             return True
         return is_sync_step(
             n, sync_every=sync_every, start=start, total=total, every_eval=every_eval,

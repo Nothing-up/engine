@@ -7,7 +7,7 @@ the list to the code). Only the `rl` block has been audited.
 
 from __future__ import annotations
 
-UNREAD_RL_SETTINGS = ("rft_warmup_steps", "prompts_per_step", "simpo_beta", "simpo_gamma")
+UNREAD_RL_SETTINGS = ("rft_warmup_steps",)
 
 
 def unread_settings(spec: dict) -> list[str]:

@@ -897,9 +897,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_ci.add_argument("--label", default=None)
     s_ci.add_argument("--note", default="")
     s_ci.add_argument(
-        "--drop-unsupported",
-        action="store_true",
-        help="remove phase settings the data path would discard (named in the draft's note) instead of blocking on them",
+        "--keep-unsupported",
+        dest="drop_unsupported",
+        action="store_false",
+        help="keep phase settings the data path would discard (they then block the launch) instead of removing them",
     )
     s_ci.set_defaults(fn=_cmd_charter)
 

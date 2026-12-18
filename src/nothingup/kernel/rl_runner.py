@@ -9,6 +9,7 @@ clean Vast spot preemption auto-rehire recovery.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import random
 from dataclasses import dataclass
@@ -375,8 +376,12 @@ def _extract_rl_prompt_items(spec: dict[str, Any], prep, tok) -> list[dict[str, 
         rl = rl.to_raw_dict()
     p_ref = rl.get("prompts_path") or rl.get("prompt_source")
     if p_ref:
-        p = paths.resolve(str(p_ref))
+        p = _fetch(str(p_ref)) if "://" in str(p_ref) else paths.resolve(str(p_ref))
         if p.exists():
+            if want := rl.get("prompts_sha256"):
+                got = hashlib.sha256(p.read_bytes()).hexdigest()
+                if got != want:
+                    raise ValueError(f"rl.prompts_path {p_ref} has sha256 {got[:16]}, the charter names {str(want)[:16]}")
             rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
             if rows:
                 return rows
@@ -411,6 +416,33 @@ def _extract_rl_prompt_items(spec: dict[str, Any], prep, tok) -> list[dict[str, 
         for i in range(8):
             items.append({"id": f"synth_{i}", "prompt_ids": [eos, (i + 1) % v, (i + 2) % v], "task": "format"})
     return items
+
+
+def _fetch(uri: str) -> Path:
+    """A training file at an address a rented box can read, brought down once."""
+    from nothingup.kernel import object_store, paths
+
+    base, name = uri.rsplit("/", 1)
+    local = paths.data_dir() / "rl" / name
+    if not local.exists():
+        store = object_store.open_store(base)
+        if store is None:
+            raise FileNotFoundError(f"no object store for {base}")
+        local.parent.mkdir(parents=True, exist_ok=True)
+        store.download_file(name, local)
+    return local
+
+
+def _simpo_pairs(items: list[dict], cursor: int, count: int) -> list[dict]:
+    """The next `count` pairs in file order. A pair with a missing side is an error, never filled in."""
+    pairs = []
+    for k in range(count):
+        it = items[(cursor + k) % len(items)]
+        pair = {"prompt": it.get("prompt") or it.get("ask"), "chosen": it.get("chosen"), "rejected": it.get("rejected")}
+        if not all(pair.values()):
+            raise ValueError(f"SimPO pair {(cursor + k) % len(items)} is missing its prompt, chosen or rejected text")
+        pairs.append(pair)
+    return pairs
 
 
 def _write_rl_receipt(spec, rid, rec, log, *, model, opt, prep, start_step, total_steps, lr, parent, resumed_from,
@@ -672,6 +704,7 @@ def run_chartered_rl_voyage(
 
     mode = str(rl.get("mode", "grpo"))
     batch_groups = max(1, min(len(items), int(o.get("batch_tokens") or 1024) // max(1, ctx)))
+    per_step_drills = int(rl.get("prompts_per_step") or batch_groups)
     tokens_seen = 0
     t_voyage0 = time.time()
     stop_flag = T.stop_flag()
@@ -715,45 +748,47 @@ def run_chartered_rl_voyage(
         nonlocal tokens_seen, sampler_policy_ver
         t0 = time.time()
         if mode == "simpo":
-            pairs = []
-            for k in range(batch_groups):
-                it = items[(prompt_cursor + k) % len(items)]
-                q_txt = str(it.get("prompt") or it.get("ask") or f"Q{k}")
-                chosen = str(it.get("chosen") or it.get("answer") or "Valid concise response.")
-                rejected = str(it.get("rejected") or "Verbose unverified filler response " * 4)
-                pairs.append({"prompt": q_txt, "chosen": chosen, "rejected": rejected})
-            s_cfg = simpo_torch.SimPOConfig(lr=lr, max_length=min(512, ctx), batch_size=len(pairs))
-            enc_pairs = simpo_torch.encode_pairs(pairs, tok, max_length=min(512, ctx))
-            if enc_pairs:
-                raw_model.train()
-                post_opt.zero_grad()
+            per_step = int(rl.get("prompts_per_step") or batch_groups)
+            pairs = _simpo_pairs(items, prompt_cursor, per_step)
+            limit = min(int(rl.get("max_sequence_tokens") or min(512, ctx)), ctx)
+            whole = simpo_torch.encode_pairs(pairs, tok, max_length=10**9)
+            if spec.get("chartered") and (long := max((len(p) + max(len(c), len(r)) for p, c, r in whole), default=0)) > limit:
+                raise ValueError(f"a SimPO pair is {long} tokens; rl.max_sequence_tokens allows {limit} and none is cut")
+            enc_pairs = simpo_torch.encode_pairs(pairs, tok, max_length=limit)
+            s_cfg = simpo_torch.SimPOConfig(
+                lr=lr, max_length=limit, batch_size=len(pairs),
+                beta=float(rl.get("simpo_beta") or 2.0), gamma=float(rl.get("simpo_gamma", 0.5) or 0.0),
+            )  # fmt: skip
+            raw_model.train()
+            post_opt.zero_grad()
+            # in micro-batches, each weighted by its share, so a large step fits in memory
+            chunk = max(1, int(o.get("micro_batch") or 0) // limit) if o.get("micro_batch") else 8
+            loss_sum, acc_sum, tok_used = 0.0, 0.0, 0
+            for at in range(0, len(enc_pairs), chunk):
+                part = enc_pairs[at : at + chunk]
                 c_lp = simpo_torch.length_normalized_logp(
-                    raw_model, [p for p, _, _ in enc_pairs], [c for _, c, _ in enc_pairs], ctx, pad_id=pad_id
+                    raw_model, [p for p, _, _ in part], [c for _, c, _ in part], ctx, pad_id=pad_id
                 )
                 r_lp = simpo_torch.length_normalized_logp(
-                    raw_model, [p for p, _, _ in enc_pairs], [r for _, _, r in enc_pairs], ctx, pad_id=pad_id
+                    raw_model, [p for p, _, _ in part], [r for _, _, r in part], ctx, pad_id=pad_id
                 )
                 loss_t, st = simpo_torch.simpo_loss(c_lp, r_lp, s_cfg)
-                loss_t.backward()
-                gn = float(post_opt.clip_grad_norm_(cfg.grad_clip).item())
+                share = len(part) / len(enc_pairs)
+                (loss_t * share).backward()
+                loss_sum += float(st["loss"]) * share
+                acc_sum += float(st["reward_acc"]) * share
+                tok_used += sum(len(c) + len(r) for _, c, r in part)
+            gn = float(post_opt.clip_grad_norm_(cfg.grad_clip).item()) if enc_pairs else 0.0
+            if enc_pairs:
                 post_opt.step()
-                tok_used = sum(len(c) + len(r) for _, c, r in enc_pairs)
-                metrics = {
-                    "loss": float(st["loss"]),
-                    "lr": lr,
-                    "grad_norm": gn,
-                    "rl/reward_mean": float(st["reward_acc"]),
-                    "rl/kl": 0.0,
-                    "rl/zero_advantage_frac": 0.0,
-                    "rl/sampler_learner_kl": 0.0,
-                    "rl/sampler_learner_max_abs_diff": 0.0,
-                    "rl/mean_completion_tokens": float(tok_used / max(1, 2 * len(enc_pairs))),
-                }
-            else:
-                tok_used = 1
-                metrics = {"loss": 0.0, "lr": lr, "rl/reward_mean": 0.0, "rl/kl": 0.0}
+            tok_used = max(1, tok_used)
+            metrics = {
+                "loss": loss_sum, "lr": lr, "grad_norm": gn, "rl/reward_mean": acc_sum, "rl/kl": 0.0,
+                "rl/zero_advantage_frac": 0.0, "rl/sampler_learner_kl": 0.0, "rl/sampler_learner_max_abs_diff": 0.0,
+                "rl/mean_completion_tokens": float(tok_used / max(1, 2 * len(enc_pairs))),
+            }  # fmt: skip
         else:
-            sampled_indices = diff_queue.sample_indices(batch_groups)
+            sampled_indices = diff_queue.next_indices(step_idx, per_step_drills)
             if pg.placement == "disaggregated":
                 staleness_buf.put(sampler_policy_ver, {"indices": sampled_indices})
                 popped, staleness = staleness_buf.pop_fresh(policy_version)
@@ -830,7 +865,7 @@ def run_chartered_rl_voyage(
         if dist_ctx.is_main:
             buf.add(rid, step_idx + 1, step_row)
         return {
-            "prompt_cursor": (prompt_cursor + batch_groups) % max(1, len(items)),
+            "prompt_cursor": (prompt_cursor + (per_step if mode == "simpo" else per_step_drills)) % max(1, len(items)),
             "policy_version": policy_version + 1,
             "metrics": metrics,
         }

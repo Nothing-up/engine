@@ -744,7 +744,10 @@ def steps_for_minutes(minutes: float, step_s: float | None, configured_every: in
 
 
 def checkpoint_due(spec: dict, step: int, total: int) -> bool:
-    return step % checkpoint_every(spec) == 0 or step == total
+    # a `keep_every` step is always written: retention can only keep what was saved, and a timed cadence
+    # would pass it by
+    keep = int((spec.get("checkpoint") or {}).get("keep_every") or 0)
+    return step % checkpoint_every(spec) == 0 or step == total or bool(keep and step and step % keep == 0)
 
 
 def read_voyage(spec: dict, rid: str, step: int, total: int, model, prep, rec, log, offline: list, master, buf,
