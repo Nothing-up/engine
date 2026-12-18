@@ -8,8 +8,6 @@ operations. Instead, `migrations/env.py:_include` ignores unmodelled tables unti
 from __future__ import annotations
 
 UNMODELLED_TABLES: tuple[tuple[str, str], ...] = (
-    ('console', 'harness_modules'),
-    ('console', 'reading_notes'),
     ('console', 'user_memory'),
     ('fleet', 'au_dc_nodes'),
     ('fleet', 'charter_values'),
