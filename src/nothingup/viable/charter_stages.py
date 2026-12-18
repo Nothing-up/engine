@@ -101,6 +101,7 @@ def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool =
         raise ValueError("the locked design has no stages")
     out: list[dict] = []
     previous_name: str | None = None
+    carried_qat: dict | None = None  # once a stage trains with QAT, every later one keeps it to release
     for ordinal, original in enumerate(raw_stages, 1):
         if not isinstance(original, dict):
             raise ValueError(f"stage {ordinal} is not an object")
@@ -109,6 +110,22 @@ def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool =
         st["optim"] = _complete_muon(st.get("optim") or {})
         st["phases"] = st.get("phases") or []
         st["name"] = str(st.get("name") or f"stage-{ordinal}")
+        kept_on = False
+        if carried_qat is not None:
+            targets = st["phases"] or [st["optim"]]
+            kept_on = any(t.get("qat") != carried_qat for t in targets)
+            st["phases"] = [{**p, "qat": dict(carried_qat)} for p in st["phases"]]
+            if not st["phases"]:
+                st["optim"] = {**st["optim"], "qat": dict(carried_qat)}
+        else:
+            own = [p["qat"] for p in st["phases"] if isinstance(p.get("qat"), dict)]
+            carried_qat = own[-1] if own else None
+        rl = st.get("rl")
+        twice = False
+        if isinstance(rl, dict) and "grpo" in str(rl.get("mode") or "grpo") and rl.get("ppo_epochs") is None:
+            # one update leaves the policy ratio at 1 and the clip idle (decided 18 December 2026)
+            st["rl"] = {**rl, "ppo_epochs": 2}
+            twice = True
         removed = strip_unsupported_phase_settings(st) if drop_unsupported else []
         if ordinal > 1:
             if not previous_name:
@@ -130,6 +147,8 @@ def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool =
         # private keys go on after validation: RunSpec forbids unknown fields
         st["_parent_checkpoint"] = previous_name
         st["_removed_settings"] = removed
+        st["_qat_kept_on"] = kept_on
+        st["_two_updates"] = twice
         previous_name = st["name"]
         out.append(st)
     return out
@@ -167,6 +186,12 @@ def import_locked_design(
             for st in prepared
             if st["_removed_settings"]
         )
+        kept = [str(st["chartered"]["stage"]) for st in prepared if st["_qat_kept_on"]]
+        if kept:  # a change to the locked file, so the approver is told
+            version_note += f" · QAT kept on in stage(s) {', '.join(kept)} (decided 18 December 2026)"
+        twice = [str(st["chartered"]["stage"]) for st in prepared if st["_two_updates"]]
+        if twice:
+            version_note += f" · rl.ppo_epochs set to 2 in stage(s) {', '.join(twice)} (decided 18 December 2026)"
         if dropped:  # in the note, so whoever approves the draft sees what is no longer in it
             version_note += f" · REMOVED as unsupported by the data path: {dropped}"
         s.execute(
@@ -284,16 +309,27 @@ def launch(
     *,
     queue: bool = False,
     said: str | None = None,
+    gpu: str | None = None,
+    cards: int | None = None,
 ) -> dict:
     """Create the immutable launch row, persist its spec, and optionally queue that spec.
 
-    This is the new-launch path: the caller names a charter version and stage, not a recipe.
+    This is the new-launch path: the caller names a charter version and stage, not a recipe. `gpu` and
+    `cards` are machine settings: they say what to hire, move no launch id, and the gate records them.
     """
     row = create_launch_row(size, version, stage_ordinal, variant, seed)
     from nothingup.viable import charter_render as R
 
-    spec = row["spec"]
+    spec = copy.deepcopy(row["spec"])
+    machine = {k: v for k, v in (("gpu", gpu), ("cards", cards)) if v is not None}
+    spec.update(machine)
     path, created = R.write(spec, created_by="charter_launch")
+    if machine and not created:  # already stored: its recipe stays, its hardware may change until it runs
+        from nothingup.viable import spec_store
+
+        stored = spec_store.get_spec(spec["name"]) or {}
+        if any(stored.get(k) != v for k, v in machine.items()):
+            spec_store.set_machine_settings(spec["name"], machine)
     queued = False
     if queue:
         if not (said or "").strip():

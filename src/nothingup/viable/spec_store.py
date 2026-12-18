@@ -121,6 +121,24 @@ def put_spec(spec_dict: dict[str, Any], *, created_by: str | None = None) -> tup
     return rid, True
 
 
+def set_machine_settings(name: str, machine: dict[str, Any]) -> None:
+    """What to hire (`gpu`, `cards`) on a stored spec. They are not hashed, so the run and its recipe are the
+    same; once the run is on record its hardware is history and is left alone."""
+    from sqlalchemy import text as sa_text
+
+    if extra := set(machine) - {"gpu", "cards"}:
+        raise ValueError(f"not hardware settings: {', '.join(sorted(extra))}")
+    with store.session() as s:
+        row = s.scalar(select(RunSpecRow).where(RunSpecRow.name == name))
+        if row is None:
+            raise KeyError(f"no stored spec {name!r}")
+        if s.execute(sa_text("select 1 from fleet.runs where run_id = :r"), {"r": row.run_id}).first():
+            raise ValueError(f"{name} has already run: its hardware settings are kept as they were")
+        row.spec = {**row.spec, **machine}
+        s.commit()
+        _cache_put(row.run_id, name, row.spec)
+
+
 def get_spec(ref: str) -> dict[str, Any] | None:
     """Look up a `RunSpec` dict by `run_id`, `name`, or queue payload (`voyages/50m@c22`). Returns a fresh copy or None."""
     if store.aboard():

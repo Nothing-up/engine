@@ -418,7 +418,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         emitted["hf_gdn"] = str(hf_dir)
     if args.format in ("webgpu-q4", "all"):
         q4_dir = out_root / "webgpu-q4" if args.format == "all" else out_root
-        export.export_webgpu_q4(spec, weights, q4_dir, group_size=int(args.group_size))
+        export.export_webgpu_q4(spec, weights, q4_dir, group_size=export.qat_group_size(spec, args.group_size))
         emitted["webgpu_q4"] = str(q4_dir)
     print(json.dumps({"ok": True, "format": args.format, "outputs": emitted}, indent=2))
     return 0
@@ -496,6 +496,8 @@ def _cmd_charter(args: argparse.Namespace) -> int:
             args.seed,
             queue=args.queue,
             said=args.said,
+            gpu=args.gpu,
+            cards=args.cards,
         )
         print(json.dumps({k: res.get(k) for k in ("run_id", "launch_id", "stage", "variant", "seed", "spec_path", "queued")},
                          indent=2, default=str))
@@ -845,7 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_exp_out.add_argument("--out", required=True, help="Output directory")
     s_exp_out.add_argument("--format", choices=["hf-gdn", "webgpu-q4", "all"], default="all")
     s_exp_out.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16")
-    s_exp_out.add_argument("--group-size", type=int, default=32)
+    s_exp_out.add_argument("--group-size", type=int, default=None, help="default: the spec's QAT group size, else 32")
     s_exp_out.add_argument("--model-name", default="Nothing Up 100M (Option C)")
     s_exp_out.add_argument("--repo-id", default="NothingUp/NothingUp-100M")
     s_exp_out.add_argument("--licence", default="apache-2.0")
@@ -882,6 +884,8 @@ def build_parser() -> argparse.ArgumentParser:
     s_cl.add_argument("stage", type=int)
     s_cl.add_argument("--variant", default="base")
     s_cl.add_argument("--seed", type=int, default=None)
+    s_cl.add_argument("--gpu", default=None, help='the card class to hire, e.g. "RTX 5090" (default: the cheapest)')
+    s_cl.add_argument("--cards", type=int, default=None, help="how many cards (default: 1)")
     s_cl.add_argument("--queue", action="store_true", help="Queue the generated spec")
     s_cl.add_argument("--said", default=None, help="Justin's words authorising the queue edit")
     s_cl.set_defaults(fn=_cmd_charter)

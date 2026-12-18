@@ -60,12 +60,11 @@ def _data_changed(rec, rid: str) -> list[str]:
 
 
 def receipt_at_home(rec, spec: dict, rid: str, counts: dict | None, log) -> list[str]:
-    """The box's receipt against the launch row itself. Empty for a run that has no launch row, and for a
-    reinforcement-learning stage: `rl_runner` has its own loop and writes no receipt."""
+    """The box's receipt against the launch row itself. Empty for a run that has no launch row."""
     from nothingup.kernel import receipt, train_common
 
     launch_id = train_common.launch_id_of(spec)
-    if not launch_id or spec.get("rl") is not None:
+    if not launch_id:
         return []
     try:
         stored = receipt.stored_receipt(rid, rec)

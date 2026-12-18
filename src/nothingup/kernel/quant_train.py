@@ -83,6 +83,8 @@ def enable_qat(model: nn.Module, *, bits: int = 4, group_size: int = 32, scheme:
                 m._parameters["weight"] = m._qat_orig_weight  # type: ignore[attr-defined]
                 delattr(m, "_qat_orig_weight")
 
+        # what this hook rounds to, so `qat_state` reads QAT off the live model and not off the spec
+        _pre_hook.qat = {"bits": bits, "group_size": group_size, "scheme": scheme, "embeddings": embeddings}  # type: ignore[attr-defined]
         handles.append(mod.register_forward_pre_hook(_pre_hook))
         handles.append(mod.register_forward_hook(_post_hook))
     tok = getattr(model, "tok", None)
@@ -90,6 +92,30 @@ def enable_qat(model: nn.Module, *, bits: int = 4, group_size: int = 32, scheme:
         tok.squeeze = scheme
         handles.append(_Unsqueeze(tok))
     return handles
+
+
+def qat_state(model: nn.Module) -> dict:
+    """The QAT actually attached: how many of the layers' linears round, to what, and which do not."""
+    found, missing, settings = 0, [], []
+    for name, mod in getattr(model, "named_modules", lambda: [])():
+        if not name.startswith("layers.") or not isinstance(mod, nn.Linear):
+            continue
+        tags = [t for h in mod._forward_pre_hooks.values() if (t := getattr(h, "qat", None))]
+        if not tags:
+            missing.append(name)
+            continue
+        found += 1
+        settings += [t for t in tags if t not in settings]
+    one = settings[0] if len(settings) == 1 else {}
+    return {
+        "enabled": found > 0,
+        "bits": one.get("bits"),
+        "group_size": one.get("group_size"),
+        "scheme": one.get("scheme"),
+        "embeddings": one.get("embeddings"),
+        "layers": found,
+        "missing": missing[:8] if found else [],
+    }
 
 
 def disable_qat(handles: list) -> None:

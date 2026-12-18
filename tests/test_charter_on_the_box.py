@@ -479,3 +479,171 @@ def test_a_variant_can_change_the_data_pack() -> None:
     spec = charter_arms._staged_spec(cat, "100m", 1, stage, "arm-5", 42, sets)
     assert spec["data"] == {"megashards": "az://b", "megashards_prefix": "b", "licence": "commercial", "passes": 1}
     assert spec["optim"] == {"name": "adamw"} and stage["optim"]["muon"]  # the stage itself is untouched
+
+
+def _qat_spec(box) -> dict:
+    """Two phases: QAT off, then on. Groups of 8, which the tiny model's widths divide into."""
+    spec = _spec(box)
+    qat = {"bits": 4, "group_size": 8, "start_frac": 0.0, "embeddings": False}
+    spec["phases"] = [
+        {"name": "plain", "until_tokens": 768, "schedule": "constant", "lr_scale": 1.0, "qat": False},
+        {"name": "rounded", "until_tokens": 1792, "schedule": "constant", "lr_scale": 0.5, "qat": qat},
+    ]
+    spec["model"]["ffn_ratio"] = 2.0
+    return spec
+
+
+def test_a_receipt_is_written_when_qat_switches_on(box) -> None:
+    spec = _qat_spec(box)
+    assert train_torch.train(spec, box.prep, rec=box.rec)["status"] == "finished"
+    first, second = _receipts(box)
+    assert (first["qat"]["enabled"], second["qat"]["enabled"]) == (False, True)
+    assert (second["qat"]["group_size"], second["qat"]["missing"], second["phase_index"]) == (8, [], 1)
+    assert "qat: off" in "; ".join(R.compare_receipt({**second, "qat": first["qat"]}, spec))
+    assert "qat: on" in "; ".join(R.compare_receipt({**first, "qat": second["qat"]}, spec))
+
+
+def test_qat_removed_in_code_stops_the_run_at_the_phase(box, monkeypatch) -> None:
+    monkeypatch.setattr(train_torch, "start_qat", lambda *_a, **_k: None)
+    with pytest.raises(R.ReceiptMismatch, match="qat: off"):
+        train_torch.train(_qat_spec(box), box.prep, rec=box.rec)
+
+
+def test_hooks_added_after_compile_need_the_cache_reset() -> None:
+    """Why `_switch_qat` resets torch.compile: without it QAT is attached and rounds nothing."""
+    from nothingup.kernel import quant_train
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([torch.nn.Linear(64, 8, bias=False)])
+
+        def forward(self, x):
+            return self.layers[0](x)
+
+    torch.manual_seed(0)
+    torch._dynamo.reset()
+    model, x = Tiny(), torch.randn(4, 64)
+    torch.compile(model, backend="aot_eager")(x)
+    quant_train.enable_qat(model, bits=4, group_size=64)
+    rounded = model(x)
+    torch._dynamo.reset()
+    assert torch.allclose(torch.compile(model, backend="aot_eager")(x), rounded)
+    assert quant_train.qat_state(model) == {
+        "enabled": True, "bits": 4, "group_size": 64, "scheme": None, "embeddings": False, "layers": 1, "missing": [],
+    }  # fmt: skip
+
+
+class _Chars:
+    """A tokeniser small enough for the tiny model."""
+
+    id, vocab_size, eos_id = TOKENISER, 256, 0
+
+    def encode(self, text):
+        return [1 + (ord(c) % 250) for c in text]
+
+    def decode(self, ids):
+        return "".join(chr(32 + (i % 90)) for i in ids)
+
+
+def _rl_spec(box) -> dict:
+    spec = _spec(box, muon=False)
+    spec["optim"].update(name="adamw", lr=1e-4, qat={"bits": 4, "group_size": 8})
+    spec["model"]["ffn_ratio"] = 2.0
+    spec["rl"] = {"mode": "simpo", "steps": 2, "group_size": 2}
+    return spec
+
+
+def test_an_rl_stage_trains_with_qat_and_writes_its_receipt(box) -> None:
+    box.prep.tokeniser = _Chars()
+    spec = _rl_spec(box)
+    assert train_torch.train(spec, box.prep, rec=box.rec)["status"] == "finished"
+    receipt = _receipts(box)[-1]
+    assert receipt["qat"]["enabled"] and receipt["qat"]["group_size"] == 8
+    assert R.compare_receipt(receipt, spec) == []
+
+
+def test_an_rl_stage_without_its_qat_is_stopped(box, monkeypatch) -> None:
+    from nothingup.kernel import step_torch
+
+    box.prep.tokeniser = _Chars()
+    monkeypatch.setattr(step_torch, "start_qat", lambda *_a, **_k: None)
+    with pytest.raises(R.ReceiptMismatch, match="qat: off"):
+        train_torch.train(_rl_spec(box), box.prep, rec=box.rec)
+
+
+def test_qat_once_on_is_kept_to_release_at_import() -> None:
+    from nothingup.viable import charter_stages
+
+    qat = {"bits": 4, "group_size": 64}
+    base = {"seed": 42, "data": {"passes": 1}, "model": {"family": "gpt", "preset": "9m", "context": 64},
+            "optim": {"name": "adamw", "lr": 1e-4, "betas": [0.9, 0.95], "weight_decay": 0.1, "batch_tokens": 128},
+            "eval": {"every_steps": 10, "evaluators": []}, "checkpoint": {"every_steps": 10}}  # fmt: skip
+    phase = {"name": "p", "until_tokens": 100}
+    raw = {"stages": [{**base, "name": "pre", "phases": [phase]}, {**base, "name": "cool", "phases": [{**phase, "qat": qat}]},
+                      {**base, "name": "sft", "phases": [{**phase, "qat": False}]}, {**base, "name": "rl", "rl": {"mode": "grpo"}}]}  # fmt: skip
+    pre, cool, sft, rl = charter_stages._stage_specs(raw, size="100m", version=3)
+    assert "qat" not in pre["phases"][0] and not cool["_qat_kept_on"]
+    assert sft["phases"][0]["qat"] == qat and rl["optim"]["qat"] == qat and sft["_qat_kept_on"]
+
+
+def test_the_export_rounds_as_qat_did() -> None:
+    from nothingup.kernel.export import qat_group_size
+
+    spec = {"phases": [{"qat": False}, {"qat": {"bits": 4, "group_size": 64}}]}
+    assert qat_group_size(spec) == 64 and qat_group_size({}) == 32
+    with pytest.raises(ValueError, match="would not match"):
+        qat_group_size(spec, 32)
+
+
+def test_two_updates_move_the_ratio_off_one(monkeypatch) -> None:
+    """With one update the policy ratio is exactly 1 and the clip never acts; the second compares with the first."""
+    from nothingup.kernel import grpo_torch, step_torch
+
+    torch.manual_seed(0)
+    spec = {"seed": 1, "model": {"family": "gpt", "preset": "9m", "layers": 2, "width": 64, "heads": 4, "context": 64}}
+    model = step_torch.build_model(spec, 256, torch.device("cpu"))
+    seen: list[float] = []
+    real = grpo_torch.dr_grpo_loss
+
+    def spy(new, old, ref, mask, adv, cfg, **kw):
+        seen.append(float(((new.detach() - old) * mask).abs().max()))
+        return real(new, old, ref, mask, adv, cfg, **kw)
+
+    monkeypatch.setattr(grpo_torch, "dr_grpo_loss", spy)
+    cfg = grpo_torch.GRPOConfig(group_size=4, max_new=6, ppo_epochs=2, kl_beta=0.0, temperature=1.0, filter_zero_var=False)
+    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+    rewards = iter([1.0, 0.0, 0.5, 0.2])
+    grpo_torch.grpo_step_torch(model, None, opt, [[1, 2, 3]], lambda *_a: next(rewards), cfg, context=64, pad_id=0)
+    assert seen[0] == 0.0 and seen[1] > 0.0
+
+
+def test_a_grpo_receipt_must_show_the_charters_updates() -> None:
+    spec = {"rl": {"mode": "grpo", "ppo_epochs": 2}}
+    assert R._rl_problems({"rl": {"ppo_epochs": 2}}, spec) == []
+    assert R._rl_problems({"rl": {"ppo_epochs": 1}}, spec)
+
+
+def test_dr_grpo_is_imported_with_two_updates() -> None:
+    from nothingup.viable import charter_stages
+
+    base = {"seed": 42, "data": {"passes": 1}, "model": {"family": "gpt", "preset": "9m", "context": 64},
+            "optim": {"name": "adamw", "lr": 1e-4, "betas": [0.9, 0.95], "weight_decay": 0.1, "batch_tokens": 128},
+            "eval": {"every_steps": 10, "evaluators": []}, "checkpoint": {"every_steps": 10}}  # fmt: skip
+    raw = {"stages": [{**base, "name": "pairs", "rl": {"mode": "simpo"}}, {**base, "name": "drills", "rl": {"mode": "grpo"}}]}
+    pairs, drills = charter_stages._stage_specs(raw, size="100m", version=3)
+    assert drills["rl"]["ppo_epochs"] == 2 and drills["_two_updates"] and "ppo_epochs" not in pairs["rl"]
+
+
+def test_a_launch_carries_the_hardware_without_changing_the_recipe(monkeypatch) -> None:
+    from nothingup.viable import charter_render, charter_stages
+
+    row = {"launch_id": LAUNCH_ID, "stage": 1, "spec": {"name": "n", "optim": {"name": "adamw"}, "chartered": {"launch_id": LAUNCH_ID, "stage": 1}}}
+    monkeypatch.setattr(charter_stages, "create_launch_row", lambda *_a: json.loads(json.dumps(row)))
+    monkeypatch.setattr(charter_stages, "launch_row", lambda _id: row)
+    written: list[dict] = []
+    monkeypatch.setattr(charter_render, "write", lambda spec, **_k: (written.append(spec), (None, True))[1])
+    charter_stages.launch("100m", 1, 1, gpu="RTX 5090", cards=1)
+    assert (written[0]["gpu"], written[0]["cards"]) == ("RTX 5090", 1) and "gpu" not in row["spec"]
+    assert charter_stages.verify_launch_spec(written[0]) == []
+    assert charter_stages.allowed_machine_differences(written[0]) == ["gpu", "cards"]

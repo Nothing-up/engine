@@ -187,6 +187,7 @@ PARAMS: list[dict] = [
     _p("data.first_repeats", "reading", "first repeats", "int", "How many times the first list repeats.", None),
     _p("data.search", "reading", "search mix", "json", "The generated, verifiable search tasks the ship trains on — ARC, Sudoku, mazes — and their weights. Tasks, not text: the corpus ceiling does not apply.", None, master="reads.search"),
     # ---- the optimiser
+    _p("phases", "schedule", "phases", "json", "The training phases: how far each runs, its schedule, window and settings.", None),
     _p("optim.name", "optimiser", "optimiser", "enum", "The optimiser.", ["adamw", "adamw+muon"], master="training.optimiser"),
     _p("optim.lr", "optimiser", "learning rate", "float", "The peak learning rate.", {"min": 1e-6, "max": 1}, master="training.lr"),
     _p("optim.betas", "optimiser", "betas", "list", "AdamW's two averaging rates.", None, master="training.betas"),
@@ -483,7 +484,7 @@ COMPONENTS: list[dict] = [
     # ---- tokeniser and reading
     *[_c(p, ON, BY_KEY[p]["label"], BY_KEY[p]["gloss"], backends=_BOTH) for p in (
         "tokeniser.kind", "tokeniser.vocab", "tokeniser.byte_fallback", "tokeniser.train_on", "tokeniser.symbols",
-        "data.recipe", "data.passes", "data.order", "data.clean", "data.megashards", "data.megashards_prefix", "data.licence", "data.refuse", "data.stages", "data.opt_in", "data.turns",
+        "phases", "data.recipe", "data.passes", "data.order", "data.clean", "data.megashards", "data.megashards_prefix", "data.licence", "data.refuse", "data.stages", "data.opt_in", "data.turns",
         "data.first", "data.first_repeats", "optim.name", "optim.lr", "optim.betas", "optim.weight_decay", "optim.grad_clip",
         "optim.precision", "optim.batch_tokens", "optim.micro_batch", "optim.warmup_steps", "optim.min_lr_ratio", "eval.sets", "eval.every_steps",
         "eval.evaluators", "eval.light", "eval.options", "eval.targets", "eval.offline",

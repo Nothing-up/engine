@@ -181,6 +181,60 @@ def _fp8_state(model: Any) -> dict:
     return {"enabled": bool(mods), "modules": len(mods)}
 
 
+def _qat_state(model: Any) -> dict | None:
+    try:
+        from nothingup.kernel import quant_train
+    except ImportError:  # no torch here (an MLX-only or bare install): there are no torch hooks to read
+        return None
+
+    return quant_train.qat_state(model)
+
+
+def _qat_problems(receipt: dict, spec: dict, phase_index: int | None) -> list[str]:
+    """QAT on exactly when the recipe says, on every layer, rounded as it says."""
+    got = receipt.get("qat")
+    if got is None:
+        return []
+    o = spec.get("optim") or {}
+    phases = spec.get("phases") or []
+    phase = phases[phase_index] if phase_index is not None and phase_index < len(phases) else None
+    want = phase["qat"] if phase is not None and "qat" in phase else o.get("qat")
+    if want and phase is None and spec.get("rl") is None:  # `optim.qat.start_frac`: on from that step
+        frac = float(want.get("start_frac", 0.9)) if isinstance(want, dict) else 0.9
+        if receipt.get("start_step", 0) < int(receipt.get("total_steps", 0) * frac):
+            want = None
+    if not want:
+        return ["qat: on, though the recipe has it off here"] if got.get("enabled") else []
+    if not got.get("enabled"):
+        return ["qat: off, though the recipe has it on here"]
+    if isinstance(want, dict):
+        cfg = want
+    else:  # a bare `true`: a phase takes the device format, the plain spec takes int4 groups of 64
+        cfg = {"scheme": "w4a16"} if phase is not None else {}
+    out = []
+    if cfg.get("scheme"):
+        if got.get("scheme") != cfg["scheme"]:
+            out.append(f"qat: scheme is {got.get('scheme')!r}, spec says {cfg['scheme']!r}")
+    else:
+        for key, default in (("bits", 4), ("group_size", 64)):
+            if got.get(key) != int(cfg.get(key, default)):
+                out.append(f"qat: {key} is {got.get(key)!r}, spec says {cfg.get(key, default)!r}")
+        if got.get("missing"):
+            out.append(f"qat: layers not rounded: {', '.join(got['missing'])}")
+    if bool(got.get("embeddings")) != bool(cfg.get("embeddings")):
+        out.append(f"qat: embeddings is {got.get('embeddings')!r}, spec says {bool(cfg.get('embeddings'))!r}")
+    return out
+
+
+def _rl_problems(receipt: dict, spec: dict) -> list[str]:
+    """The updates a GRPO stage makes on each batch."""
+    rl, got = spec.get("rl"), receipt.get("rl")
+    if not isinstance(rl, dict) or got is None or "grpo" not in str(rl.get("mode") or "grpo"):
+        return []
+    want = int(rl.get("ppo_epochs") or 1)
+    return [] if got.get("ppo_epochs") == want else [f"rl: ppo_epochs is {got.get('ppo_epochs')!r}, spec says {want}"]
+
+
 def _data_manifest_hash(stream: Any, prep: Any) -> str | None:
     manifest = getattr(stream, "manifest", None)
     if isinstance(manifest, dict):
@@ -277,6 +331,7 @@ def build_receipt(
     zero1_opt: Any = None,
     stream_steps: int | None = None,
     tokens_per_step: int | None = None,
+    rl: dict | None = None,
 ) -> dict:
     """Snapshot what is live now.  `spec` contributes the fingerprint, the warmup, the seed and the planned evals."""
     params = _parameters(model)
@@ -293,6 +348,7 @@ def build_receipt(
     warmup = int(o.get("warmup_steps") or 0)
     return {
         "version": 2,
+        "rl": rl,
         "spec_fingerprint": spec_fingerprint(spec),
         "start_step": int(start_step),
         "total_steps": int(total_steps),
@@ -303,6 +359,7 @@ def build_receipt(
         "parameter_dtypes": sorted({_dtype_name(p.dtype) for p in params.values()}),
         "master_dtypes": sorted({_dtype_name(v.dtype) for v in (master or {}).values()}),
         "fp8": _fp8_state(model),
+        "qat": _qat_state(model),
         "layers": layers,
         "switches": _switches(layers),
         "z_loss": float(z_loss),
@@ -378,7 +435,7 @@ def compare_receipt(receipt: dict, spec: dict, *, check_fingerprint: bool = True
         out.append("optimizer: the live trainer built Muon tensors but the spec names AdamW only")
     if not adamw.get("class"):
         out.append("optimizer: no AdamW optimiser was built")
-    elif exp["betas"] and adamw.get("betas") != exp["betas"]:
+    elif exp["betas"] and adamw.get("betas") is not None and adamw["betas"] != exp["betas"]:
         out.append(f"optimizer: AdamW betas are {adamw.get('betas')}, spec says {exp['betas']}")
 
     dtypes = list(receipt.get("parameter_dtypes") or [])
@@ -393,7 +450,8 @@ def compare_receipt(receipt: dict, spec: dict, *, check_fingerprint: bool = True
     for key in ("qk_norm", "attn_gate", "value_residual"):
         if sw.get(key) != exp[key]:
             out.append(f"model switch: {key} is {sw.get(key)!r}, spec says {exp[key]!r}")
-    for key in ("z_loss", "mtp_weight", "warmup_steps", "seed"):
+    rl = spec.get("rl") is not None  # its own loop: no MTP, z-loss, warm-up or step schedule to compare
+    for key in ("seed",) if rl else ("z_loss", "mtp_weight", "warmup_steps", "seed"):
         if receipt.get(key) != exp[key]:
             out.append(f"{key}: live receipt has {receipt.get(key)!r}, spec says {exp[key]!r}")
     for key, live_key in (("lr", "learning_rate"), ("weight_decay", "weight_decay")):
@@ -401,9 +459,11 @@ def compare_receipt(receipt: dict, spec: dict, *, check_fingerprint: bool = True
         if want is not None and got is not None and float(got) != float(want):
             out.append(f"optimizer: AdamW {key} is {got!r}, spec says {want!r}")
     out += _layer_problems(receipt, spec)
-    out += _rate_problems(receipt, spec)
+    out += [] if rl else _rate_problems(receipt, spec)
+    out += _qat_problems(receipt, spec, receipt.get("phase_index"))
+    out += _rl_problems(receipt, spec)
     out += _eval_problems(receipt, spec)
-    if spec.get("seeded_from") and not receipt.get("parent_checkpoint"):
+    if spec.get("seeded_from") and not receipt.get("parent_checkpoint") and not (rl and receipt.get("resumed_from")):
         out.append("parent checkpoint: the stage starts from one, but none was loaded")
     return out
 

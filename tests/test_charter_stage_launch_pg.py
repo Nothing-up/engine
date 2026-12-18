@@ -335,3 +335,18 @@ def test_approval_moves_between_current_and_retired_and_never_back_to_draft(pg_u
                 tx.rollback()
     finally:
         engine.dispose()
+
+
+@pytest.mark.skipif(not PG, reason="needs NOTHINGUP_TEST_PG with the migrations applied")
+def test_every_catalogue_parameter_has_a_row_after_the_migrations(pg_url) -> None:
+    from nothingup.viable import charter_catalogue
+
+    engine = create_engine(pg_url)
+    try:
+        with engine.connect() as c:
+            if not c.execute(text("select to_regclass('fleet.charter_stages')")).scalar():
+                pytest.skip("test database has not had the charter stage migration applied")
+            rows = {r[0] for r in c.execute(text("select key from fleet.params"))}
+    finally:
+        engine.dispose()
+    assert rows and not {p["key"] for p in charter_catalogue.PARAMS} - rows

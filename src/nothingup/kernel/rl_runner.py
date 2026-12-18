@@ -413,6 +413,28 @@ def _extract_rl_prompt_items(spec: dict[str, Any], prep, tok) -> list[dict[str, 
     return items
 
 
+def _write_rl_receipt(spec, rid, rec, log, *, model, opt, prep, start_step, total_steps, lr, parent, resumed_from,
+                      ppo_epochs):  # fmt: skip
+    """The receipt of an RL stage, before its first step; a mismatch stops it (an old run resuming is warned)."""
+    from nothingup.kernel import receipt, train_common
+
+    live = receipt.build_receipt(
+        spec, model=model, master=None, opt=opt, muon=None, muon_keys=set(), stream=None, prep=prep,
+        lr_fn=lambda _step: lr, total_steps=total_steps, start_step=start_step, parent_checkpoint=parent,
+        resumed_from=resumed_from, rl={"ppo_epochs": int(ppo_epochs)},
+    )  # fmt: skip
+    problems = receipt.compare_receipt(live, spec)
+    if problems and train_common.legacy_resume_allowed(spec, rec):
+        live["legacy_mismatches"] = problems
+        log("WARNING: existing run resumes with a receipt mismatch: " + "; ".join(problems))
+    elif problems:
+        why = "trainer receipt does not match the launch spec: " + "; ".join(problems)
+        train_common.alert(log, "refused", f"run {rid[:12]}: {why}")
+        receipt.record_receipt(rec, rid, start_step, live)
+        raise receipt.ReceiptMismatch(why)
+    log(f"receipt: {receipt.record_receipt(rec, rid, start_step, live)[:16]} at step {start_step}")
+
+
 def parent_checkpoint(spec: dict[str, Any], rid: str, log=None) -> Path | None:
     """The `seeded_from` checkpoint a fresh RL run starts from; None when the spec names none or the run is
     resuming its own. A named parent that is not here stops the run: it must not train from random weights."""
@@ -452,6 +474,7 @@ def run_chartered_rl_voyage(
         hardware,
         load_flat,
         set_weights,
+        start_qat,
         weights_with_state,
     )
 
@@ -498,6 +521,9 @@ def run_chartered_rl_voyage(
 
     raw_model.to(compute_dtype(precision))
     ckpt_root = T.checkpoint_root(rid)
+    qat_cfg = o.get("qat")
+    if qat_cfg:  # before the first sample: generation, scoring and the update all read the rounded weights
+        start_qat(raw_model, qat_cfg, 0, log)
 
     from nothingup.kernel import pocket_rl
 
@@ -638,6 +664,11 @@ def run_chartered_rl_voyage(
             },
         }
         rec.artifact(rid, start_step, "machine", "", "", json.dumps(machine_payload))
+        _write_rl_receipt(
+            spec, rid, rec, log, model=raw_model, opt=post_opt, prep=prep, start_step=start_step,
+            total_steps=int(rl.get("steps", 600)), lr=lr, parent=parent, resumed_from=prev_ckpt,
+            ppo_epochs=cfg.ppo_epochs,
+        )  # fmt: skip
 
     mode = str(rl.get("mode", "grpo"))
     batch_groups = max(1, min(len(items), int(o.get("batch_tokens") or 1024) // max(1, ctx)))

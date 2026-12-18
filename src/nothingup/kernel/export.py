@@ -1052,6 +1052,22 @@ def unpack_q4_0(packed: np.ndarray, scales: np.ndarray, *, group_size: int = 32)
     return (blocks * s[..., None]).reshape(N, K)
 
 
+def qat_group_size(spec: dict, asked: int | None = None) -> int:
+    """The groups the 4-bit file is rounded in: those the spec's QAT trained with. Asking for others is refused;
+    a spec with no QAT takes what is asked, else 32."""
+    blocks = [spec.get("optim") or {}, *(spec.get("phases") or [])]
+    cfgs = [b["qat"] for b in blocks if isinstance(b, dict) and isinstance(b.get("qat"), dict)]
+    if not cfgs:
+        return int(asked or 32)
+    cfg = cfgs[-1]
+    bits, size = int(cfg.get("bits", 4)), int(cfg.get("group_size", 64))
+    if bits != 4 or cfg.get("scheme"):
+        raise ValueError(f"this export writes int4 groups; the spec's QAT is {cfg}")
+    if asked is not None and int(asked) != size:
+        raise ValueError(f"the spec trained with QAT groups of {size}; an export in groups of {asked} would not match")
+    return size
+
+
 def export_webgpu_q4(
     spec: dict,
     weights: dict[str, np.ndarray],

@@ -994,6 +994,63 @@ def _train_body(
     # still: the values at the phase's start, put back after each step (their gradients zeroed first)
     sparse_hold: list[dict[str, torch.Tensor] | None] = [None]
 
+    def _write_receipt(at: int) -> None:
+        if not dist_ctx.is_main:
+            return
+        from nothingup.kernel import receipt as receipt_mod
+
+        try:
+            live_receipt = receipt_mod.build_receipt(
+                spec,
+                model=raw_model,
+                master=master,
+                opt=opt,
+                muon=muon,
+                muon_keys=muon_keys,
+                stream=stream,
+                prep=prep,
+                lr_fn=_lr_for,
+                total_steps=total,
+                start_step=at,
+                mtp_weight=mtp_weight,
+                z_loss=z_weight,
+                parent_checkpoint=inherit.get("_checkpoint") if isinstance(inherit, dict) else None,
+                resumed_from=ckpt,
+                phase_index=curriculum_ctrl.phase_for_step(at).index if curriculum_ctrl is not None else None,
+                boundaries=boundary_steps,
+                zero1_opt=zero1_opt,
+                stream_steps=curriculum_inputs[0],
+                tokens_per_step=curriculum_inputs[1],
+            )
+            problems = receipt_mod.compare_receipt(live_receipt, spec)
+            if problems and legacy_resume:
+                live_receipt["legacy_mismatches"] = problems
+                log("WARNING: existing run resumes with a receipt mismatch, as it has always trained: "
+                    + "; ".join(problems))  # fmt: skip
+            elif problems:
+                why = "trainer receipt does not match the launch spec: " + "; ".join(problems)
+                train_common.alert(log, "refused", f"run {rid[:12]}: {why}")
+                receipt_mod.record_receipt(rec, rid, at, live_receipt)  # the evidence comes home with the refusal
+                raise receipt_mod.ReceiptMismatch(why)
+            fingerprint = receipt_mod.record_receipt(rec, rid, at, live_receipt)
+            log(f"receipt: {fingerprint[:16]} at step {at}")
+        except receipt_mod.ReceiptMismatch:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if not legacy_resume:
+                raise
+            log(f"WARNING: no receipt for this existing run ({e.__class__.__name__}: {e})")
+
+    def _switch_qat(cfg: Any, at: int) -> None:
+        nonlocal qat_enabled, fwd
+        start_qat(raw_model, cfg, at, log)
+        qat_enabled = True
+        if want_compile:
+            # hooks added to a module torch.compile has already traced are ignored, even by a fresh compile,
+            # until its cache is reset: QAT would look on and round nothing
+            torch._dynamo.reset()
+            fwd = torch.compile(raw_model, mode=compile_mode)
+
     def _apply_phase_setup(at_step: int) -> int:
         """Apply curriculum phase transition (context, mix_weights, FP8/BF16 toggle, MTP weight, QAT) on the main
         thread BEFORE launching a `PrefetchedLoader` segment, returning the segment's `micro_rows`."""
@@ -1009,8 +1066,9 @@ def _train_body(
             if activated is not None:
                 cur_ctx = int(activated.context)
                 active_phase_loss_mask[0] = activated.loss_mask
-                if activated.mtp_weight is not None and mtp_depth > 0:
-                    mtp_weight = float(activated.mtp_weight)
+                if mtp_depth > 0:  # a phase's own, else the spec's: the same on a resume as straight through
+                    own = activated.mtp_weight
+                    mtp_weight = float(own if own is not None else o.get("mtp_weight", 0.3))
                 # Live per-phase FP8 <-> BF16 toggle (`fp8: "auto"/true` in Stage 1 -> `fp8: false` in cooldown)
                 want_fp8 = activated.fp8
                 if want_fp8 and not fp8_active[0]:
@@ -1065,10 +1123,10 @@ def _train_body(
                     )
                 if activated.qat and not qat_enabled:
                     q_dict = activated.qat if isinstance(activated.qat, dict) else {"scheme": "w4a16"}
-                    start_qat(raw_model, q_dict, at_step, log)
-                    qat_enabled = True
+                    _switch_qat(q_dict, at_step)
                 ph_o = {**o_pass, "micro_batch": int(activated.micro_batch)} if activated.micro_batch else dict(o_pass)
                 active_o_pass[0] = ph_o
+                _write_receipt(at_step)
             else:
                 cur_ph = curriculum_ctrl.phase_for_step(at_step)
                 cur_ctx = int(cur_ph.context)
@@ -1153,8 +1211,8 @@ def _train_body(
                     stretch_applied = True
                     log(f"context stretch at step {step}: rope_base={stretch_cfg['rope_base']} yarn_factor={stretch_cfg['yarn_factor']}")
                 if qat_cfg and not qat_enabled and step >= qat_start_step:
-                    start_qat(raw_model, qat_cfg, step, log)
-                    qat_enabled = True
+                    _switch_qat(qat_cfg, step)
+                    _write_receipt(step)
                 lr = _lr_for(step)
             opt.learning_rate = lr
             if muon is not None:
@@ -1720,53 +1778,14 @@ def _train_body(
         rec_out = recall_in if recall_in else ("recalled on the main card" if said_recall else None)
         return bool(said_stop), rec_out
 
-    # The receipt, on every start and resume, before a step is taken. The first phase's settings (FP8, MTP,
-    # QAT, the stream) are applied first, on every card, so what is read is what step 1 will train with.
-    _apply_phase_setup(start)
-    if dist_ctx.is_main:
-        from nothingup.kernel import receipt as receipt_mod
-
-        try:
-            live_receipt = receipt_mod.build_receipt(
-                spec,
-                model=raw_model,
-                master=master,
-                opt=opt,
-                muon=muon,
-                muon_keys=muon_keys,
-                stream=stream,
-                prep=prep,
-                lr_fn=_lr_for,
-                total_steps=total,
-                start_step=start,
-                mtp_weight=mtp_weight,
-                z_loss=z_weight,
-                parent_checkpoint=inherit.get("_checkpoint") if isinstance(inherit, dict) else None,
-                resumed_from=ckpt,
-                phase_index=curriculum_ctrl.phase_for_step(start).index if curriculum_ctrl is not None else None,
-                boundaries=boundary_steps,
-                zero1_opt=zero1_opt,
-                stream_steps=curriculum_inputs[0],
-                tokens_per_step=curriculum_inputs[1],
-            )
-            problems = receipt_mod.compare_receipt(live_receipt, spec)
-            if problems and legacy_resume:
-                live_receipt["legacy_mismatches"] = problems
-                log("WARNING: existing run resumes with a receipt mismatch, as it has always trained: "
-                    + "; ".join(problems))  # fmt: skip
-            elif problems:
-                why = "trainer receipt does not match the launch spec: " + "; ".join(problems)
-                train_common.alert(log, "refused", f"run {rid[:12]}: {why}")
-                receipt_mod.record_receipt(rec, rid, start, live_receipt)  # the evidence comes home with the refusal
-                raise receipt_mod.ReceiptMismatch(why)
-            fingerprint = receipt_mod.record_receipt(rec, rid, start, live_receipt)
-            log(f"receipt: {fingerprint[:16]} at step {start}")
-        except receipt_mod.ReceiptMismatch:
-            raise
-        except Exception as e:  # noqa: BLE001
-            if not legacy_resume:
-                raise
-            log(f"WARNING: no receipt for this existing run ({e.__class__.__name__}: {e})")
+    # The receipt, on every start and resume before a step is taken, and again at every phase change. The
+    # first phase's settings (FP8, MTP, QAT, the stream) are applied first, so what is read is what trains.
+    if curriculum_ctrl is None:
+        if qat_cfg and start >= qat_start_step:
+            _switch_qat(qat_cfg, start)
+        _write_receipt(start)
+    else:
+        _apply_phase_setup(start)  # writes it, as at every later phase change
 
     try:
         res_out = cast(
