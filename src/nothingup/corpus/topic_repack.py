@@ -51,6 +51,14 @@ PACKED_MULTI_SUBJECT_SOURCES: tuple[str, ...] = (
     "wikipedia-en-2026",
     "fineweb-edu",
     "dolma3-longmino-synth",
+    # English-only expansion (17-18 December 2026): the four small open-textbook/book/article sets first,
+    # then the two 200M-character full web sets.
+    "doaj-en-cc-by",
+    "wikisource-en-all",
+    "oapen-en-cc-by",
+    "otl-en-cc-by",
+    "fineweb-edu-full",
+    "fineweb-full",
 )
 
 TOPICS: tuple[str, ...] = tuple(library_tree.DOLMA_TOPICS.keys())
@@ -411,9 +419,22 @@ class WebOrganizerClassifier:
         self.device = device
         self.batch_size = max(1, int(batch_size))
         self.max_length = max(64, int(max_length))
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id)
+        # TopicClassifier-NoURL ships its own configuration/model classes.  Disable its optional xformers
+        # attention path: xformers is not installed in the Library environment, and the eager path gives the
+        # same logits.  The dtype keyword is named torch_dtype in transformers 4 and dtype in transformers 5.
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
         dtype = torch.float16 if device in ("cuda", "mps") else torch.float32
-        self.model = AutoModelForSequenceClassification.from_pretrained(model_id, dtype=dtype)
+        from transformers import __version__ as transformers_version
+
+        load_kwargs: dict[str, Any] = {
+            "trust_remote_code": True,
+            "use_memory_efficient_attention": False,
+        }
+        if int(transformers_version.split(".", 1)[0]) >= 5:
+            load_kwargs["dtype"] = dtype
+        else:
+            load_kwargs["torch_dtype"] = dtype
+        self.model = AutoModelForSequenceClassification.from_pretrained(model_id, **load_kwargs)
         self.model.to(device)
         self.model.eval()
         id2label = getattr(self.model.config, "id2label", {}) or {}

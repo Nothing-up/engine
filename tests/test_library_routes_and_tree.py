@@ -52,6 +52,56 @@ def test_newly_mapped_catalogue_sources_have_rules():
     assert default_physics[0].primary is True
 
 
+def test_english_expansion_sources_have_a_home():
+    expected = {
+        "standard-ebooks": "english/literature/general-shelf",
+        "us-federal-register": "knowledge/society-law-culture/law",
+        "us-ecfr": "knowledge/society-law-culture/law",
+        "us-code-en": "knowledge/society-law-culture/law",
+        "eu-regulations-en": "knowledge/society-law-culture/law",
+        "uk-legislation-en": "knowledge/society-law-culture/law",
+        "worldbank-okr-en": "knowledge/society-law-culture/economics-and-business",
+        "oecd-economic-outlook-en": "knowledge/society-law-culture/economics-and-business",
+        "abs-cpi-en": "knowledge/society-law-culture/economics-and-business",
+        "epmc-oa-en-cc-by": "knowledge/science-and-health/medicine-and-health",
+        "biorxiv-en-cc-by": "knowledge/science-and-health/life-sciences",
+        "medrxiv-en-cc-by": "knowledge/science-and-health/medicine-and-health",
+        "mcp-glaive-v2": "skills/tools-and-the-web/function-calling",
+        "mcp-hermes-reasoning": "skills/logic-and-reasoning/reasoning-traces",
+        "mcp-apigen-60k": "skills/tools-and-the-web/function-calling",
+        "mcp-apis-guru-openapi": "skills/code/interface-standards",
+        "mcp-swe-smith": "skills/tools-and-the-web/tool-traces",
+        "mcp-toolace": "skills/tools-and-the-web/function-calling",
+        "mcp-nestful": "skills/tools-and-the-web/tool-traces",
+        "mcp-toucan-qwen3": "skills/tools-and-the-web/tool-traces",
+        "mcp-toucan-kimi": "skills/tools-and-the-web/tool-traces",
+        "mcp-toucan-sft": "skills/tools-and-the-web/tool-traces",
+        "mcp-synth-universal": "skills/tools-and-the-web/tool-traces",
+        "mcp-synth-longctx-4k8k": "skills/tools-and-the-web/tool-traces",
+    }
+    for src, bookcase in expected.items():
+        assert library_tree.SOURCE_RULES[src][0].bookcase == bookcase
+        assert library_tree.SOURCE_RULES[src][0].primary is True
+
+    # These are the new English-expansion sources whose volumes are mixed in subject: they need a
+    # page-level topic pass, not a whole-source room rule. Keep a fallback for unreplaced volumes.
+    from nothingup.corpus import topic_repack
+
+    for src in (
+        "fineweb-full",
+        "fineweb-edu-full",
+        "otl-en-cc-by",
+        "oapen-en-cc-by",
+        "doaj-en-cc-by",
+        "wikisource-en-all",
+    ):
+        assert src in library_tree.PACKED_FALLBACK_RULES
+        assert src in topic_repack.PACKED_MULTI_SUBJECT_SOURCES
+        assert src not in library_tree.SOURCE_RULES
+
+    assert "dolma3-mix-6t" in library_tree.DOLMA_SOURCES
+
+
 def test_subject_classifier_places_textbooks_and_local_lessons():
     cases = [
         ("Calculus Volume 1", "OpenStax", "openstax-calc-1", "skills/mathematics/maths-textbooks"),

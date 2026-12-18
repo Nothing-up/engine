@@ -590,6 +590,36 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "tool-mcp-extensions": [P(f"{CODE}/interface-standards"), S(f"{TOOLS}/function-calling"), S(f"{TECH}/computing-and-ai", 0.6)],
     "tool-mcp-sdks": [P(f"{TOOLS}/function-calling"), S(f"{CODE}/interface-standards"), S(f"{CODE}/programmers-writing", 0.6)],
     "for-mcp-discussions": [P(f"{CODE}/interface-standards"), S(f"{DEBATE}/github-threads"), S(f"{TOOLS}/function-calling", 0.7)],
+    # MCP 100M v2 tool-use datasets (18 December 2026): the calling format, worked tool traces and the
+    # reasoning inside them are three different skills, so they sit on three different shelves. A whole
+    # source here is one kind of practice; the subject of the page is how to call a tool, not its weather
+    # or its weather API's line of business.
+    "mcp-glaive-v2": [P(f"{TOOLS}/function-calling"), S(f"{TOOLS}/tool-traces")],
+    "mcp-hermes-reasoning": [
+        P(f"{LOGIC}/reasoning-traces"),
+        S(f"{TOOLS}/tool-traces"),
+        S(f"{TOOLS}/function-calling"),
+    ],
+    "mcp-apigen-60k": [P(f"{TOOLS}/function-calling")],
+    "mcp-apis-guru-openapi": [
+        P(f"{CODE}/interface-standards"),
+        S(f"{TOOLS}/function-calling", 0.8),
+    ],
+    "mcp-swe-smith": [
+        P(f"{TOOLS}/tool-traces"),
+        S(f"{CODE}/programmers-writing", 0.7),
+    ],
+    "mcp-toolace": [P(f"{TOOLS}/function-calling"), S(f"{TOOLS}/tool-traces")],
+    "mcp-nestful": [P(f"{TOOLS}/tool-traces"), S(f"{TOOLS}/function-calling")],
+    "mcp-toucan-qwen3": [P(f"{TOOLS}/tool-traces"), S(f"{TOOLS}/function-calling", 0.8)],
+    "mcp-toucan-kimi": [P(f"{TOOLS}/tool-traces"), S(f"{TOOLS}/function-calling", 0.8)],
+    "mcp-toucan-sft": [P(f"{TOOLS}/tool-traces"), S(f"{TOOLS}/function-calling", 0.8)],
+    "mcp-synth-universal": [
+        P(f"{TOOLS}/tool-traces"),
+        S(f"{LOGIC}/reasoning-traces", 0.7),
+        S(f"{TOOLS}/function-calling", 0.8),
+    ],
+    "mcp-synth-longctx-4k8k": [P(f"{TOOLS}/tool-traces"), S(f"{TOOLS}/function-calling", 0.8)],
     # Common Pile v0.1 high-value expansion (15 December, sources/common_pile_open.py)
     "common-pile-arxiv": [P(f"{SCI}/science-papers"), S(f"{MATH}/maths-on-the-web", 0.5)],
     "common-pile-pubmed": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/life-sciences"), S(f"{SCI}/science-papers")],
@@ -613,6 +643,22 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "gov-au-pc-reports": [P(f"{SOC}/economics-and-business"), S(f"{SOC}/politics-and-government", 0.7)],
     "kno-wiktionary": [P(f"{SOC}/encyclopaedias-and-reference")],
     "kno-mit-ocw": [P(f"{SOC}/education-and-work"), S(f"{SCI}/science-on-the-web", 0.6)],
+    # English-only expansion (17-18 December, sources/english_expansion.py). These sources are single-subject
+    # (or a single genre) as a whole: statutes, prices, biomedical preprints, and the public-domain English
+    # books. FineWeb, the four open-textbook/book/article collections and Wikisource are packed multi-subject
+    # volumes: `PACKED_MULTI_SUBJECT_SOURCES` sends them through topic_repack, with fallbacks below.
+    "standard-ebooks": [P(f"{LIT}/general-shelf", 0.5)],
+    "us-federal-register": [P(f"{SOC}/law"), S(f"{SOC}/politics-and-government", 0.6)],
+    "us-ecfr": [P(f"{SOC}/law")],
+    "us-code-en": [P(f"{SOC}/law")],
+    "eu-regulations-en": [P(f"{SOC}/law"), S(f"{SOC}/politics-and-government", 0.7)],
+    "uk-legislation-en": [P(f"{SOC}/law"), S(f"{SOC}/politics-and-government", 0.7)],
+    "worldbank-okr-en": [P(f"{SOC}/economics-and-business"), S(f"{SOC}/politics-and-government", 0.6)],
+    "oecd-economic-outlook-en": [P(f"{SOC}/economics-and-business")],
+    "abs-cpi-en": [P(f"{SOC}/economics-and-business")],
+    "epmc-oa-en-cc-by": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/science-papers")],
+    "biorxiv-en-cc-by": [P(f"{SCI}/life-sciences"), S(f"{SCI}/science-papers")],
+    "medrxiv-en-cc-by": [P(f"{SCI}/medicine-and-health"), S(f"{SCI}/science-papers")],
     # Skills
     "finemath": [P(f"{MATH}/maths-on-the-web")],
     "finemath-3": [P(f"{MATH}/maths-on-the-web")],
@@ -826,6 +872,9 @@ SOURCE_RULES: dict[str, list[Put]] = {
 # Dolma 3's mix names each shard for its WebOrganizer topic (common_crawl-health, olmocr_science_pdfs-health): the
 # topic places the volume. A topic with two homes puts the volume in both.
 DOLMA_SOURCE = "dolma3-mix-150b"
+# The English-only expansion's `dolma3-mix-6t` is the same mix under its new source key: its shard names carry the
+# same WebOrganizer topics, so the topic and family rules must see both sources.
+DOLMA_SOURCES = (DOLMA_SOURCE, "dolma3-mix-6t")
 DOLMA_TOPICS: dict[str, list[Put]] = {
     "art_and_design": [P(f"{SOC}/arts-and-design")],
     "crime_and_law": [P(f"{SOC}/law")],
@@ -911,6 +960,12 @@ AWAITING: dict[str, str] = {}
 
 PACKED_FALLBACK_RULES: dict[str, list[Put]] = {
     "fineweb-edu": [P(f"{SOC}/education-and-work", 0.6)],
+    "fineweb-edu-full": [P(f"{SOC}/education-and-work", 0.6)],
+    "fineweb-full": [P(f"{SOC}/encyclopaedias-and-reference", 0.3)],
+    "otl-en-cc-by": [P(f"{SOC}/education-and-work", 0.4)],
+    "oapen-en-cc-by": [P(f"{SOC}/education-and-work", 0.4)],
+    "doaj-en-cc-by": [P(f"{SOC}/education-and-work", 0.55)],
+    "wikisource-en-all": [P(f"{LIT}/general-shelf", 0.3)],
     "wikipedia-en-2026": [P(f"{SOC}/encyclopaedias-and-reference", 0.6)],
     "wikipedia-en": [P(f"{SOC}/encyclopaedias-and-reference", 0.6)],
     "wikipedia-simple": [P(f"{SOC}/encyclopaedias-and-reference", 0.6)],
@@ -1128,23 +1183,23 @@ def place(s) -> dict[str, int]:
         pdf_puts = DOLMA_PDF_OVERRIDES.get(topic, puts)
         counts["topic"] += _insert(
             s,
-            f"d.source = :src and {_DOLMA_TAG_SQL} = :tag",
-            {"src": DOLMA_SOURCE, "tag": f"common_crawl-{topic}"},
+            f"d.source = any(:srcs) and {_DOLMA_TAG_SQL} = :tag",
+            {"srcs": list(DOLMA_SOURCES), "tag": f"common_crawl-{topic}"},
             puts,
             "topic",
         )
         counts["topic"] += _insert(
             s,
-            f"d.source = :src and {_DOLMA_TAG_SQL} = :tag",
-            {"src": DOLMA_SOURCE, "tag": f"olmocr_science_pdfs-{topic}"},
+            f"d.source = any(:srcs) and {_DOLMA_TAG_SQL} = :tag",
+            {"srcs": list(DOLMA_SOURCES), "tag": f"olmocr_science_pdfs-{topic}"},
             pdf_puts,
             "topic",
         )
     for fam, puts in DOLMA_FAMILIES.items():
         counts["topic"] += _insert(
             s,
-            f"d.source = :src and {_DOLMA_TAG_SQL} = :tag",
-            {"src": DOLMA_SOURCE, "tag": fam},
+            f"d.source = any(:srcs) and {_DOLMA_TAG_SQL} = :tag",
+            {"srcs": list(DOLMA_SOURCES), "tag": fam},
             puts,
             "topic",
         )
