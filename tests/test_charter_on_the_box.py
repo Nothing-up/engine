@@ -462,3 +462,20 @@ def test_an_rl_stage_never_starts_from_random_weights_when_its_parent_is_missing
     (parent / "model.safetensors").write_text("")
     (parent / "optimizer.safetensors").write_text("")  # without it a step is not a usable checkpoint
     assert rl_runner.parent_checkpoint(spec, "c" * 40) == parent
+
+
+def test_a_variant_can_change_the_data_pack() -> None:
+    from nothingup.viable import charter_arms
+    from nothingup.viable import charter_catalogue as seed
+    from nothingup.viable.charter_render import Catalogue
+
+    cat = Catalogue(params={p["key"]: p for p in seed.PARAMS}, components={})
+    stage = {"model": {"preset": "100m"}, "optim": {"name": "adamw+muon", "muon": {"lr": 0.002}},
+             "data": {"megashards": "az://a", "megashards_prefix": "a", "licence": "permissive", "passes": 1}}  # fmt: skip
+    sets = {"data.megashards": "az://b", "data.megashards_prefix": "b", "data.licence": "commercial",
+            "optim.name": "adamw", "optim.muon": None}  # fmt: skip
+    assert charter_arms._delta_problems(cat, sets) == []
+    assert charter_arms._delta_problems(cat, {"data.shards": "x"})
+    spec = charter_arms._staged_spec(cat, "100m", 1, stage, "arm-5", 42, sets)
+    assert spec["data"] == {"megashards": "az://b", "megashards_prefix": "b", "licence": "commercial", "passes": 1}
+    assert spec["optim"] == {"name": "adamw"} and stage["optim"]["muon"]  # the stage itself is untouched

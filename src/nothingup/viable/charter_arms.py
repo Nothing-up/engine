@@ -14,6 +14,7 @@ again); `rebase` re-renders the previous version's experiment arms on the new on
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any
@@ -125,7 +126,8 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
         raise ValueError(f"an arm's key is lower-case words and hyphens, not {key!r}")
     if not sets:
         raise ValueError("an arm changes something: give at least one --set PARAM=VALUE")
-    values = S.values(size, v)
+    stage = _first_stage(size, v)
+    values = {} if stage else S.values(size, v)
     proves = list(proves or [])
     if kind in ("experiment", "hull_experiment"):
         if not proves:
@@ -142,7 +144,7 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
             raise ValueError("a rigged arm carries the RIGGED label")
         if not metric or better not in ("lower", "higher"):
             raise ValueError("a rigged arm is read on its own test: give --metric and --better lower|higher")
-    problems = R.validate(cat, size, values, sets)
+    problems = _delta_problems(cat, sets) if stage else R.validate(cat, size, values, sets)
     if problems:
         raise ValueError("; ".join(problems))
     existing = {a["key"] for a in S.arms(size)}
@@ -153,6 +155,9 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
     row = {"key": key, "name": name or key.replace("-", " "), "why": why, "expect": expect, "delta": sets, "kind": kind, "model": model, "base": base}
     specs = []
     for sd in seeds:
+        if stage:  # a staged version is launched from launch rows; this is what the first stage's row will hold
+            specs.append(_staged_spec(cat, size, v, stage, key, sd, sets))
+            continue
         spec = R.render(size, v, key, sd, cat=cat, values=values, delta=sets, arm_row=row)
         # a recipe that would train no step (14 November: 19,031 tokens a pass under a 32,768-token step trained none)
         if "data.recipe" in sets or "data.stages" in sets:
@@ -161,6 +166,8 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
                 raise ValueError(bad + " (give --tokens-per-pass if the estimate is wrong)")
         specs.append(spec)
     gate = _gate(specs[0])
+    if stage:  # it has no launch row yet, so the charter's own checks come at launch
+        gate = [x for x in gate if not x.startswith(("policy 'chartered'", "policy 'charter_required'"))]
     if gate:
         raise ValueError("the gate refuses the spec: " + "; ".join(gate))
     cap_cols, cap_vals, cap_params = _caps(token_cap, spend_cap)
@@ -179,8 +186,48 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
              "bar": bar if kind == "rigged" else None, "kind": kind, "proves": proves, "v": v, "delta": json.dumps(sets), "seeds": seeds,
              "model": model, "base": base, **cap_params},
         )
+    write = write and not stage  # a staged variant's specs are written by `charter launch`, from its launch row
     written = [(sp["name"], *R.write(sp)) for sp in specs] if write else [(sp["name"], None, False) for sp in specs]
     return {"arm": S.arm(size, key), "specs": written}
+
+
+def _first_stage(size: str, version: int) -> dict | None:
+    """Stage 1 of a version that has stages (the launch-row kind), else None."""
+    from nothingup.viable import charter_stages
+
+    if not charter_stages.database_has_launch_rows():
+        return None
+    try:
+        return charter_stages.stage(size, version, 1)
+    except KeyError:
+        return None
+
+
+def _delta_problems(cat, sets: dict) -> list[str]:
+    out = []
+    for key, value in sets.items():
+        param = cat.params.get(key)
+        if param is None or not param.get("spec_path"):
+            out.append(f"the delta names {key!r}, which is not a parameter a spec can carry")
+        elif value is not None and (why := R.check_value(param, value)):
+            out.append(why)
+    return out
+
+
+def _staged_spec(cat, size: str, version: int, stage: dict, arm: str, seed: int, sets: dict) -> dict:
+    """The stage with the delta applied, as `fleet.create_launch_row` composes it (less its launch id)."""
+    blocks = ("model", "tokeniser", "optim", "phases", "data", "eval", "checkpoint", "rl")
+    spec = {k: copy.deepcopy(stage[k]) for k in blocks if stage.get(k) is not None}
+    for key, value in sets.items():
+        path = cat.params[key]["spec_path"]
+        if value is None:
+            R.unset_path(spec, path)
+        else:
+            R.set_path(spec, path, value)
+    spec["seed"] = seed
+    spec["name"] = f"{size}@c{version}-s1-{arm}-s{seed}"
+    spec["chartered"] = {"size": size, "version": version, "stage": 1, "arm": arm, "variant": arm, "seed": seed}
+    return spec
 
 
 def _caps(token_cap, spend_cap) -> tuple[str, str, dict]:

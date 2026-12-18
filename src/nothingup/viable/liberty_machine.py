@@ -863,6 +863,10 @@ def gate_refusals(spec: dict, *, lane: str | None = None) -> list[str]:
     data_problems = charter_policy.check_phase_settings(spec)
     if data_problems:
         return [f"policy 'data_path' refused: {why}" for why in data_problems]
+    from nothingup.kernel.rl_settings import unread_settings
+
+    if unread := unread_settings(spec):
+        return [f"policy 'unread_settings' refused: {why}" for why in unread]
     opt_in = (spec.get("data", {}).get("opt_in") or "").strip()
     for key, pol in POLICIES.items():
         if pol.where != "gate":

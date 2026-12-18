@@ -175,6 +175,9 @@ PARAMS: list[dict] = [
     _p("data.passes", "reading", "passes", "int", "How many times it reads the recipe.", {"min": 1, "max": 100000}, master="reads.passes"),
     _p("data.order", "reading", "order", "enum", "The order it reads in.", ["shuffled", "sequential", "curriculum"], master="reads.order"),
     _p("data.clean", "reading", "clean", "text", "How the text is cleaned before it is read.", None, master="reads.clean"),
+    _p("data.megashards", "reading", "packed shards", "text", "The packed token shards the ship reads, by path or bucket address.", None),
+    _p("data.megashards_prefix", "reading", "shard prefix", "text", "Where the pack sits inside its store.", None),
+    _p("data.licence", "reading", "data licence", "text", "The licence class of what is read; the run is bound by it.", None),
     _p("data.refuse", "reading", "refuses", "list", "Lists the ship must never read.", None, master="reads.refuse"),
     _p("data.stages", "reading", "stages", "list", "The recipe in stages, each its own list and passes.", None),
     _p("data.mix", "reading", "mix", "enum", "How stages are read together: false (in turn), true (batch-mixed), or 'rows' (row-level mixed within each batch).", [False, True, "rows"]),
@@ -480,7 +483,7 @@ COMPONENTS: list[dict] = [
     # ---- tokeniser and reading
     *[_c(p, ON, BY_KEY[p]["label"], BY_KEY[p]["gloss"], backends=_BOTH) for p in (
         "tokeniser.kind", "tokeniser.vocab", "tokeniser.byte_fallback", "tokeniser.train_on", "tokeniser.symbols",
-        "data.recipe", "data.passes", "data.order", "data.clean", "data.refuse", "data.stages", "data.opt_in", "data.turns",
+        "data.recipe", "data.passes", "data.order", "data.clean", "data.megashards", "data.megashards_prefix", "data.licence", "data.refuse", "data.stages", "data.opt_in", "data.turns",
         "data.first", "data.first_repeats", "optim.name", "optim.lr", "optim.betas", "optim.weight_decay", "optim.grad_clip",
         "optim.precision", "optim.batch_tokens", "optim.micro_batch", "optim.warmup_steps", "optim.min_lr_ratio", "eval.sets", "eval.every_steps",
         "eval.evaluators", "eval.light", "eval.options", "eval.targets", "eval.offline",
