@@ -23,17 +23,6 @@ FACTORY_SURFACES: list[dict[str, Any]] = [
         ],
     },
     {
-        "id": "experiments",
-        "label": "Experiments",
-        "path": "/factory/experiments",
-        "summary": "Controlled multi-arm bake-offs across Hull, Tokeniser, Data Mix, and LR with hard spend caps.",
-        "endpoints": [
-            "POST /api/factory/experiment/plan",
-            "POST /api/factory/hull-screen/launch",
-            "GET /api/factory/hull-screen/status",
-        ],
-    },
-    {
         "id": "scratch",
         "label": "Train from scratch",
         "path": "/factory/scratch",

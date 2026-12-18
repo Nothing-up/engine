@@ -59,7 +59,7 @@ def test_capabilities_manifest_covers_all_surfaces(client: FactoryClient) -> Non
     assert caps["org"] == "Nothing-up"
     expected = {s["id"] for s in FACTORY_SURFACES}
     assert set(caps["surface_ids"]) == expected
-    assert {"local", "experiments", "scratch", "finetune", "inference", "pipelines", "runs"}.issubset(expected)
+    assert {"local", "scratch", "finetune", "inference", "pipelines", "runs"}.issubset(expected)
     assert "hull" in caps["experiment_axes"]
 
 
