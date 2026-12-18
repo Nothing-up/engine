@@ -16,9 +16,10 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import torch
 
 from nothingup.kernel import distributed, megashards, object_store
+
+torch = pytest.importorskip("torch")
 
 
 def test_rolling_stream_prefetched_loader_never_calls_barrier_after_init(tmp_path: Path) -> None:

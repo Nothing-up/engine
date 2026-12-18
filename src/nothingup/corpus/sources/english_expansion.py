@@ -26,9 +26,9 @@ from datetime import date, timedelta
 
 import httpx
 
+from nothingup.corpus.sources import wikipedia as _wikipedia
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
 from nothingup.corpus.sources.open_corpus import SEP, TARGET_CHARS
-from nothingup.corpus.sources import wikipedia as _wikipedia
 
 _UA = {"User-Agent": "NothingUpLibrary/0.1 (https://nothingup.org; library@nothingup.org)"}
 _API = "https://api.biorxiv.org/details/{server}/{start}/{end}/{cursor}"
@@ -624,8 +624,8 @@ def _anubis_get(url: str):
     The response to that call is the content itself. This is the same proof-of-work a browser does, done
     server-side because the library's fetcher is not a browser.
     """
-    import json
     import hashlib
+    import json
     from urllib.parse import urlsplit
 
     for attempt in range(8):
@@ -717,7 +717,6 @@ class OAPEN:
                 break
 
     def books(self, *, limit: int | None = None, offset: int = 0, **_) -> Iterator[BulkBook]:
-        import xml.etree.ElementTree as ET
 
         if limit is not None and limit <= 0:
             return
@@ -766,7 +765,6 @@ class OAPEN:
 
 def _oapen_record(rec) -> dict | None:
     """One xoai record as a book dict, or None if it is not an English CC BY 4.0 book with a text bitstream."""
-    import xml.etree.ElementTree as ET
 
     meta = rec.find(f"{_OAI_NS}metadata")
     if meta is None or not list(meta):
@@ -1440,8 +1438,7 @@ class DOAJArticles:
             rows = data.get("results") or []
             if not rows:
                 break
-            for row in rows:
-                yield row
+            yield from rows
             page += 1
 
     def _article_text(self, links: list[dict]) -> str:
