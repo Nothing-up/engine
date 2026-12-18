@@ -1104,6 +1104,7 @@ def parse_mbox_messages(
         open_path = tmp_file
 
     msgs: list[MailMessage] = []
+    mb = None
     try:
         mb = mailbox.mbox(str(open_path), create=False)
         for raw_msg in mb:
@@ -1139,6 +1140,8 @@ def parse_mbox_messages(
     except Exception:  # noqa: BLE001
         pass
     finally:
+        if mb is not None:
+            mb.close()
         if tmp_file is not None:
             tmp_file.unlink(missing_ok=True)
     return msgs

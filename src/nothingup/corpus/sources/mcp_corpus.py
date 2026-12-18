@@ -535,7 +535,7 @@ def _iter_spec_pieces(repo_dir: Path) -> Iterator[str]:
                 if _should_skip_rel(rel, skip_tests=False) or fp.stat().st_size > 1_500_000:
                     continue
                 raw = fp.read_text(encoding="utf-8", errors="replace")
-                piece = _format_doc_piece(SPEC_REPO, str(rel), raw, lic_tag="Apache-2.0 / MIT")
+                piece = _format_doc_piece(SPEC_REPO, rel.as_posix(), raw, lic_tag="Apache-2.0 / MIT")
                 if not piece:
                     continue
                 h = _content_hash(clean_mdx(raw)[1])
@@ -556,7 +556,7 @@ def _iter_spec_pieces(repo_dir: Path) -> Iterator[str]:
             if _should_skip_rel(rel, skip_tests=False) or fp.stat().st_size > 1_000_000:
                 continue
             raw = fp.read_text(encoding="utf-8", errors="replace")
-            piece = _format_doc_piece(SPEC_REPO, str(rel), raw, lic_tag="Apache-2.0 / MIT")
+            piece = _format_doc_piece(SPEC_REPO, rel.as_posix(), raw, lic_tag="Apache-2.0 / MIT")
             if not piece:
                 continue
             h = _content_hash(clean_mdx(raw)[1])
@@ -584,7 +584,7 @@ def _iter_spec_pieces(repo_dir: Path) -> Iterator[str]:
                 if h in seen_hashes:
                     continue
                 seen_hashes.add(h)
-                piece = _format_code_piece(SPEC_REPO, str(rel), raw, lic_tag="Apache-2.0 / MIT")
+                piece = _format_code_piece(SPEC_REPO, rel.as_posix(), raw, lic_tag="Apache-2.0 / MIT")
                 if piece:
                     yield piece
 

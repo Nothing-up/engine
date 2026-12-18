@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -48,7 +49,8 @@ def test_materialize_vast_ssh_keys_and_public_key_env(tmp_path: Path, monkeypatc
     pub_file = tmp_path / ".ssh" / "id_ed25519.pub"
     assert priv_file.exists()
     assert priv_file.read_text(encoding="utf-8") == fake_priv
-    assert (priv_file.stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":  # Windows chmod has no POSIX mode bits to assert on
+        assert (priv_file.stat().st_mode & 0o777) == 0o600
     assert pub_file.read_text(encoding="utf-8").strip() == fake_pub
     assert charter_poll._public_key({}) == fake_pub
 
