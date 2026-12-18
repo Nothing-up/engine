@@ -211,3 +211,22 @@ def test_zero1_overlap_launches_reduces_in_strict_bucket_order(monkeypatch: pyte
     owned = z1._finish_overlap_grads()
     assert owned is not None
     assert reduce_dsts == [0, 1]
+
+
+@pytest.mark.parametrize(("device", "pinned"), [("cuda", []), ("cuda:2", [torch.device("cuda:2")])])
+def test_prefetch_thread_pins_only_an_indexed_gpu(monkeypatch, device: str, pinned: list) -> None:
+    """A one-GPU run's device is plain "cuda", which `torch.cuda.set_device` refuses: the thread must not pass it on."""
+    calls: list = []
+
+    def set_device(d) -> None:
+        if torch.device(d).index is None:
+            raise ValueError(f"Expected a torch.device with a specified index or an integer, but got:{d}")
+        calls.append(d)
+
+    class Empty:
+        def iter_from(self, _step):
+            return iter(())
+
+    monkeypatch.setattr(torch.cuda, "set_device", set_device)
+    assert list(megashards.PrefetchedLoader(Empty(), 0, device=torch.device(device))) == []
+    assert calls == pinned

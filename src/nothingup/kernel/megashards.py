@@ -834,7 +834,9 @@ class PrefetchedLoader:
 
         def worker():
             try:
-                if is_cuda and self.device is not None:
+                # a thread starts on GPU 0: pin it to its own rank's card. A one-GPU run's device is plain "cuda", which
+                # set_device refuses (it wants an index) and which already means the right card.
+                if is_cuda and self.device is not None and torch.device(self.device).index is not None:
                     torch.cuda.set_device(self.device)
                 for batch in self.stream.iter_from(self.start_step):
                     if stop.is_set() or (self.stop_step is not None and batch.step >= self.stop_step):

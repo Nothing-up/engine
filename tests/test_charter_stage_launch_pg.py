@@ -13,6 +13,9 @@ import re
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+
+from nothingup.viable import ledger_store
 
 PG = os.environ.get("NOTHINGUP_TEST_PG", "").strip()
 
@@ -195,6 +198,14 @@ def test_stage_launch_rows_are_generated_locked_and_run_bound(pg_url) -> None:
                     ),
                     {"r": launch_id, "s": json.dumps(row["spec"])},
                 )
+                # The coordinator's fold upserts the same row without knowing the launch columns, and must be accepted.
+                with Session(bind=c, join_transaction_mode="create_savepoint") as s:
+                    ledger_store.put_run(s, {"run_id": launch_id, "name": "generated run", "tokens_seen": 7})
+                    s.commit()
+                folded = c.execute(
+                    text("select tokens_seen,launch_id,charter_stage from fleet.runs where run_id=:r"), {"r": launch_id}
+                ).one()
+                assert tuple(folded) == (7, launch_id, 1)
                 legacy_flag = c.execute(
                     text("select legacy from fleet.runs where run_id=:r"), {"r": launch_id}
                 ).scalar_one()

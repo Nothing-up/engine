@@ -328,9 +328,25 @@ def tables() -> list:
 # and, in the dual-write phase, the recorder)
 
 
+def _bind_launch(s, row: dict) -> None:
+    """Carry the launch's own binding on the upsert. `fleet.create_launch_row` has already written the run's row, but
+    Postgres checks the proposed INSERT row against runs_new_launch_required BEFORE it looks for the conflict, so a
+    fold that leaves these columns NULL is refused even though the stored row has them all."""
+    if not row.get("run_id"):
+        return
+    got = s.execute(
+        select(Run.charter_key, Run.charter_version, Run.charter_stage, Run.launch_id).where(
+            Run.run_id == row["run_id"], Run.launch_id.is_not(None)
+        )
+    ).first()
+    if got:
+        row["charter_key"], row["charter_version"], row["charter_stage"], row["launch_id"] = got
+
+
 def put_run(s, row: dict) -> None:
     """Upsert a runs row: a later call fills only the columns it carries (as SQLite's coalesce-on-conflict)."""
     row = {k: row.get(k) for k in (*RUN_COLUMNS, "ship_base_id", "licence_track")}
+    _bind_launch(s, row)
     row["spec_sha"] = row.get("spec_sha") or row.get("run_id")
     if not row.get("yard_id"):
         try:
