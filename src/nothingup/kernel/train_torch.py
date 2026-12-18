@@ -169,6 +169,9 @@ def _train_body(
     from nothingup.kernel import distributed
 
     rid = T.run_id(spec)
+    # Checked before this run is recorded, so a brand-new run answers False. An already-sailed
+    # id may keep the historical AdamW fallback for an incomplete optim.muon block.
+    legacy_resume = train_common.already_sailed(rid, rec)
     log = log or (T.Log(paths.runs_dir() / f"{rid}.log") if dist_ctx.is_main else (lambda *_a: None))
     buf.log = log
     o, m = spec["optim"], spec["model"]
@@ -218,7 +221,7 @@ def _train_body(
         o["weight_decay"],
         fused=(dev.type == "cuda" and os.environ.get("NOTHINGUP_TORCH_FUSED", "1") != "0"),
     )
-    muon, muon_keys = make_muon(o, master, log)
+    muon, muon_keys = make_muon(o, master, log, allow_legacy_missing=legacy_resume)
     if muon is not None and muon.rms_match and mup_scales:
         log(
             "Muon rms_match already scales 2-D updates by width: skipping model.mup 1/width_mult "
@@ -989,7 +992,12 @@ def _train_body(
         nonlocal mtp_weight, qat_enabled, fwd
         cur_ctx = int(getattr(stream, "context", m["context"]))
         if curriculum_ctrl is not None:
-            activated = curriculum_ctrl.apply_phase_transition(at_step, model=raw_model, stream=stream)
+            activated = curriculum_ctrl.apply_phase_transition(
+                at_step,
+                model=raw_model,
+                stream=stream,
+                allow_legacy_discard=legacy_resume or start > 0,
+            )
             if activated is not None:
                 cur_ctx = int(activated.context)
                 active_phase_loss_mask[0] = activated.loss_mask

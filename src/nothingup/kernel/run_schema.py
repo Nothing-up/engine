@@ -99,7 +99,7 @@ def _validate(value: Any, rule: dict, path: str) -> None:
                 _validate(item, items, f"{path}[{i}]")
 
 
-def validate(doc: dict) -> None:
+def validate(doc: dict, *, allow_legacy_muon: bool = False) -> None:
     from pydantic import ValidationError
 
     from nothingup.kernel.spec import RunSpec, format_validation_error
@@ -107,9 +107,28 @@ def validate(doc: dict) -> None:
     if not isinstance(doc, dict):
         raise SchemaError(f"run: expected object, got {type(doc).__name__}")
     try:
-        RunSpec.from_dict(doc)
+        RunSpec.from_dict(doc, allow_legacy_muon=allow_legacy_muon)
     except ValidationError as e:
         raise SchemaError(format_validation_error(e)) from e
+
+
+def legacy_muon_only(doc: dict) -> bool:
+    """Whether allowing the old incomplete Muon block is the *only* schema problem with this doc.
+
+    The loader uses this before deciding to let an existing run resume: a doc with any other
+    shape error must still fail even if its run id is in the ledger.
+    """
+    if not isinstance(doc, dict):
+        return False
+    try:
+        validate(doc)  # a valid new spec is not a legacy one
+        return False
+    except SchemaError:
+        try:
+            validate(doc, allow_legacy_muon=True)
+        except SchemaError:
+            return False
+        return True
 
 
 def validate_with(doc: Any, rule: dict, path: str = "doc") -> None:
@@ -118,7 +137,7 @@ def validate_with(doc: Any, rule: dict, path: str = "doc") -> None:
     _validate(doc, rule, path)
 
 
-def ensure(doc: dict) -> dict:
+def ensure(doc: dict, *, allow_legacy_muon: bool = False) -> dict:
     """Make a parsed document a run of this build: stamp the version, then hold it to the shape.
 
     The stamp is added in memory only; `canonical()` excludes it, so no id moves. A document from a
@@ -132,7 +151,7 @@ def ensure(doc: dict) -> dict:
         raise SchemaError(f"schema_version must be a positive integer, not {version!r}")
     elif version > SCHEMA_VERSION:
         raise SchemaError(f"the document is schema {version}; this build reads {SCHEMA_VERSION}")
-    validate(doc)
+    validate(doc, allow_legacy_muon=allow_legacy_muon)
     return doc
 
 

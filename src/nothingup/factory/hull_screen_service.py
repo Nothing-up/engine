@@ -492,8 +492,6 @@ def _build_screen_arm_spec(screen_id: str, arm: dict[str, Any]) -> dict[str, Any
                     "schedule": "wsd-slope",
                     "lr_scale": [1.0, 0.85],
                     "fp8": "auto",
-                    "max_span_tokens": train_ctx,
-                    "atomic_pack": True,
                     "mix_weights": {
                         "english": 0.50,
                         "knowledge": 0.25,
@@ -536,8 +534,6 @@ def _build_screen_arm_spec(screen_id: str, arm: dict[str, Any]) -> dict[str, Any
                 "schedule": "wsd-slope",
                 "lr_scale": [1.0, 0.85],
                 "fp8": "auto",
-                "max_span_tokens": eff_ctx,
-                "atomic_pack": True,
                 "mix_weights": {
                     "english": 0.50,
                     "knowledge": 0.25,
@@ -739,6 +735,21 @@ def _build_custom_screen_arm_spec(
             "batch_tokens": 131072 if is_100m else 65536,
             **({"micro_batch": 32768} if is_100m else {}),
             "schedule": "wsd-slope",
+            # The full block, matching the 100M Option C hull generator: a named Muon without
+            # these values would be refused by the schema rather than run as plain AdamW.
+            **(
+                {
+                    "muon": {
+                        "lr": 0.02,
+                        "momentum": 0.95,
+                        "weight_decay": 0.01,
+                        "decoupled_wd": True,
+                        "rms_match": True,
+                    }
+                }
+                if is_100m
+                else {}
+            ),
         },
         "phases": [
             {
@@ -749,17 +760,10 @@ def _build_custom_screen_arm_spec(
                 "schedule": "wsd-slope",
                 "lr_scale": [1.0, 0.85],
                 "fp8": "auto",
-                "max_span_tokens": 2048,
-                "atomic_pack": True,
-                **({} if is_100m else {
-                    "mix_weights": {
-                        "english": 0.50,
-                        "knowledge": 0.25,
-                        "skills": 0.20,
-                        "conversation": 0.03,
-                        "character": 0.02,
-                    },
-                }),
+                # The rolling megashards honour a span limit, not atomic packing; the per-book
+                # 70M path honours neither that nor phase mix weights. Do not write settings the
+                # chosen path would discard.
+                **({"max_span_tokens": 2048} if is_100m else {}),
             }
         ],
         "eval": (

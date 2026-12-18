@@ -112,11 +112,11 @@ def test_api_factory_jobs_includes_coordinator_and_at_sea() -> None:
     assert resp["coordinator"]["active"] is False
 
 
-def test_charter_required_admits_hull_screen_arms() -> None:
+def test_charter_required_does_not_exempt_hull_screen_arms() -> None:
     from nothingup.viable import charter_policy
 
-    assert charter_policy.check_required({"name": "screen-20261215-015711-arm-1-4to1-gdn-25l"}) == []
-    assert charter_policy.check_required({"name": "custom-arm", "hull_screen": {"screen_id": "s1"}}) == []
+    assert charter_policy.check_required({"name": "screen-20261215-015711-arm-1-4to1-gdn-25l"}) != []
+    assert charter_policy.check_required({"name": "custom-arm", "hull_screen": {"screen_id": "s1"}}) != []
     assert charter_policy.check_required({"name": "handwritten-unregistered-run"}) != []
 
 

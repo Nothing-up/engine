@@ -8,6 +8,7 @@ import os
 import resource
 import shutil
 import sys
+import warnings
 from typing import Any, cast
 
 import numpy as np
@@ -21,6 +22,8 @@ from nothingup.kernel.spec import (
     BACKEND_VALUE_CONSTRAINTS as _BACKEND_VALUE_CONSTRAINTS,
 )
 from nothingup.kernel.spec import (
+    MUON_NAMES,
+    MUON_REQUIRED,
     RunSpec,
     UnsupportedSpec,
     format_validation_error,
@@ -78,12 +81,25 @@ def refuse_unsupported(spec: dict | RunSpec) -> None:
     if isinstance(spec, RunSpec):
         spec.check_backend("torch")
         return
+    raw = _strip_none(spec)
     try:
-        parsed = RunSpec.from_dict(_strip_none(spec))
+        parsed = RunSpec.from_dict(raw)
     except ValidationError as e:
-        raise UnsupportedSpec(
-            f"the torch loop cannot honour {spec.get('name') or 'this spec'}: {format_validation_error(e)}"
-        ) from e
+        from nothingup.kernel import run_schema
+
+        # Only an already-sailed run may keep the historical incomplete Muon block. A new run
+        # with the same bytes is refused so the trainer cannot silently build AdamW instead.
+        if not run_schema.legacy_muon_only(raw) or not T.already_sailed(spec):
+            raise UnsupportedSpec(
+                f"the torch loop cannot honour {spec.get('name') or 'this spec'}: {format_validation_error(e)}"
+            ) from e
+        parsed = RunSpec.from_dict(raw, allow_legacy_muon=True)
+        warnings.warn(
+            f"run {parsed.run_id} is already in the ledger: allowing its legacy incomplete optim.muon block "
+            "for this resume only (the torch loop will keep using AdamW as it did).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     parsed.check_backend("torch")
 
 
@@ -1232,28 +1248,52 @@ def topk_batch_slice(reader, batch_obj, bsz: int, seq_len: int, cur_step: int, d
     )
 
 
-def make_muon(o: dict, master: dict, log):
-    """Muon for the layers' matrices when the spec asks for `adamw+muon`: (the optimiser, the weights it steps),
-    or (None, an empty set). AdamW keeps every other weight."""
+def make_muon(o: dict, master: dict, log, *, allow_legacy_missing: bool = False):
+    """Muon for the layers' matrices when the spec asks for it: (the optimiser, the weights it steps),
+    or (None, an empty set) for AdamW. AdamW keeps every other weight.
+
+    A named Muon optimiser without its complete settings is refused, never silently run as AdamW.
+    Only an already-sailed run resuming its historical spec may take the old AdamW fallback; the
+    caller passes that fact explicitly and the log says so.
+    """
     muon = None
     muon_keys: set[str] = set()
-    if o.get("name") == "adamw+muon" and o.get("muon"):
-        mo = o["muon"]
-        muon = Muon(
-            float(mo.get("lr", 0.02)),
-            float(mo.get("momentum", 0.95)),
-            float(mo.get("weight_decay", 0.01)),
-            decoupled_wd=bool(mo.get("decoupled_wd", False)),
-            rms_match=bool(mo.get("rms_match", False)),
-        )
-        if muon.rms_match and muon.decoupled_wd and muon.learning_rate * muon.weight_decay > 5e-4:
-            decay_per_step = muon.learning_rate * muon.weight_decay
-            log(
-                f"WARNING: Muon rms_match+decoupled_wd has lr*wd={decay_per_step:.4g}/step "
-                f"(half-life ~{0.693 / decay_per_step:.0f} steps); Moonlight rms_match expects "
-                f"AdamW-scale muon.lr (~1e-3..3e-3), not 0.02"
+    name = o.get("name")
+    wants_muon = name in MUON_NAMES
+    mo = o.get("muon") if isinstance(o.get("muon"), dict) else {}
+    if not wants_muon:
+        if o.get("muon") is not None:
+            raise ValueError(
+                f"optim.muon is set but optim.name is {name!r}, not a Muon optimiser; "
+                "use optim.name='adamw+muon'"
             )
-        muon_keys = {k for k in master if is_muon_matrix(k, master[k])}
+        return None, muon_keys
+    missing = [key for key in MUON_REQUIRED if mo.get(key) is None]
+    if missing:
+        if allow_legacy_missing:
+            log(
+                f"WARNING: existing run resumes with optim.name={name!r} and no {', '.join(missing)} in optim.muon: "
+                "keeping the historical AdamW fallback so the run can finish. A new run with this spec is refused."
+            )
+            return None, muon_keys
+        raise ValueError(
+            f"optim.name={name!r} needs optim.muon with {', '.join(MUON_REQUIRED)}; missing: {', '.join(missing)}"
+        )
+    muon = Muon(
+        float(mo["lr"]),
+        float(mo["momentum"]),
+        float(mo["weight_decay"]),
+        decoupled_wd=bool(mo["decoupled_wd"]),
+        rms_match=bool(mo["rms_match"]),
+    )
+    if muon.rms_match and muon.decoupled_wd and muon.learning_rate * muon.weight_decay > 5e-4:
+        decay_per_step = muon.learning_rate * muon.weight_decay
+        log(
+            f"WARNING: Muon rms_match+decoupled_wd has lr*wd={decay_per_step:.4g}/step "
+            f"(half-life ~{0.693 / decay_per_step:.0f} steps); Moonlight rms_match expects "
+            f"AdamW-scale muon.lr (~1e-3..3e-3), not 0.02"
+        )
+    muon_keys = {k for k in master if is_muon_matrix(k, master[k])}
     return muon, muon_keys
 
 

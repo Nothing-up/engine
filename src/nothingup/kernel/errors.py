@@ -17,3 +17,16 @@ class NotFound(KeyError):
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else "not found"
+
+
+class UnsupportedPhaseSetting(ValueError):
+    """A phase asks a data stream for a setting that path would silently discard.
+
+    Raised at the phase boundary rather than letting the recipe claim a data treatment it never
+    applied. A resumed, already-sailed run may explicitly opt into the old discard with a warning.
+    """
+
+    def __init__(self, settings: str | list[str] | tuple[str, ...], why: str):
+        self.settings = (settings,) if isinstance(settings, str) else tuple(settings)
+        self.why = why
+        super().__init__(why)

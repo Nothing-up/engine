@@ -787,6 +787,18 @@ def gate(spec: dict, known_run: bool = False, *, where: str = "voyage") -> list[
     kept in the gate's log (`gate_log()`), with where it was asked (a voyage sailing, the fitout builder)."""
     if known_run:
         return []
+    from nothingup.viable import charter_policy
+
+    optimizer_problems = charter_policy.check_optimizer(spec)
+    if optimizer_problems:
+        decisions = [{"policy": "optim", "how": "refused", "why": "; ".join(optimizer_problems)}]
+        _record_gate(spec, where, "refused", decisions)
+        raise GateRefused(f"S3 gate, policy 'optim': {'; '.join(optimizer_problems)}")
+    phase_problems = charter_policy.check_phase_settings(spec)
+    if phase_problems:
+        decisions = [{"policy": "data_path", "how": "refused", "why": "; ".join(phase_problems)}]
+        _record_gate(spec, where, "refused", decisions)
+        raise GateRefused(f"S3 gate, policy 'data_path': {'; '.join(phase_problems)}")
     notes, decisions = [], []
     opt_in = (spec.get("data", {}).get("opt_in") or "").strip()
     for key, pol in POLICIES.items():
@@ -823,7 +835,17 @@ def gate_refusals(spec: dict, *, lane: str | None = None) -> list[str]:
     asked away from the helm — S4's backlog audit — which must not write gate-log rows for voyages that never
     sail. Returns the refusals `gate` would raise on; an advisory is not one (a policy that is switched off, or
     admits a written opt-in, does not stop a voyage)."""
-    out = []
+    from nothingup.viable import charter_policy
+
+    out = [
+        f"policy 'optim' refused: {why}"
+        for why in charter_policy.check_optimizer(spec)
+    ]
+    if out:
+        return out
+    data_problems = charter_policy.check_phase_settings(spec)
+    if data_problems:
+        return [f"policy 'data_path' refused: {why}" for why in data_problems]
     opt_in = (spec.get("data", {}).get("opt_in") or "").strip()
     for key, pol in POLICIES.items():
         if pol.where != "gate":

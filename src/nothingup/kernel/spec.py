@@ -27,11 +27,17 @@ from pydantic import (
     StrictFloat,
     StrictInt,
     ValidationError,
+    ValidationInfo,
     model_validator,
 )
 
 Number = StrictInt | StrictFloat
 Backends = tuple[Literal["mlx", "torch", "web"], ...]
+
+# Every setting Muon's construction needs. Defaults here are how a spec silently became AdamW
+# (18 December): a name without these values is not a recipe, so there is nothing to fall back to.
+MUON_REQUIRED = ("lr", "momentum", "weight_decay", "decoupled_wd", "rms_match")
+MUON_NAMES = ("adamw+muon", "muon")
 
 NOT_HASHED: tuple[str, ...] = (
     "name",
@@ -688,6 +694,34 @@ class OptimSpec(SpecModel):
     scaffold: ScaffoldSpec | None = spec_field(None)
     decision_loss: DecisionLossSpec | None = spec_field(None)
 
+    @model_validator(mode="after")
+    def _validate_muon(self, info: ValidationInfo) -> OptimSpec:
+        """An optimiser named Muon must carry the whole block, and AdamW must not carry one.
+
+        The validation context's ``allow_legacy_muon`` is only used by the loader for an
+        already-sailed run id: those specs must remain loadable enough to resume, but can never
+        be launched as a new run. New specs always take this strict path.
+        """
+        allow_legacy = bool((info.context or {}).get("allow_legacy_muon"))
+        wants_muon = self.name in MUON_NAMES
+        if wants_muon:
+            missing = [
+                key
+                for key in MUON_REQUIRED
+                if self.muon is None or getattr(self.muon, key) is None
+            ]
+            if missing and not allow_legacy:
+                raise ValueError(
+                    f"optim.name={self.name!r} needs optim.muon with "
+                    f"{', '.join(MUON_REQUIRED)}; missing: {', '.join(missing)}"
+                )
+        elif self.muon is not None and not allow_legacy:
+            raise ValueError(
+                "optim.muon is set but optim.name is not a Muon optimiser "
+                f"(got {self.name!r}); use optim.name='adamw+muon'"
+            )
+        return self
+
 
 # ---------------------------------------------------------------- Eval, Checkpoint & Aux Sub-Models
 
@@ -1093,8 +1127,11 @@ class RunSpec(SpecModel):
         return self
 
     @classmethod
-    def from_dict(cls, doc: dict[str, Any]) -> RunSpec:
-        return cls.model_validate(doc)
+    def from_dict(cls, doc: dict[str, Any], *, allow_legacy_muon: bool = False) -> RunSpec:
+        return cls.model_validate(
+            doc,
+            context={"allow_legacy_muon": True} if allow_legacy_muon else None,
+        )
 
     @classmethod
     def from_file(cls, path: str | Path) -> RunSpec:

@@ -231,6 +231,7 @@ def validate(cat: Catalogue, size: str, values: dict, delta: dict | None = None)
         if not isinstance(at, (int, float)) or isinstance(at, bool) or not 0 <= at < 1:
             out.append("model.stretch needs an `at` fraction from 0 up to 1")
     out += _model_problems(size, eff)
+    out += _optimizer_problems(eff)
     return out
 
 
@@ -299,6 +300,31 @@ def _model_problems(size: str, eff: dict) -> list[str]:
         out.append(str(e))
     out += _pins_on_attention(size, eff, model, ext)
     return out
+
+
+def _optimizer_problems(eff: dict) -> list[str]:
+    """The same Muon completeness rule the spec schema enforces, applied before a charter renders."""
+    from nothingup.kernel.spec import MUON_NAMES, MUON_REQUIRED
+
+    name = eff.get("optim.name")
+    muon = eff.get("optim.muon")
+    if name in MUON_NAMES:
+        missing = [
+            key
+            for key in MUON_REQUIRED
+            if not isinstance(muon, dict) or muon.get(key) is None
+        ]
+        if missing:
+            return [
+                f"optim.name={name!r} needs optim.muon with {', '.join(MUON_REQUIRED)}; "
+                f"missing: {', '.join(missing)}"
+            ]
+    elif muon is not None:
+        return [
+            f"optim.muon is set but optim.name is not a Muon optimiser (got {name!r}); "
+            "use optim.name='adamw+muon'"
+        ]
+    return []
 
 
 # ---------------------------------------------------------------- names and departures
@@ -528,8 +554,8 @@ def check(spec: dict) -> list[str]:
     """The gate's question of a rendered spec (policy `sop`, thorp/liberty_machine.py): a spec that carries `chartered` is held to
     its charter version, not to the SOP. It is rendered again from (size, version, arm, seed); every value must equal the
     version's or be in the arm's delta, which is to say the two must agree in every key the run id hashes. A spec with no
-    `chartered` is not judged here. A charter that cannot be read (the store is down, as on a hired box that has no database)
-    is not refused here: the spec was checked when it was laid and queued."""
+    `chartered` is not judged here. A charter that cannot be read (the store is down) is refused, never treated as
+    agreeing."""
     ch = spec.get("chartered")
     if not ch:
         return []
@@ -562,8 +588,10 @@ def check(spec: dict) -> list[str]:
         want = render(size, int(version), arm, seed, cat=cat, arm_row=row,
                       values=charter_store.values(size, int(version)))
         ladder.ensure(want)
-    except store.StoreDown:
-        return []
+    except store.StoreDown as e:
+        return [
+            f"cannot verify the {size} charter's version {version}: the charter store cannot be read ({e})"
+        ]
     except KeyError as e:
         return [f"names the {size} charter's version {version}, which does not exist ({e.args[0] if e.args else e})"]
     except ValueError as e:

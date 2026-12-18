@@ -228,8 +228,8 @@ def evaluate_flagship_100m_gate(
     _lte("Micro-Reasoning Loop Rate", "think_loop_rate", thresholds.think_loop_rate_max)
     _lte("Q4 WebGPU Bundle Size (MB)", "webgpu_q4_mb", thresholds.webgpu_q4_max_mb)
     _lte("HF Option C Export Max Logit Drift", "hf_parity_max_abs_diff", thresholds.hf_parity_max_abs_diff)
-    if "schema_needle_recall" in metrics:
-        _gte("20-Tool Schema Needle Recall", "schema_needle_recall", thresholds.schema_needle_recall_min)
+    # Mandatory: a missing reading is a failed check, not a reason to leave the check out.
+    _gte("20-Tool Schema Needle Recall", "schema_needle_recall", thresholds.schema_needle_recall_min)
 
     if thresholds.require_commercial_clean:
         comm = bool(metrics.get("commercial_clean", False))

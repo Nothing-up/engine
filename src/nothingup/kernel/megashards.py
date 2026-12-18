@@ -679,7 +679,14 @@ class MixedMegashardStream:
         atomic_pack: bool | None = None,
     ) -> None:
         """Live phase-boundary reconfiguration across local megashard packs."""
-        del short_replay_frac  # handled at super-block level in RollingMegashardStream
+        if short_replay_frac not in (None, 0, 0.0):
+            from nothingup.kernel.errors import UnsupportedPhaseSetting
+
+            raise UnsupportedPhaseSetting(
+                "short_replay_frac",
+                "this local megashard data path does not implement short_replay_frac; "
+                "the phase would train without the replay it asks for",
+            )
         if weights is not None:
             if isinstance(weights, dict):
                 vals = [max(0.0, float(weights.get(n, weights.get(f"pack_{i}", 0.0)))) for i, n in enumerate(self.wing_names)]
@@ -1449,7 +1456,14 @@ class MixedRollingMegashardStream:
         atomic_pack: bool | None = None,
     ) -> None:
         """Live phase-boundary reconfiguration without re-packing a single shard."""
-        del atomic_pack  # super-block tier filtering applies at rolling pack level
+        if atomic_pack:
+            from nothingup.kernel.errors import UnsupportedPhaseSetting
+
+            raise UnsupportedPhaseSetting(
+                "atomic_pack",
+                "the rolling megashard data path does not implement atomic_pack; "
+                "the phase would train without the atomic windows it asks for",
+            )
         if weights is not None:
             self._weights = self._normalize_weights(weights)
         new_ctx = int(context) if context is not None else self.context

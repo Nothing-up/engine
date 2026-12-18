@@ -154,11 +154,28 @@ def test_flagship_100m_graduation_gate() -> None:
             "think_loop_rate": 0.005,
             "webgpu_q4_mb": 61.4,
             "hf_parity_max_abs_diff": 2.4e-5,
+            "schema_needle_recall": 0.95,
             "commercial_clean": True,
         }
     )
     assert passing["passed"] is True
     assert passing["failed_checks"] == []
+
+    # The 20-tool reading is a required check: absent is a failure, never a reason to omit it.
+    missing_needle = {
+        "bfcl_live": 0.78,
+        "bfcl_multiturn": 0.62,
+        "bfcl_irrelevance": 0.88,
+        "js_assisted_math": 0.84,
+        "think_median_tokens": 52.0,
+        "think_loop_rate": 0.005,
+        "webgpu_q4_mb": 61.4,
+        "hf_parity_max_abs_diff": 2.4e-5,
+        "commercial_clean": True,
+    }
+    absent = evaluate_flagship_100m_gate(missing_needle)
+    assert absent["passed"] is False
+    assert "20-Tool Schema Needle Recall" in absent["failed_checks"]
 
     failing = evaluate_flagship_100m_gate({"bfcl_live": 0.40, "commercial_clean": False})
     assert failing["passed"] is False

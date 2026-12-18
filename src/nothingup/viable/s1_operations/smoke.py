@@ -64,6 +64,13 @@ def default_smoke_vast_spec(*, seed: int = 42, micro_batch: int | None = None) -
         "grad_clip": 1.0,
         "batch_tokens": 131072,
         "schedule": "wsd-slope",
+        "muon": {
+            "lr": 0.02,
+            "momentum": 0.95,
+            "weight_decay": 0.01,
+            "decoupled_wd": True,
+            "rms_match": True,
+        },
     }
     if micro_batch is not None:
         optim["micro_batch"] = int(micro_batch)
@@ -115,7 +122,6 @@ def default_smoke_vast_spec(*, seed: int = 42, micro_batch: int | None = None) -
                 "lr_scale": [1.0, 0.95],
                 "fp8": "auto",
                 "max_span_tokens": 2048,
-                "atomic_pack": True,
             }
         ],
         "eval": {"every_steps": 1000, "evaluators": []},

@@ -510,7 +510,27 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
         return clients[name]
 
     rid = p["run_id"]
-    if (rec.get_run(rid) or {}).get("status") == "finished":
+    try:
+        existing = rec.get_run(rid)
+    except Exception as e:  # noqa: BLE001 - an unreadable gate is a refusal, never a pass
+        raise RehearsalFailed(
+            f"the full S5 policy gate cannot read the ledger for {rid[:12]}: {e}"
+        ) from e
+    if existing is not None:
+        # A policy adopted after this voyage sailed does not get applied to its resume. Say so
+        # loudly: these bytes are history, not a recipe that may be launched again.
+        log(
+            f"charter: WARNING: {rid[:12]} is already in the ledger; resuming it with its original "
+            "settings. The new-launch S5 policy gate is not re-run (a new run with this spec would be refused)."
+        )
+    else:
+        from nothingup.viable import liberty_machine
+
+        # The full gate, not just the quote's `charter` policy: queue-edge checks alone could be
+        # bypassed by anything calling sail directly. The store must answer; gate() records the
+        # decision there and raises if it cannot.
+        liberty_machine.gate(spec, known_run=False, where="charter")
+    if (existing or {}).get("status") == "finished":
         log(f"charter: {rid[:12]} has finished; nothing to sail")
         return {"run_id": rid, "status": "finished"}
     if isinstance(vast, _Ceilings):

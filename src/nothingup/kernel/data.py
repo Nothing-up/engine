@@ -247,6 +247,15 @@ class Stream:
 
     def reconfigure(self, *, context: int | None = None, batch_tokens: int | None = None, **_extra) -> None:
         """Live stage-boundary window reconfiguration (`2048 -> 4096 -> 8192`) without re-opening book memmaps."""
+        unsupported = sorted(k for k, v in _extra.items() if v is not None and v is not False)
+        if unsupported:
+            from nothingup.kernel.errors import UnsupportedPhaseSetting
+
+            raise UnsupportedPhaseSetting(
+                unsupported,
+                f"this per-book data path does not implement {', '.join(unsupported)}; "
+                "the phase would train without the settings it asks for",
+            )
         new_ctx = int(context) if context is not None else self.context
         cur_bt = self.tokens_per_step
         new_bt = int(batch_tokens) if batch_tokens is not None else cur_bt
@@ -665,6 +674,15 @@ class MixedRows(Staged):
         **_extra,
     ) -> None:
         """Live stage-boundary context (`2k -> 4k -> 8k`) and wing/stage weight reconfiguration on `MixedRows`."""
+        unsupported = sorted(k for k, v in _extra.items() if v is not None and v is not False)
+        if unsupported:
+            from nothingup.kernel.errors import UnsupportedPhaseSetting
+
+            raise UnsupportedPhaseSetting(
+                unsupported,
+                f"the row-mixed data path does not implement {', '.join(unsupported)}; "
+                "the phase would train without the settings it asks for",
+            )
         new_ctx = int(context) if context is not None else self.context
         new_bt = int(batch_tokens) if batch_tokens is not None else self.tokens_per_step
         ctx_or_bt_changed = new_ctx != self.context or new_bt != self.tokens_per_step

@@ -48,13 +48,54 @@ def check_chartered(spec: dict) -> list[str]:
     return R.check(spec)
 
 
+def check_optimizer(spec: dict) -> list[str]:
+    """The optimiser the spec names is the optimiser it defines.
+
+    The schema enforces this too; the policy gate repeats it because specs can reach the gate as
+    plain dicts (and some old callers bypass the schema). Muon needs the whole block, and AdamW
+    cannot quietly carry Muon settings that only one backend would read.
+    """
+    from nothingup.kernel.spec import MUON_NAMES, MUON_REQUIRED
+
+    optim = spec.get("optim")
+    if not isinstance(optim, dict):
+        return []
+    name = optim.get("name")
+    muon = optim.get("muon")
+    if name in MUON_NAMES:
+        missing = [
+            key
+            for key in MUON_REQUIRED
+            if not isinstance(muon, dict) or muon.get(key) is None
+        ]
+        if missing:
+            return [
+                f"optim.name={name!r} needs optim.muon with {', '.join(MUON_REQUIRED)}; "
+                f"missing: {', '.join(missing)}"
+            ]
+    elif muon is not None:
+        return [
+            f"optim.muon is set but optim.name is not a Muon optimiser (got {name!r}); "
+            "use optim.name='adamw+muon'"
+        ]
+    return []
+
+
+def check_phase_settings(spec: dict) -> list[str]:
+    """Refuse phase settings the chosen data path would silently discard (atomic packing, spans, replay...)."""
+    from nothingup.kernel.train_common import phase_stream_problems
+
+    return phase_stream_problems(spec)
+
+
 def check_required(spec: dict) -> list[str]:
     """A new voyage is rendered from a charter; a spec with no `chartered` block is not admitted, except the lines that
-    predate the rule (named once in LEGACY_UNCHARTERED) and controlled multi-arm hull-screen experiments."""
-    if spec.get("chartered") or spec.get("hull_screen"):
+    predate the rule (named once in LEGACY_UNCHARTERED). Hull-screen experiments are not exempt: their
+    arms are charter variants like every other voyage."""
+    if spec.get("chartered"):
         return []
     name = str(spec.get("name") or "")
-    if name in LEGACY_UNCHARTERED or name.startswith("screen-"):
+    if name in LEGACY_UNCHARTERED:
         return []
     return [
         "does not carry `chartered`: a new voyage is rendered from a size's charter "

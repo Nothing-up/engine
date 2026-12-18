@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import subprocess
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -195,6 +196,102 @@ def _build_mixed_megashards(
     return megashards.MixedMegashardStream(
         packs, seed, total_steps=total_steps, rank=rank, world_size=world_size
     )
+
+
+def _mix_refs(mix_cfg) -> list[str]:
+    refs: list[str] = []
+    if isinstance(mix_cfg, dict):
+        refs.extend(str(k) for k in mix_cfg)
+    elif isinstance(mix_cfg, list):
+        for item in mix_cfg:
+            if isinstance(item, dict):
+                ref = item.get("megashards") or item.get("megashards_prefix") or item.get("path")
+                if ref:
+                    refs.append(str(ref))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                refs.append(str(item[0]))
+    return refs
+
+
+def phase_stream_kind(spec: dict) -> str:
+    """Which stream implementation `build_stream` will choose for this spec (without opening it).
+
+    Used by the pre-hire gate to reject a phase setting the chosen implementation would discard.
+    """
+    d = spec.get("data") or {}
+    m = spec.get("model") or {}
+    stretch = m.get("stretch")
+    if isinstance(stretch, dict) and stretch.get("to"):
+        return "stretched"
+    if isinstance(d.get("mix"), (dict, list)):
+        refs = _mix_refs(d["mix"])
+        shard_store_uri = (
+            os.environ.get("NOTHINGUP_SHARD_STORE") or os.environ.get("NOTHINGUP_OBJECT_STORE") or ""
+        ).strip()
+        remote = any(
+            ref.startswith(("hf://", "az://", "s3://", "file://"))
+            or (not paths.resolve(ref).exists() and bool(shard_store_uri))
+            for ref in refs
+        )
+        return "rolling" if refs and remote else "local_mixed"
+    if d.get("megashards"):
+        ref = str(d["megashards"]).strip()
+        shard_store_uri = (os.environ.get("NOTHINGUP_SHARD_STORE") or "").strip()
+        remote = ref.startswith(("hf://", "az://", "s3://", "file://")) or (
+            not paths.resolve(ref).exists() and bool(shard_store_uri)
+        )
+        return "rolling" if remote else "local_megashard"
+    if d.get("stages"):
+        return "rows" if d.get("mix") == "rows" else "staged"
+    return "plain"
+
+
+def phase_stream_problems(spec: dict) -> list[str]:
+    """Phase settings the chosen data path cannot honour, before a hire or a training step."""
+    allowed_by_kind = {
+        # supported by the class's reconfigure; context and batch_tokens fold into "context"/"batch_tokens"
+        "rolling": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "short_replay_frac"},
+        "local_mixed": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "atomic_pack"},
+        "local_megashard": set(),  # MegashardStream has no reconfigure
+        "plain": {"context", "batch_tokens"},
+        "rows": {"context", "batch_tokens", "weights"},
+        "staged": set(),
+        "stretched": set(),
+    }
+    kind = phase_stream_kind(spec)
+    allowed = allowed_by_kind.get(kind)
+    if allowed is None:
+        return []
+    m, o = spec.get("model") or {}, spec.get("optim") or {}
+    base_ctx = int(m.get("context") or 2048)
+    base_batch = int(o.get("batch_tokens") or base_ctx)
+    out: list[str] = []
+    for idx, phase in enumerate(spec.get("phases") or []):
+        if not isinstance(phase, dict):
+            continue
+        requested: set[str] = set()
+        ctx = phase.get("context")
+        if ctx is not None and int(ctx) != base_ctx:
+            requested.add("context")
+        bt = phase.get("batch_tokens")
+        if bt is not None and int(bt) != base_batch:
+            requested.add("batch_tokens")
+        if phase.get("mix_weights"):
+            requested.add("weights")
+        for key in ("min_span_tokens", "max_span_tokens"):
+            if phase.get(key) is not None:
+                requested.add(key)
+        if phase.get("short_replay_frac") not in (None, 0, 0.0):
+            requested.add("short_replay_frac")
+        if phase.get("atomic_pack"):
+            requested.add("atomic_pack")
+        missing = sorted(requested - allowed)
+        if missing:
+            name = phase.get("name") or f"phase_{idx}"
+            out.append(
+                f"phase {name!r} asks for {', '.join(missing)}, which the {kind} data path would discard"
+            )
+    return out
 
 
 def _open_megashard_stream(
@@ -740,6 +837,21 @@ def scaffold_setup(sc, tok, context: int, model, log, flags_of) -> tuple:
 
 def reader(*a, **k):
     return _ledger.reader(*a, **k)
+
+
+def already_sailed(spec_or_rid: dict | str, rec=None) -> bool:
+    """Whether this run id is already in the ledger (Postgres at home, SQLite aboard a box).
+
+    Used only to decide whether an old spec may keep its historical semantics for a resume. A
+    failed read answers False, so the strict new-run validation still refuses rather than letting
+    a store outage look like an existing run.
+    """
+    try:
+        rid = spec_or_rid if isinstance(spec_or_rid, str) else run_id(spec_or_rid)
+        r = rec if rec is not None else reader()
+        return r.get_run(rid) is not None
+    except Exception:  # noqa: BLE001 - "not known to be sailed" means it is not allowed the legacy path
+        return False
 METRICS_EVERY = 50
 
 
@@ -765,7 +877,21 @@ def load_spec(path: str | Path) -> dict:
         if spec is None:
             raise FileNotFoundError(f"No such spec file or fleet.run_specs row: {resolved}")
 
-    run_schema.ensure(spec)  # the document's shape, before the id is computed
+    try:
+        run_schema.ensure(spec)  # the document's shape, before the id is computed
+    except run_schema.SchemaError:
+        # An optimiser written before this rule may say `adamw+muon` without its settings. That spec
+        # is a live run's history, not a recipe: only its already-sailed run id may load it, and
+        # only with a warning. A new run (or a doc with any other shape error) is still refused.
+        if not run_schema.legacy_muon_only(spec) or not already_sailed(spec):
+            raise
+        run_schema.ensure(spec, allow_legacy_muon=True)
+        warnings.warn(
+            f"run {run_id(spec)} ({spec.get('name')}) is already in the ledger: loading its legacy "
+            "optim.muon block with the old defaults so it can resume. It cannot be launched as a new run.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     _lad_fn = protocols.get_hook("ladder_mod")
     if _lad_fn is not None:
         _lad_fn().ensure(spec)  # the Ogden/Kipling measurement contract, before the id is computed

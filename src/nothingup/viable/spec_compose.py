@@ -412,9 +412,9 @@ def _scratch_three_stage_phases(
         t1, t2, t3 = _SCRATCH_TOKEN_BUDGETS.get(class_slug, (64_000_000_000, 72_000_000_000, 80_000_000_000))
     pos = str(model_block.get("positions") or "nope")
     has_mtp = bool(model_block.get("mtp"))
-    m1 = _stage_shifted_mix(shares, 0.0)
-    m2 = _stage_shifted_mix(shares, 0.03)
-    m3 = _stage_shifted_mix(shares, 0.05)
+    # This planner feeds the per-book stream, which can reconfigure context and batch size only.
+    # Atomic packing, span tiers, short replay and phase mix weights were never honoured there;
+    # do not write them into a spec only for the trainer to discard them (18 December).
 
     p1: dict[str, Any] = {
         "name": "stage1_foundation",
@@ -424,8 +424,6 @@ def _scratch_three_stage_phases(
         "positions": pos,
         "schedule": "wsd-slope",
         "lr_scale": [1.0, 0.85],
-        "max_span_tokens": 2048,
-        "atomic_pack": True,
     }
     p2: dict[str, Any] = {
         "name": "stage2_mid_context",
@@ -436,9 +434,6 @@ def _scratch_three_stage_phases(
         "schedule": "linear",
         "lr_scale": [0.85, 0.45],
         "fp8": False,
-        "min_span_tokens": 2048,
-        "short_replay_frac": 0.30,
-        "atomic_pack": True,
     }
     p3: dict[str, Any] = {
         "name": "stage3_long_anneal",
@@ -449,19 +444,11 @@ def _scratch_three_stage_phases(
         "schedule": "linear",
         "lr_scale": [0.45, 0.10],
         "fp8": False,
-        "min_span_tokens": 4096,
-        "short_replay_frac": 0.30,
     }
     if has_mtp:
         p1["mtp_weight"] = 0.30
         p2["mtp_weight"] = 0.15
         p3["mtp_weight"] = 0.05
-    if m1:
-        p1["mix_weights"] = m1
-    if m2:
-        p2["mix_weights"] = m2
-    if m3:
-        p3["mix_weights"] = m3
     return [p1, p2, p3]
 
 

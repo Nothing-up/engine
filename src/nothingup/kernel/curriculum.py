@@ -11,6 +11,7 @@ Compiles `spec["phases"]` (or legacy `model.stretch` + `optim.schedule` + `optim
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -252,8 +253,13 @@ class CurriculumController:
         *,
         model: Any = None,
         stream: Any = None,
+        allow_legacy_discard: bool = False,
     ) -> ResolvedPhase | None:
         """Apply phase-boundary transitions (DroPE RoPE removal, RoPE stretch, stream reconfigure).
+
+        A setting the chosen stream cannot honour refuses the voyage rather than being silently
+        dropped. ``allow_legacy_discard`` is only for an already-sailed run resuming its old spec;
+        it logs a warning and keeps the historical behaviour.
 
         Returns the newly activated `ResolvedPhase` if a transition occurred, else `None`.
         """
@@ -271,28 +277,73 @@ class CurriculumController:
             elif (p.rope_base is not None or p.yarn_factor is not None) and hasattr(model, "set_stretch"):
                 model.set_stretch(rope_base=p.rope_base, yarn_factor=p.yarn_factor)
 
-        if stream is not None and hasattr(stream, "reconfigure"):
-            import inspect
+        if stream is not None:
+            from nothingup.kernel.errors import UnsupportedPhaseSetting
 
-            sig = inspect.signature(stream.reconfigure)
-            accepts_varkw = any(
-                param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-            )
-            extra: dict[str, Any] = {}
-            if accepts_varkw or "min_span_tokens" in sig.parameters:
-                extra["min_span_tokens"] = p.min_span_tokens
-            if accepts_varkw or "max_span_tokens" in sig.parameters:
-                extra["max_span_tokens"] = p.max_span_tokens
-            if accepts_varkw or "short_replay_frac" in sig.parameters:
-                extra["short_replay_frac"] = p.short_replay_frac
-            if accepts_varkw or "atomic_pack" in sig.parameters:
-                extra["atomic_pack"] = p.atomic_pack
-            stream.reconfigure(
-                context=p.context,
-                batch_tokens=p.batch_tokens,
-                weights=p.mix_weights,
-                **extra,
-            )
+            if hasattr(stream, "reconfigure"):
+                import inspect
+
+                sig = inspect.signature(stream.reconfigure)
+                accepts_varkw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                )
+                extra: dict[str, Any] = {}
+                if accepts_varkw or "min_span_tokens" in sig.parameters:
+                    extra["min_span_tokens"] = p.min_span_tokens
+                if accepts_varkw or "max_span_tokens" in sig.parameters:
+                    extra["max_span_tokens"] = p.max_span_tokens
+                if accepts_varkw or "short_replay_frac" in sig.parameters:
+                    extra["short_replay_frac"] = p.short_replay_frac
+                if accepts_varkw or "atomic_pack" in sig.parameters:
+                    extra["atomic_pack"] = p.atomic_pack
+                try:
+                    stream.reconfigure(
+                        context=p.context,
+                        batch_tokens=p.batch_tokens,
+                        weights=p.mix_weights,
+                        **extra,
+                    )
+                except UnsupportedPhaseSetting as e:
+                    if not allow_legacy_discard:
+                        raise
+                    warnings.warn(
+                        f"existing run resumes with phase {p.name!r}: {e}. Keeping the historical "
+                        "behaviour and dropping the unsupported setting; a new run with this spec is refused.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    for key in e.settings:
+                        extra.pop(key, None)
+                    stream.reconfigure(
+                        context=p.context,
+                        batch_tokens=p.batch_tokens,
+                        weights=p.mix_weights,
+                        **extra,
+                    )
+            else:
+                requested: list[str] = []
+                if hasattr(stream, "context") and p.context != stream.context:
+                    requested.append("context")
+                if hasattr(stream, "tokens_per_step") and p.batch_tokens != stream.tokens_per_step:
+                    requested.append("batch_tokens")
+                if p.mix_weights is not None:
+                    requested.append("mix_weights")
+                for key in ("min_span_tokens", "max_span_tokens", "short_replay_frac", "atomic_pack"):
+                    if getattr(p, key) not in (None, False):
+                        requested.append(key)
+                if requested:
+                    e = UnsupportedPhaseSetting(
+                        requested,
+                        f"this data stream cannot reconfigure {', '.join(requested)} at a phase boundary",
+                    )
+                    if not allow_legacy_discard:
+                        raise e
+                    warnings.warn(
+                        f"existing run resumes with phase {p.name!r}: {e}. Keeping the historical "
+                        "behaviour and dropping the unsupported settings; a new run with this spec is refused.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
         return p
 
 
