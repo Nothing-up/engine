@@ -46,7 +46,10 @@ MACHINE_SETTINGS = (
 
 def stages(size: str, version: int) -> list[dict]:
     rows = store.rows(
-        "select * from fleet.charter_stages where charter = :c and version = :v order by ordinal",
+        "select s.*, jsonb_build_object('id', t.id, 'kind', t.kind, 'vocab', t.vocab_size, "
+        "'symbols', t.symbols, 'byte_fallback', t.byte_fallback) as tokeniser "
+        "from fleet.charter_stages s left join library.tokenisers t on t.id = s.tokeniser_id "
+        "where s.charter = :c and s.version = :v order by s.ordinal",
         c=S.key_of(size),
         v=int(version),
     )
@@ -59,7 +62,10 @@ def stages(size: str, version: int) -> list[dict]:
 
 def stage(size: str, version: int, ordinal: int) -> dict:
     r = store.one(
-        "select * from fleet.charter_stages where charter = :c and version = :v and ordinal = :o",
+        "select s.*, jsonb_build_object('id', t.id, 'kind', t.kind, 'vocab', t.vocab_size, "
+        "'symbols', t.symbols, 'byte_fallback', t.byte_fallback) as tokeniser "
+        "from fleet.charter_stages s left join library.tokenisers t on t.id = s.tokeniser_id "
+        "where s.charter = :c and s.version = :v and s.ordinal = :o",
         c=S.key_of(size),
         v=int(version),
         o=int(ordinal),
@@ -272,9 +278,11 @@ def import_locked_design(
             },
         )
         for ordinal, st in enumerate(prepared, 1):
+            tokeniser_id = (st.get("tokeniser") or {}).get("id")
+            if not tokeniser_id:
+                raise ValueError(f"stage {ordinal} names no library tokeniser")
             components = {
                 "model": st["model"],
-                "tokeniser": st.get("tokeniser") or {},
                 "optim": st["optim"],
                 "phases": st.get("phases") or [],
                 "data": st.get("data") or {},
@@ -285,9 +293,9 @@ def import_locked_design(
             s.execute(
                 text(
                     "insert into fleet.charter_stages "
-                    "(charter, version, ordinal, name, seed, parent_checkpoint, model, tokeniser, optim, "
+                    "(charter, version, ordinal, name, seed, parent_checkpoint, model, tokeniser_id, optim, "
                     " phases, data, eval, checkpoint, rl) values "
-                    "(:c, :v, :o, :name, :seed, :parent, cast(:model as jsonb), cast(:tokeniser as jsonb), "
+                    "(:c, :v, :o, :name, :seed, :parent, cast(:model as jsonb), :tokeniser_id, "
                     " cast(:optim as jsonb), cast(:phases as jsonb), cast(:data as jsonb), cast(:eval as jsonb), "
                     " cast(:checkpoint as jsonb), cast(:rl as jsonb))"
                 ),
@@ -298,6 +306,7 @@ def import_locked_design(
                     "name": st["name"],
                     "seed": st["seed"],
                     "parent": st["_parent_checkpoint"],
+                    "tokeniser_id": tokeniser_id,
                     **{k: (None if v is None else json.dumps(v)) for k, v in components.items()},
                 },
             )
