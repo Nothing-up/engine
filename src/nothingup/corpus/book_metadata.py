@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -51,15 +52,30 @@ def license_for(source: str | None) -> str:
     return LICENSE_BY_SOURCE.get(source or "", "unknown")
 
 
+# A harvested Hansard record is filed under the sitting's real year (hofreps/2002/2084-3.xml), while its text
+# may call the issue number 2084 the "published" year. The harvest path is the better witness where it is there.
+_HARVEST = re.compile(r"harvest:\s*[^/\s]+/((?:1[4-9]|20)\d{2})/")
+
+
+def _plausible_year(year: int) -> bool:
+    """A year a record may really carry: no year before printing, none in the future."""
+    return 1400 <= year <= datetime.now().year
+
+
 def _date_of(text_value: str | None) -> tuple[int | None, str, str | None]:
     t = (text_value or "").strip()
+    h = _HARVEST.search(t)
+    if h and _plausible_year(int(h.group(1))):
+        return int(h.group(1)), "year", "harvest path"
     m = re.match(r"published\s+(\d{4})", t)
-    if m:
+    if m and _plausible_year(int(m.group(1))):
         return int(m.group(1)), "year", "book.text"
     return None, "unknown", None
 
 
 def backfill_dates() -> int:
+    """Fill dates only where none is recorded: a later source (a harvest path, a title date, Archive.org metadata)
+    may know a better year than the text, so an existing date is never overwritten."""
     with store.session() as s:
         rows = s.execute(text("select id, source, text from library.documents")).mappings().all()
         for r in rows:
@@ -71,8 +87,12 @@ def backfill_dates() -> int:
             s.execute(
                 text(
                     "insert into library.document_metadata (document_id,published_year,date_precision,date_source) "
-                    "values (:id,:y,:p,:src) on conflict (document_id) do update set published_year=excluded.published_year, "
-                    "date_precision=excluded.date_precision, date_source=excluded.date_source, updated_at=now()"
+                    "values (:id,:y,:p,:src) on conflict (document_id) do update set "
+                    "published_year=coalesce(library.document_metadata.published_year, excluded.published_year), "
+                    "date_precision=case when library.document_metadata.published_year is null "
+                    "then excluded.date_precision else library.document_metadata.date_precision end, "
+                    "date_source=coalesce(library.document_metadata.date_source, excluded.date_source), "
+                    "updated_at=now()"
                 ),
                 {"id": r["id"], "y": year, "p": precision, "src": source},
             )

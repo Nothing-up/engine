@@ -18,8 +18,8 @@ The filters, and the data behind each:
               ours (our code and lessons).
     land      the land the document was written in: `australia` where the register says so (documents.nation is AU), else
               `unrecorded`. Only that much is recorded per document today; the counts say so.
-    year      published_year, recorded for about 1% of the library today; a year filter keeps the dated books, and the
-              answer carries how many of the room's books are dated.
+    year      published_year, recorded for most of the library (source record, harvest path or dated title; backfilled
+              18 December 2026); a year filter keeps the dated books, and the answer carries how many are dated.
 """
 
 from __future__ import annotations
