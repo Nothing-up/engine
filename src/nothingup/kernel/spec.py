@@ -153,6 +153,12 @@ class CharteredRef(SpecModel):
     version: StrictInt | str = spec_field(...)
     arm: str = spec_field(..., min_length=1)
     seed: StrictInt = spec_field(...)
+    # A stage launch carries its stage ordinal and the content-addressed launch id from
+    # fleet.create_launch_row.  Older chartered specs do not set these; their run ids stay
+    # exactly what they were.
+    stage: StrictInt | None = spec_field(None, ge=1)
+    variant: str | None = spec_field(None)
+    launch_id: str | None = spec_field(None, min_length=1)
     model: Literal["ned-kelly", "edith-cowan", "fred-emery"] | str | None = spec_field(
         None,
         description="Canonical ship class / model name (e.g. 'ned-kelly', 'edith-cowan', 'fred-emery').",
@@ -1159,6 +1165,8 @@ class RunSpec(SpecModel):
         from nothingup.kernel.models import sizes
 
         if self.chartered is not None:
+            if self.chartered.launch_id:
+                return self.chartered.launch_id
             size = self.chartered.size
             size = sizes.KEPT.get(size, size) if isinstance(size, str) else size
             body = f"chartered:{size}@{self.chartered.version}+{self.chartered.arm}+s{self.chartered.seed}"
@@ -1332,6 +1340,8 @@ def run_id(spec: dict[str, Any] | RunSpec) -> str:
 
     ch = spec.get("chartered") or {}
     if ch:
+        if ch.get("launch_id"):
+            return str(ch["launch_id"])
         size = ch.get("size")
         size = sizes.KEPT.get(size, size) if isinstance(size, str) else size
         body = f"chartered:{size}@{ch.get('version')}+{ch.get('arm')}+s{ch.get('seed')}"

@@ -23,6 +23,7 @@ from pathlib import Path
 from sqlalchemy import (
     REAL,
     BigInteger,
+    Boolean,
     Computed,
     DateTime,
     Float,
@@ -63,6 +64,8 @@ RUN_COLUMNS = (
     "corpus_version",
     "charter_key",
     "charter_version",
+    "charter_stage",
+    "launch_id",
 )
 EVAL_COLUMNS = ("run_id", "step", "set", "book_id", "ce_nats", "bpb", "tokens", "bytes")
 
@@ -128,6 +131,9 @@ class Run(Base):
     # NULL for the pre-charter fleet and the lifecycle hull bases (whose version numbers are not charter versions).
     charter_key: Mapped[str | None] = mapped_column(Text)
     charter_version: Mapped[int | None] = mapped_column(Integer)
+    charter_stage: Mapped[int | None] = mapped_column(Integer)
+    launch_id: Mapped[str | None] = mapped_column(Text)
+    legacy: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
     ship_base_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey(f"{SCHEMA}.ship_bases.id", ondelete="SET NULL"), nullable=True
     )
@@ -312,6 +318,24 @@ def tables() -> list:
 def put_run(s, row: dict) -> None:
     """Upsert a runs row: a later call fills only the columns it carries (as SQLite's coalesce-on-conflict)."""
     row = {k: row.get(k) for k in (*RUN_COLUMNS, "ship_base_id", "licence_track")}
+    # A stage-launched spec carries the database-generated launch id and stage.  Put those on
+    # the run row so the foreign keys and the new-launch CHECK can admit it.  Older chartered
+    # specs (and the whole historical fleet) do not carry one; the BEFORE INSERT trigger keeps
+    # an existing legacy row legacy during the partial upsert, and a genuinely new such row is
+    # refused by the database.
+    try:
+        spec_obj = json.loads(row["spec_json"]) if isinstance(row.get("spec_json"), str) else row.get("spec_json")
+        ch = spec_obj.get("chartered") if isinstance(spec_obj, dict) else None
+        if isinstance(ch, dict) and ch.get("launch_id"):
+            row["launch_id"] = str(ch["launch_id"])
+            if ch.get("stage") is not None:
+                row["charter_stage"] = int(ch["stage"])
+            if ch.get("size"):
+                row["charter_key"] = str(ch["size"])
+            if ch.get("version") is not None:
+                row["charter_version"] = int(ch["version"])
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
     row["spec_sha"] = row.get("spec_sha") or row.get("run_id")
     if not row.get("yard_id"):
         try:

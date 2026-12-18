@@ -64,6 +64,42 @@ def test_muon_settings_under_adamw_are_refused() -> None:
         RunSpec.from_dict(_spec(optim=optim))
 
 
+def test_generated_launch_id_is_the_run_id() -> None:
+    from nothingup.kernel.spec import run_id
+
+    spec = _spec()
+    spec["chartered"] = {
+        "size": "100m",
+        "version": 3,
+        "stage": 2,
+        "arm": "base",
+        "variant": "base",
+        "seed": 42,
+        "launch_id": "a" * 40,
+    }
+    assert run_id(spec) == "a" * 40
+    assert RunSpec.from_dict(spec).run_id == "a" * 40
+
+
+def test_new_chartered_spec_must_come_from_a_launch_row() -> None:
+    from nothingup.viable import charter_policy
+
+    spec = _spec()
+    spec["chartered"] = {"size": "100m", "version": 3, "arm": "base", "seed": 42}
+    why = charter_policy.check_chartered(spec)
+    assert why and "launch row" in why[0]
+
+
+def test_charter_comparison_includes_phases() -> None:
+    from nothingup.viable.charter_render import _differ
+
+    got = {"phases": [{"name": "p", "until_tokens": 1}], "execution": {"kernels": "auto"}}
+    want = {"phases": [{"name": "p", "until_tokens": 2}], "execution": {}}
+    differences = _differ(got, want)
+    assert "phases" in differences
+    assert "execution" not in differences
+
+
 def test_legacy_muon_needs_an_already_sailed_identity(tmp_path, monkeypatch) -> None:
     bad = _spec(optim={"name": "adamw+muon", "lr": 3e-4, "batch_tokens": 1024})
     with pytest.raises(run_schema.SchemaError, match="optim.muon"):

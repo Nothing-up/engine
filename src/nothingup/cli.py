@@ -485,6 +485,27 @@ def _cmd_charter(args: argparse.Namespace) -> int:
         }
         print(json.dumps(out, indent=2, default=str))
         return 0
+    if action == "launch":
+        from nothingup.viable.charter_stages import launch
+
+        res = launch(
+            args.size,
+            args.version,
+            args.stage,
+            args.variant,
+            args.seed,
+            queue=args.queue,
+            said=args.said,
+        )
+        print(json.dumps({k: res.get(k) for k in ("run_id", "launch_id", "stage", "variant", "seed", "spec_path", "queued")},
+                         indent=2, default=str))
+        return 0
+    if action == "import-locked":
+        from nothingup.viable.charter_stages import import_locked_design
+
+        res = import_locked_design(args.path, size=args.size, label=args.label, note=args.note)
+        print(json.dumps(res, indent=2, default=str))
+        return 0
     if action == "attach":
         res = charter.attach(args.target)
         print(json.dumps(res, indent=2, default=str))
@@ -845,6 +866,25 @@ def build_parser() -> argparse.ArgumentParser:
     s_cau.add_argument("--force", action="store_true",
                        help="with --release-orphans: release them even inside their deadline or when too young to be sure they are strays")  # fmt: skip
     s_cau.set_defaults(fn=_cmd_charter)
+    s_cl = s_charter_sub.add_parser(
+        "launch", help="Create an immutable launch row from a charter version and stage"
+    )
+    s_cl.add_argument("size", help="Charter size key, e.g. 100m")
+    s_cl.add_argument("version", type=int)
+    s_cl.add_argument("stage", type=int)
+    s_cl.add_argument("--variant", default="base")
+    s_cl.add_argument("--seed", type=int, default=None)
+    s_cl.add_argument("--queue", action="store_true", help="Queue the generated spec")
+    s_cl.add_argument("--said", default=None, help="Justin's words authorising the queue edit")
+    s_cl.set_defaults(fn=_cmd_charter)
+    s_ci = s_charter_sub.add_parser(
+        "import-locked", help="Import a LOCKED flagship JSON as a new draft charter version"
+    )
+    s_ci.add_argument("path")
+    s_ci.add_argument("--size", default="100m")
+    s_ci.add_argument("--label", default=None)
+    s_ci.add_argument("--note", default="")
+    s_ci.set_defaults(fn=_cmd_charter)
 
     s_coord = sub.add_parser("coordinator", help="Run the S2 queue coordinator daemon against Postgres")
     s_coord.add_argument("--keep", action="store_true", help="Stay running when the queue drains (daemon mode)")

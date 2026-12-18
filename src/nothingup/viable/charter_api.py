@@ -339,6 +339,7 @@ def post_arm(body: dict) -> dict:
         kind=str(body.get("kind") or "experiment"), seeds=[int(x) for x in body.get("seeds") or [1]], why=str(body.get("why") or ""),
         expect=str(body.get("expect") or ""), version=body.get("version"), name=body.get("name"), label=body.get("label"),
         metric=body.get("metric"), better=body.get("better"), bar=body.get("bar"),
+        token_cap=body.get("token_cap"), spend_cap=body.get("spend_cap"),
     )
     return {"arm": r["arm"]["key"], "specs": [{"name": n, "written": w} for n, _p, w in r["specs"]], "queued": False}
 

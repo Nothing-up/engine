@@ -1,0 +1,325 @@
+"""Versioned charter stages and generated launch rows (18 December 2026).
+
+A stage is the whole recipe for one part of a charter: model, tokeniser, optimiser, phases,
+data, evals, checkpoint policy and seed.  A later stage also names the checkpoint/run it starts
+from.  The database's ``fleet.create_launch_row`` is the one writer of launch rows; this module
+is the Python entry point and the importer for the locked flagship design.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+
+from sqlalchemy import text
+
+from nothingup.kernel.spec import MUON_NAMES, MUON_REQUIRED, RunSpec, canonical
+from nothingup.kernel.train_common import phase_stream_problems
+from nothingup.viable import charter_store as S
+from nothingup.viable import store
+
+# The Option C 100M hull's complete Muon block (scratch_planner.synthesize_hull(100_000_000)).
+# The locked JSON named AdamW+Muon without settings; importing completes the block for approval.
+LOCKED_100M_MUON = {
+    "lr": 0.02,
+    "momentum": 0.95,
+    "weight_decay": 0.01,
+    "decoupled_wd": True,
+    "rms_match": True,
+}
+
+# Settings that may legitimately differ between a generated launch and the box's copy without
+# changing what the run is.  They are removed before comparing the rest of the recipe.
+MACHINE_SETTINGS = (
+    "execution",
+    "optim.micro_batch",
+    "gpu",
+    "cards",
+    "provider",
+    "residency",
+)
+
+
+def stages(size: str, version: int) -> list[dict]:
+    rows = store.rows(
+        "select * from fleet.charter_stages where charter = :c and version = :v order by ordinal",
+        c=S.key_of(size),
+        v=int(version),
+    )
+    for r in rows:
+        for k in ("model", "tokeniser", "optim", "phases", "data", "eval", "checkpoint", "rl"):
+            if isinstance(r.get(k), str):
+                r[k] = json.loads(r[k])
+    return rows
+
+
+def stage(size: str, version: int, ordinal: int) -> dict:
+    r = store.one(
+        "select * from fleet.charter_stages where charter = :c and version = :v and ordinal = :o",
+        c=S.key_of(size),
+        v=int(version),
+        o=int(ordinal),
+    )
+    if not r:
+        raise KeyError(f"the {size} charter version {version} has no stage {ordinal}")
+    for k in ("model", "tokeniser", "optim", "phases", "data", "eval", "checkpoint", "rl"):
+        if isinstance(r.get(k), str):
+            r[k] = json.loads(r[k])
+    return r
+
+
+def _complete_muon(optim: dict) -> dict:
+    """Fill only the missing Muon settings so the locked JSON is a complete, launchable recipe."""
+    out = copy.deepcopy(optim)
+    if out.get("name") in MUON_NAMES:
+        muon = out.get("muon") if isinstance(out.get("muon"), dict) else {}
+        for key in MUON_REQUIRED:
+            if muon.get(key) is None:
+                muon[key] = LOCKED_100M_MUON[key]
+        out["muon"] = muon
+    return out
+
+
+def _stage_specs(raw: dict, *, size: str, version: int) -> list[dict]:
+    """The locked JSON's stages, validated as RunSpecs, with parent links and complete Muon."""
+    block = raw.get("stages")
+    if isinstance(block, dict):
+        raw_stages = list(block.values())
+    elif isinstance(block, list):
+        raw_stages = list(block)
+    else:
+        raise ValueError("the locked design has no stages")
+    if not raw_stages:
+        raise ValueError("the locked design has no stages")
+    out: list[dict] = []
+    previous_name: str | None = None
+    for ordinal, original in enumerate(raw_stages, 1):
+        if not isinstance(original, dict):
+            raise ValueError(f"stage {ordinal} is not an object")
+        st = copy.deepcopy(original)
+        st["seed"] = int(st.get("seed") or 42)
+        st["optim"] = _complete_muon(st.get("optim") or {})
+        st["phases"] = st.get("phases") or []
+        st["name"] = str(st.get("name") or f"stage-{ordinal}")
+        if ordinal > 1:
+            if not previous_name:
+                raise ValueError("a stage after the first must name its parent checkpoint")
+            st["seeded_from"] = {"run": previous_name}
+        st["chartered"] = {
+            "size": size,
+            "version": version,
+            "stage": ordinal,
+            "arm": "base",
+            "variant": "base",
+            "seed": st["seed"],
+        }
+        # Validate every field the trainer would validate (Muon included) before storing it.
+        try:
+            RunSpec.from_dict(st)
+        except Exception as e:  # noqa: BLE001 - name the stage with the schema's reason
+            raise ValueError(f"stage {ordinal} ({st['name']}) is not a valid RunSpec: {e}") from e
+        st["_parent_checkpoint"] = previous_name
+        previous_name = st["name"]
+        out.append(st)
+    return out
+
+
+def import_locked_design(
+    path: str | Path,
+    *,
+    size: str = "100m",
+    label: str | None = None,
+    note: str = "",
+    made_by: str = "locked-design import",
+) -> dict:
+    """Import the locked flagship JSON as a new draft charter version.
+
+    The new version is left ``draft``: only a person's approval (make_current/post_sign_off)
+    can make it launchable.  The historical versions and runs are not touched.
+    """
+    path = Path(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if str(raw.get("status") or "").upper() != "LOCKED":
+        raise ValueError(f"{path} is not a LOCKED design (status={raw.get('status')!r})")
+    key = S.key_of(size)
+    parent = S.current_version(size) or S.latest_version(size)
+    if parent is None:
+        raise ValueError(f"the {size} charter has no approved version to build from")
+    source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    with store.session() as s:
+        version = S.next_version(s, key)
+        prepared = _stage_specs(raw, size=size, version=version)
+        s.execute(
+            text(
+                "insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label) "
+                "values (:c, :v, :p, 'draft', :n, :b, :label)"
+            ),
+            {
+                "c": key,
+                "v": version,
+                "p": parent,
+                "n": note or f"imported from {path.name} ({source_hash[:12]}) for approval",
+                "b": made_by,
+                "label": label or "Locked 100M MCP flagship design — 7 stages",
+            },
+        )
+        for ordinal, st in enumerate(prepared, 1):
+            components = {
+                "model": st["model"],
+                "tokeniser": st.get("tokeniser") or {},
+                "optim": st["optim"],
+                "phases": st.get("phases") or [],
+                "data": st.get("data") or {},
+                "eval": st.get("eval") or {},
+                "checkpoint": st.get("checkpoint") or {},
+                "rl": st.get("rl"),
+            }
+            s.execute(
+                text(
+                    "insert into fleet.charter_stages "
+                    "(charter, version, ordinal, name, seed, parent_checkpoint, model, tokeniser, optim, "
+                    " phases, data, eval, checkpoint, rl) values "
+                    "(:c, :v, :o, :name, :seed, :parent, cast(:model as jsonb), cast(:tokeniser as jsonb), "
+                    " cast(:optim as jsonb), cast(:phases as jsonb), cast(:data as jsonb), cast(:eval as jsonb), "
+                    " cast(:checkpoint as jsonb), cast(:rl as jsonb))"
+                ),
+                {
+                    "c": key,
+                    "v": version,
+                    "o": ordinal,
+                    "name": st["name"],
+                    "seed": st["seed"],
+                    "parent": st["_parent_checkpoint"],
+                    **{k: (None if v is None else json.dumps(v)) for k, v in components.items()},
+                },
+            )
+    return {
+        "size": size,
+        "version": version,
+        "parent": parent,
+        "stages": len(prepared),
+        "source_sha256": source_hash,
+        "blockers": {
+            int(st["chartered"]["stage"]): phase_stream_problems(st)
+            for st in prepared
+        },
+    }
+
+
+def create_launch_row(
+    size: str, version: int, stage_ordinal: int, variant: str = "base", seed: int | None = None
+) -> dict:
+    """Call the one database function allowed to create a launch row and return it."""
+    key = S.key_of(size)
+    if seed is None:
+        stage_row = store.one(
+            "select seed from fleet.charter_stages where charter=:c and version=:v and ordinal=:o",
+            c=key,
+            v=int(version),
+            o=int(stage_ordinal),
+        )
+        seed = int(stage_row["seed"]) if stage_row else None
+    if seed is None:
+        raise ValueError(f"no seed for {size} version {version} stage {stage_ordinal}")
+    row = store.one(
+        "select * from fleet.create_launch_row(:c, :v, :s, :variant, :seed)",
+        c=key,
+        v=int(version),
+        s=int(stage_ordinal),
+        variant=variant,
+        seed=int(seed),
+    )
+    if not row:
+        raise RuntimeError(f"create_launch_row returned no row for {size} v{version} stage {stage_ordinal}")
+    if isinstance(row.get("spec"), str):
+        row["spec"] = json.loads(row["spec"])
+    return row
+
+
+def launch_row(launch_id: str) -> dict | None:
+    row = store.one("select * from fleet.launch_rows where launch_id = :id", id=launch_id)
+    if row and isinstance(row.get("spec"), str):
+        row["spec"] = json.loads(row["spec"])
+    return row
+
+
+def launch(
+    size: str,
+    version: int,
+    stage_ordinal: int,
+    variant: str = "base",
+    seed: int | None = None,
+    *,
+    queue: bool = False,
+    said: str | None = None,
+) -> dict:
+    """Create the immutable launch row, persist its spec, and optionally queue that spec.
+
+    This is the new-launch path: the caller names a charter version and stage, not a recipe.
+    """
+    row = create_launch_row(size, version, stage_ordinal, variant, seed)
+    from nothingup.viable import charter_render as R
+
+    spec = row["spec"]
+    path, created = R.write(spec, created_by="charter_launch")
+    queued = False
+    if queue:
+        if not (said or "").strip():
+            raise PermissionError("queuing a launch needs Justin's words: pass said")
+        from nothingup.viable.s2_coordination import queue_store
+
+        queue_store.add(f"voyages/{spec['name']}", by=f"justin: {said}")
+        queued = True
+    row = dict(row)
+    row["spec_path"] = str(path) if path else None
+    row["queued"] = queued
+    return row
+
+
+def _without_machine_settings(spec: dict) -> dict:
+    from nothingup.viable import charter_render as R
+
+    out = copy.deepcopy(spec)
+    for path in MACHINE_SETTINGS:
+        R.unset_path(out, path)
+    return out
+
+
+def verify_launch_spec(spec: dict) -> list[str]:
+    """A stage-launched spec must equal the immutable launch row the database generated."""
+    ch = spec.get("chartered") if isinstance(spec.get("chartered"), dict) else {}
+    launch_id = ch.get("launch_id")
+    if not launch_id:
+        return ["carries no launch_id: a new run must be launched from a generated launch row"]
+    row = launch_row(str(launch_id))
+    if row is None:
+        return [f"names launch row {launch_id!r}, which does not exist"]
+    if str(ch.get("stage") or "") != str(row.get("stage")):
+        return [f"names stage {ch.get('stage')!r}, but launch row {launch_id} is stage {row.get('stage')}"]
+    got = _without_machine_settings(spec)
+    want = _without_machine_settings(row["spec"])
+    if canonical(got) != canonical(want):
+        return [
+            f"is not launch row {launch_id}: the spec was changed after the launch row was generated "
+            "(phases, optimiser, data, evals and checkpoint policy are all checked)"
+        ]
+    return []
+
+
+def allowed_machine_differences(spec: dict) -> list[str]:
+    """Machine settings that differ from the generated launch row, for the gate to record."""
+    ch = spec.get("chartered") if isinstance(spec.get("chartered"), dict) else {}
+    row = launch_row(str(ch.get("launch_id") or "")) if ch.get("launch_id") else None
+    if row is None:
+        return []
+    from nothingup.viable import charter_render as R
+
+    out = []
+    for path in MACHINE_SETTINGS:
+        want = R.get_path(row["spec"], path, None)
+        got = R.get_path(spec, path, None)
+        if got != want:
+            out.append(path)
+    return out

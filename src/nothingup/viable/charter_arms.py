@@ -103,7 +103,8 @@ def estimate_pass_tokens(list_path: str | None) -> int | None:
 def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | None = None, kind: str = "experiment",
             seeds: list[int] | None = None, why: str = "", expect: str = "", version: int | None = None, name: str | None = None,
             label: str | None = None, metric: str | None = None, better: str | None = None, bar: str | None = None,
-            tokens_per_pass: int | None = None, write: bool = True, model: str | None = None, base: str | None = None) -> dict:
+            tokens_per_pass: int | None = None, write: bool = True, model: str | None = None, base: str | None = None,
+            token_cap: int | None = None, spend_cap: float | None = None) -> dict:
     """Validate, record and render an arm. Returns {arm, specs: [(name, path, written)], problems}; raises ValueError when
     anything is refused (nothing is then recorded)."""
     from sqlalchemy import text
@@ -114,6 +115,12 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
     v = S.resolve_version(size, version)
     if kind not in ("experiment", "hull_experiment", "rigged"):
         raise ValueError("an arm is an experiment, hull_experiment, or rigged (the base is the charter's own)")
+    if kind in ("experiment", "hull_experiment", "rigged") and (token_cap is None or spend_cap is None):
+        raise ValueError("an experimental variant must set both token_cap and spend_cap")
+    if token_cap is not None and int(token_cap) <= 0:
+        raise ValueError("token_cap must be positive")
+    if spend_cap is not None and float(spend_cap) <= 0:
+        raise ValueError("spend_cap must be positive")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", key):
         raise ValueError(f"an arm's key is lower-case words and hyphens, not {key!r}")
     if not sets:
@@ -161,14 +168,15 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
         s.execute(
             text(
                 "insert into fleet.charter_variants (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
-                "better, bar, kind, proves, version, delta, seeds, model, base) values (:c, :k, :o, 'arm', :name, cast(:settings as jsonb), :spec, "
-                ":why, :expect, :rigged, :label, :metric, :better, :bar, :kind, :proves, :v, cast(:delta as jsonb), :seeds, :model, :base)"
+                "better, bar, kind, proves, version, delta, seeds, model, base, token_cap, spend_cap) values (:c, :k, :o, 'arm', :name, "
+                "cast(:settings as jsonb), :spec, :why, :expect, :rigged, :label, :metric, :better, :bar, :kind, :proves, :v, "
+                "cast(:delta as jsonb), :seeds, :model, :base, :token_cap, :spend_cap)"
             ),
             {"c": S.key_of(size), "k": key, "o": ordinal, "name": row["name"], "settings": json.dumps(settings_of(cat, sets)),
              "spec": specs[0]["name"], "why": why, "expect": expect, "rigged": kind == "rigged", "label": label if kind == "rigged" else None,
              "metric": metric if kind == "rigged" else None, "better": better if kind == "rigged" else None,
              "bar": bar if kind == "rigged" else None, "kind": kind, "proves": proves, "v": v, "delta": json.dumps(sets), "seeds": seeds,
-             "model": model, "base": base},
+             "model": model, "base": base, "token_cap": token_cap, "spend_cap": spend_cap},
         )
     written = [(sp["name"], *R.write(sp)) for sp in specs] if write else [(sp["name"], None, False) for sp in specs]
     return {"arm": S.arm(size, key), "specs": written}
@@ -383,12 +391,13 @@ def rebase(size: str, to: int, *, write: bool = True) -> list[dict]:
             s.execute(
                 text(
                     "insert into fleet.charter_variants (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
-                    "better, bar, kind, proves, version, delta, seeds) values (:c, :k, :o, 'arm', :name, cast(:settings as jsonb), :spec, :why, "
-                    ":expect, false, null, null, null, null, 'experiment', :proves, :v, cast(:delta as jsonb), :seeds)"
+                    "better, bar, kind, proves, version, delta, seeds, token_cap, spend_cap) values (:c, :k, :o, 'arm', :name, "
+                    "cast(:settings as jsonb), :spec, :why, :expect, false, null, null, null, null, 'experiment', :proves, :v, "
+                    "cast(:delta as jsonb), :seeds, :token_cap, :spend_cap)"
                 ),
                 {"c": S.key_of(size), "k": key, "o": ordinal, "name": a["name"], "settings": json.dumps(settings_of(cat, delta)),
                  "spec": specs[0]["name"], "why": a["why"], "expect": a["expect"], "proves": a["proves"], "v": to,
-                 "delta": json.dumps(delta), "seeds": a["seeds"]},
+                 "delta": json.dumps(delta), "seeds": a["seeds"], "token_cap": a.get("token_cap"), "spend_cap": a.get("spend_cap")},
             )
         rep["specs"] = [(sp["name"], *R.write(sp)) if write else (sp["name"], None, False) for sp in specs]
         # an arm whose delta now changes a parameter it no longer proves is listed for Justin, not dropped silently
@@ -460,6 +469,8 @@ def add_parsers(sub) -> None:
     s.add_argument("--metric", default=None)
     s.add_argument("--better", default=None)
     s.add_argument("--bar", default=None)
+    s.add_argument("--token-cap", type=int, default=None, help="the experimental variant's token cap")
+    s.add_argument("--spend-cap", type=float, default=None, help="the experimental variant's spend cap (USD)")
     s.add_argument("--tokens-per-pass", type=int, default=None)
     s.add_argument("--no-write", action="store_true", help="record the arm but do not write its spec files")
     s.add_argument("--queue", action="store_true", help="also queue its specs (needs --said)")
@@ -517,7 +528,8 @@ def add_parsers(sub) -> None:
 def _cmd_add(a) -> int:
     r = add_arm(a.size, a.key, sets=parse_set(a.sets), proves=[x for x in a.proves.split(",") if x], kind=a.kind,
                 seeds=[int(x) for x in a.seeds.split(",") if x], why=a.why, expect=a.expect, version=a.version, name=a.name,
-                label=a.label, metric=a.metric, better=a.better, bar=a.bar, tokens_per_pass=a.tokens_per_pass, write=not a.no_write)
+                label=a.label, metric=a.metric, better=a.better, bar=a.bar, tokens_per_pass=a.tokens_per_pass, write=not a.no_write,
+                token_cap=a.token_cap, spend_cap=a.spend_cap)
     for name, path, written in r["specs"]:
         print(f"{'wrote' if written else 'rendered'} {path or name}")
     if a.queue:

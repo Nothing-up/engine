@@ -800,6 +800,18 @@ def gate(spec: dict, known_run: bool = False, *, where: str = "voyage") -> list[
         _record_gate(spec, where, "refused", decisions)
         raise GateRefused(f"S3 gate, policy 'data_path': {'; '.join(phase_problems)}")
     notes, decisions = [], []
+    if isinstance(spec.get("chartered"), dict) and spec["chartered"].get("launch_id"):
+        from nothingup.viable import charter_stages
+
+        machine = charter_stages.allowed_machine_differences(spec)
+        if machine:
+            decisions.append(
+                {
+                    "policy": "machine_settings",
+                    "how": "recorded",
+                    "why": "differs from the generated launch row: " + ", ".join(machine),
+                }
+            )
     opt_in = (spec.get("data", {}).get("opt_in") or "").strip()
     for key, pol in POLICIES.items():
         if pol.where != "gate":

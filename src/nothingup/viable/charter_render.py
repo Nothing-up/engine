@@ -499,7 +499,7 @@ def to_yaml(spec: dict) -> str:
     return head + yaml.safe_dump(spec, sort_keys=False, width=120, allow_unicode=True)
 
 
-def write(spec: dict, directory: Path | None = None) -> tuple[Path | None, bool]:
+def write(spec: dict, directory: Path | None = None, *, created_by: str = "charter_render") -> tuple[Path | None, bool]:
     """Persist the rendered `RunSpec` in `fleet.run_specs` (Option A), and optionally export to `directory/<name>.json`.
 
     Idempotent: re-writing identical canonical settings returns `written=False`. `schema_version` is stamped
@@ -515,10 +515,10 @@ def write(spec: dict, directory: Path | None = None) -> tuple[Path | None, bool]
     created_db = False
     if not store.aboard():
         if directory is None:
-            _rid, created_db = spec_store.put_spec(spec, created_by="charter_render")
+            _rid, created_db = spec_store.put_spec(spec, created_by=created_by)
         else:
             with contextlib.suppress(Exception):
-                _, created_db = spec_store.put_spec(spec, created_by="charter_render")
+                _, created_db = spec_store.put_spec(spec, created_by=created_by)
 
     export_dir = directory or (paths.resolve("specs/voyages") if os.environ.get("NOTHINGUP_EXPORT_SPECS") == "1" else None)
     if export_dir is None:
@@ -559,6 +559,10 @@ def check(spec: dict) -> list[str]:
     ch = spec.get("chartered")
     if not ch:
         return []
+    if isinstance(ch, dict) and ch.get("launch_id"):
+        from nothingup.viable import charter_stages as CS
+
+        return CS.verify_launch_spec(spec)
     from nothingup.kernel import train_mlx as train
     from nothingup.viable import charter_store, ladder, store
 
@@ -608,10 +612,9 @@ def _differ(got: dict, exp: dict) -> list[str]:
     """The keys (one level down where both sides are blocks) in which a spec and its rendering disagree."""
     # old specs keep `sop`/`departures`; new specs stop writing them (15 November). `tools` is a leg field:
     # the tool leg must name its eight tools, and they are not a signed charter value.
-    # `phases` and `execution` (1 December) are launch-time blocks the catalogue does not name: the curriculum
-    # phases (until_tokens, schedule, lr_scale ...) and the execution negotiation (kernels, dist_strategy ...)
-    # are written by the launcher (e.g. the Factory's fixed-cost screen cap), not by the charter's parameters.
-    retired = {"sop", "departures", "tools", "phases", "execution"}
+    # `execution` is the named machine-settings block (kernels, communication, ...).  Everything
+    # else, `phases` included, is the recipe and must match the version it was rendered from.
+    retired = {"sop", "departures", "tools", "execution"}
     bad = [k for k in sorted(set(got) | set(exp)) if k not in retired and got.get(k) != exp.get(k)]
     out = []
     for k in bad:
