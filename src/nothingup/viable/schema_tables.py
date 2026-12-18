@@ -24,6 +24,8 @@ UNMODELLED_TABLES: tuple[tuple[str, str], ...] = (
     ('fleet', 'run_state'),
     ('fleet', 'run_step_stats'),
     ('library', 'training_sample'),
+    ('library', 'corpus_builds'),
+    ('library', 'corpus_build_sources'),
     ('lms', 'events'),
     ('lms', 'objectives'),
     ('lms', 'progress'),

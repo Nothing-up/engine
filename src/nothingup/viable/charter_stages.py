@@ -318,6 +318,26 @@ def import_locked_design(
             tokeniser_id = (st.get("tokeniser") or {}).get("id")
             if not tokeniser_id:
                 raise ValueError(f"stage {ordinal} names no library tokeniser")
+            corpus_build_id = None
+            megashards = (st.get("data") or {}).get("megashards_prefix")
+            if megashards:
+                corpus_build_id = str(megashards).rstrip("/").rsplit("/", 1)[-1]
+            if not corpus_build_id:
+                prompts = (st.get("rl") or {}).get("prompts_path")
+                if prompts:
+                    corpus_build_id = s.execute(
+                        text("select id from library.corpus_builds where asset_uri = :u"), {"u": prompts}
+                    ).scalar()
+            if not corpus_build_id:
+                for candidate in ("sft", "simpo", "rlvr"):
+                    if candidate in str(st["name"]).lower():
+                        corpus_build_id = s.execute(
+                            text("select id from library.corpus_builds where kind = :k order by id limit 1"),
+                            {"k": candidate},
+                        ).scalar()
+                        break
+            if not corpus_build_id:
+                raise ValueError(f"stage {ordinal} has no library corpus build")
             components = {
                 "optim": st["optim"],
                 "phases": st.get("phases") or [],
@@ -333,12 +353,12 @@ def import_locked_design(
                     " model_preset, model_layers, model_width, model_heads, model_kv_heads, model_head_dim, "
                     " model_ffn_ratio, model_context, model_feed_forward, model_norm, model_positions, "
                     " model_qk_norm, model_value_residual, model_attn_gate, model_doc_mask, model_mtp, "
-                    " model_layout, tokeniser_id, optim, phases, data, eval, checkpoint, rl) values "
+                    " model_layout, tokeniser_id, corpus_build_id, optim, phases, data, eval, checkpoint, rl) values "
                     "(:c, :v, :o, :name, :seed, :parent, :model_family, :model_backend, :model_preset, "
                     " :model_layers, :model_width, :model_heads, :model_kv_heads, :model_head_dim, "
                     " :model_ffn_ratio, :model_context, :model_feed_forward, :model_norm, :model_positions, "
                     " :model_qk_norm, :model_value_residual, :model_attn_gate, :model_doc_mask, :model_mtp, "
-                    " cast(:model_layout as jsonb), :tokeniser_id, "
+                    " cast(:model_layout as jsonb), :tokeniser_id, :corpus_build_id, "
                     " cast(:optim as jsonb), cast(:phases as jsonb), cast(:data as jsonb), cast(:eval as jsonb), "
                     " cast(:checkpoint as jsonb), cast(:rl as jsonb))"
                 ),
@@ -350,6 +370,7 @@ def import_locked_design(
                     "seed": st["seed"],
                     "parent": st["_parent_checkpoint"],
                     "tokeniser_id": tokeniser_id,
+                    "corpus_build_id": corpus_build_id,
                     **_model_columns(st["model"]),
                     **{k: (None if v is None else json.dumps(v)) for k, v in components.items()},
                 },
