@@ -295,8 +295,16 @@ def _fleet_leaderboard_from_pg() -> dict[str, Any]:
             dict(r)
             for r in s.execute(
                 text(
-                    "select key, name, publisher, category, primary_metric, better, version, description "
-                    "from fleet.benchmarks order by category, name"
+                    "select b.key, b.name, "
+                    "  coalesce(("
+                    "    select string_agg(p.name, ' / ' order by bp.ordinal) "
+                    "    from fleet.benchmark_publishers bp "
+                    "    join fleet.publishers p on p.publisher_key = bp.publisher_key "
+                    "    where bp.benchmark_key = b.key"
+                    "  ), '') as publisher, "
+                    "  b.category::text as category, b.primary_metric, "
+                    "  b.better::text as better, b.version, b.description "
+                    "from fleet.benchmarks b order by b.category::text, b.name"
                 )
             ).mappings()
         ]
@@ -1109,5 +1117,4 @@ def _decision_one_from_pg(slug: str) -> dict[str, Any] | None:
             {"s": slug},
         ).mappings().first()
     return dict(row) if row else None
-
 

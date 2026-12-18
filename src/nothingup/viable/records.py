@@ -27,6 +27,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Enum,
     Float,
     ForeignKey,
     Index,
@@ -49,6 +50,20 @@ LMS = "lms"
 CONSOLE = "console"
 MUSEUM = "museum"
 SCHEMAS = (PUBLIC, METASYSTEM, FLEET, DATACENTRE, LIBRARY, LMS, CONSOLE, MUSEUM)
+
+BENCHMARK_CATEGORIES = (
+    "au_domain",
+    "coding",
+    "instruction_following",
+    "knowledge",
+    "language_modeling",
+    "linguistics",
+    "needle",
+    "reasoning",
+    "restraint",
+    "safety",
+    "tool_calling",
+)
 
 
 # ---------------------------------------------------------------- R0 Metasystem — S2, coordination
@@ -906,20 +921,48 @@ class Benchmark(Base):
     """Fleet: canonical benchmark/test registry (`fleet.benchmarks`)."""
 
     __tablename__ = "benchmarks"
-    __table_args__ = (
-        CheckConstraint("better IN ('higher', 'lower')", name="benchmarks_better_check"),
-        {"schema": FLEET},
-    )
+    __table_args__ = {"schema": FLEET}
 
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     name: Mapped[str] = mapped_column(Text)
-    publisher: Mapped[str] = mapped_column(Text, default="", server_default="")
-    category: Mapped[str] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(
+        Enum(*BENCHMARK_CATEGORIES, name="benchmark_category", schema=FLEET, create_type=False)
+    )
     primary_metric: Mapped[str] = mapped_column(Text)
-    better: Mapped[str] = mapped_column(Text)
+    better: Mapped[str] = mapped_column(
+        Enum("higher", "lower", name="benchmark_direction", schema=FLEET, create_type=False)
+    )
     version: Mapped[str] = mapped_column(Text, default="", server_default="")
     description: Mapped[str] = mapped_column(Text, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Publisher(Base):
+    """Fleet: a benchmark's publishing institution (`fleet.publishers`)."""
+
+    __tablename__ = "publishers"
+    __table_args__ = {"schema": FLEET}
+
+    publisher_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, unique=True)
+
+
+class BenchmarkPublisher(Base):
+    """Fleet: benchmark → publisher, in attribution order (`fleet.benchmark_publishers`)."""
+
+    __tablename__ = "benchmark_publishers"
+    __table_args__ = (
+        Index("benchmark_publishers_publisher_idx", "publisher_key"),
+        {"schema": FLEET},
+    )
+
+    benchmark_key: Mapped[str] = mapped_column(
+        Text, ForeignKey(f"{FLEET}.benchmarks.key", ondelete="CASCADE"), primary_key=True
+    )
+    publisher_key: Mapped[str] = mapped_column(
+        Text, ForeignKey(f"{FLEET}.publishers.publisher_key", ondelete="CASCADE"), primary_key=True
+    )
+    ordinal: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class LeaderboardModel(Base):
