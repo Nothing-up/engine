@@ -4,7 +4,7 @@ Tables (migration `l3a4b5c6d7e8`):
 - `public.orgs`
 - `public.org_memberships`
 - `public.org_invites`
-- `fleet.au_dc_nodes`
+- `datacentre.nodes`
 """
 
 from __future__ import annotations
@@ -643,7 +643,7 @@ def resolve_partner_org(username: str, org_id: str | None = None, *, is_operator
 
 
 def partner_overview(username: str, org_id: str | None = None, *, is_operator: bool = False) -> dict:
-    """Build the `/api/partner/overview` payload from `fleet.au_dc_nodes` + governance voice credits."""
+    """Build the `/api/partner/overview` payload from `datacentre.nodes` + governance voice credits."""
     org = resolve_partner_org(username, org_id=org_id, is_operator=is_operator)
     pid = org.get("provider_id")
 
@@ -659,7 +659,7 @@ def partner_overview(username: str, org_id: str | None = None, *, is_operator: b
                     "       pue, leased_by_run as active_job, "
                     "       gpu_hours_month, training_jobs_active, inference_jobs_active, "
                     "       coalesce(updated_at, created_at) as updated_at "
-                    "from fleet.au_dc_nodes "
+                    "from datacentre.nodes "
                     "where org_id = cast(:oid as uuid) or (cast(:pid as text) is not null and provider_id = cast(:pid as text)) "
                     "order by node_id asc"
                 ),
@@ -678,12 +678,12 @@ def partner_overview(username: str, org_id: str | None = None, *, is_operator: b
                         "       c.gpu_count as gpus_total, c.gpus_active, c.gpus_idle, c.status, "
                         "       c.pue, c.mode as integration_mode, c.partition, c.gpu_hours_month, "
                         "       c.last_heartbeat_at, coalesce(c.updated_at, c.created_at) as updated_at, "
-                        "       (select count(*)::int from fleet.au_dc_slurm_leases l "
+                        "       (select count(*)::int from datacentre.slurm_leases l "
                         "        where l.cluster_id = c.cluster_id and l.status in ('submitted', 'running')) as active_leases, "
-                        "       (select l.run_id from fleet.au_dc_slurm_leases l "
+                        "       (select l.run_id from datacentre.slurm_leases l "
                         "        where l.cluster_id = c.cluster_id and l.status in ('submitted', 'running') "
                         "        order by l.updated_at desc limit 1) as active_job "
-                        "from fleet.au_dc_slurm_clusters c "
+                        "from datacentre.slurm_clusters c "
                         "where c.org_id = cast(:oid as uuid) or (cast(:pid as text) is not null and c.provider_id = cast(:pid as text)) "
                         "order by c.cluster_id asc"
                     ),

@@ -144,7 +144,7 @@ def pg_app(monkeypatch: pytest.MonkeyPatch):
         mail.set_test_sink(None)
         auth.clear_otp_rate_limits()
         with store.session() as s:
-            s.execute(text("delete from fleet.au_dc_nodes where node_id like 'test-%'"))
+            s.execute(text("delete from datacentre.nodes where node_id like 'test-%'"))
             s.execute(text("delete from public.org_invites where email like '%@test.invalid'"))
             s.execute(text("delete from public.orgs where slug like 'test-%'"))
             s.execute(text("delete from public.email_otp_codes where email like '%@test.invalid'"))
@@ -238,7 +238,7 @@ def test_partner_portal_rbac_api_keys_v1_and_governance_pg(pg_app, tmp_path: Pat
     with store.session() as s:
         s.execute(
             text(
-                "insert into fleet.au_dc_nodes "
+                "insert into datacentre.nodes "
                 "(node_id, org_id, provider_id, operator, facility, host, gpu_model, gpu_count, gpus_active, "
                 " status, pue, leased_by_run, gpu_hours_month, training_jobs_active, inference_jobs_active) "
                 "values (:nid, cast(:oid as uuid), :pid, 'ResetData', 'Sydney', '10.0.0.10', 'H100 SXM', 8, 4, "

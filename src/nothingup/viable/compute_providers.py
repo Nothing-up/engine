@@ -121,7 +121,7 @@ class AzureVMProvider:
 
 
 class StaticSSHPoolProvider:
-    """Australian data-centre SSH GPU pool (`fleet.au_dc_nodes`) executing over `s1_operations.box.Box`."""
+    """Australian data-centre SSH GPU pool (`datacentre.nodes`) executing over `s1_operations.box.Box`."""
 
     name = "au-dc"
 
@@ -163,7 +163,7 @@ class StaticSSHPoolProvider:
 
 
 class SlurmPoolProvider:
-    """Australian data-centre Slurm scavenger pool (`fleet.au_dc_slurm_clusters`, Mode A push & Mode B bridge)."""
+    """Australian data-centre Slurm scavenger pool (`datacentre.slurm_clusters`, Mode A push & Mode B bridge)."""
 
     name = "au-dc"
 
@@ -213,7 +213,7 @@ class AustralianSovereignProvider:
     leave Australian jurisdiction (`residency: au-only`).
 
     Queries onboarded Australian datacentre Slurm scavenger clusters (`SlurmPoolProvider`) and SSH nodes
-    (`StaticSSHPoolProvider` / `fleet.au_dc_nodes`) first, falling back to Azure `australiaeast` GPU VM quotes
+    (`StaticSSHPoolProvider` / `datacentre.nodes`) first, falling back to Azure `australiaeast` GPU VM quotes
     when needed. Vast.ai is never asked.
     """
 

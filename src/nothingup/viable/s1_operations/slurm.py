@@ -216,7 +216,7 @@ def _format_lease(row: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Postgres registry CRUD (`fleet.au_dc_slurm_clusters`)
+# Postgres registry CRUD (`datacentre.slurm_clusters`)
 # ---------------------------------------------------------------------------
 
 
@@ -292,7 +292,7 @@ def register_cluster(
             s.execute(
                 text(
                     f"""
-                    INSERT INTO fleet.au_dc_slurm_clusters (
+                    INSERT INTO datacentre.slurm_clusters (
                         cluster_id, provider_id, org_id, operator, facility, city, state, country, mode,
                         login_host, ssh_port, ssh_user, ssh_key_path, rest_url, rest_api_version, rest_token_env,
                         slurm_user, partition, account, qos, container_runtime, container_image,
@@ -307,7 +307,7 @@ def register_cluster(
                     )
                     ON CONFLICT (cluster_id) DO UPDATE SET
                         provider_id = EXCLUDED.provider_id,
-                        org_id = COALESCE(EXCLUDED.org_id, fleet.au_dc_slurm_clusters.org_id),
+                        org_id = COALESCE(EXCLUDED.org_id, datacentre.slurm_clusters.org_id),
                         operator = EXCLUDED.operator,
                         facility = EXCLUDED.facility,
                         city = EXCLUDED.city,
@@ -397,7 +397,7 @@ def get_cluster(cluster_id: str) -> dict[str, Any] | None:
         with store.session() as s:
             r = (
                 s.execute(
-                    text(f"SELECT {_CLUSTER_COLS} FROM fleet.au_dc_slurm_clusters WHERE cluster_id = :cid"),
+                    text(f"SELECT {_CLUSTER_COLS} FROM datacentre.slurm_clusters WHERE cluster_id = :cid"),
                     {"cid": cid},
                 )
                 .mappings()
@@ -426,7 +426,7 @@ def list_clusters(*, status: str | None = None, mode: str | None = None) -> list
         with store.session() as s:
             rows = (
                 s.execute(
-                    text(f"SELECT {_CLUSTER_COLS} FROM fleet.au_dc_slurm_clusters {where} ORDER BY dph_aud ASC, cluster_id ASC"),
+                    text(f"SELECT {_CLUSTER_COLS} FROM datacentre.slurm_clusters {where} ORDER BY dph_aud ASC, cluster_id ASC"),
                     params,
                 )
                 .mappings()
@@ -467,7 +467,7 @@ def set_cluster_status(cluster_id: str, status: str) -> dict[str, Any]:
         r = (
             s.execute(
                 text(
-                    f"UPDATE fleet.au_dc_slurm_clusters SET status = :st, updated_at = now() "
+                    f"UPDATE datacentre.slurm_clusters SET status = :st, updated_at = now() "
                     f"WHERE cluster_id = :cid RETURNING {_CLUSTER_COLS}"
                 ),
                 {"st": status, "cid": str(cluster_id).strip().lower()},
@@ -498,7 +498,7 @@ def record_heartbeat(
             s.execute(
                 text(
                     f"""
-                    UPDATE fleet.au_dc_slurm_clusters
+                    UPDATE datacentre.slurm_clusters
                     SET gpus_idle = :idle,
                         gpus_active = :active,
                         gpu_count = COALESCE(:total, gpu_count),
@@ -555,7 +555,7 @@ def sail_voyage(
     """Submit and watch an `au-only` training voyage on a Mode A Slurm cluster (SSH or `slurmrestd`).
 
     If Slurm preempts the job (`PREEMPTED`, `TIMEOUT`, or exit `143`), records exact `sacct`
-    GPU-hours & energy to `fleet.au_dc_slurm_leases` and `s3.record("released")`, then raises
+    GPU-hours & energy to `datacentre.slurm_leases` and `s3.record("released")`, then raises
     `preemption.Preempted(penalize_host=False)` so S2 can resume cleanly from the latest checkpoint.
     """
     if isinstance(spec_or_path, dict):
@@ -635,7 +635,7 @@ def sail_voyage(
                 s.execute(
                     text(
                         """
-                        INSERT INTO fleet.au_dc_slurm_leases (
+                        INSERT INTO datacentre.slurm_leases (
                             lease_id, cluster_id, run_id, spec_json, mode, slurm_job_id,
                             requested_gpus, status, owner_username, leased_at, started_at
                         ) VALUES (
@@ -722,7 +722,7 @@ def sail_voyage(
                 s.execute(
                     text(
                         """
-                        UPDATE fleet.au_dc_slurm_leases
+                        UPDATE datacentre.slurm_leases
                         SET status = :st,
                             exit_code = :ec,
                             elapsed_seconds = :el,
@@ -747,7 +747,7 @@ def sail_voyage(
                 if gpu_hours > 0:
                     s.execute(
                         text(
-                            "UPDATE fleet.au_dc_slurm_clusters "
+                            "UPDATE datacentre.slurm_clusters "
                             "SET gpu_hours_month = gpu_hours_month + :gh, updated_at = now() "
                             "WHERE cluster_id = :cid"
                         ),
@@ -830,7 +830,7 @@ def enqueue_bridge_run(
             s.execute(
                 text(
                     f"""
-                    INSERT INTO fleet.au_dc_slurm_leases (
+                    INSERT INTO datacentre.slurm_leases (
                         lease_id, cluster_id, run_id, spec_json, mode,
                         requested_gpus, gpu_model_filter, status, owner_username
                     ) VALUES (
@@ -885,7 +885,7 @@ def claim_bridge_lease(
                 text(
                     f"""
                     SELECT {_LEASE_COLS}
-                    FROM fleet.au_dc_slurm_leases
+                    FROM datacentre.slurm_leases
                     WHERE status = 'queued'
                       AND mode = 'mode_b_bridge'
                       AND requested_gpus <= :idle
@@ -912,7 +912,7 @@ def claim_bridge_lease(
             s.execute(
                 text(
                     f"""
-                    UPDATE fleet.au_dc_slurm_leases
+                    UPDATE datacentre.slurm_leases
                     SET status = 'leased',
                         cluster_id = :cid,
                         leased_at = now(),
@@ -969,7 +969,7 @@ def report_bridge_event(
     with store.session() as s:
         existing = (
             s.execute(
-                text(f"SELECT {_LEASE_COLS} FROM fleet.au_dc_slurm_leases WHERE lease_id = :lid"),
+                text(f"SELECT {_LEASE_COLS} FROM datacentre.slurm_leases WHERE lease_id = :lid"),
                 {"lid": lid},
             )
             .mappings()
@@ -990,7 +990,7 @@ def report_bridge_event(
             s.execute(
                 text(
                     f"""
-                    UPDATE fleet.au_dc_slurm_leases
+                    UPDATE datacentre.slurm_leases
                     SET status = :st,
                         slurm_job_id = COALESCE(:jid, slurm_job_id),
                         progress_json = COALESCE(:prog, progress_json),
@@ -1025,7 +1025,7 @@ def report_bridge_event(
         if delta_gh > 0:
             s.execute(
                 text(
-                    "UPDATE fleet.au_dc_slurm_clusters "
+                    "UPDATE datacentre.slurm_clusters "
                     "SET gpu_hours_month = gpu_hours_month + :gh, updated_at = now() "
                     "WHERE cluster_id = :cid"
                 ),
@@ -1125,7 +1125,7 @@ def list_leases(
         with store.session() as s:
             rows = (
                 s.execute(
-                    text(f"SELECT {_LEASE_COLS} FROM fleet.au_dc_slurm_leases {where} ORDER BY created_at DESC LIMIT :lim"),
+                    text(f"SELECT {_LEASE_COLS} FROM datacentre.slurm_leases {where} ORDER BY created_at DESC LIMIT :lim"),
                     params,
                 )
                 .mappings()

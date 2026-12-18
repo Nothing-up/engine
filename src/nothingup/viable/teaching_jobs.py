@@ -302,7 +302,7 @@ def options(*, student_params_m: float, recipe: str | None, licence_posture: str
     au_title = (
         f"Australian sovereign ({len(au_nodes)} datacentre SSH node{'s' if len(au_nodes) != 1 else ''} online)"
         if au_nodes
-        else "Australian sovereign (awaiting datacentre SSH node in fleet.au_dc_nodes)"
+        else "Australian sovereign (awaiting datacentre SSH node in datacentre.nodes)"
     )
     return {
         "student_params_m": student_params_m,
@@ -444,7 +444,7 @@ def dispatch(job_id: str, *, log=print, sail=None) -> dict:
                 return {
                     "dispatched": False,
                     "job_id": job_id,
-                    "error": "the Australian provider has no online nodes in fleet.au_dc_nodes yet",
+                    "error": "the Australian provider has no online nodes in datacentre.nodes yet",
                 }
         elif prov != "vast":
             return {"dispatched": False, "job_id": job_id, "error": f"unknown provider {prov!r}"}
@@ -570,7 +570,7 @@ def preflight(job_id: str) -> list[str]:
         from nothingup.viable.s1_operations import au_dc
 
         if not au_dc.online_nodes(gpus=GPUS["au-dc"]):
-            why.append("the Australian provider has no online nodes in fleet.au_dc_nodes yet")
+            why.append("the Australian provider has no online nodes in datacentre.nodes yet")
     elif row["provider"] != "vast":
         why.append(f"unknown provider {row['provider']!r}")
     folder = jobs_root() / job_id

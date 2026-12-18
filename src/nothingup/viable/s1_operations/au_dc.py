@@ -1,4 +1,4 @@
-"""S1 Australian Sovereign Data-Centre SSH Pool (`fleet.au_dc_nodes` + `StaticSSHPoolProvider` execution).
+"""S1 Australian Sovereign Data-Centre SSH Pool (`datacentre.nodes` + `StaticSSHPoolProvider` execution).
 
 Reuses Nothing Up's existing vendor-agnostic `Box` SSH/tar/zstd/rsync transport (`s1_operations/box.py`)
 and deterministic CUDA container (`ghcr.io/demitonapp/thorp-box`) so any majority Australian-owned data
@@ -6,7 +6,7 @@ centre (ResetData, Firmus, NEXTDC, Macquarie, CDC, Sharon AI, Vault, DUG) can on
 standard SSH without requiring Kubernetes, OpenStack, or Slurm automation first.
 
 Multi-tenant hygiene on persistent DC nodes:
-- Atomic `FOR UPDATE SKIP LOCKED` lease/release in Postgres (`fleet.au_dc_nodes`).
+- Atomic `FOR UPDATE SKIP LOCKED` lease/release in Postgres (`datacentre.nodes`).
 - Optional `docker run --rm --gpus all` container execution + automatic post-run workspace & secret wipe
   (`rm -rf data/charter/<rid>* data/errands/<name>* data/checkpoints/<rid>`) before returning the node to `'idle'`.
 """
@@ -151,7 +151,7 @@ def register_node(
             s.execute(
                 text(
                     f"""
-                    INSERT INTO fleet.au_dc_nodes (
+                    INSERT INTO datacentre.nodes (
                         node_id, provider_id, operator, facility, city, state, country, host, ssh_port,
                         ssh_user, ssh_key_path, gpu_model, gpu_count, vram_gb, dph_aud, dph_usd,
                         cooling, pue, container_isolation, docker_image, status
@@ -223,7 +223,7 @@ def list_nodes(*, status: str | None = None) -> list[dict[str, Any]]:
         with store.session() as s:
             rows = (
                 s.execute(
-                    text(f"SELECT {_COLS} FROM fleet.au_dc_nodes {where} ORDER BY dph_aud ASC, node_id ASC"),
+                    text(f"SELECT {_COLS} FROM datacentre.nodes {where} ORDER BY dph_aud ASC, node_id ASC"),
                     {"st": status},
                 )
                 .mappings()
@@ -252,7 +252,7 @@ def set_node_status(node_id: str, status: str) -> dict[str, Any]:
         r = (
             s.execute(
                 text(
-                    f"UPDATE fleet.au_dc_nodes SET status = :st, "
+                    f"UPDATE datacentre.nodes SET status = :st, "
                     "leased_by_run = CASE WHEN :st = 'idle' THEN NULL ELSE leased_by_run END, "
                     "leased_at = CASE WHEN :st = 'idle' THEN NULL ELSE leased_at END "
                     f"WHERE node_id = :nid RETURNING {_COLS}"
@@ -274,7 +274,7 @@ def lease_node(
     min_cards: int = 1,
     max_dph_usd: float | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically claim an `'idle'` node in `fleet.au_dc_nodes` via `FOR UPDATE SKIP LOCKED`."""
+    """Atomically claim an `'idle'` node in `datacentre.nodes` via `FOR UPDATE SKIP LOCKED`."""
     wanted = [g.strip().upper() for g in (gpus or []) if g and g.strip()]
     with store.session() as s:
         rows = (
@@ -282,7 +282,7 @@ def lease_node(
                 text(
                     f"""
                     SELECT {_COLS}
-                    FROM fleet.au_dc_nodes
+                    FROM datacentre.nodes
                     WHERE status = 'idle'
                       AND gpu_count >= :min_cards
                     ORDER BY dph_aud ASC, dph_usd ASC, node_id ASC
@@ -310,7 +310,7 @@ def lease_node(
             s.execute(
                 text(
                     f"""
-                    UPDATE fleet.au_dc_nodes
+                    UPDATE datacentre.nodes
                     SET status = 'leased', leased_by_run = :rid, leased_at = now()
                     WHERE node_id = :nid
                     RETURNING {_COLS}
@@ -356,7 +356,7 @@ def release_node(
         with store.session() as s:
             s.execute(
                 text(
-                    "UPDATE fleet.au_dc_nodes "
+                    "UPDATE datacentre.nodes "
                     "SET status = CASE WHEN status = 'leased' THEN 'idle' ELSE status END, "
                     "    leased_by_run = NULL, leased_at = NULL "
                     "WHERE node_id = :nid"
@@ -655,8 +655,8 @@ def sail_voyage(
                 poll_s=poll_s,
             )
         raise ch.NoOffer(
-            f"no idle Australian sovereign DC node in fleet.au_dc_nodes or online Slurm cluster in "
-            f"fleet.au_dc_slurm_clusters satisfies {cards}x {spec.get('gpu') or 'GPU'} for {spec.get('name') or rid}"
+            f"no idle Australian sovereign DC node in datacentre.nodes or online Slurm cluster in "
+            f"datacentre.slurm_clusters satisfies {cards}x {spec.get('gpu') or 'GPU'} for {spec.get('name') or rid}"
         )
 
     rec = recorder()

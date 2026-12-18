@@ -43,11 +43,12 @@ from nothingup.viable.s3_control.models import Base
 PUBLIC = "public"
 METASYSTEM = "metasystem"
 FLEET = "fleet"
+DATACENTRE = "datacentre"
 LIBRARY = "library"
 LMS = "lms"
 CONSOLE = "console"
 MUSEUM = "museum"
-SCHEMAS = (PUBLIC, METASYSTEM, FLEET, LIBRARY, LMS, CONSOLE, MUSEUM)
+SCHEMAS = (PUBLIC, METASYSTEM, FLEET, DATACENTRE, LIBRARY, LMS, CONSOLE, MUSEUM)
 
 
 # ---------------------------------------------------------------- R0 Metasystem — S2, coordination
@@ -1015,14 +1016,14 @@ class LeaderboardScore(Base):
 
 
 class AuDcNode(Base):
-    """Fleet: Australian sovereign data-centre SSH compute host (`fleet.au_dc_nodes`)."""
+    """Fleet: Australian sovereign data-centre SSH compute host (`datacentre.nodes`)."""
 
-    __tablename__ = "au_dc_nodes"
+    __tablename__ = "nodes"
     __table_args__ = (
-        CheckConstraint("status IN ('idle', 'leased', 'draining', 'offline')", name="au_dc_nodes_status_check"),
-        CheckConstraint("gpu_count >= 1", name="au_dc_nodes_gpu_count_pos"),
-        Index("au_dc_nodes_status_idx", "status", "gpu_model"),
-        {"schema": FLEET},
+        CheckConstraint("status IN ('idle', 'leased', 'draining', 'offline')", name="nodes_status_check"),
+        CheckConstraint("gpu_count >= 1", name="nodes_gpu_count_pos"),
+        Index("nodes_status_idx", "status", "gpu_model"),
+        {"schema": DATACENTRE},
     )
 
     node_id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -1054,18 +1055,18 @@ class AuDcNode(Base):
 class AuDcSlurmCluster(Base):
     """Fleet: Australian sovereign data-centre Slurm cluster (Mode A push & Mode B outbound bridge)."""
 
-    __tablename__ = "au_dc_slurm_clusters"
+    __tablename__ = "slurm_clusters"
     __table_args__ = (
-        CheckConstraint("mode IN ('mode_a_ssh', 'mode_a_rest', 'mode_b_bridge')", name="au_dc_slurm_mode_check"),
+        CheckConstraint("mode IN ('mode_a_ssh', 'mode_a_rest', 'mode_b_bridge')", name="slurm_mode_check"),
         CheckConstraint(
             "container_runtime IN ('pyxis', 'apptainer', 'singularity', 'docker', 'bare')",
-            name="au_dc_slurm_runtime_check",
+            name="slurm_runtime_check",
         ),
-        CheckConstraint("status IN ('online', 'draining', 'offline')", name="au_dc_slurm_status_check"),
-        CheckConstraint("gpu_count >= 1", name="au_dc_slurm_gpu_count_pos"),
-        CheckConstraint("grace_time_s >= 0", name="au_dc_slurm_grace_nonneg"),
-        Index("au_dc_slurm_clusters_status_idx", "status", "mode", "gpu_model"),
-        {"schema": FLEET},
+        CheckConstraint("status IN ('online', 'draining', 'offline')", name="slurm_status_check"),
+        CheckConstraint("gpu_count >= 1", name="slurm_gpu_count_pos"),
+        CheckConstraint("grace_time_s >= 0", name="slurm_grace_nonneg"),
+        Index("slurm_clusters_status_idx", "status", "mode", "gpu_model"),
+        {"schema": DATACENTRE},
     )
 
     cluster_id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -1118,22 +1119,22 @@ class AuDcSlurmCluster(Base):
 class AuDcSlurmLease(Base):
     """Fleet: Slurm job lease & telemetry record for Mode A push and Mode B outbound bridge."""
 
-    __tablename__ = "au_dc_slurm_leases"
+    __tablename__ = "slurm_leases"
     __table_args__ = (
-        CheckConstraint("mode IN ('mode_a_ssh', 'mode_a_rest', 'mode_b_bridge')", name="au_dc_slurm_leases_mode_check"),
+        CheckConstraint("mode IN ('mode_a_ssh', 'mode_a_rest', 'mode_b_bridge')", name="slurm_leases_mode_check"),
         CheckConstraint(
             "status IN ('queued', 'leased', 'submitted', 'running', 'completed', 'preempted', 'failed', 'cancelled')",
-            name="au_dc_slurm_leases_status_check",
+            name="slurm_leases_status_check",
         ),
-        CheckConstraint("requested_gpus >= 1", name="au_dc_slurm_leases_gpus_pos"),
-        Index("au_dc_slurm_leases_status_idx", "status", "cluster_id", "created_at"),
-        Index("au_dc_slurm_leases_run_idx", "run_id", "created_at"),
-        {"schema": FLEET},
+        CheckConstraint("requested_gpus >= 1", name="slurm_leases_gpus_pos"),
+        Index("slurm_leases_status_idx", "status", "cluster_id", "created_at"),
+        Index("slurm_leases_run_idx", "run_id", "created_at"),
+        {"schema": DATACENTRE},
     )
 
     lease_id: Mapped[str] = mapped_column(Text, primary_key=True)
     cluster_id: Mapped[str | None] = mapped_column(
-        Text, ForeignKey(f"{FLEET}.au_dc_slurm_clusters.cluster_id", ondelete="CASCADE"), nullable=True
+        Text, ForeignKey(f"{DATACENTRE}.slurm_clusters.cluster_id", ondelete="CASCADE"), nullable=True
     )
     run_id: Mapped[str] = mapped_column(Text)
     spec_json: Mapped[str] = mapped_column(Text)
@@ -1216,4 +1217,3 @@ class UniversityIntake(Base):
     notes: Mapped[str] = mapped_column(Text, default="", server_default="")
     status: Mapped[str] = mapped_column(Text, default="new", server_default="new")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-

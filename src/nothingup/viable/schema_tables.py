@@ -9,7 +9,7 @@ from __future__ import annotations
 
 UNMODELLED_TABLES: tuple[tuple[str, str], ...] = (
     ('console', 'user_memory'),
-    ('fleet', 'au_dc_nodes'),
+    ('datacentre', 'nodes'),
     ('fleet', 'charter_values'),
     ('fleet', 'charter_variants'),
     ('fleet', 'charter_versions'),
