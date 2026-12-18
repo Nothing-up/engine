@@ -1432,9 +1432,13 @@ def how_it_ended(ln: Line, since_ts: float, log: list[dict] | None = None) -> st
     - `api-fault`: every box it hired was released because Vast.ai's API never answered while it came up (16 December,
       audit finding 3): no host was seen to fail, so it is retried abroad and not counted by the breaker, until a
       run of them (`API_FAULT_LIMIT`) says the API is down;
+    - `box-lost`: its last ship was taken back by the market, or failed, while `charter attach` was watching it (18
+      December: after a deploy the charter that hires again is gone, and attach hires nothing). `sail` writes its own
+      lost boxes as `lost` and hires again itself, so only an attached voyage ends this way;
     - `not-hired`: nothing was hired (no offer inside the terms, the charter's gate, no credit)."""
     from datetime import datetime
 
+    from nothingup.viable.s1_operations.preemption import box_lost
     from nothingup.viable.s1_operations.vast import API_FAULT
     from nothingup.viable.s3_control import charter as s3
 
@@ -1452,6 +1456,8 @@ def how_it_ended(ln: Line, since_ts: float, log: list[dict] | None = None) -> st
         for r in gone
     ):
         return "recalled"
+    if gone and box_lost(max(gone, key=at).get("status")):
+        return "box-lost"
     seas = [r for r in mine if r["event"] == "at sea"]
     if seas:
         ends = [float(r.get("ended") or at(r)) for r in gone]
@@ -1561,6 +1567,12 @@ def _charter_ended(lane: str, seat: dict, code: int, failures: dict[str, int], s
         how = "voyage-failed"
     if how == "recalled":
         say(f"[{lane}] {ln.text}: recalled/reconciled during operator action or deploy; breaker count unchanged")
+        return
+    if how == "box-lost":
+        # not the voyage's failure, nor a fit-out's: it does not spend the pinned line's one retry, send a routed line to
+        # this Mac or count toward the breaker. The new charter hires again by itself, so this comes round again only
+        # after another restart has put the voyage back under `charter attach`.
+        _retry_abroad(ln, say, why="its box was lost while `charter attach` watched it; it sails on from its last checkpoint")
         return
     if how == "slow-line":
         slow = failures.get(f"{lane}:slow", 0) + 1

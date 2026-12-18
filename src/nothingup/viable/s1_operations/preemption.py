@@ -36,6 +36,12 @@ class HostLost(Preempted):
     penalize_host: bool = True
 
 
+def box_lost(status: str | None) -> bool:
+    """Whether a watch's last words say its box went away (taken back by the market, or failed on its own) rather than
+    the voyage ending: the voyage can go on from its last checkpoint on another box."""
+    return str(status or "").startswith(("preempted", "host lost"))
+
+
 def is_preempted_instance(inst: dict | None, offer_type: str = "bid") -> tuple[bool, str]:
     """Return `(True, reason)` when `vast.show(instance_id)` indicates market eviction / stop."""
     if inst is None:

@@ -857,8 +857,13 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
 
     It refuses, and touches nothing, when the run's charter is still alive (its berth is held) or when
     Vast.ai does not show the instance up. A voyage that came in while no one watched is brought home and its
-    ship released at once; one past its deadline likewise, as the terms say."""
+    ship released at once; one past its deadline likewise, as the terms say.
+
+    A box lost under it (taken back by the market, or failed) is released and said so in the release's status, and
+    nothing is pulled from it: the coordinator reads that (`lanes.how_it_ended`) and queues the voyage again, to sail
+    from its last checkpoint on another box. `sail` hires again itself; this command hires nothing."""
     from nothingup.kernel import train_mlx as train
+    from nothingup.viable.s1_operations.preemption import box_lost
     from nothingup.viable.s3star_audit.charter import held_berths
 
     rec = rec or reader()
@@ -901,9 +906,13 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
             try:
                 status, counts = _watch(box, rid, start, rec, hire, commit, deadline, log, sleep, poll_s, vast=vast,
                                         offer_type=str(hire.get("offer_type") or "on-demand"))  # as `sail` watches: Vast is asked, not only ssh
-                _phase(instance, "home")
-                counts = _last_pull(box, rid, start, rec, hire, commit, log, sleep)
-                _register_home(rec, rid, log)
+                if box_lost(status):  # there is no box to pull from: three tries at it raised, and the run was never closed
+                    log(f"charter: instance {instance} is gone ({status}); the voyage goes back to the coordinator to sail "
+                        "again from its last checkpoint")  # fmt: skip
+                else:
+                    _phase(instance, "home")
+                    counts = _last_pull(box, rid, start, rec, hire, commit, log, sleep)
+                    _register_home(rec, rid, log)
                 if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
                     status = "came in unfinished"
                 if status == "home":
