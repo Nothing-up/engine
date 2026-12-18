@@ -67,10 +67,9 @@ def test_stage_launch_rows_are_generated_locked_and_run_bound(pg_url) -> None:
                     c.execute(
                         text(
                             "insert into fleet.charter_stages "
-                            "(charter,version,ordinal,name,seed,parent_checkpoint,model,tokeniser_id,optim,phases,data,eval,checkpoint) "
+                            "(charter,version,ordinal,name,seed,parent_checkpoint,model_family,model_preset,tokeniser_id,optim,phases,data,eval,checkpoint) "
                             "values (:k,1,:o,:n,42,:p,"
-                            " cast('{\"family\":\"gpt\",\"preset\":\"100m\"}' as jsonb), "
-                            "'7bb89e5bf4d4c107e4de297e140df0d9f6d9e735', cast(:optim as jsonb), "
+                            " 'gpt', '100m', '7bb89e5bf4d4c107e4de297e140df0d9f6d9e735', cast(:optim as jsonb), "
                             " cast(:phases as jsonb), '{}'::jsonb, '{}'::jsonb, '{}'::jsonb)"
                         ),
                         {
@@ -223,9 +222,15 @@ def test_stage_launch_rows_are_generated_locked_and_run_bound(pg_url) -> None:
                 c.execute(
                     text(
                         "insert into fleet.charter_stages "
-                        "(charter,version,ordinal,name,seed,parent_checkpoint,model,tokeniser_id,optim,phases,data,eval,checkpoint) "
+                        "(charter,version,ordinal,name,seed,parent_checkpoint,model_family,model_backend,model_preset,"
+                        " model_layers,model_width,model_heads,model_kv_heads,model_head_dim,model_ffn_ratio,model_context,"
+                        " model_feed_forward,model_norm,model_positions,model_qk_norm,model_value_residual,model_attn_gate,"
+                        " model_doc_mask,model_mtp,model_layout,tokeniser_id,optim,phases,data,eval,checkpoint,rl) "
                         "select charter,2,ordinal,name,seed,parent_checkpoint,"
-                        " jsonb_set(model,'{width}','640'::jsonb,true), tokeniser_id, optim, phases, data, eval, checkpoint "
+                        " model_family,model_backend,model_preset,model_layers,640,model_heads,model_kv_heads,model_head_dim,"
+                        " model_ffn_ratio,model_context,model_feed_forward,model_norm,model_positions,model_qk_norm,"
+                        " model_value_residual,model_attn_gate,model_doc_mask,model_mtp,model_layout,"
+                        " tokeniser_id,optim,phases,data,eval,checkpoint,rl "
                         "from fleet.charter_stages where charter=:k and version=1"
                     ),
                     {"k": key},

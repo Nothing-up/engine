@@ -43,10 +43,46 @@ MACHINE_SETTINGS = (
     "residency",
 )
 
+_MODEL_JSON = (
+    "jsonb_strip_nulls(jsonb_build_object("
+    "'family', s.model_family, 'backend', s.model_backend, 'preset', s.model_preset, "
+    "'layers', s.model_layers, 'width', s.model_width, 'heads', s.model_heads, "
+    "'kv_heads', s.model_kv_heads, 'head_dim', s.model_head_dim, 'ffn_ratio', s.model_ffn_ratio, "
+    "'context', s.model_context, 'feed_forward', s.model_feed_forward, 'norm', s.model_norm, "
+    "'positions', s.model_positions, 'qk_norm', s.model_qk_norm, "
+    "'value_residual', s.model_value_residual, 'attn_gate', s.model_attn_gate, "
+    "'doc_mask', s.model_doc_mask, 'mtp', s.model_mtp, 'layout', s.model_layout))"
+)
+
+
+def _model_columns(model: dict) -> dict:
+    return {
+        "model_family": model.get("family"),
+        "model_backend": model.get("backend"),
+        "model_preset": model.get("preset"),
+        "model_layers": model.get("layers"),
+        "model_width": model.get("width"),
+        "model_heads": model.get("heads"),
+        "model_kv_heads": model.get("kv_heads"),
+        "model_head_dim": model.get("head_dim"),
+        "model_ffn_ratio": model.get("ffn_ratio"),
+        "model_context": model.get("context"),
+        "model_feed_forward": model.get("feed_forward"),
+        "model_norm": model.get("norm"),
+        "model_positions": model.get("positions"),
+        "model_qk_norm": model.get("qk_norm"),
+        "model_value_residual": model.get("value_residual"),
+        "model_attn_gate": model.get("attn_gate"),
+        "model_doc_mask": model.get("doc_mask"),
+        "model_mtp": model.get("mtp"),
+        "model_layout": json.dumps(model.get("layout") or []),
+    }
+
 
 def stages(size: str, version: int) -> list[dict]:
     rows = store.rows(
-        "select s.*, jsonb_build_object('id', t.id, 'kind', t.kind, 'vocab', t.vocab_size, "
+        "select s.*, " + _MODEL_JSON + " as model, "
+        "jsonb_build_object('id', t.id, 'kind', t.kind, 'vocab', t.vocab_size, "
         "'symbols', t.symbols, 'byte_fallback', t.byte_fallback) as tokeniser "
         "from fleet.charter_stages s left join library.tokenisers t on t.id = s.tokeniser_id "
         "where s.charter = :c and s.version = :v order by s.ordinal",
@@ -62,7 +98,8 @@ def stages(size: str, version: int) -> list[dict]:
 
 def stage(size: str, version: int, ordinal: int) -> dict:
     r = store.one(
-        "select s.*, jsonb_build_object('id', t.id, 'kind', t.kind, 'vocab', t.vocab_size, "
+        "select s.*, " + _MODEL_JSON + " as model, "
+        "jsonb_build_object('id', t.id, 'kind', t.kind, 'vocab', t.vocab_size, "
         "'symbols', t.symbols, 'byte_fallback', t.byte_fallback) as tokeniser "
         "from fleet.charter_stages s left join library.tokenisers t on t.id = s.tokeniser_id "
         "where s.charter = :c and s.version = :v and s.ordinal = :o",
@@ -282,7 +319,6 @@ def import_locked_design(
             if not tokeniser_id:
                 raise ValueError(f"stage {ordinal} names no library tokeniser")
             components = {
-                "model": st["model"],
                 "optim": st["optim"],
                 "phases": st.get("phases") or [],
                 "data": st.get("data") or {},
@@ -293,9 +329,16 @@ def import_locked_design(
             s.execute(
                 text(
                     "insert into fleet.charter_stages "
-                    "(charter, version, ordinal, name, seed, parent_checkpoint, model, tokeniser_id, optim, "
-                    " phases, data, eval, checkpoint, rl) values "
-                    "(:c, :v, :o, :name, :seed, :parent, cast(:model as jsonb), :tokeniser_id, "
+                    "(charter, version, ordinal, name, seed, parent_checkpoint, model_family, model_backend, "
+                    " model_preset, model_layers, model_width, model_heads, model_kv_heads, model_head_dim, "
+                    " model_ffn_ratio, model_context, model_feed_forward, model_norm, model_positions, "
+                    " model_qk_norm, model_value_residual, model_attn_gate, model_doc_mask, model_mtp, "
+                    " model_layout, tokeniser_id, optim, phases, data, eval, checkpoint, rl) values "
+                    "(:c, :v, :o, :name, :seed, :parent, :model_family, :model_backend, :model_preset, "
+                    " :model_layers, :model_width, :model_heads, :model_kv_heads, :model_head_dim, "
+                    " :model_ffn_ratio, :model_context, :model_feed_forward, :model_norm, :model_positions, "
+                    " :model_qk_norm, :model_value_residual, :model_attn_gate, :model_doc_mask, :model_mtp, "
+                    " cast(:model_layout as jsonb), :tokeniser_id, "
                     " cast(:optim as jsonb), cast(:phases as jsonb), cast(:data as jsonb), cast(:eval as jsonb), "
                     " cast(:checkpoint as jsonb), cast(:rl as jsonb))"
                 ),
@@ -307,6 +350,7 @@ def import_locked_design(
                     "seed": st["seed"],
                     "parent": st["_parent_checkpoint"],
                     "tokeniser_id": tokeniser_id,
+                    **_model_columns(st["model"]),
                     **{k: (None if v is None else json.dumps(v)) for k, v in components.items()},
                 },
             )
