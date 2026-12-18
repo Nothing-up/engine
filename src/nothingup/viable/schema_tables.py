@@ -15,6 +15,7 @@ UNMODELLED_TABLES: tuple[tuple[str, str], ...] = (
     ('fleet', 'charter_versions'),
     ('fleet', 'charter_stages'),
     ('fleet', 'charters'),
+    ('fleet', 'charter_screens'),
     ('fleet', 'setting_options'),
     ('fleet', 'metric_latest'),
     ('fleet', 'params'),

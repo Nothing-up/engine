@@ -860,6 +860,18 @@ def _model_approaches_from_pg() -> dict[str, Any]:
     return {"models": []}
 
 
+def _charter_screen_from_pg(screen_id: str) -> dict[str, Any]:
+    """The stored report for one charter screen (the 100m hull bake-off)."""
+    from sqlalchemy import text
+
+    with _session() as s:
+        row = s.execute(
+            text("select payload from fleet.charter_screens where screen_id = :id"),
+            {"id": screen_id},
+        ).mappings().first()
+    return dict(row["payload"]) if row else {}
+
+
 def _model_market_from_pg() -> dict[str, Any]:
     from sqlalchemy import text
 

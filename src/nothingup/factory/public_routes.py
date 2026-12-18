@@ -58,6 +58,7 @@ class _FiniteJSONResponse(JSONResponse):
 from nothingup.factory.public_pg_queries import (  # noqa: E402, F401
     _MUSEUM_THRESHOLD,
     _VENDOR_LAYERS,
+    _charter_screen_from_pg,
     _continents_from_pg,
     _country_ai_from_pg,
     _country_notes_from_pg,
@@ -307,6 +308,16 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
         if local_mode:
             return {"models": []}
         return await asyncio.to_thread(_cached, "public:model_approaches", _model_approaches_from_pg)
+
+    @router.get("/api/charter-screen/{screen_id}")
+    async def api_charter_screen(screen_id: str) -> dict[str, Any]:
+        if local_mode:
+            return {}
+        return await asyncio.to_thread(
+            _cached,
+            f"public:charter_screen:{screen_id}",
+            lambda: _charter_screen_from_pg(screen_id),
+        )
 
     @router.get("/api/model-market")
     async def api_model_market() -> dict[str, Any]:
