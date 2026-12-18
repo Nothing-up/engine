@@ -27,6 +27,7 @@ GROUPS = {
     "ontology_v2": "tools",
     "aa_safety": "industry",
     "bfcl_v4": "tools",
+    "mcp_schema_needle": "tools",
     "ifbench": "industry",
     "aa_omniscience": "industry",
     "gpqa_diamond": "industry",

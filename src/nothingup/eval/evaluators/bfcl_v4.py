@@ -33,7 +33,9 @@ def _render_qwen_marks_turn(messages: list[dict[str, str]], functions: list[dict
 
 def evaluate(ctx: EvalContext) -> EvalResult:
     opts = ((ctx.options or {}).get("bfcl_v4") or {}) if isinstance(ctx.options, dict) else {}
-    per_split = int(os.environ.get("NOTHINGUP_BFCL_V4_LIMIT", opts.get("limit") or core.DEFAULT_PER_SPLIT))
+    # a limit of 0 reads every question, which a record or release reading needs; unset, it is the quick sample
+    limit = os.environ.get("NOTHINGUP_BFCL_V4_LIMIT", opts.get("limit"))
+    per_split = core.DEFAULT_PER_SPLIT if limit in (None, "") else int(limit)
     max_new = int(os.environ.get("NOTHINGUP_BFCL_V4_MAX_NEW", opts.get("max_new") or 224))
     tok = ctx.tokeniser
     end = tok.encode("<end>")
@@ -49,7 +51,6 @@ def evaluate(ctx: EvalContext) -> EvalResult:
         return txt.strip()
 
     t0 = time.time()
-    st_cached = ctx.cache.get("bfcl/single_turn") if isinstance(ctx.cache, dict) else None
-    metrics = core.evaluate_v4_suite(_chat_gen, single_turn_acc=st_cached, per_split=per_split)
+    metrics = core.evaluate_v4_suite(_chat_gen, per_split=per_split)
     metrics["bfcl_v4/seconds"] = round(time.time() - t0, 2)
     return EvalResult(metrics=metrics)

@@ -847,10 +847,35 @@ class FleetLeaderboardSummary(BaseModel):
     updated_at: str | None = None
 
 
+class FleetStandardCheck(BaseModel):
+    """One check of the MCP tool-calling standard, with the release gate's bar."""
+
+    key: str
+    name: str
+    about: str
+    target: float
+    benchmark_key: str
+    metric: str
+
+
+class FleetStandardReading(BaseModel):
+    """One model variant's latest reading on one check of the standard."""
+
+    check: str
+    model_key: str
+    variant_key: str
+    value: float
+    se: float | None = None
+    n: int | None = None
+    read_at: str | None = None
+
+
 class FleetLeaderboardResponse(BaseModel):
-    """GET /api/fleet/leaderboard: all 48 canonical benchmarks, all tracked models, and ranked readings."""
+    """GET /api/fleet/leaderboard: the board's tests, the outside models and Ned Kelly 100M, and ranked readings."""
 
     summary: FleetLeaderboardSummary
     benchmarks: list[FleetBenchmark]
     models: list[FleetModel]
     scores: list[FleetLeaderboardEntry]
+    standard: list[FleetStandardCheck] = []
+    standard_readings: list[FleetStandardReading] = []

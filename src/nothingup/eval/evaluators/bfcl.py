@@ -9,13 +9,17 @@ Metrics, for each split read: ``bfcl/<split>/accuracy``, ``bfcl/<split>/n``, ``b
 the answer room did not fit the window: counted, never scored wrong) and ``bfcl/<split>/opened`` (the share
 where it opened a marked turn at all). Irrelevance credits any item with no call, so a ship that rambles scores well
 on it; ``bfcl/irrelevance/answered`` is the strict reading: no call, and an answer written instead. Then ``bfcl/single_turn`` (the unweighted mean
-of the splits read, as BFCL averages its categories), ``bfcl/calls`` (the same over the splits that want a call) and,
+of all six splits, as BFCL averages its categories), ``bfcl/calls`` (the same over the splits that want a call) and,
 for a ship that thinks before it acts, ``bfcl/thought`` (the share of items it opened with thinking).
+
+``bfcl/single_turn`` is written only when all six splits were read; fewer gives ``bfcl/subset``. A model that never
+calls a tool scores 1/6 on six splits and 1/4 on the four the hull eval used to ask for, so the two means are different
+tests and must not share a column (18 December 2026).
 
     eval:
       evaluators: [bfcl]
       options:
-        bfcl: {splits: [simple_python, irrelevance], limit: 100, max_new: 160, clean: marks-v1}
+        bfcl: {limit: 100, max_new: 160, clean: marks-v1}
 
 `limit` takes that many items evenly through each split (a pilot, marked ``bfcl/pilot``). The receipt is a row an
 item: what the ship wrote, the calls read from it, the verdict and why.
@@ -32,7 +36,7 @@ from nothingup.eval.evaluators.samples import greedy
 from nothingup.eval.evaluators.tools import asked, spread
 
 # the definition's version (27 November): bump on any change to what is read or how it is scored
-VERSION = 1
+VERSION = 2  # 18 December 2026: `bfcl/single_turn` needs all six splits
 
 MAX_NEW = 160
 
@@ -121,7 +125,8 @@ def evaluate(ctx: EvalContext) -> EvalResult:
         if n:
             read[split] = acc
     if read:
-        metrics["bfcl/single_turn"] = sum(read.values()) / len(read)
+        whole = set(read) == set(bfcl.SPLITS)
+        metrics["bfcl/single_turn" if whole else "bfcl/subset"] = sum(read.values()) / len(read)
         call_splits = [v for k, v in read.items() if k not in bfcl.NO_CALL]
         if call_splits:
             metrics["bfcl/calls"] = sum(call_splits) / len(call_splits)

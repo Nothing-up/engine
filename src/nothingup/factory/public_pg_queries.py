@@ -187,8 +187,108 @@ def _museum_from_pg() -> dict[str, Any]:
 # --------------------------------------------------------------------------------------------------- Fleet Leaderboard
 
 
+#: The board's own tests from the 7m's day, taken off it on 18 December 2026: the two-tool and five-tool frames were
+#: built for a retired model, and all but two readings of the ontology deck are the same 7 of 34.
+RETIRED_BENCHMARKS = frozenset({"tools-legacy", "browser-tools", "ontology-v2"})
+
+#: What a test is called where the registry's row gives its publisher's name to a score we take ourselves.
+BENCHMARK_LABELS: dict[str, dict[str, str]] = {
+    "bfcl": {
+        "name": "BFCL single-turn (our version)",
+        "description": "Single-turn tool calls on UC Berkeley's BFCL questions, scored with our own checker. Not an"
+        " official BFCL score. A model that never calls a tool gets 16.7%.",
+    },
+    "bfcl-v4": {
+        "name": "BFCL v4 (our version)",
+        "description": "Single-turn, multi-turn, web-search and memory questions from UC Berkeley's BFCL v4, scored"
+        " with our own checker on a sample of the questions. Not an official BFCL score.",
+    },
+}
+
+
+def _flagship_model(variants: list[dict[str, Any]]) -> dict[str, Any]:
+    """Ned Kelly 100M's row while the registry has none: named, sized and unread."""
+    from nothingup.viable.s4_intelligence import record_book
+
+    return {
+        "model_key": record_book.FLAGSHIP_KEY,
+        "kind": "ship",
+        "name": record_book.FLAGSHIP_NAME,
+        "org": "Nothing Up",
+        "params_m": round(record_book.FLAGSHIP_PARAMS / 1e6, 1),
+        "variants": variants,
+        "benchmarks_scored": 0,
+        "industry_scored": 0,
+    }
+
+
+def _standard_readings(s, shown: set[str]) -> list[dict[str, Any]]:
+    """Every shown model's readings on the MCP standard's four checks, latest first per variant."""
+    from sqlalchemy import text
+
+    from nothingup.eval.flagship_100m_gate import MCP_STANDARD
+
+    out: list[dict[str, Any]] = []
+    for c in MCP_STANDARD:
+        rows = s.execute(
+            text(
+                "select distinct on (variant_key) model_key, variant_key, value, se, n, read_at "
+                "from fleet.scores where benchmark_key = :b and metric = :m "
+                "order by variant_key, step desc, read_at desc"
+            ),
+            {"b": c.benchmark_key, "m": c.metric},
+        ).mappings()
+        for r in rows:
+            if r["model_key"] not in shown:
+                continue
+            at = r["read_at"]
+            out.append(
+                {
+                    "check": c.key,
+                    "model_key": r["model_key"],
+                    "variant_key": r["variant_key"],
+                    "value": float(r["value"]),
+                    "se": r["se"],
+                    "n": r["n"],
+                    "read_at": at.isoformat() if hasattr(at, "isoformat") else (str(at) if at else None),
+                }
+            )
+    return out
+
+
+def _board_rows(
+    benches: list[dict[str, Any]], models: list[dict[str, Any]], variants: list[dict[str, Any]], scores: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """What the leaderboard shows (18 December 2026): the outside models and Ned Kelly 100M.
+
+    Ned Kelly 400k and 7m, Edith Cowan and Fred Emery come off it, with the tests that were built for them. Their rows
+    stay in the registry. Ranks are worked out again over what is left, so no gap shows where a model was."""
+    from nothingup.viable.s4_intelligence import record_book
+
+    benches = [{**b, **BENCHMARK_LABELS.get(b["key"], {})} for b in benches if b["key"] not in RETIRED_BENCHMARKS]
+    models = [m for m in models if m["kind"] != "ship" or m["model_key"] == record_book.FLAGSHIP_KEY]
+    shown = {m["model_key"] for m in models}
+    tests = {b["key"]: b for b in benches}
+    by_test: dict[str, list[dict[str, Any]]] = {}
+    for r in scores:
+        if r["model_key"] in shown and r["benchmark_key"] in tests:
+            by_test.setdefault(r["benchmark_key"], []).append(r)
+    kept: list[dict[str, Any]] = []
+    for key, rows in by_test.items():
+        rows.sort(key=lambda r: float(r["value"]), reverse=tests[key]["better"] != "lower")
+        rank = 0
+        for i, r in enumerate(rows, 1):
+            if i == 1 or float(r["value"]) != float(rows[i - 2]["value"]):
+                rank = i
+            kept.append({**r, "rank": rank})
+    return benches, models, [v for v in variants if v["model_key"] in shown or v["model_key"] == record_book.FLAGSHIP_KEY], kept
+
+
 def _fleet_leaderboard_from_pg() -> dict[str, Any]:
     from sqlalchemy import text
+
+    from nothingup.eval.flagship_100m_gate import mcp_standard
+    from nothingup.viable.s4_intelligence import record_book
 
     with _session() as s:
         benches = [
@@ -225,6 +325,8 @@ def _fleet_leaderboard_from_pg() -> dict[str, Any]:
                 )
             ).mappings()
         ]
+        benches, models, variants, scores = _board_rows(benches, models, variants, scores)
+        standard_readings = _standard_readings(s, {m["model_key"] for m in models} | {record_book.FLAGSHIP_KEY})
 
     is_industry = {b["key"]: (b.get("publisher") or "").strip().lower() not in ("nothing up", "thorp", "") for b in benches}
 
@@ -321,6 +423,9 @@ def _fleet_leaderboard_from_pg() -> dict[str, Any]:
             }
         )
 
+    if not any(m["model_key"] == record_book.FLAGSHIP_KEY for m in models_out):
+        models_out.insert(0, _flagship_model(variants_by_model.get(record_book.FLAGSHIP_KEY, [])))
+
     ind_count = sum(1 for b in benches_out if b["is_industry_standard"])
     ship_count = sum(1 for m in models_out if m["kind"] == "ship")
     sub_300m = sum(1 for m in models_out if m["params_m"] is not None and float(m["params_m"]) <= 300.0)
@@ -339,6 +444,8 @@ def _fleet_leaderboard_from_pg() -> dict[str, Any]:
         "benchmarks": benches_out,
         "models": models_out,
         "scores": scores_out,
+        "standard": mcp_standard(),
+        "standard_readings": standard_readings,
     }
 
 
@@ -358,6 +465,8 @@ def _empty_fleet_leaderboard() -> dict[str, Any]:
         "benchmarks": [],
         "models": [],
         "scores": [],
+        "standard": [],
+        "standard_readings": [],
     }
 
 

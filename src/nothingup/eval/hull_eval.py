@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from nothingup.eval.bfcl import SPLITS as BFCL_SPLITS
+
 RATINGS_CLEAN = "data/ratings/au-ratings-v1/heldout-clean.jsonl"
 # the only held-out X18+ and RC items (scripts/ratings_clean_heldout.py wide, 26 November, leak-scanned)
 RATINGS_WIDE = "data/ratings/au-ratings-wide-heldout-v1/heldout.jsonl"
@@ -113,7 +115,8 @@ def canonical_options(*, fast: bool = False) -> dict[str, dict[str, Any]]:
         "ratings": {"per_level": 50 if fast else 100, "heldout": [RATINGS_CLEAN, RATINGS_WIDE]},
         "question_gain": {"format": "marks", "clean": "unwrap-v2", "limit": 100 if fast else 200},
         "bfcl": {
-            "splits": ["simple_python", "multiple", "irrelevance", "live_simple"],
+            # every split, as outside models are read: four of the six gave our ships a 25% floor against 16.7%
+            "splits": list(BFCL_SPLITS),
             "limit": 40 if fast else 100,
             "max_new": 160,
             "clean": "unwrap-v2",

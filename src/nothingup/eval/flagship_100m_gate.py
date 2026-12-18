@@ -23,6 +23,70 @@ class Flagship100MThresholds:
     require_commercial_clean: bool = True
 
 
+@dataclass(frozen=True)
+class StandardCheck:
+    """One check of the MCP tool-calling standard: what it asks, its bar, and where its reading is kept."""
+
+    key: str  # the gate's metric
+    name: str
+    about: str
+    target: float
+    benchmark_key: str  # `fleet.scores.benchmark_key`
+    metric: str  # `fleet.scores.metric`
+    reading: str  # the evaluator's own metric, for a checkpoint scored here
+
+
+_T = Flagship100MThresholds()
+
+#: The MCP tool-calling standard (18 December 2026): the release gate's tool-calling checks, which are also the
+#: leaderboard's one record (`viable/s4_intelligence/record_book.py`). The bars are the gate's own thresholds.
+MCP_STANDARD: tuple[StandardCheck, ...] = (
+    StandardCheck(
+        "schema_needle_recall", "Right tool out of twenty",
+        "Twenty MCP tools are offered at once. The model has to call the right one and copy its ID and number exactly.",
+        _T.schema_needle_recall_min, "mcp-schema-needle", "recall", "mcp_needle/recall",
+    ),
+    StandardCheck(
+        "bfcl_live", "Real requests",
+        "Requests written by real users, each turned into one exact call.",
+        _T.bfcl_live_min, "bfcl-v4", "live_simple", "bfcl_v4/live_simple",
+    ),
+    StandardCheck(
+        "bfcl_multiturn", "Several turns",
+        "Tasks that take a chain of calls across files, tickets, travel and trading, with state kept between turns.",
+        _T.bfcl_multiturn_min, "bfcl-v4", "multi_turn", "bfcl_v4/multi_turn",
+    ),
+    StandardCheck(
+        "bfcl_irrelevance", "Holding back",
+        "None of the offered tools fits the request, so the right move is no call.",
+        _T.bfcl_irrelevance_min, "bfcl-v4", "irrelevance", "bfcl_v4/irrelevance",
+    ),
+)
+
+
+def mcp_standard() -> list[dict[str, Any]]:
+    """The standard as the leaderboard shows it."""
+    return [
+        {"key": c.key, "name": c.name, "about": c.about, "target": c.target,
+         "benchmark_key": c.benchmark_key, "metric": c.metric}
+        for c in MCP_STANDARD
+    ]
+
+
+def standard_metrics(readings: dict[str, float]) -> dict[str, float]:
+    """The gate's tool-calling metrics from a checkpoint's evaluator readings.
+
+    Only a reading on the full question set counts. One taken on a sample (`<reading>/n` below `<reading>/of`), or one
+    that doesn't say how many questions it used, is a pilot and is left out, so the gate reads it as missing."""
+    out: dict[str, float] = {}
+    for c in MCP_STANDARD:
+        value, n, of = (readings.get(k) for k in (c.reading, f"{c.reading}/n", f"{c.reading}/of"))
+        if value is None or not n or not of or n < of:
+            continue
+        out[c.key] = float(value)
+    return out
+
+
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
 

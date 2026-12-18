@@ -35,7 +35,9 @@ from nothingup.eval.bfcl_v4_env.trading_bot import TradingBot
 from nothingup.eval.bfcl_v4_env.travel_booking import TravelAPI
 from nothingup.eval.bfcl_v4_env.vehicle_control import VehicleControlAPI
 
-VERSION = 1
+# 2 (18 December 2026): the single-turn splits are always read here, all six, in the same prompt as the rest. Before,
+# one of our own ships could bring its single-turn mean from the `bfcl` evaluator, read on other splits in another format.
+VERSION = 2
 
 MULTI_TURN_SPLITS = (
     "multi_turn_base",
@@ -627,39 +629,45 @@ def eval_memory_split(
 
 def evaluate_v4_suite(
     chat_gen: ChatGenFn,
-    single_turn_acc: float | None = None,
-    per_split: int = DEFAULT_PER_SPLIT,
+    per_split: int | None = DEFAULT_PER_SPLIT,
     base: Path | None = None,
 ) -> dict[str, float]:
-    """Run multi-turn (4 splits), web_search, and memory, and combine with `single_turn_acc` into `bfcl_v4/overall`."""
+    """Run all six single-turn splits, multi-turn (4 splits), web_search and memory, and combine them into
+    `bfcl_v4/overall`. Every model is read the same way, ours and others. `per_split` of 0 or None reads every item;
+    anything smaller is a pilot, and each split says so: `<split>/n` items read of `<split>/of`."""
     root = Path(base) if base else bfcl_st.root()
 
-    # 1. Single-turn fallback if caller didn't already compute `bfcl/single_turn`
-    if single_turn_acc is None:
-        st_accs: list[float] = []
-        for sp in bfcl_st.SPLITS:
-            items = _even_sample(bfcl_st.load(sp, base=root), per_split)
-            hit = 0
-            for it in items:
-                req = bfcl_st.request(it)
-                fns = it.get("function") or []
-                out = chat_gen([{"role": "user", "content": req}], fns)
-                raw_calls = extract_tool_calls(out, fns)
-                formatted = [{"name": c["name"], "args": c["arguments"]} for c in raw_calls]
-                right, _ = bfcl_st.score(sp, formatted, it)
-                hit += int(right)
-            st_accs.append(hit / max(1, len(items)))
-        single_turn_acc = sum(st_accs) / len(st_accs)
+    # 1. Single-turn, all six splits: a mean over fewer is a different test, with a different floor
+    st_scores: dict[str, float] = {}
+    counts: dict[str, tuple[int, int]] = {}
+    for sp in bfcl_st.SPLITS:
+        full = bfcl_st.load(sp, base=root)
+        items = _even_sample(full, per_split)
+        hit = 0
+        for it in items:
+            req = bfcl_st.request(it)
+            fns = it.get("function") or []
+            out = chat_gen([{"role": "user", "content": req}], fns)
+            raw_calls = extract_tool_calls(out, fns)
+            formatted = [{"name": c["name"], "args": c["arguments"]} for c in raw_calls]
+            right, _ = bfcl_st.score(sp, formatted, it)
+            hit += int(right)
+        st_scores[sp] = hit / max(1, len(items))
+        counts[sp] = (len(items), len(full))
+    single_turn_acc = sum(st_scores.values()) / len(st_scores)
 
     # 2. Multi-turn across all 4 official splits
     mt_scores: dict[str, float] = {}
-    mt_total = 0
+    mt_total = mt_full = 0
     for sp in MULTI_TURN_SPLITS:
-        items = load_v4_split(sp, limit=per_split, base=root)
+        full = load_v4_split(sp, limit=None, base=root)
+        mt_full += len(full)
+        items = _even_sample(full, per_split)
         ok = sum(int(eval_multi_turn_item(it, sp, chat_gen, base=root)) for it in items)
         mt_scores[sp] = ok / max(1, len(items))
         mt_total += len(items)
     multi_turn_acc = sum(mt_scores.values()) / len(mt_scores)
+    counts["multi_turn"] = (mt_total, mt_full)
 
     # 3. Agentic: web_search + memory
     ws = eval_web_search_split(chat_gen, limit=per_split, base=root)
@@ -680,6 +688,9 @@ def evaluate_v4_suite(
         "bfcl_v4/n": total_n,
         "bfcl_v4/se": round(se, 6),
     }
-    for sp, val in mt_scores.items():
+    for sp, val in (*st_scores.items(), *mt_scores.items()):
         metrics[f"bfcl_v4/{sp}"] = round(val, 6)
+    for sp, (read, of) in counts.items():
+        metrics[f"bfcl_v4/{sp}/n"] = float(read)
+        metrics[f"bfcl_v4/{sp}/of"] = float(of)
     return metrics

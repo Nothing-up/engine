@@ -47,7 +47,7 @@ NAMES = (
     "goal_ladder", "goal_ladder_general", "goal_ladder_tools", "goal_ladder_terminal",
     "content_probe", "search", "proofwriter", "ruletaker", "logiqa", "ned_kelly", "tools_generalisation", "browser_tools", "ratings",
     "task_bpb", "au_talk", "niah_bpb", "ontology_v2", "aa_safety",
-    "bfcl_v4", "ifbench", "aa_omniscience", "gpqa_diamond", "math500",
+    "bfcl_v4", "ifbench", "aa_omniscience", "gpqa_diamond", "math500", "mcp_schema_needle",
 )
 
 
@@ -101,6 +101,7 @@ _ENTRY = {
     "aa_omniscience": "aa_omniscience",  # Artificial Analysis Omniscience: index, accuracy, honesty (2 December)
     "gpqa_diamond": "gpqa_diamond",  # GPQA Diamond: 198 graduate-level science MCQs (2 December)
     "math500": "math500",  # MATH-500: stratified competition maths suite (2 December)
+    "mcp_schema_needle": "mcp_schema_needle",  # the right MCP tool out of twenty, exact arguments (18 December)
     "goal_ladder": "goal_ladder",  # the five held-out Bodkin prose prompts (15 November)
     "goal_ladder_general": "goal_ladder_general",  # the held-out general-knowledge seed (15 November)
     "goal_ladder_tools": "goal_ladder_tools",  # the 20 held-out tool cases (15 November)

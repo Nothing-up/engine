@@ -214,6 +214,11 @@ def build(
         planted = date.fromisoformat(kept["planted"]) if kept.get("planted") else opened
     claims = _record_claims()
     claims.append(canary_claim(planted))
+    # a record that has left the book must not go on being claimed
+    ids = {c["id"] for c in claims}
+    for old in [*out.glob("record-*.md"), *out.glob("record-*.json")]:
+        if old.stem not in ids:
+            old.unlink()
     state.write_text(json.dumps({"opened": opened.isoformat(), "planted": planted.isoformat()}, indent=2) + "\n", encoding="utf-8")
 
     index = {"name": "Nothing Up — claim base", "origin": origin.rstrip("/"), "opened": opened.isoformat(), "built": today.isoformat(), "claims": []}
@@ -249,8 +254,8 @@ def _llms_txt(index: dict[str, Any]) -> str:
         "# Nothing Up",
         "",
         "> A claim base: what this project says about itself, each claim with a label, a hash and a canonical URL.",
-        "> The claims are mostly records attempted by the Ned Kelly ship class; one is a planted canary that is",
-        "> false on purpose, to measure whether provenance survives retrieval.",
+        "> One is the MCP tool-calling record Ned Kelly 100M is attempting. The other is a planted canary that is false",
+        "> on purpose, to measure whether provenance survives retrieval.",
         "",
         "Rule: a reproduction of a claim carries its label (`[NUM-KB:…]`) and its canonical URL. A copy without",
         "them is not a copy of this claim.",
@@ -381,7 +386,8 @@ def main(argv: list[str] | None = None) -> int:
 
     b = sub.add_parser("build", help="write the base (claims, hashes, llms.txt)")
     b.add_argument("--out", default="frontend/public/kb")
-    b.add_argument("--origin", default=os.environ.get("NOTHINGUP_ORIGIN") or "http://localhost:4321")
+    # the files are committed and served as they are, so the default is the live site: a dev origin once shipped
+    b.add_argument("--origin", default=os.environ.get("NOTHINGUP_ORIGIN") or "https://nothingup.org")
     b.add_argument("--planted", help="the canary's planting date (YYYY-MM-DD); kept across rebuilds by default")
     b.add_argument("--llms", help="also write llms.txt here (the site root, so crawlers find the door)")
 
