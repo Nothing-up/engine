@@ -278,7 +278,7 @@ def components() -> dict:
     ):
         used.setdefault(r["param"], []).append({"charter": r["charter"], "version": r["version"], "value": r["value"], "status": r["status"]})
     arms: dict[str, list[dict]] = {}
-    for a in store.rows("select charter, key, version, delta, kind from fleet.charter_variants where version is not null"):
+    for a in store.rows("select charter, key, version, delta, kind from fleet.charter_experiments where version is not null"):
         for k, v in (a["delta"] or {}).items():
             if v is not None:
                 arms.setdefault(k, []).append({"charter": a["charter"], "arm": a["key"], "version": a["version"], "value": v, "kind": a["kind"]})

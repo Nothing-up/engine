@@ -2,7 +2,7 @@
 
 An **arm** is a charter version plus a delta; the base arm's delta is empty; an experiment names the parameters it proves
 (`proves`, checked against its delta); a rigged arm may change anything, carries its RIGGED label, proves nothing and
-never feeds a roll. Adding an arm validates the delta, writes the `fleet.charter_variants` row, and renders the specs. It
+never feeds a roll. Adding an arm validates the delta, writes the `fleet.charter_experiments` row, and renders the specs. It
 queues nothing unless Justin's words are given (`--queue --said`, S5 policy `queue`).
 
 A **roll** makes the next version from the current one with some arms' deltas applied: a draft, each changed value open
@@ -172,10 +172,10 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
         raise ValueError("the gate refuses the spec: " + "; ".join(gate))
     cap_cols, cap_vals, cap_params = _caps(token_cap, spend_cap)
     with store.session() as s:
-        ordinal = (s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_variants where charter = :c"), {"c": S.key_of(size)}).scalar())
+        ordinal = (s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_experiments where charter = :c"), {"c": S.key_of(size)}).scalar())
         s.execute(
             text(
-                "insert into fleet.charter_variants (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
+                "insert into fleet.charter_experiments (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
                 f"better, bar, kind, proves, version, delta, seeds, model, base{cap_cols}) values (:c, :k, :o, 'arm', :name, "
                 "cast(:settings as jsonb), :spec, :why, :expect, :rigged, :label, :metric, :better, :bar, :kind, :proves, :v, "
                 f"cast(:delta as jsonb), :seeds, :model, :base{cap_vals})"
@@ -281,7 +281,7 @@ def drop_arm(size: str, key: str) -> None:
     if a["spec"] and n and n["n"]:
         raise ValueError(f"{key} has {n['n']} voyage(s) on the ledger: an arm with a voyage is not dropped")
     with store.session() as s:
-        s.execute(text("delete from fleet.charter_variants where charter = :c and key = :k"), {"c": S.key_of(size), "k": key})
+        s.execute(text("delete from fleet.charter_experiments where charter = :c and key = :k"), {"c": S.key_of(size), "k": key})
 
 
 def queue_lines(size: str, key: str, said: str, goal: str | None = None) -> list[str]:
@@ -417,12 +417,12 @@ def rebase(size: str, to: int, *, write: bool = True) -> list[dict]:
     out = []
     # the new version's own base arm, so its arms are read against it and nothing else (3.6: a verdict compares an arm only with its own version's base)
     old_base = next((a for a in S.arms(size, parent) if a["kind"] == "base"), None)
-    if old_base and not store.one("select 1 as x from fleet.charter_variants where charter = :c and version = :v and kind = 'base'", c=S.key_of(size), v=to):
+    if old_base and not store.one("select 1 as x from fleet.charter_experiments where charter = :c and version = :v and kind = 'base'", c=S.key_of(size), v=to):
         bkey = f"{base_key(old_base['key'])}@c{to}"
         with store.session() as s:
-            ordinal = s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_variants where charter = :c"), {"c": S.key_of(size)}).scalar()
+            ordinal = s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_experiments where charter = :c"), {"c": S.key_of(size)}).scalar()
             s.execute(
-                text("insert into fleet.charter_variants (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, kind, proves, version, delta, seeds) "
+                text("insert into fleet.charter_experiments (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, kind, proves, version, delta, seeds) "
                      "values (:c, :k, :o, 'control', :n, '[]'::jsonb, :spec, :why, '', false, 'base', '{}', :v, '{}'::jsonb, :seeds)"),
                 {"c": S.key_of(size), "k": bkey, "o": ordinal, "n": f"{old_base['name']} (version {to})", "spec": R.spec_name(size, to),
                  "why": f"the base of charter version {to}", "v": to, "seeds": old_base["seeds"] or [1]},
@@ -439,7 +439,7 @@ def rebase(size: str, to: int, *, write: bool = True) -> list[dict]:
             rep["skipped"] = "the new version already holds everything the arm changed"
             out.append(rep)
             continue
-        if store.one("select 1 as x from fleet.charter_variants where charter = :c and key = :k", c=S.key_of(size), k=key):
+        if store.one("select 1 as x from fleet.charter_experiments where charter = :c and key = :k", c=S.key_of(size), k=key):
             rep["skipped"] = "already rebased"
             out.append(rep)
             continue
@@ -449,10 +449,10 @@ def rebase(size: str, to: int, *, write: bool = True) -> list[dict]:
         specs = [R.render(size, to, key, sd, cat=cat, values=new_values, delta=delta, arm_row=row) for sd in a["seeds"]]
         cap_cols, cap_vals, cap_params = _caps(a.get("token_cap"), a.get("spend_cap"))
         with store.session() as s:
-            ordinal = s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_variants where charter = :c"), {"c": S.key_of(size)}).scalar()
+            ordinal = s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_experiments where charter = :c"), {"c": S.key_of(size)}).scalar()
             s.execute(
                 text(
-                    "insert into fleet.charter_variants (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
+                    "insert into fleet.charter_experiments (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
                     f"better, bar, kind, proves, version, delta, seeds{cap_cols}) values (:c, :k, :o, 'arm', :name, "
                     "cast(:settings as jsonb), :spec, :why, :expect, false, null, null, null, null, 'experiment', :proves, :v, "
                     f"cast(:delta as jsonb), :seeds{cap_vals})"

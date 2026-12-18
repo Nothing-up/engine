@@ -203,7 +203,7 @@ def clear_signatures(size: str, version: int) -> int:
 
 
 def arms(size: str, version: int | None = None) -> list[dict]:
-    q = ("select v.* from fleet.charter_variants v where v.charter = :c "
+    q = ("select v.* from fleet.charter_experiments v where v.charter = :c "
          + ("and v.version = :ver " if version is not None else "") + "order by v.ordinal")
     rows = store.rows(q, c=key_of(size), ver=version)
     for r in rows:
@@ -212,7 +212,7 @@ def arms(size: str, version: int | None = None) -> list[dict]:
 
 
 def arm(size: str, key: str) -> dict:
-    r = store.one("select * from fleet.charter_variants where charter = :c and key = :k", c=key_of(size), k=key)
+    r = store.one("select * from fleet.charter_experiments where charter = :c and key = :k", c=key_of(size), k=key)
     if not r:
         raise NotFound(f"the {size} charter has no arm called {key!r}")
     r["delta"] = _j(r["delta"]) or {}
@@ -222,7 +222,7 @@ def arm(size: str, key: str) -> dict:
 def set_arm_version(size: str, key: str, version: int | None, delta: dict, seeds: list[int] | None = None) -> None:
     with store.session() as s:
         s.execute(
-            text("update fleet.charter_variants set version = :v, delta = cast(:d as jsonb), seeds = coalesce(:seeds, seeds) "
+            text("update fleet.charter_experiments set version = :v, delta = cast(:d as jsonb), seeds = coalesce(:seeds, seeds) "
                  "where charter = :c and key = :k"),
             {"v": version, "d": json.dumps(delta), "seeds": seeds, "c": key_of(size), "k": key},
         )
@@ -252,7 +252,7 @@ def arm_on(size: str, key: str, version: int) -> dict | None:
         return None
     c = key_of(size)
     for k in (key, f"{key}@c{version}"):
-        r = store.one("select * from fleet.charter_variants where charter = :c and key = :k and version = :v", c=c, k=k, v=version)
+        r = store.one("select * from fleet.charter_experiments where charter = :c and key = :k and version = :v", c=c, k=k, v=version)
         if r:
             r["delta"] = _j(r["delta"]) or {}
             return r

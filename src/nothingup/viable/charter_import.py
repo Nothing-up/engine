@@ -2,7 +2,7 @@
 
 For a size, the importer:
 
-1. reads the base arm's spec (`fleet.charter_variants`, kind `base`) and writes every parameter's value from it: a parameter the
+1. reads the base arm's spec (`fleet.charter_experiments`, kind `base`) and writes every parameter's value from it: a parameter the
    spec names is `open`, one it does not is `default` with a null value (not written: the preset's or the old hull's);
 2. carries the master charter's signatures for the size (`metasystem.s5_charter_signoffs`, charter `0.1`) as `signed` values, with
    Justin's words, where the row still reads what was signed (a drifted row stays open and is reported) and every master row a
@@ -226,7 +226,7 @@ def build(size: str, *, cat: R.Catalogue | None = None) -> Report:
     cat = cat or R.Catalogue.load()
     rep = Report(size)
     key = S.key_of(size)
-    variants = store.rows("select * from fleet.charter_variants where charter = :c order by ordinal", c=key)
+    variants = store.rows("select * from fleet.charter_experiments where charter = :c order by ordinal", c=key)
     base_row = next((v for v in variants if v["kind"] == "base"), None)
     base_spec = load_spec(base_row["spec"]) if base_row and base_row["spec"] else None
     rep.base_spec = base_row["spec"] if base_row else None

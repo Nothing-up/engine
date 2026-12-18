@@ -176,7 +176,7 @@ def table(size: str) -> dict:
         except Exception:  # noqa: BLE001 - a flagship spec that will not parse leaves the card on the version's values
             fl = None
     arms = store.rows(
-        "select v.key, v.name, v.spec, v.rigged, v.kind, v.version from fleet.charter_variants v "
+        "select v.key, v.name, v.spec, v.rigged, v.kind, v.version from fleet.charter_experiments v "
         "join fleet.charters c on c.key = v.charter where c.size = :s",
         s=size,
     )

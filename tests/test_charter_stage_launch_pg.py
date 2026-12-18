@@ -41,10 +41,17 @@ def test_stage_launch_rows_are_generated_locked_and_run_bound(pg_url) -> None:
                 key = "zz-charter-enforcement-test"
                 c.execute(
                     text(
-                        "insert into fleet.charters (key,size,ordinal,name,aim,metric,better) "
-                        "values (:k,'100m',999,'Charter launch test','test','loss','lower')"
+                        "insert into fleet.models (model_key,kind,name,org,class_id,size,defaults,basis,visibility) "
+                        "values (:m,'ship',:n,'Nothing Up',:c,'100m','{}','{}','public')"
                     ),
-                    {"k": key},
+                    {"m": f"nothing-up/{key}", "n": key, "c": key},
+                )
+                c.execute(
+                    text(
+                        "insert into fleet.charters (key,size,ordinal,name,aim,metric,better,model_key) "
+                        "values (:k,'100m',999,'Charter launch test','test','loss','lower',:m)"
+                    ),
+                    {"k": key, "m": f"nothing-up/{key}"},
                 )
                 c.execute(
                     text(
@@ -249,10 +256,17 @@ def test_new_experiment_variants_require_token_and_spend_caps(pg_url) -> None:
                 key = "zz-variant-cap-test"
                 c.execute(
                     text(
-                        "insert into fleet.charters (key,size,ordinal,name,aim,metric,better) "
-                        "values (:k,'100m',998,'Variant cap test','test','loss','lower')"
+                        "insert into fleet.models (model_key,kind,name,org,class_id,size,defaults,basis,visibility) "
+                        "values (:m,'ship',:n,'Nothing Up',:c,'100m','{}','{}','public')"
                     ),
-                    {"k": key},
+                    {"m": f"nothing-up/{key}", "n": key, "c": key},
+                )
+                c.execute(
+                    text(
+                        "insert into fleet.charters (key,size,ordinal,name,aim,metric,better,model_key) "
+                        "values (:k,'100m',998,'Variant cap test','test','loss','lower',:m)"
+                    ),
+                    {"k": key, "m": f"nothing-up/{key}"},
                 )
                 c.execute(
                     text(
@@ -269,7 +283,7 @@ def test_new_experiment_variants_require_token_and_spend_caps(pg_url) -> None:
                 def add_variant(key_: str, ordinal: int, token_cap: int | None, spend_cap: float | None) -> None:
                     c.execute(
                         text(
-                            f"insert into fleet.charter_variants ({cols}) values "
+                            f"insert into fleet.charter_experiments ({cols}) values "
                             "(:k,:key,:o,'arm','Variant','[]'::jsonb,'',false,'experiment','{model.layers}',"
                             "1,'{}'::jsonb,'{42}',:tc,:sc)"
                         ),
@@ -285,7 +299,7 @@ def test_new_experiment_variants_require_token_and_spend_caps(pg_url) -> None:
                 _refuses(c, "token_cap and spend_cap", lambda: add_variant("uncapped", 1, None, None))
                 add_variant("capped", 2, 1000, 5.0)
                 caps = c.execute(
-                    text("select token_cap,spend_cap from fleet.charter_variants where charter=:k and key='capped'"),
+                    text("select token_cap,spend_cap from fleet.charter_experiments where charter=:k and key='capped'"),
                     {"k": key},
                 ).one()
                 assert tuple(caps) == (1000, 5.0)
@@ -308,10 +322,17 @@ def test_approval_moves_between_current_and_retired_and_never_back_to_draft(pg_u
                 key = "zz-charter-approval-test"
                 c.execute(
                     text(
-                        "insert into fleet.charters (key,size,ordinal,name,aim,metric,better) "
-                        "values (:k,'100m',998,'Approval test','test','loss','lower')"
+                        "insert into fleet.models (model_key,kind,name,org,class_id,size,defaults,basis,visibility) "
+                        "values (:m,'ship',:n,'Nothing Up',:c,'100m','{}','{}','public')"
                     ),
-                    {"k": key},
+                    {"m": f"nothing-up/{key}", "n": key, "c": key},
+                )
+                c.execute(
+                    text(
+                        "insert into fleet.charters (key,size,ordinal,name,aim,metric,better,model_key) "
+                        "values (:k,'100m',998,'Approval test','test','loss','lower',:m)"
+                    ),
+                    {"k": key, "m": f"nothing-up/{key}"},
                 )
                 c.execute(
                     text(

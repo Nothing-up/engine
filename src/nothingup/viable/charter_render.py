@@ -57,7 +57,7 @@ class Catalogue:
 
         with store.session() as s:
             ps = [dict(r._mapping) for r in s.execute(text("select * from fleet.params order by ordinal"))]
-            cs = [dict(r._mapping) for r in s.execute(text("select * from fleet.components"))]
+            cs = [dict(r._mapping) for r in s.execute(text("select * from fleet.setting_options"))]
         return cls({p["key"]: p for p in ps}, {(c["param"], c["value"]): c for c in cs})
 
     def ordered(self) -> list[dict]:

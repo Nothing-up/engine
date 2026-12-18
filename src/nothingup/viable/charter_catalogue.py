@@ -10,7 +10,7 @@ that way it's completely configurable"; "I love the component catalogue".
 - A **component** is a value of a parameter that is a built part (the `swiglu` of `model.feed_forward`), with its status
   (built / planned / refused), the backends that build it (mlx, torch), its cost and its evidence. A parameter that is a
   number or a block (`model.window`) has one component, value `set`, for "any value that turns it on". Rows are in
-  `fleet.components`.
+  `fleet.setting_options`.
 
 A value that is JSON null in a charter version means *the key is not written to the spec*: the preset's own, or the old
 hull's, applies. That is how a base spec that names no `model.layers` renders to the same spec it always was.
@@ -591,7 +591,7 @@ def rows() -> tuple[list[dict], list[dict]]:
 
 
 def seed(conn=None, *, update: bool = False) -> dict:
-    """Write the catalogue's rows to `fleet.params` and `fleet.components`. Without `update`, only when the tables are empty
+    """Write the catalogue's rows to `fleet.params` and `fleet.setting_options`. Without `update`, only when the tables are empty
     (the rows are the catalogue once they are there); with it, each row is replaced by the seed's."""
     from sqlalchemy import text
 
@@ -629,7 +629,7 @@ def seed(conn=None, *, update: bool = False) -> dict:
         for c in COMPONENTS:
             s.execute(
                 text(
-                    "insert into fleet.components (param, value, name, gloss, status, backends, subparams, cost, evidence, notes) "
+                    "insert into fleet.setting_options (param, value, name, gloss, status, backends, subparams, cost, evidence, notes) "
                     "values (:param, :value, :name, :gloss, :status, :backends, cast(:subparams as jsonb), cast(:cost as jsonb), "
                     "cast(:evidence as jsonb), :notes) "
                     "on conflict (param, value) do update set name=excluded.name, gloss=excluded.gloss, status=excluded.status, "

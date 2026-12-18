@@ -6,7 +6,7 @@ maximises test scores no matter what and then we have an experiment, which prove
 (each naming the master charter rows it proves, `proves`) and rigged arms (read on their own test and bar). The base's
 locked fields are the master charter's signatures for the class (dash/server.py `_base_fields`).
 
-The rows are the store's (`fleet.charters`, `fleet.charter_variants`, `metasystem.s4_size_findings`, `metasystem.s4_size_benchmarks`, migration
+The rows are the store's (`fleet.charters`, `fleet.charter_experiments`, `metasystem.s4_size_findings`, `metasystem.s4_size_benchmarks`, migration
 f6b8d0e2a4c7). What this module adds is only what is read live, and it is read in Postgres:
 
 - a variant's **state**, from its spec: `home` when a voyage of that name (or its other seeds, `-s2` ...) finished,
@@ -159,7 +159,7 @@ def read(size: str) -> dict:
     laid = _laid_all()
     charters = store.rows("select * from fleet.charters where size = :size order by ordinal", size=size)
     variants = store.rows(
-        "select v.* from fleet.charter_variants v join fleet.charters c on c.key = v.charter where c.size = :size "
+        "select v.* from fleet.charter_experiments v join fleet.charters c on c.key = v.charter where c.size = :size "
         "order by c.ordinal, v.ordinal",
         size=size,
     )

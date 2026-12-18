@@ -244,7 +244,7 @@ def interventions(size: str) -> list[dict]:
     """The arms this supervisor has added to a size's charter, newest first, with what seeded them.
 
     The arm is its own receipt: the delta, the reason, the expectation, the version and the run it was grown from
-    are all rows of `fleet.charter_variants`. Nothing else needs to be written down.
+    are all rows of `fleet.charter_experiments`. Nothing else needs to be written down.
     """
     from sqlalchemy import text
 
@@ -253,7 +253,7 @@ def interventions(size: str) -> list[dict]:
     with store.session() as s:
         rows = s.execute(
             text(
-                "select key, name, delta, version, seeds, spec, why, expect from fleet.charter_variants "
+                "select key, name, delta, version, seeds, spec, why, expect from fleet.charter_experiments "
                 "where charter = :c and delta ? 'seeded_from' and key like 'autorl-%' order by ordinal desc"
             ),
             {"c": S.key_of(size)},

@@ -15,7 +15,7 @@ against 6 of 10 without, and that an Opus-evolved harness that starts below the 
 against 73.89) recovers when its edits carry their reasons and results.
 
 What this is here, and is not. The supervisor's authority does not change: SIM is a *reading*, like the ledger's
-receipts, never a signed charter value. It stores what the store already carries (`fleet.charter_variants`: the delta,
+receipts, never a signed charter value. It stores what the store already carries (`fleet.charter_experiments`: the delta,
 why, expect, seeded_from) and adds only the two columns the store does not: the observed outcome (read back from the
 ledger) and the evaluation context (a fingerprint of the parent run's spec). `act` writes nothing here; `backfill`
 reconstructs the memory from the store and the ledger, so the memory is a second reading of records that already
@@ -296,7 +296,7 @@ def _observe(e: Entry, reader) -> None:
 def backfill(size: str, reader=None) -> dict:
     """Reconstruct the memory from the store and the ledger, and fold every observable outcome in.
 
-    The store rows (`fleet.charter_variants`, via `supervisor.interventions`) are the source of truth for the delta, why,
+    The store rows (`fleet.charter_experiments`, via `supervisor.interventions`) are the source of truth for the delta, why,
     expect and seeded_from; this adds the observed outcome and the context by reading the two runs back. Entries the
     memory already holds are kept and re-observed; new ones are added. Returns what it found and added.
     """
