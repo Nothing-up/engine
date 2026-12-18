@@ -49,6 +49,9 @@ class TrainerOutcome:
     checkpoints: list[Path] = field(default_factory=list)
 
 
+CHECKPOINT_LATE_S = 20 * 60.0  # no save for this long is said out loud
+
+
 class TrainerEngine:
     """Backend-agnostic outer training loop driver (`MLXStepEngine` & `TorchStepEngine`)."""
 
@@ -86,6 +89,7 @@ class TrainerEngine:
         ckpt_uploader: Any = None,
         retain_fn: Callable[[], None] | None = None,
         sync_scalar: Callable[[float], float] | None = None,
+        alert_fn: Callable[[str, str], None] | None = None,
     ):
         self.run_id = run_id
         self.spec = spec
@@ -117,8 +121,49 @@ class TrainerEngine:
         self.ckpt_uploader = ckpt_uploader
         self.retain_fn = retain_fn
         self.sync_scalar = sync_scalar  # the main card's number on every card (a collective)
+        self.alert_fn = alert_fn
         self.ckpt_minutes = train_common.checkpoint_minutes(spec)
         self._pace_mark: tuple[float, int] | None = None
+
+    def _alert(self, kind: str, message: str) -> None:
+        if self.alert_fn is not None:
+            self.alert_fn(kind, message)
+        else:
+            train_common.alert(self.log, kind, message)
+
+    def _time_to_save(self, since: float) -> bool:
+        """Whether `every_minutes` have passed since the last save: the main card's clock, told to every card, so
+        no card walks into a save (a collective) that the others have not."""
+        if not self.ckpt_minutes:
+            return False
+        due = float(time.time() - since >= self.ckpt_minutes * 60.0)
+        if self.sync_scalar is not None:
+            due = self.sync_scalar(due)
+        return bool(due)
+
+    def _check_first_checkpoint(self, path: Path) -> None:
+        """A hire's first checkpoint is read back before it is recorded, uploaded or allowed to prune older ones."""
+        verify = getattr(self.engine, "verify_checkpoint", None)
+        if verify is None:
+            return
+        problems = verify(path)
+        if not problems:
+            return
+        from nothingup.kernel import checkpoint_guard
+
+        why = f"run {self.run_id[:12]}: the first checkpoint is wrong: " + "; ".join(problems)
+        checkpoint_guard.reject(path)
+        self._alert("refused", why)
+        raise checkpoint_guard.BadCheckpoint(why)
+
+    def _score_unread(self, step: int) -> None:
+        score = getattr(self.engine, "score_checkpoint", None)
+        if score is None:
+            return
+        try:
+            score(step)
+        except Exception as e:  # noqa: BLE001 - a reading must not stop the training itself
+            self._alert("progress_eval_failed", f"run {self.run_id[:12]}: unread set not scored at step {step}: {e}")
 
     def _retune_checkpoint_every(self, step: int, now: float) -> None:
         """At every `CKPT_RETUNE_STEPS`th step (all cards reach it together): measure the seconds a step took since the last
@@ -158,6 +203,9 @@ class TrainerEngine:
         tokens_seen = self.tokens_seen
         total = self.total_steps
         rid = self.run_id
+        last_save_at = time.time()
+        last_overdue_alert = 0.0
+        first_checkpoint_checked = False
         for item in self.loader:
             res = self.engine.step_item(item)  # type: ignore[attr-defined]
             step = int(res.extras.get("step", step + 1))
@@ -184,7 +232,8 @@ class TrainerEngine:
             is_plateau = self.plateau_step is not None and step == self.plateau_step
             is_boundary = step in self.boundary_steps
             ckpt_path: Path | None = None
-            if train_common.checkpoint_due(self.spec, step, total) or is_plateau or is_boundary or recall_reason or stopping:
+            time_due = self._time_to_save(last_save_at)
+            if train_common.checkpoint_due(self.spec, step, total) or time_due or is_plateau or is_boundary or recall_reason or stopping:
                 wall = self.wall_before + time.time() - t_run
                 if self.is_main:
                     self._flush_metrics(strict=True)
@@ -193,6 +242,9 @@ class TrainerEngine:
                     ckpt_kw["is_phase_boundary"] = True
                 ckpt_path = self.engine.save_checkpoint(step, tokens_seen, wall, **ckpt_kw)  # type: ignore[call-arg]
                 if self.is_main and ckpt_path is not None:
+                    if not first_checkpoint_checked:
+                        first_checkpoint_checked = True
+                        self._check_first_checkpoint(ckpt_path)
                     art_kind = (
                         "phase_boundary_checkpoint"
                         if is_boundary
@@ -203,8 +255,19 @@ class TrainerEngine:
                         self.ckpt_uploader.enqueue(ckpt_path)
                     if self.retain_fn is not None:
                         self.retain_fn()
+                    self._score_unread(step)
+                # every card takes the save as made, so the next timed one is counted from here
+                last_save_at = time.time() if (not self.is_main or ckpt_path is not None) else last_save_at
                 if self.barrier_fn is not None:
                     self.barrier_fn()
+            now = time.time()
+            if self.is_main and now - last_save_at >= CHECKPOINT_LATE_S and now - last_overdue_alert >= CHECKPOINT_LATE_S:
+                self._alert(
+                    "checkpoint_overdue",
+                    f"run {rid[:12]}: no checkpoint saved for {(now - last_save_at) / 60:.1f} minutes at step {step} "
+                    f"(the limit is {CHECKPOINT_LATE_S / 60:.0f})",
+                )
+                last_overdue_alert = now
             if stopping and not recall_reason:
                 if self.ckpt_uploader is not None:
                     self.ckpt_uploader.flush()

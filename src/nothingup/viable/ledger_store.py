@@ -131,9 +131,11 @@ class Run(Base):
     # NULL for the pre-charter fleet and the lifecycle hull bases (whose version numbers are not charter versions).
     charter_key: Mapped[str | None] = mapped_column(Text)
     charter_version: Mapped[int | None] = mapped_column(Integer)
-    charter_stage: Mapped[int | None] = mapped_column(Integer)
-    launch_id: Mapped[str | None] = mapped_column(Text)
-    legacy: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    # deferred, and with no Python default: a database that has not had migration c1h4r7e8n9f0 has none of these,
+    # and every run must still read and write there
+    charter_stage: Mapped[int | None] = mapped_column(Integer, deferred=True)
+    launch_id: Mapped[str | None] = mapped_column(Text, deferred=True)
+    legacy: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", deferred=True)
     ship_base_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey(f"{SCHEMA}.ship_bases.id", ondelete="SET NULL"), nullable=True
     )
@@ -315,27 +317,26 @@ def tables() -> list:
 # and, in the dual-write phase, the recorder)
 
 
+def _bind_launch(s, row: dict) -> None:
+    """A run launched from a launch row has that row's id. Its charter, version and stage come from the row, for
+    the foreign keys and the new-run CHECK: the stored spec text cannot say, since `chartered` is not hashed."""
+    for key in ("charter_stage", "launch_id"):
+        if row.get(key) is None:
+            row.pop(key, None)
+    if not row.get("run_id") or not _table(s, "fleet.launch_rows"):
+        return
+    got = s.execute(
+        text("select charter_key, charter_version, stage, launch_id from fleet.launch_rows where launch_id = :id"),
+        {"id": row["run_id"]},
+    ).first()
+    if got:
+        row["charter_key"], row["charter_version"], row["charter_stage"], row["launch_id"] = got
+
+
 def put_run(s, row: dict) -> None:
     """Upsert a runs row: a later call fills only the columns it carries (as SQLite's coalesce-on-conflict)."""
     row = {k: row.get(k) for k in (*RUN_COLUMNS, "ship_base_id", "licence_track")}
-    # A stage-launched spec carries the database-generated launch id and stage.  Put those on
-    # the run row so the foreign keys and the new-launch CHECK can admit it.  Older chartered
-    # specs (and the whole historical fleet) do not carry one; the BEFORE INSERT trigger keeps
-    # an existing legacy row legacy during the partial upsert, and a genuinely new such row is
-    # refused by the database.
-    try:
-        spec_obj = json.loads(row["spec_json"]) if isinstance(row.get("spec_json"), str) else row.get("spec_json")
-        ch = spec_obj.get("chartered") if isinstance(spec_obj, dict) else None
-        if isinstance(ch, dict) and ch.get("launch_id"):
-            row["launch_id"] = str(ch["launch_id"])
-            if ch.get("stage") is not None:
-                row["charter_stage"] = int(ch["stage"])
-            if ch.get("size"):
-                row["charter_key"] = str(ch["size"])
-            if ch.get("version") is not None:
-                row["charter_version"] = int(ch["version"])
-    except (TypeError, ValueError, json.JSONDecodeError):
-        pass
+    _bind_launch(s, row)
     row["spec_sha"] = row.get("spec_sha") or row.get("run_id")
     if not row.get("yard_id"):
         try:
@@ -1191,8 +1192,10 @@ class PgLedger:
         self._commit()
 
     def truncate_after(self, run_id: str, step: int) -> None:
-        for cls in (Metric, Eval, Artifact):
+        for cls in (Metric, Eval):
             self._s.execute(delete(cls).where(cls.run_id == run_id, cls.step > step))
+        # receipts stay: what a hire built is a fact about that hire, whatever is trained again
+        self._s.execute(delete(Artifact).where(Artifact.run_id == run_id, Artifact.step > step, Artifact.kind != "receipt"))
         delete_book_losses(self._s, run_id, after_step=step)
         self._commit()
 

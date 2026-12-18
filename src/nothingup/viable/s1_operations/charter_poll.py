@@ -15,7 +15,7 @@ from pathlib import Path
 from nothingup.kernel import paths
 from nothingup.viable import store
 from nothingup.viable.ledger import Ledger, reader
-from nothingup.viable.s1_operations import preemption, sea_trial, watchdog
+from nothingup.viable.s1_operations import box_watch, preemption, sea_trial, watchdog
 from nothingup.viable.s1_operations.box import Box, BoxError
 from nothingup.viable.s1_operations.vast import Vast, api_key, http_transport
 from nothingup.viable.s1_operations.warm import KEEP_BOX_ENV, keep_box_limit
@@ -491,7 +491,8 @@ def _recallable(log):
 
 
 def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, deadline: float, log, sleep, poll_s: float,
-           trial=None, vast=None, offer_type: str = "on-demand", batch_tokens: int | None = None) -> tuple[str, dict]:  # fmt: skip
+           trial=None, vast=None, offer_type: str = "on-demand", batch_tokens: int | None = None,
+           home_check=None) -> tuple[str, dict]:  # fmt: skip
     """A voyage at sea on its box, watched to its end: asked every `poll_s` whether it is in, its rows pulled
     home every PULL_EVERY_MIN. Returns (how it ended, the last mid-run pull's counts): "home", "failed (exit
     N)", or "overran" at the deadline.
@@ -573,6 +574,7 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
                 box_log_text = sea_trial.box_log(box, rid)
         if box_log_text and now_ts - last_telemetry >= TELEMETRY_EVERY_S:
             last_telemetry = now_ts
+            box_watch.forward_box_alerts(box, rid, log)
             telem = parse_latest_step_telemetry(box_log_text)
             if telem is not None:
                 wd.feed_step(int(telem["step"]), now_ts)
@@ -643,6 +645,8 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
             except Exception as e:  # noqa: BLE001
                 log(f"charter: a mid-run pull failed ({e!r}); sailing on")
             last_pull = time.time()
+            if home_check is not None and (problems := home_check(counts)):
+                return f"failed (receipt mismatch: {problems[0]})"[:240], counts
         sleep(poll_s)
 
 
@@ -902,17 +906,33 @@ def attach(which: str | int, vast=None, box_factory=None, rec: Ledger | None = N
         log(f"charter: attached to instance {instance} ({hire.get('name')}, run {rid[:12]}), hired "
             f"{(time.time() - float(hire['started'])) / 3600:.1f} h ago; its deadline is {time.strftime('%d %b %H:%M', time.localtime(deadline))}")  # fmt: skip
         status, counts = "lost", {}
+        spec = {}
+        with contextlib.suppress(Exception):  # a launch run's id is its row's; the run's spec text omits `chartered`
+            from nothingup.viable import charter_stages
+
+            spec = (charter_stages.launch_row(rid) or {}).get("spec") or {}
+
+        def home_check(folded: dict) -> list[str]:
+            return box_watch.receipt_at_home(rec, spec, rid, folded, log)
+
         with _recallable(log) as guard:
             try:
                 status, counts = _watch(box, rid, start, rec, hire, commit, deadline, log, sleep, poll_s, vast=vast,
-                                        offer_type=str(hire.get("offer_type") or "on-demand"))  # as `sail` watches: Vast is asked, not only ssh
+                                        offer_type=str(hire.get("offer_type") or "on-demand"),  # as `sail` watches: Vast is asked, not only ssh
+                                        home_check=home_check)
                 if box_lost(status):  # there is no box to pull from: three tries at it raised, and the run was never closed
                     log(f"charter: instance {instance} is gone ({status}); the voyage goes back to the coordinator to sail "
                         "again from its last checkpoint")  # fmt: skip
                 else:
                     _phase(instance, "home")
+                    refused = box_watch.forward_box_alerts(box, rid, log)
+                    if refused and status.startswith("failed"):
+                        status = f"failed (refused: {refused})"[:240]
                     counts = _last_pull(box, rid, start, rec, hire, commit, log, sleep)
                     _register_home(rec, rid, log)
+                    if status == "home" and home_check(counts):
+                        status = "failed (receipt mismatch)"
+                        rec.run({"run_id": rid, "status": "failed: receipt mismatch"})
                 if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
                     status = "came in unfinished"
                 if status == "home":

@@ -169,9 +169,9 @@ def _train_body(
     from nothingup.kernel import distributed
 
     rid = T.run_id(spec)
-    # Checked before this run is recorded, so a brand-new run answers False. An already-sailed
-    # id may keep the historical AdamW fallback for an incomplete optim.muon block.
-    legacy_resume = train_common.already_sailed(rid, rec)
+    # Only a run from before launch rows that has really trained may keep the historical AdamW fallback
+    # for an incomplete optim.muon block. A row in the box's ledger is not proof: the coordinator puts one there.
+    legacy_resume = train_common.legacy_resume_allowed(spec, rec)
     log = log or (T.Log(paths.runs_dir() / f"{rid}.log") if dist_ctx.is_main else (lambda *_a: None))
     buf.log = log
     o, m = spec["optim"], spec["model"]
@@ -454,6 +454,9 @@ def _train_body(
     has_phases = bool(spec.get("phases"))
     from nothingup.kernel import curriculum as curriculum_mod
 
+    # what the curriculum was built from, for the receipt: a phase may change the stream's batch later
+    curriculum_inputs = (int(total), int(stream.tokens_per_step))
+
     curriculum_ctrl = (
         curriculum_mod.CurriculumController.from_spec(spec, total_steps=total, tokens_per_step=stream.tokens_per_step)
         if has_phases
@@ -701,10 +704,15 @@ def _train_body(
             torch.cuda.synchronize(dev)
         distributed.barrier(dist_ctx)
 
+    z_weight = float(o.get("z_loss") or 0.0)
+
+    def _lr_for(at: int) -> float:
+        return train_common.scheduled_lr(o, curriculum_ctrl, at, total)
+
     def _loss_core(x, y, sw: float, hw, rb: dict, on, pull: bool = True, split: bool = False, lmask=None, tk=None, doc_meta=None):
         dist = []
         long = x.shape[1] > int(m["context"]) or not pull
-        z = float(spec["optim"].get("z_loss") or 0.0)
+        z = z_weight
         if tk is not None and hasattr(raw_model, "forward_hidden") and hasattr(raw_model, "output_weight"):
             from nothingup.kernel import distill as _distill
 
@@ -996,7 +1004,7 @@ def _train_body(
                 at_step,
                 model=raw_model,
                 stream=stream,
-                allow_legacy_discard=legacy_resume or start > 0,
+                allow_legacy_discard=legacy_resume or (start > 0 and train_common.launch_id_of(spec) is None),
             )
             if activated is not None:
                 cur_ctx = int(activated.context)
@@ -1138,9 +1146,7 @@ def _train_body(
             t0 = time.time()
             if curriculum_ctrl is not None:
                 _apply_phase_setup(step)
-                warmup_s = int(o.get("warmup_steps") or 0)
-                w_mult = min(1.0, (step + 1) / max(1, warmup_s)) if (warmup_s > 0 and step < warmup_s) else 1.0
-                lr = float(o["lr"]) * w_mult * curriculum_ctrl.lr_multiplier(step)
+                lr = _lr_for(step)
             else:
                 if stretch_cfg and not stretch_applied and step >= stretch_cfg["at_step"]:
                     raw_model.set_stretch(rope_base=stretch_cfg["rope_base"], yarn_factor=stretch_cfg["yarn_factor"])
@@ -1149,7 +1155,7 @@ def _train_body(
                 if qat_cfg and not qat_enabled and step >= qat_start_step:
                     start_qat(raw_model, qat_cfg, step, log)
                     qat_enabled = True
-                lr = T.lr_at(step, total, o)
+                lr = _lr_for(step)
             opt.learning_rate = lr
             if muon is not None:
                 muon.learning_rate = lr * (float(o["muon"]["lr"]) / float(o["lr"]))
@@ -1637,6 +1643,22 @@ def _train_body(
                 raw_model.train()
             return latest
 
+        def score_checkpoint(self, step_idx: int):
+            """The held-out loss on the charter's fixed unread set, whatever the training loss is doing."""
+            if not dist_ctx.is_main:
+                return
+            train_common.score_unread(spec, rid, step_idx, raw_model, prep, rec, log)
+            raw_model.train()
+
+        def verify_checkpoint(self, path):
+            from nothingup.kernel import checkpoint_guard
+
+            problems = checkpoint_guard.checkpoint_problems(path, spec)
+            if problems and legacy_resume:
+                log("WARNING: existing run, checkpoint kept as it always was: " + "; ".join(problems))
+                return []
+            return problems
+
         def save_checkpoint(
             self,
             step_idx: int,
@@ -1697,6 +1719,54 @@ def _train_body(
         said_stop, said_recall = distributed.main_says([float(stopping_in), float(bool(recall_in))], dist_ctx, dev)
         rec_out = recall_in if recall_in else ("recalled on the main card" if said_recall else None)
         return bool(said_stop), rec_out
+
+    # The receipt, on every start and resume, before a step is taken. The first phase's settings (FP8, MTP,
+    # QAT, the stream) are applied first, on every card, so what is read is what step 1 will train with.
+    _apply_phase_setup(start)
+    if dist_ctx.is_main:
+        from nothingup.kernel import receipt as receipt_mod
+
+        try:
+            live_receipt = receipt_mod.build_receipt(
+                spec,
+                model=raw_model,
+                master=master,
+                opt=opt,
+                muon=muon,
+                muon_keys=muon_keys,
+                stream=stream,
+                prep=prep,
+                lr_fn=_lr_for,
+                total_steps=total,
+                start_step=start,
+                mtp_weight=mtp_weight,
+                z_loss=z_weight,
+                parent_checkpoint=inherit.get("_checkpoint") if isinstance(inherit, dict) else None,
+                resumed_from=ckpt,
+                phase_index=curriculum_ctrl.phase_for_step(start).index if curriculum_ctrl is not None else None,
+                boundaries=boundary_steps,
+                zero1_opt=zero1_opt,
+                stream_steps=curriculum_inputs[0],
+                tokens_per_step=curriculum_inputs[1],
+            )
+            problems = receipt_mod.compare_receipt(live_receipt, spec)
+            if problems and legacy_resume:
+                live_receipt["legacy_mismatches"] = problems
+                log("WARNING: existing run resumes with a receipt mismatch, as it has always trained: "
+                    + "; ".join(problems))  # fmt: skip
+            elif problems:
+                why = "trainer receipt does not match the launch spec: " + "; ".join(problems)
+                train_common.alert(log, "refused", f"run {rid[:12]}: {why}")
+                receipt_mod.record_receipt(rec, rid, start, live_receipt)  # the evidence comes home with the refusal
+                raise receipt_mod.ReceiptMismatch(why)
+            fingerprint = receipt_mod.record_receipt(rec, rid, start, live_receipt)
+            log(f"receipt: {fingerprint[:16]} at step {start}")
+        except receipt_mod.ReceiptMismatch:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if not legacy_resume:
+                raise
+            log(f"WARNING: no receipt for this existing run ({e.__class__.__name__}: {e})")
 
     try:
         res_out = cast(

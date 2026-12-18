@@ -1,0 +1,121 @@
+"""Technical claims on the flagship's page, sourced from a launch row and its live receipt (18 December 2026).
+
+Each claim has a key the page's text carries (`data-claim="optimizer" data-value="adamw+muon"`). The value
+comes from the launch row; the state says how far the run has borne it out:
+
+- `planned`: nothing has run from this row.
+- `running`: something has, and no receipt field has confirmed this claim (some have none).
+- `verified`: the receipt the trainer wrote says the same.
+- `disagrees`: the receipt says otherwise. The site build fails on it.
+
+Only claims that hold for every stage of the design are listed, so one row can speak for the page.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+from nothingup.viable import charter_stages as CS
+from nothingup.viable import store
+
+
+def _text(value) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _part(spec: dict, block: str) -> dict:
+    return spec.get(block) or {}
+
+
+# key, label, the charter's value, where it is in the charter, the receipt's value, where it is in the receipt
+CLAIMS = (
+    ("optimizer", "Optimiser",
+     lambda s: _part(s, "optim").get("name"), "charter.optim.name",
+     lambda r: "adamw+muon" if r["optimizers"]["muon_tensors"] else "adamw", "receipt.optimizers.muon_tensors"),
+    ("precision", "Training precision",
+     lambda s: _part(s, "optim").get("precision") or "bf16", "charter.optim.precision",
+     lambda r: "bf16" if "bfloat16" in r["parameter_dtypes"] else "fp32", "receipt.parameter_dtypes"),
+    ("fp8", "FP8",
+     lambda s: bool(_part(s, "optim").get("fp8")), "charter.optim.fp8",
+     lambda r: bool(r["fp8"]["enabled"]), "receipt.fp8.enabled"),
+    ("z_loss", "z-loss",
+     lambda s: float(_part(s, "optim").get("z_loss") or 0.0), "charter.optim.z_loss",
+     lambda r: float(r["z_loss"]), "receipt.z_loss"),
+    ("layers", "Layers",
+     lambda s: _part(s, "model").get("layers"), "charter.model.layers",
+     lambda r: len(r["layers"]), "receipt.layers"),
+    ("attention_gate", "Attention gate",
+     lambda s: _part(s, "model").get("attn_gate"), "charter.model.attn_gate",
+     lambda r: r["switches"]["attn_gate"], "receipt.switches.attn_gate"),
+    ("qk_norm", "QK-norm",
+     lambda s: bool(_part(s, "model").get("qk_norm")), "charter.model.qk_norm",
+     lambda r: bool(r["switches"]["qk_norm"]), "receipt.switches.qk_norm"),
+    ("value_residual", "Value residual",
+     lambda s: bool(_part(s, "model").get("value_residual")), "charter.model.value_residual",
+     lambda r: bool(r["switches"]["value_residual"]), "receipt.switches.value_residual"),
+    ("checkpoint_minutes", "Minutes between checkpoints",
+     lambda s: _part(s, "checkpoint").get("every_minutes"), "charter.checkpoint.every_minutes",
+     None, None),
+)  # fmt: skip
+
+
+def claims_of(spec: dict, receipt: dict | None) -> list[dict]:
+    """The claims one spec makes, each with the state this receipt (or none) gives it."""
+    out = []
+    for key, label, charter_value, source, receipt_value, receipt_source in CLAIMS:
+        claim = {"key": key, "label": label, "value": _text(charter_value(spec)), "source": source}
+        if receipt is None or receipt_value is None:
+            claim["state"] = "planned" if receipt is None else "running"
+        else:
+            try:
+                built = _text(receipt_value(receipt))
+            except (KeyError, TypeError):  # an older or partial receipt confirms nothing
+                claim["state"] = "running"
+            else:
+                claim["state"] = "verified" if built == claim["value"] else "disagrees"
+                claim["receipt_source"] = receipt_source
+        out.append(claim)
+    return out
+
+
+def _receipt(run_id: str) -> dict | None:
+    row = store.one(
+        "select text from fleet.artifacts where run_id=:r and kind='receipt' order by step desc, id desc limit 1",
+        r=run_id,
+    )
+    return json.loads(row["text"]) if row and row.get("text") else None
+
+
+def claims_for_launch(launch_id: str) -> dict:
+    """The page's manifest for one launch row, read from Postgres."""
+    row = CS.launch_row(launch_id)
+    if row is None:
+        raise KeyError(f"no launch row {launch_id}")
+    run = store.one("select run_id from fleet.runs where launch_id=:l", l=launch_id)
+    claims = claims_of(row["spec"], _receipt(run["run_id"]) if run else None)
+    if run:  # training with no receipt yet (or a kind of stage that writes none) is running, not planned
+        for claim in claims:
+            claim["state"] = "running" if claim["state"] == "planned" else claim["state"]
+    states = {c["state"] for c in claims}
+    overall = next((s for s in ("disagrees", "planned", "verified") if s in states), "running")
+    return {
+        "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "launch_id": launch_id,
+        "charter": f"{row['charter_key']} v{row['charter_version']} stage {row['stage']}",
+        "state": overall,
+        "claims": claims,
+    }
+
+
+def export_claims(launch_id: str, path: str | Path) -> dict:
+    manifest = claims_for_launch(launch_id)
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return manifest

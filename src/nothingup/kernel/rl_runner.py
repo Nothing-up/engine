@@ -413,6 +413,23 @@ def _extract_rl_prompt_items(spec: dict[str, Any], prep, tok) -> list[dict[str, 
     return items
 
 
+def parent_checkpoint(spec: dict[str, Any], rid: str, log=None) -> Path | None:
+    """The `seeded_from` checkpoint a fresh RL run starts from; None when the spec names none or the run is
+    resuming its own. A named parent that is not here stops the run: it must not train from random weights."""
+    from nothingup.kernel import seed_parent
+    from nothingup.kernel import train_mlx as T
+
+    seed = spec.get("seeded_from")
+    if not (isinstance(seed, dict) and seed.get("run")) or T.latest_checkpoint(rid) is not None:
+        return None
+    src = seed_parent.seed_rows(seed, "seeded_from", log)["run_id"]  # a stage name or a run id
+    step = seed.get("step")
+    ckpt = T.checkpoint_root(src) / f"step-{int(step)}" if step is not None else T.latest_checkpoint(src)
+    if ckpt is None or not (ckpt / "model.safetensors").exists():
+        raise LookupError(f"seeded_from: no checkpoint of {seed['run']} (run {src[:12]}) is here to start from")
+    return ckpt
+
+
 def run_chartered_rl_voyage(
     spec: dict[str, Any],
     prep,
@@ -461,31 +478,26 @@ def run_chartered_rl_voyage(
         total_params=int(counts.get("total") or 0),
     )
 
-    # Seed weights from `seeded_from` checkpoint when branching (e.g. Gate A1 from 70m@c29 soup)
-    seeded = spec.get("seeded_from")
-    if isinstance(seeded, dict) and seeded.get("run"):
-        src_rid = str(seeded["run"])
-        src_step = seeded.get("step")
-        src_ckpt = (
-            (T.checkpoint_root(src_rid) / f"step-{int(src_step)}")
-            if src_step is not None
-            else T.latest_checkpoint(src_rid)
-        )
-        if src_ckpt is not None and (src_ckpt / "model.safetensors").exists():
-            flat_seed = {
-                k: torch.from_numpy(v.astype(np.float32)).to(dev)
-                for k, v in load_flat(src_ckpt / "model.safetensors").items()
-            }
-            set_weights(raw_model, flat_seed)
-            log(f"chartered RL seeded from {src_rid[:12]} ({src_ckpt.name})")
-
-    raw_model.to(compute_dtype(precision))
-    ckpt_root = T.checkpoint_root(rid)
     from nothingup.kernel import object_store
 
     cloud_store = object_store.open_store() if dist_ctx.is_main else None
     if T.latest_checkpoint(rid) is None and cloud_store is not None:
         _maybe_pull_cloud_checkpoint(rid, cloud_store, log)
+    if dist_ctx.is_distributed:
+        distributed.barrier(dist_ctx)  # every card reads what the main card has just pulled
+
+    # the stage it continues from, before the weights take the training precision
+    parent = parent_checkpoint(spec, rid, log)
+    if parent is not None:
+        flat_seed = {
+            k: torch.from_numpy(v.astype(np.float32)).to(dev)
+            for k, v in load_flat(parent / "model.safetensors").items()
+        }
+        set_weights(raw_model, flat_seed)
+        log(f"chartered RL seeded from {parent}")
+
+    raw_model.to(compute_dtype(precision))
+    ckpt_root = T.checkpoint_root(rid)
 
     from nothingup.kernel import pocket_rl
 

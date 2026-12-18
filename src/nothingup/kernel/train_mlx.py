@@ -415,8 +415,13 @@ def prepare(
     liberty_machine = protocols.require_hook("liberty_machine_mod")()
 
     if os.environ.get("NOTHINGUP_SHIP_LOG") != "1":
-        if known is None:
-            known = reader().get_run(run_id(spec)) is not None
+        if known is None:  # training (a re-score passes `known`: it changes the eval sets on purpose)
+            known = train_common.already_sailed(run_id(spec), reader())
+            if train_common.launch_id_of(spec):  # an edited spec keeps its launch id, so a resume is checked too
+                from nothingup.viable import charter_stages
+
+                if problems := charter_stages.verify_launch_spec(spec):
+                    raise liberty_machine.GateRefused(f"S3 gate, policy 'charter': {'; '.join(problems)}")
         for note in liberty_machine.gate(spec, known_run=known):
             log(f"S3 gate: {note}")
     # Megashards fast-path (25 November): when `data.megashards` is declared, read the packed manifest directly
@@ -1009,6 +1014,9 @@ def _train(spec: dict, prep: Prepared, rec: Any, buf, stop_after: int | None, lo
                 adapt.after_reading(step_idx, latest, model, last_xy[0], last_xy[1])
             return latest or {}
 
+        def score_checkpoint(self, step_idx: int) -> None:
+            train_common.score_unread(spec, rid, step_idx, model, prep, rec, log)
+
         def save_checkpoint(self, step_idx: int, tokens_seen: int, wall_seconds: float, *, is_plateau: bool = False):
             return save_checkpoint(
                 rid,
@@ -1118,6 +1126,14 @@ def run(spec_path: str | Path, rec: Any | None = None) -> dict:
     liberty_machine = protocols.require_hook("liberty_machine_mod")()
 
     coordinated.require(spec_path)
+    from nothingup.kernel import receipt
+
+    try:  # a hired box checks the copy it was given before it reads it
+        receipt.verify_shipped_copy(paths.resolve(spec_path))
+    except receipt.ShippedCopyMismatch as e:
+        own_log = Log(paths.runs_dir() / f"{Path(spec_path).stem}.log")  # the charter names the copy by its run id
+        train_common.alert(own_log, "refused", str(e))
+        raise
     name = load_spec(spec_path).get("name") or str(spec_path)
     rank, world = _card()
     if rank:  # (26 November) one voyage on several cards holds one helm, the main card's: the others waited on it forever

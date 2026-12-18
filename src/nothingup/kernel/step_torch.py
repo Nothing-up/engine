@@ -89,7 +89,7 @@ def refuse_unsupported(spec: dict | RunSpec) -> None:
 
         # Only an already-sailed run may keep the historical incomplete Muon block. A new run
         # with the same bytes is refused so the trainer cannot silently build AdamW instead.
-        if not run_schema.legacy_muon_only(raw) or not T.already_sailed(spec):
+        if not run_schema.legacy_muon_only(raw) or not T.legacy_resume_allowed(spec):
             raise UnsupportedSpec(
                 f"the torch loop cannot honour {spec.get('name') or 'this spec'}: {format_validation_error(e)}"
             ) from e
@@ -1106,6 +1106,7 @@ def seeded_master(spec: dict, seed: dict, master: dict, vocab: int, log, tokenis
         for k, v in master.items()
     }
     inherit = {
+        "_checkpoint": str(ck),
         "mask": {
             k: torch.as_tensor(v, dtype=torch.float32, device=dev)
             for k, v in mask.items()

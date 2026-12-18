@@ -23,7 +23,7 @@ try:
 except ImportError:
     mx = nn = optim = tree_flatten = tree_map = tree_unflatten = cast(Any, None)
 
-from nothingup.kernel import data, protocols
+from nothingup.kernel import data, protocols, train_common
 from nothingup.kernel.models import registry
 from nothingup.kernel.models.backend import backend_of
 from nothingup.kernel.train_common import (  # noqa: F401
@@ -817,7 +817,7 @@ def run_evaluators(spec, rid, step, model, prep, rec: Any, log, total: bool = Tr
             if name == "ce_bpb":
                 raise
             msg = f"{name} failed at step {step}: {e.__class__.__name__}: {e}"
-            log(msg)
+            train_common.alert(log, "eval_missed", f"run {rid[:12]}: {msg}")
             rec.artifact(
                 rid, step, "eval_error", "", "", json.dumps({"evaluator": name, "error": msg})
             )
@@ -829,6 +829,8 @@ def run_evaluators(spec, rid, step, model, prep, rec: Any, log, total: bool = Tr
             if mine:
                 rec.clear_step(rid, step, tables=("evals",), sets=mine)
             rec.evals(res.evals)
+        if not (res.evals or res.metrics or res.artifacts):
+            train_common.alert(log, "eval_missed", f"run {rid[:12]}: {name} returned no reading at step {step}")
         ver = evaluators.version(name)
         if ver is not None:
             res.metrics = {**res.metrics, f"eval/version/{name}": float(ver)}

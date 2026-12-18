@@ -740,9 +740,9 @@ def _build_custom_screen_arm_spec(
             **(
                 {
                     "muon": {
-                        "lr": 0.02,
+                        "lr": 0.002,
                         "momentum": 0.95,
-                        "weight_decay": 0.01,
+                        "weight_decay": 0.05,
                         "decoupled_wd": True,
                         "rms_match": True,
                     }

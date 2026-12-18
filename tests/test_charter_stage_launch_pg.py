@@ -293,3 +293,45 @@ def test_new_experiment_variants_require_token_and_spend_caps(pg_url) -> None:
                 tx.rollback()
     finally:
         engine.dispose()
+
+
+@pytest.mark.skipif(not PG, reason="needs NOTHINGUP_TEST_PG with the migrations applied")
+def test_approval_moves_between_current_and_retired_and_never_back_to_draft(pg_url) -> None:
+    engine = create_engine(pg_url)
+    try:
+        with engine.connect() as c:
+            if not c.execute(text("select to_regclass('fleet.charter_stages')")).scalar():
+                pytest.skip("test database has not had the charter stage migration applied")
+            c.rollback()
+            tx = c.begin()
+            try:
+                key = "zz-charter-approval-test"
+                c.execute(
+                    text(
+                        "insert into fleet.charters (key,size,ordinal,name,aim,metric,better) "
+                        "values (:k,'100m',998,'Approval test','test','loss','lower')"
+                    ),
+                    {"k": key},
+                )
+                c.execute(
+                    text(
+                        "insert into fleet.charter_versions (charter,version,parent,status,note,made_by,label) "
+                        "values (:k,1,null,'current','test','test','test')"
+                    ),
+                    {"k": key},
+                )
+
+                def move(status: str) -> None:
+                    c.execute(
+                        text("update fleet.charter_versions set status=:s where charter=:k and version=1"),
+                        {"s": status, "k": key},
+                    )
+
+                move("retired")
+                move("current")  # an earlier approved version may be taken up again
+                move("current")  # and saying so twice is no edit
+                _refuses(c, "cannot be edited", lambda: move("draft"))
+            finally:
+                tx.rollback()
+    finally:
+        engine.dispose()

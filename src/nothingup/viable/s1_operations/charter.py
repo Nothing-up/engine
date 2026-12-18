@@ -59,11 +59,12 @@ from pathlib import Path
 
 import yaml
 
-from nothingup.kernel import paths
+from nothingup.kernel import paths, receipt
 from nothingup.viable import coordinated, store
 from nothingup.viable.ledger import Ledger, reader
 from nothingup.viable.s1_operations import box as box_mod
 from nothingup.viable.s1_operations import (
+    box_watch,
     ckpt_home,
     gpu_provider,
     preemption,
@@ -516,7 +517,16 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
         raise RehearsalFailed(
             f"the full S5 policy gate cannot read the ledger for {rid[:12]}: {e}"
         ) from e
-    if existing is not None:
+    from nothingup.kernel import train_common
+
+    if train_common.launch_id_of(spec):
+        # the run id of a launch row is its launch id, so an edited spec keeps it: every hire, a resume included,
+        # is held to the row itself
+        from nothingup.viable import charter_stages, liberty_machine
+
+        if problems := charter_stages.verify_launch_spec(spec):
+            raise liberty_machine.GateRefused(f"S3 gate, policy 'charter': {'; '.join(problems)}")
+    if existing is not None and train_common.already_sailed(rid, rec):
         # A policy adopted after this voyage sailed does not get applied to its resume. Say so
         # loudly: these bytes are history, not a recipe that may be launched again.
         log(
@@ -951,7 +961,8 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 (st / f"{rid}.yaml").write_text(yaml.safe_dump(spec, sort_keys=False, allow_unicode=True))
                 (st / f"{rid}.json").write_text(json.dumps(spec, sort_keys=False, ensure_ascii=False, indent=2) + "\n")
                 (st / f"{rid}.papers.json").write_text(json.dumps(store.papers_for_box(), ensure_ascii=False, indent=1))
-                box.put(st, [f"{rid}.yaml", f"{rid}.json", f"{rid}.papers.json"], "data/charter")  # the pass trial reads the spec
+                receipt.write_file_fingerprint(st / f"{rid}.yaml")  # the box checks its copy against this
+                box.put(st, [f"{rid}.yaml", f"{rid}.yaml.sha256", f"{rid}.json", f"{rid}.papers.json"], "data/charter")  # the pass trial reads the spec
                 _carry_compile_cache(box, spec, q, log)  # the last box's compiled graphs, before the trial compiles
                 _carry_box_env(box, t, log)  # S5's box settings (NOTHINGUP_GRAD_OVERLAP), before the trial runs
                 if q.get("offer_type") == "bid" and isinstance(getattr(box, "env", None), dict):  # a bid can be taken back at any minute
@@ -1068,8 +1079,11 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             with contextlib.suppress(Exception):  # the deadline on record, for an `attach`; never worth the voyage
                 s3.record("at sea", instance=instance, run_id=rid, deadline=deadline)
             trial = sea_trial.Trial(spec, q, p, t, rec, hire, refuse_slow=refuse_slow, log=log)
+            def home_check(folded: dict) -> list[str]:
+                return box_watch.receipt_at_home(rec, spec, rid, folded, log)
+
             status, counts = _watch(
-                box, rid, p["start"], rec, hire, commit, deadline, log, sleep, poll_s,
+                box, rid, p["start"], rec, hire, commit, deadline, log, sleep, poll_s, home_check=home_check,
                 trial=trial, vast=vast, offer_type=str(q.get("offer_type") or "on-demand"),  # the hire's own kind (`auto` is only the term)
                 batch_tokens=int((spec.get("optim") or {}).get("batch_tokens") or 0) or None,
             )
@@ -1079,6 +1093,9 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             if status == "slow host":
                 raise SlowHost(f"its sea trial read {trial.tps:,.0f} tokens/s, under {sea_trial.slow_at():.0%} of "
                                f"{trial.best[0]:,.0f} ({trial.best[1]})")  # fmt: skip
+            refused = box_watch.forward_box_alerts(box, rid, log)
+            if refused and status.startswith("failed"):
+                status = f"failed (refused: {refused})"[:240]
             if status.startswith("failed"):
                 error_tail = capture_remote_error_tail(box, rid, fallback=status)
                 update_at_sea_phase(rid, "failed", error_tail or status, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
@@ -1087,6 +1104,9 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 update_at_sea_phase(rid, "pulling_home", "Pulling checkpoints and ledger home", instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
             counts = _last_pull(box, rid, p["start"], rec, hire, commit, log, sleep)
             _register_home(rec, rid, log)
+            if status == "home" and home_check(counts):
+                status = "failed (receipt mismatch)"
+                rec.run({"run_id": rid, "status": "failed: receipt mismatch"})
             if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
                 log(f"charter: the run is not `finished` at home: {unfinished_why(rec, rid, counts)}")
                 status = "came in unfinished"  # the box's voyage stopped short (its checkpoint is home: sail again)

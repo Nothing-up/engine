@@ -15,17 +15,19 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from nothingup.kernel.rl_settings import unread_settings
 from nothingup.kernel.spec import MUON_NAMES, MUON_REQUIRED, RunSpec, canonical
-from nothingup.kernel.train_common import phase_stream_problems
+from nothingup.kernel.train_common import phase_stream_problems, strip_unsupported_phase_settings
 from nothingup.viable import charter_store as S
 from nothingup.viable import store
 
 # The Option C 100M hull's complete Muon block (scratch_planner.synthesize_hull(100_000_000)).
-# The locked JSON named AdamW+Muon without settings; importing completes the block for approval.
+# The locked JSON named AdamW+Muon without settings; importing completes the block for approval. Justin,
+# 18 December 2026: the Ned Kelly template's values (rms_match wants an AdamW-sized rate, not 0.02).
 LOCKED_100M_MUON = {
-    "lr": 0.02,
+    "lr": 0.002,
     "momentum": 0.95,
-    "weight_decay": 0.01,
+    "weight_decay": 0.05,
     "decoupled_wd": True,
     "rms_match": True,
 }
@@ -82,8 +84,12 @@ def _complete_muon(optim: dict) -> dict:
     return out
 
 
-def _stage_specs(raw: dict, *, size: str, version: int) -> list[dict]:
-    """The locked JSON's stages, validated as RunSpecs, with parent links and complete Muon."""
+def _stage_specs(raw: dict, *, size: str, version: int, drop_unsupported: bool = False) -> list[dict]:
+    """The locked JSON's stages, validated as RunSpecs, with parent links and complete Muon.
+
+    Settings the data path would discard stay in (and block the launch) unless `drop_unsupported` asks for their
+    removal; a removal changes the design, so it is never the default.
+    """
     block = raw.get("stages")
     if isinstance(block, dict):
         raw_stages = list(block.values())
@@ -103,6 +109,7 @@ def _stage_specs(raw: dict, *, size: str, version: int) -> list[dict]:
         st["optim"] = _complete_muon(st.get("optim") or {})
         st["phases"] = st.get("phases") or []
         st["name"] = str(st.get("name") or f"stage-{ordinal}")
+        removed = strip_unsupported_phase_settings(st) if drop_unsupported else []
         if ordinal > 1:
             if not previous_name:
                 raise ValueError("a stage after the first must name its parent checkpoint")
@@ -120,7 +127,9 @@ def _stage_specs(raw: dict, *, size: str, version: int) -> list[dict]:
             RunSpec.from_dict(st)
         except Exception as e:  # noqa: BLE001 - name the stage with the schema's reason
             raise ValueError(f"stage {ordinal} ({st['name']}) is not a valid RunSpec: {e}") from e
+        # private keys go on after validation: RunSpec forbids unknown fields
         st["_parent_checkpoint"] = previous_name
+        st["_removed_settings"] = removed
         previous_name = st["name"]
         out.append(st)
     return out
@@ -133,6 +142,7 @@ def import_locked_design(
     label: str | None = None,
     note: str = "",
     made_by: str = "locked-design import",
+    drop_unsupported: bool = False,
 ) -> dict:
     """Import the locked flagship JSON as a new draft charter version.
 
@@ -150,7 +160,15 @@ def import_locked_design(
     source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
     with store.session() as s:
         version = S.next_version(s, key)
-        prepared = _stage_specs(raw, size=size, version=version)
+        prepared = _stage_specs(raw, size=size, version=version, drop_unsupported=drop_unsupported)
+        version_note = note or f"imported from {path.name} ({source_hash[:12]}) for approval"
+        dropped = "; ".join(
+            f"stage {st['chartered']['stage']} {', '.join(st['_removed_settings'])}"
+            for st in prepared
+            if st["_removed_settings"]
+        )
+        if dropped:  # in the note, so whoever approves the draft sees what is no longer in it
+            version_note += f" · REMOVED as unsupported by the data path: {dropped}"
         s.execute(
             text(
                 "insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label) "
@@ -160,7 +178,7 @@ def import_locked_design(
                 "c": key,
                 "v": version,
                 "p": parent,
-                "n": note or f"imported from {path.name} ({source_hash[:12]}) for approval",
+                "n": version_note,
                 "b": made_by,
                 "label": label or "Locked 100M MCP flagship design — 7 stages",
             },
@@ -202,10 +220,22 @@ def import_locked_design(
         "stages": len(prepared),
         "source_sha256": source_hash,
         "blockers": {
-            int(st["chartered"]["stage"]): phase_stream_problems(st)
+            int(st["chartered"]["stage"]): phase_stream_problems(st) + unread_settings(st)
             for st in prepared
         },
+        "normalised": {
+            int(st["chartered"]["stage"]): st.get("_removed_settings") or []
+            for st in prepared
+            if st.get("_removed_settings")
+        },
     }
+
+
+def database_has_launch_rows() -> bool:
+    """Whether migration c1h4r7e8n9f0 has been applied. Until it has, there are no launch rows to launch from,
+    so charters are rendered and checked as before."""
+    row = store.one("select to_regclass('fleet.launch_rows') is not null as there")
+    return bool(row and row["there"])
 
 
 def create_launch_row(

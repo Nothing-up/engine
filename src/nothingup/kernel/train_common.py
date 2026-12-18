@@ -246,18 +246,29 @@ def phase_stream_kind(spec: dict) -> str:
     return "plain"
 
 
+PHASE_STREAM_CAPABILITIES: dict[str, set[str]] = {
+    # supported by the class's reconfigure; context and batch_tokens fold into "context"/"batch_tokens"
+    "rolling": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "short_replay_frac"},
+    "local_mixed": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "atomic_pack"},
+    "local_megashard": set(),  # MegashardStream has no reconfigure
+    "plain": {"context", "batch_tokens"},
+    "rows": {"context", "batch_tokens", "weights"},
+    "staged": set(),
+    "stretched": set(),
+}
+
+_PHASE_FIELD_TO_REQUEST = {
+    "mix_weights": "weights",
+    "min_span_tokens": "min_span_tokens",
+    "max_span_tokens": "max_span_tokens",
+    "short_replay_frac": "short_replay_frac",
+    "atomic_pack": "atomic_pack",
+}
+
+
 def phase_stream_problems(spec: dict) -> list[str]:
     """Phase settings the chosen data path cannot honour, before a hire or a training step."""
-    allowed_by_kind = {
-        # supported by the class's reconfigure; context and batch_tokens fold into "context"/"batch_tokens"
-        "rolling": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "short_replay_frac"},
-        "local_mixed": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "atomic_pack"},
-        "local_megashard": set(),  # MegashardStream has no reconfigure
-        "plain": {"context", "batch_tokens"},
-        "rows": {"context", "batch_tokens", "weights"},
-        "staged": set(),
-        "stretched": set(),
-    }
+    allowed_by_kind = PHASE_STREAM_CAPABILITIES
     kind = phase_stream_kind(spec)
     allowed = allowed_by_kind.get(kind)
     if allowed is None:
@@ -292,6 +303,33 @@ def phase_stream_problems(spec: dict) -> list[str]:
                 f"phase {name!r} asks for {', '.join(missing)}, which the {kind} data path would discard"
             )
     return out
+
+
+def strip_unsupported_phase_settings(spec: dict) -> list[str]:
+    """Remove phase settings the chosen path cannot honour; return dotted paths removed.
+
+    For an import: a locked design can be normalised to what its actual data path supports,
+    with every removal named for approval rather than silently discarded at training time.
+    """
+    allowed = PHASE_STREAM_CAPABILITIES.get(phase_stream_kind(spec))
+    if allowed is None:
+        return []
+    removed: list[str] = []
+    for idx, phase in enumerate(spec.get("phases") or []):
+        if not isinstance(phase, dict):
+            continue
+        for field, request in _PHASE_FIELD_TO_REQUEST.items():
+            if request in allowed:
+                continue
+            if field not in phase:
+                continue
+            # A false/zero value does not request a behaviour; keep or drop it harmlessly.
+            value = phase.get(field)
+            if value in (None, False, 0, 0.0):
+                continue
+            phase.pop(field)
+            removed.append(f"phases[{idx}].{field}")
+    return removed
 
 
 def _open_megashard_stream(
@@ -735,6 +773,29 @@ def read_voyage(spec: dict, rid: str, step: int, total: int, model, prep, rec, l
     )  # fmt: skip
 
 
+def score_unread(spec: dict, rid: str, step: int, model, prep, rec, log) -> None:
+    """`ce_bpb` on the books named in `eval.sets`, at a kept checkpoint of a charter stage. Only the cheap
+    held-out loss: the generative evaluators keep their own schedule. A stage that names no unread set says
+    so once. A run with no launch row reads on its own schedule, as before."""
+    if launch_id_of(spec) is None:
+        return
+    ev = spec.get("eval") or {}
+    if not ev.get("sets"):
+        if rid not in _UNSCORED:
+            _UNSCORED.add(rid)
+            alert(log, "progress_unscored", f"run {rid[:12]}: its charter stage names no unread set (eval.sets), "
+                  "so progress is only the training loss")  # fmt: skip
+        return
+    every = int(ev.get("every_steps") or 0)
+    if "ce_bpb" in (ev.get("evaluators") or []) and every and step % every == 0:
+        return  # the reading that fell at this step has already scored it
+    only = {**spec, "eval": {**ev, "evaluators": ["ce_bpb"]}}
+    _T().run_evaluators(only, rid, step, model, prep, rec, log, total=False)
+
+
+_UNSCORED: set[str] = set()
+
+
 def judge_milestones(ms, step: int, latest: dict | None, judged: set, rid: str, rec, log) -> str | None:
     """The voyage's milestones judged on this reading; the reason to recall it, if a missed one asks for that.
     A bug in a milestone must never cost a night's training: it is reported and the voyage sails on (the gate that
@@ -839,19 +900,55 @@ def reader(*a, **k):
     return _ledger.reader(*a, **k)
 
 
-def already_sailed(spec_or_rid: dict | str, rec=None) -> bool:
-    """Whether this run id is already in the ledger (Postgres at home, SQLite aboard a box).
+CHECKPOINT_KINDS = ("checkpoint", "plateau_checkpoint", "phase_boundary_checkpoint")
 
-    Used only to decide whether an old spec may keep its historical semantics for a resume. A
-    failed read answers False, so the strict new-run validation still refuses rather than letting
-    a store outage look like an existing run.
+
+def already_sailed(spec_or_rid: dict | str, rec=None) -> bool:
+    """Whether this run id has really trained before: tokens read, or a checkpoint on record.
+
+    A run row alone proves nothing. The coordinator writes one into every box's ledger before step 1
+    (`s2_coordination.charter.papers`), and a voyage refused before it trains leaves one behind.
+    A failed read answers False, so a store outage never looks like an existing run.
     """
     try:
         rid = spec_or_rid if isinstance(spec_or_rid, str) else run_id(spec_or_rid)
         r = rec if rec is not None else reader()
-        return r.get_run(rid) is not None
-    except Exception:  # noqa: BLE001 - "not known to be sailed" means it is not allowed the legacy path
+        row = r.get_run(rid)
+        if row is None:
+            return False
+        if int(row.get("tokens_seen") or 0) > 0:
+            return True
+        return any(r.latest_artifact_text(rid, kind) is not None for kind in CHECKPOINT_KINDS)
+    except Exception:  # noqa: BLE001 - "not known to have trained" means no legacy path
         return False
+
+
+def launch_id_of(spec: dict) -> str | None:
+    """The launch row a spec was generated from, or None for a spec that predates launch rows."""
+    ch = spec.get("chartered")
+    return str(ch["launch_id"]) if isinstance(ch, dict) and ch.get("launch_id") else None
+
+
+def legacy_resume_allowed(spec: dict, rec=None) -> bool:
+    """Whether this spec may keep its historical behaviour: a run that predates enforcement and has trained.
+    A run generated from a launch row passed every check at launch, so it is always held to them."""
+    return launch_id_of(spec) is None and already_sailed(spec, rec)
+
+
+def alert(log, kind: str, message: str) -> None:
+    """Something we must hear about mid-run. The line in the run's log is what the coordinator reads off a
+    hired box (`charter_poll.forward_box_alerts`); at home it is also sent through S2's alarm."""
+    log(f"ALERT {kind}: {message}")
+    if os.environ.get("NOTHINGUP_SHIP_LOG") == "1":
+        return  # aboard there is nobody to tell: home reads the line
+    from nothingup.kernel import protocols
+
+    fn = protocols.get_hook("alert_fn")
+    if fn is not None:
+        with contextlib.suppress(Exception):  # an alarm must not be what stops the run
+            fn(message, kind=kind, severity="error", dedupe=f"{kind}:{message[:60]}")
+
+
 METRICS_EVERY = 50
 
 
@@ -883,7 +980,7 @@ def load_spec(path: str | Path) -> dict:
         # An optimiser written before this rule may say `adamw+muon` without its settings. That spec
         # is a live run's history, not a recipe: only its already-sailed run id may load it, and
         # only with a warning. A new run (or a doc with any other shape error) is still refused.
-        if not run_schema.legacy_muon_only(spec) or not already_sailed(spec):
+        if not run_schema.legacy_muon_only(spec) or not legacy_resume_allowed(spec):
             raise
         run_schema.ensure(spec, allow_legacy_muon=True)
         warnings.warn(
@@ -1182,6 +1279,15 @@ def lr_at(step: int, total: int, o: dict) -> float:
         return lr
     prog = min(1.0, (step - warm) / max(1, total - warm))
     return floor + (lr - floor) * 0.5 * (1 + math.cos(math.pi * prog))
+
+
+def scheduled_lr(o: dict, curriculum, at: int, total: int) -> float:
+    """The rate step `at` trains at: the phases' schedule when there is a curriculum, else `optim.schedule`."""
+    if curriculum is None:
+        return lr_at(at, total, o)
+    warmup = int(o.get("warmup_steps") or 0)
+    ramp = min(1.0, (at + 1) / max(1, warmup)) if (warmup > 0 and at < warmup) else 1.0
+    return float(o["lr"]) * ramp * curriculum.lr_multiplier(at)
 
 
 def micro_rows(o: dict, window: int, rows: int) -> int:

@@ -799,6 +799,11 @@ def gate(spec: dict, known_run: bool = False, *, where: str = "voyage") -> list[
         decisions = [{"policy": "data_path", "how": "refused", "why": "; ".join(phase_problems)}]
         _record_gate(spec, where, "refused", decisions)
         raise GateRefused(f"S3 gate, policy 'data_path': {'; '.join(phase_problems)}")
+    from nothingup.kernel.rl_settings import unread_settings
+
+    if unread := unread_settings(spec):
+        _record_gate(spec, where, "refused", [{"policy": "unread_settings", "how": "refused", "why": "; ".join(unread)}])
+        raise GateRefused(f"S3 gate, policy 'unread_settings': {'; '.join(unread)}")
     notes, decisions = [], []
     if isinstance(spec.get("chartered"), dict) and spec["chartered"].get("launch_id"):
         from nothingup.viable import charter_stages

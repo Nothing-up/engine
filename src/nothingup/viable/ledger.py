@@ -156,10 +156,12 @@ class ShipLog:
             )
 
     def truncate_after(self, run_id: str, step: int) -> None:
-        """On resume, forget anything recorded after the checkpoint being resumed."""
+        """On resume, forget anything recorded after the checkpoint being resumed. Receipts stay: what a
+        hire built is a fact about that hire, whatever is trained again."""
         with self.con:
             for t in ("metrics", "evals", "artifacts"):
-                self.con.execute(f"delete from {t} where run_id=? and step>?", (run_id, step))
+                keep = " and kind!='receipt'" if t == "artifacts" else ""
+                self.con.execute(f"delete from {t} where run_id=? and step>?{keep}", (run_id, step))
 
     def clear_step(self, run_id: str, step: int, tables=("evals",), sets=None) -> None:
         """Delete a step's rows. With `sets`, only the evals rows of those sets, so re-scoring a

@@ -119,11 +119,18 @@ def papers(dst: Path, spec: dict, rid: str, rec=None) -> list[str]:
     carried = []
     own = rec.get_run(rid)
     row = own or {"run_id": rid, "name": spec.get("name"), "ship": spec.get("ship"), "status": "chartered"}
+    from nothingup.kernel import train_common
     from nothingup.kernel import train_mlx as train
 
     row = {**row, "spec_json": row.get("spec_json") or train.canonical(spec)}
     _insert(out, "runs", [row])
     carried.append(rid)
+    if own:  # its newest checkpoint on record: the box's proof that this run has trained before
+        kinds = ", ".join(f"'{k}'" for k in train_common.CHECKPOINT_KINDS)
+        last = rec.query(
+            f"select * from artifacts where run_id=:rid and kind in ({kinds}) order by step desc limit 1", {"rid": rid}
+        )
+        _insert(out, "artifacts", last)
     for r in related_rows(spec, rec):
         _insert(out, "runs", [r])
         _insert(
@@ -169,7 +176,18 @@ def _leg_rows(src: sqlite3.Connection, t: str, rid: str, lo: int) -> list[tuple]
     """The leg's rows of one table on the box, each (rowid, *FOLDED[t]), in rowid order (the order they were written,
     which is the order they keep at home: the later row at one step stands)."""
     cols = ", ".join(f'"{c}"' for c in FOLDED[t])
-    return [tuple(r) for r in src.execute(f"select rowid, {cols} from {t} where run_id=? and step>? order by rowid", (rid, lo))]
+    not_receipts = " and kind!='receipt'" if t == "artifacts" else ""  # they come home whole (`_receipt_rows`)
+    q = f"select rowid, {cols} from {t} where run_id=? and step>?{not_receipts} order by rowid"
+    return [tuple(r) for r in src.execute(q, (rid, lo))]
+
+
+def _receipt_rows(src: sqlite3.Connection, rid: str) -> list[dict]:
+    """Every receipt the box holds for the run. A resume writes its receipt at the step it set out from,
+    which the leg (`step > lo`) does not cover."""
+    cols = FOLDED["artifacts"]
+    names = ", ".join(f'"{c}"' for c in cols)
+    q = f"select {names} from artifacts where run_id=? and kind='receipt' order by rowid"
+    return [dict(zip(cols, tuple(r), strict=True)) for r in src.execute(q, (rid,))]
 
 
 def _digest(rows: list[tuple]) -> str:
@@ -187,13 +205,17 @@ def _fold_sqlite(con: sqlite3.Connection, src: sqlite3.Connection, rid: str, lo:
     counts = {}
     with con:
         for t, cols in FOLDED.items():
-            con.execute(f"delete from {t} where run_id=? and step>?", (rid, lo))
+            not_receipts = " and kind!='receipt'" if t == "artifacts" else ""
+            con.execute(f"delete from {t} where run_id=? and step>?{not_receipts}", (rid, lo))
             rows = _leg_rows(src, t, rid, lo)
             con.executemany(
                 f"insert into {t} ({', '.join(chr(34) + c + chr(34) for c in cols)}) values ({', '.join('?' for _ in cols)})",
                 [r[1:] for r in rows],
             )
             counts[t] = len(rows)
+        for r in _receipt_rows(src, rid):
+            con.execute("delete from artifacts where run_id=? and kind='receipt' and step=?", (rid, r["step"]))
+            con.execute(f"insert into artifacts ({', '.join(r)}) values ({', '.join('?' for _ in r)})", list(r.values()))
     return counts
 
 
@@ -224,13 +246,15 @@ def _fold_pg(src: sqlite3.Connection, rid: str, lo: int, run_row: dict) -> tuple
             new = None
             if mark is not None and int(mark.leg_start) == lo:
                 upto = [r for r in rows if r[0] <= mark.last_id]
-                at_home = s.scalar(select(sa_func.count()).select_from(cls).where(cls.run_id == rid, cls.step > lo))
+                theirs = [cls.run_id == rid, cls.step > lo] + ([cls.kind != "receipt"] if t == "artifacts" else [])
+                at_home = s.scalar(select(sa_func.count()).select_from(cls).where(*theirs))
                 if t == "metrics":
                     at_home += ls.count_book_losses(s, rid, after_step=lo)
                 if len(upto) == mark.rows == at_home and _digest(upto) == mark.digest:
                     new = rows[len(upto):]
             if new is None:  # first fold of the leg, a new box, or a box resumed past a truncation: the leg again
-                deleted = s.execute(delete(cls).where(cls.run_id == rid, cls.step > lo)).rowcount
+                gone = [cls.run_id == rid, cls.step > lo] + ([cls.kind != "receipt"] if t == "artifacts" else [])
+                deleted = s.execute(delete(cls).where(*gone)).rowcount
                 if t == "metrics":
                     deleted += ls.delete_book_losses(s, rid, after_step=lo)
                 new = rows
@@ -253,6 +277,7 @@ def _fold_pg(src: sqlite3.Connection, rid: str, lo: int, run_row: dict) -> tuple
                     for k, v in vals.items():
                         setattr(mark, k, v)
                     mark.folded_at = sa_func.now()
+        ls.put_artifact_rows(s, _receipt_rows(src, rid))  # upserted: folding twice changes nothing
         s.flush()
         # the box's status as its state row, in this transaction (item 11); never raises
         from nothingup.viable import run_state

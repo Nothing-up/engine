@@ -39,8 +39,15 @@ approve it. Approval remains the existing explicit step (`charter current`, `--s
 the Charters UI sign-off).
 
 The import reports any stage settings the Step 1 data-path gate refuses (for example
-`atomic_pack` on the rolling megashard path). Those are deliberately surfaced rather than
-silently changed. The draft cannot be approved and launched until they are resolved.
+`atomic_pack` on the rolling megashard path), and `rl` settings no trainer reads. Those are
+deliberately surfaced rather than silently changed, and a stage that has one cannot launch.
+`--drop-unsupported` removes the data-path ones and names them in the draft's note.
+
+## Before and after the migration
+
+The new rules start only once the migration is applied. Before it, runs read and write as before,
+chartered specs are rendered and compared as before, and variant caps are not stored (which is
+said). The box's receipt and checks (steps 3 and 4) work either way.
 
 ## Safe verification performed
 

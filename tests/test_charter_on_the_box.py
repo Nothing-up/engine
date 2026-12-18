@@ -1,0 +1,464 @@
+"""The charter proven on a box (18 December 2026): the real torch trainer on a tiny pack on the CPU, the ledger
+a box carries, and what the coordinator reads back. No GPU, no Postgres."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import nothingup.corpus  # noqa: F401 - the kernel's hooks
+import nothingup.eval  # noqa: F401
+import nothingup.viable  # noqa: F401
+from nothingup.kernel import megashards, train_common
+from nothingup.kernel import receipt as R
+from nothingup.kernel.spec import run_id
+from nothingup.viable.ledger import ShipLog
+from nothingup.viable.s1_operations import box_watch
+from nothingup.viable.s2_coordination import charter as s2
+
+torch = pytest.importorskip("torch")
+
+from nothingup.kernel import train_torch  # noqa: E402
+from nothingup.kernel.train_mlx import Prepared  # noqa: E402
+
+TOKENISER = "t" * 40
+LAUNCH_ID = "a" * 40
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    """A box's own disk and SQLite ledger, with a tiny pack aboard."""
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("NOTHINGUP_SHIP_LOG", "1")
+    monkeypatch.setenv("NOTHINGUP_LEDGER", str(tmp_path / "ledger.sqlite"))
+    monkeypatch.setenv("NOTHINGUP_DEVICE", "cpu")
+    tokens = (np.arange(2048) % 250) + 1
+    megashards.pack_arrays(
+        [("megashard", tokens, {})], tmp_path / "pack", tokeniser_id=TOKENISER, vocab_size=256, eos_id=0,
+        shard_tokens=4096,
+    )  # fmt: skip
+    prep = Prepared(recipe=["megashard"], eval_sets={}, tokeniser=SimpleNamespace(id=TOKENISER, vocab_size=256, eos_id=0))
+    prep.books = lambda: {"megashard": SimpleNamespace(family="x", language="en", title="x")}
+    return SimpleNamespace(path=tmp_path, prep=prep, rec=ShipLog(tmp_path / "ledger.sqlite", create=True))
+
+
+def _spec(box, *, muon: bool = True, launch: bool = False) -> dict:
+    optim = {
+        "name": "adamw+muon", "lr": 1e-3, "betas": [0.9, 0.95], "weight_decay": 0.1, "batch_tokens": 256,
+        "grad_clip": 1.0, "warmup_steps": 2, "min_lr_ratio": 0.1,
+    }  # fmt: skip
+    if muon:
+        optim["muon"] = {"lr": 0.002, "momentum": 0.95, "weight_decay": 0.01, "decoupled_wd": True, "rms_match": True}
+    spec = {
+        "name": "tiny-box-run",
+        "seed": 42,
+        "data": {"megashards": str(box.path / "pack"), "passes": 1},
+        "model": {"family": "gpt", "preset": "9m", "layers": 2, "width": 64, "heads": 4, "context": 32, "qk_norm": True},
+        "optim": optim,
+        "eval": {"every_steps": 1000, "evaluators": [], "sets": []},
+        "checkpoint": {"every_steps": 3},
+    }
+    if launch:
+        spec["chartered"] = {"size": "100m", "version": 3, "stage": 1, "arm": "base", "seed": 42, "launch_id": LAUNCH_ID}
+    return spec
+
+
+def _rows(box, sql: str) -> list[dict]:
+    return box.rec.query(sql, [])
+
+
+def _receipts(box) -> list[dict]:
+    return [json.loads(r["text"]) for r in _rows(box, "select text from artifacts where kind='receipt' order by rowid")]
+
+
+def _without_muon(monkeypatch) -> None:
+    """Muon disabled in code while the spec still names it."""
+    monkeypatch.setattr(train_torch, "make_muon", lambda *_a, **_k: (None, set()))
+
+
+def test_the_trainer_writes_down_what_it_built_and_trains(box) -> None:
+    spec = _spec(box)
+    out = train_torch.train(spec, box.prep, rec=box.rec)
+    assert out["status"] == "finished"
+    (receipt,) = _receipts(box)
+    assert receipt["optimizers"]["muon_tensors"] > 0
+    assert receipt["optimizers"]["muon"]["learning_rate"] == 0.002
+    assert receipt["data_manifest_sha256"]
+    assert all(row["lr"] > 0 and row["muon_lr"] == pytest.approx(row["lr"] * 2) for row in receipt["learning_rates"])
+    assert R.compare_receipt(receipt, spec) == []
+
+
+def test_muon_disabled_in_code_is_stopped_before_step_one(box, monkeypatch) -> None:
+    _without_muon(monkeypatch)
+    with pytest.raises(R.ReceiptMismatch, match="built no Muon tensors"):
+        train_torch.train(_spec(box), box.prep, rec=box.rec)
+    assert _rows(box, "select * from metrics where name like 'loss%'") == []
+    assert _rows(box, "select * from artifacts where kind='checkpoint'") == []
+    assert len(_receipts(box)) == 1  # the evidence comes home with the refusal
+
+
+def test_the_row_the_coordinator_puts_aboard_is_not_proof_of_an_earlier_run(box, monkeypatch) -> None:
+    spec = _spec(box)
+    home = ShipLog(box.path / "home.sqlite", create=True)
+    s2.papers(box.path / "papers.sqlite", spec, run_id(spec), rec=home)
+    aboard = ShipLog(box.path / "papers.sqlite", create=True)
+    assert aboard.get_run(run_id(spec)) is not None
+    assert not train_common.already_sailed(run_id(spec), aboard)
+    _without_muon(monkeypatch)
+    with pytest.raises(R.ReceiptMismatch):
+        train_torch.train(spec, box.prep, rec=aboard)
+
+
+def test_a_run_that_has_trained_is_known_aboard_by_what_the_papers_carry(box) -> None:
+    spec = _spec(box)
+    rid = run_id(spec)
+    home = ShipLog(box.path / "home.sqlite", create=True)
+    home.run({"run_id": rid, "name": spec["name"], "status": "running"})
+    home.artifact(rid, 3, "checkpoint", "step-3")
+    s2.papers(box.path / "papers.sqlite", spec, rid, rec=home)
+    assert train_common.already_sailed(rid, ShipLog(box.path / "papers.sqlite", create=True))
+
+
+def test_an_old_run_with_no_muon_settings_still_resumes(box) -> None:
+    """The flagship's case: adamw+muon named, no settings, already trained. It stays on AdamW, with a warning."""
+    spec = _spec(box, muon=False)
+    rid = run_id(spec)
+    box.rec.run({"run_id": rid, "name": spec["name"], "status": "running", "tokens_seen": 256})
+    with pytest.warns(RuntimeWarning, match="legacy"):
+        out = train_torch.train(spec, box.prep, rec=box.rec)
+    assert out["status"] == "finished"
+    assert _receipts(box)[-1]["optimizers"]["muon"] is None
+    assert _receipts(box)[-1]["legacy_mismatches"]
+
+
+def test_a_new_run_with_no_muon_settings_is_refused(box) -> None:
+    spec = _spec(box, muon=False)
+    box.rec.run({"run_id": run_id(spec), "name": spec["name"], "status": "chartered"})
+    with pytest.raises(ValueError, match="muon"):
+        train_torch.train(spec, box.prep, rec=box.rec)
+
+
+def test_a_launch_row_never_takes_the_old_allowance(box, monkeypatch) -> None:
+    spec = _spec(box, launch=True)
+    box.rec.run({"run_id": LAUNCH_ID, "name": spec["name"], "status": "running", "tokens_seen": 256})
+    _without_muon(monkeypatch)
+    with pytest.raises(R.ReceiptMismatch):
+        train_torch.train(spec, box.prep, rec=box.rec)
+
+
+def test_a_first_checkpoint_without_muon_buffers_is_set_aside(box, monkeypatch) -> None:
+    from nothingup.kernel import checkpoint_guard
+    from nothingup.kernel.step_torch import Muon
+
+    monkeypatch.setattr(Muon, "state_flat", lambda self: {})
+    spec = _spec(box)
+    with pytest.raises(checkpoint_guard.BadCheckpoint, match="no Muon buffers"):
+        train_torch.train(spec, box.prep, rec=box.rec)
+    steps = box.path / "data" / "checkpoints" / run_id(spec)
+    assert sorted(p.name for p in steps.iterdir()) == ["step-3.rejected"]
+    assert _rows(box, "select * from artifacts where kind='checkpoint'") == []
+
+
+def test_a_resume_writes_a_second_receipt_and_both_come_home(box) -> None:
+    spec = _spec(box)
+    rid = run_id(spec)
+    train_torch.train(spec, box.prep, rec=box.rec, stop_after=3)
+    box.rec.run({"run_id": rid, "tokens_seen": 768})
+    train_torch.train(spec, box.prep, rec=box.rec)
+    assert [r["start_step"] for r in _receipts(box)] == [0, 3]
+
+    home = ShipLog(box.path / "home.sqlite", create=True)
+    s2.bring_home(box.path / "ledger.sqlite", rid, leg_start=3, rec=home)
+    came = home.query("select step from artifacts where kind='receipt' order by step", [])
+    assert [r["step"] for r in came] == [0, 3]  # step 3 is the leg's own start, outside `step > 3`
+    s2.bring_home(box.path / "ledger.sqlite", rid, leg_start=3, rec=home)  # folding twice changes nothing
+    assert len(home.query("select * from artifacts where kind='receipt'", [])) == 2
+
+
+def test_a_changed_copy_of_the_spec_is_refused(tmp_path) -> None:
+    copy = tmp_path / "run.yaml"
+    copy.write_text("seed: 42\n")
+    R.verify_shipped_copy(copy)  # nothing was sent with it: nothing to check
+    R.write_file_fingerprint(copy)
+    R.verify_shipped_copy(copy)
+    copy.write_text("seed: 43\n")
+    with pytest.raises(R.ShippedCopyMismatch):
+        R.verify_shipped_copy(copy)
+
+
+def test_the_unread_set_is_scored_with_the_held_out_loss_only(monkeypatch) -> None:
+    from nothingup.kernel import train_mlx
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        train_mlx, "run_evaluators", lambda spec, *a, total=True: seen.append((spec["eval"]["evaluators"], total))
+    )
+    spec = {"eval": {"every_steps": 100, "evaluators": ["bfcl", "when2call"], "sets": ["unread.csv"]}}
+    train_common.score_unread(spec, "r" * 40, 7, None, None, None, lambda *_a: None)
+    assert seen == []  # no launch row: the run reads on its own schedule
+    spec["chartered"] = {"launch_id": "r" * 40}
+    train_common.score_unread(spec, "r" * 40, 7, None, None, None, lambda *_a: None)
+    assert seen == [(["ce_bpb"], False)]
+
+
+def test_a_stage_with_no_unread_set_says_so_once(monkeypatch) -> None:
+    monkeypatch.setenv("NOTHINGUP_SHIP_LOG", "1")
+    lines: list[str] = []
+    spec = {"eval": {"every_steps": 100, "evaluators": [], "sets": []}, "chartered": {"launch_id": "b" * 40}}
+    for step in (3, 6):
+        train_common.score_unread(spec, "b" * 40, step, None, None, None, lines.append)
+    assert len([x for x in lines if "ALERT progress_unscored" in x]) == 1
+
+
+class _LogBox:
+    def __init__(self, text: str):
+        self.text = text
+
+    def sh(self, _cmd, **_kw):
+        return SimpleNamespace(stdout=self.text)
+
+
+def test_the_coordinator_sends_on_what_the_box_says(monkeypatch) -> None:
+    sent: list[tuple] = []
+    monkeypatch.setattr(box_watch.notifier, "alert", lambda msg, **kw: sent.append((kw["kind"], msg)))
+    monkeypatch.setattr(box_watch, "_SENT", {})
+    aboard = _LogBox(
+        "[10:00:00] ALERT checkpoint_overdue: run abc: no checkpoint saved for 21.0 minutes\n"
+        "[10:01:00] ALERT refused: run abc: trainer receipt does not match the launch spec\n"
+    )
+    for _ in range(2):
+        why = box_watch.forward_box_alerts(aboard, "c" * 40, lambda *_a: None)
+    assert why.startswith("run abc: trainer receipt")
+    assert [kind for kind, _ in sent] == ["checkpoint_overdue", "refused"]  # once each
+
+
+def test_home_repeats_the_comparison_against_the_launch_row(box, monkeypatch) -> None:
+    from nothingup.viable import charter_stages
+
+    spec = _spec(box, launch=True)
+    train_torch.train(spec, box.prep, rec=box.rec)
+    sent: list[str] = []
+    monkeypatch.setattr(box_watch.notifier, "alert", lambda msg, **kw: sent.append(kw["kind"]))
+    monkeypatch.setattr(box_watch, "_SENT", {})
+    monkeypatch.setattr(charter_stages, "launch_row", lambda _id: {"spec": spec})
+    assert box_watch.receipt_at_home(box.rec, spec, LAUNCH_ID, {}, lambda *_a: None) == []
+    changed = {**spec, "seed": 7}
+    monkeypatch.setattr(charter_stages, "launch_row", lambda _id: {"spec": changed})
+    assert box_watch.receipt_at_home(box.rec, spec, LAUNCH_ID, {}, lambda *_a: None)
+    assert sent == ["receipt_mismatch"]
+
+
+def test_a_database_without_the_migration_still_takes_a_chartered_spec(monkeypatch) -> None:
+    from nothingup.viable import charter_policy, charter_render, charter_stages
+
+    monkeypatch.setattr(charter_render, "check", lambda _spec: ["rendered and compared"])
+    spec = {"chartered": {"size": "100m", "version": 1}}
+    monkeypatch.setattr(charter_stages, "database_has_launch_rows", lambda: False)
+    assert charter_policy.check_chartered(spec) == ["rendered and compared"]
+    monkeypatch.setattr(charter_stages, "database_has_launch_rows", lambda: True)
+    assert "launch row" in charter_policy.check_chartered(spec)[0]
+
+
+class _Hired:
+    """A box that answers every fit-out step and then ends the trainer with `code`."""
+
+    def __init__(self, code: int, log_text: str = ""):
+        self.code, self.log_text, self.sent, self.env = code, log_text, [], {}
+
+    def __getattr__(self, _name):  # bootstrap, sync_env, put_tar, launch, get, ...
+        return lambda *_a, **_k: None
+
+    def put(self, _root, names, *_a, **_k):
+        self.sent.extend(names)
+
+    def wait_ssh(self, **_k):
+        return 1
+
+    def line_check(self):
+        return 100.0
+
+    def finished(self, _rid):
+        return self.code
+
+    def sh(self, cmd, **_k):
+        return SimpleNamespace(stdout=self.log_text if "ALERT" in cmd else "", returncode=0)
+
+
+@pytest.fixture
+def hire(tmp_path, monkeypatch):
+    """`_sail_one` with the market, the store and the box's checks faked."""
+    from nothingup.viable.s1_operations import charter, sea_trial
+
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
+    nothing = lambda *_a, **_k: None  # noqa: E731
+    for name in ("card_check", "node_check", "kernel_check", "box_trial", "multi_gpu_check"):
+        monkeypatch.setattr(sea_trial, name, nothing)
+    monkeypatch.setattr(sea_trial, "Trial", lambda *_a, **_k: SimpleNamespace(feed=nothing, deadline=None, tps=0))
+    monkeypatch.setattr(sea_trial, "cards_of", lambda _spec: 1)
+    monkeypatch.setattr(sea_trial, "box_log", lambda *_a: "")
+    monkeypatch.setattr(charter, "box_image", lambda _t: ("image", "test"))
+    monkeypatch.setattr(charter, "stage", lambda *_a, **_k: (tmp_path / "stage").mkdir(exist_ok=True) or tmp_path / "stage")
+    for name, value in (("code_carried", []), ("data_cargo", []), ("_size", 0), ("_wire_mb", 0.0)):
+        monkeypatch.setattr(charter, name, lambda *_a, _v=value, **_k: _v)
+    for name in ("_allow_for_cargo", "_carry_compile_cache", "_carry_box_env", "_register_home", "_phase",
+                 "update_at_sea_phase", "_drop_queued_home", "capture_remote_error_tail", "_public_key"):  # fmt: skip
+        monkeypatch.setattr(charter, name, nothing)
+    monkeypatch.setattr(charter.store, "papers_for_box", dict)
+    monkeypatch.setattr(charter.s2, "note", nothing)
+    monkeypatch.setattr(charter.s2, "papers", lambda dst, *_a, **_k: dst.write_bytes(b""))
+    monkeypatch.setattr(charter.s3, "record", lambda _event, **k: k)
+    monkeypatch.setattr(charter, "_release", lambda *_a, **_k: (10.0, True))
+    monkeypatch.setattr(charter, "keep_for", lambda *_a: None)
+    monkeypatch.setattr(charter, "_last_pull", lambda *_a: {"metrics": 1})
+    monkeypatch.setattr(box_watch, "_SENT", {})
+    alerts: list[str] = []
+    monkeypatch.setattr(box_watch.notifier, "alert", lambda _msg, **kw: alerts.append(kw["kind"]))
+    rec = ShipLog(tmp_path / "home.sqlite", create=True)
+
+    def sail(box: _Hired, spec: dict):
+        rid = run_id(spec)
+        rec.run({"run_id": rid, "name": spec["name"], "status": "finished" if box.code == 0 else "running"})
+        vast = SimpleNamespace(
+            hire=lambda *_a, **_k: 1,
+            wait_running=lambda *_a, **_k: {"ssh_host": "h", "ssh_port": 1},
+            show=nothing,
+        )
+        q = {"gpu": "RTX_4090", "dph": 0.5, "offer_id": 1, "hours": 1.0, "cost": 0.5}
+        t = {"image": "image", "overrun": 2.0, "gpus": ["RTX_4090"]}
+        monkeypatch.setattr(charter, "effective_disk_gb", lambda *_a: 10)
+        _, status, *_ = charter._sail_one(
+            spec, None, q, {"start": 0}, t, rid, "commit", rec, vast, lambda _i: box, lambda *_a: None, nothing, 0.0
+        )
+        return status
+
+    return SimpleNamespace(sail=sail, alerts=alerts, rec=rec)
+
+
+def _hired_spec() -> dict:
+    return {"name": "hired", "seed": 1, "model": {"preset": "9m"}, "optim": {"batch_tokens": 8}, "data": {}}
+
+
+def test_a_refusal_on_the_box_is_heard_at_home(hire) -> None:
+    box = _Hired(1, "[10:00:00] ALERT refused: run abc: trainer receipt does not match the launch spec\n")
+    status = hire.sail(box, _hired_spec())
+    assert status.startswith("failed (refused: run abc")
+    assert hire.alerts == ["refused"]
+    assert any(name.endswith(".yaml.sha256") for name in box.sent)  # the fingerprint travelled with the spec
+
+
+def test_a_mismatch_found_at_home_is_not_called_home(hire, monkeypatch) -> None:
+    monkeypatch.setattr(box_watch, "receipt_at_home", lambda *_a: ["seed: differs"])
+    assert hire.sail(_Hired(0), _hired_spec()) == "failed (receipt mismatch)"
+    assert hire.rec.get_run(run_id(_hired_spec()))["status"] == "failed: receipt mismatch"
+
+
+def test_a_good_voyage_still_comes_home(hire) -> None:
+    assert hire.sail(_Hired(0), _hired_spec()) == "home"
+    assert hire.alerts == []
+
+
+def test_a_claim_is_verified_only_by_a_receipt_field_that_agrees(box) -> None:
+    from nothingup.viable import flagship_claims as F
+
+    spec = _spec(box)
+    spec["checkpoint"]["every_minutes"] = 15
+    assert {c["state"] for c in F.claims_of(spec, None)} == {"planned"}
+    train_torch.train(spec, box.prep, rec=box.rec)
+    by_key = {c["key"]: c for c in F.claims_of(spec, _receipts(box)[-1])}
+    assert by_key["optimizer"]["state"] == "verified" and by_key["optimizer"]["value"] == "adamw+muon"
+    assert by_key["checkpoint_minutes"]["state"] == "running"  # the receipt has no field for it
+    assert "receipt_source" not in by_key["checkpoint_minutes"]
+    other = {**spec, "model": {**spec["model"], "layers": 25}}
+    assert {c["key"]: c["state"] for c in F.claims_of(other, _receipts(box)[-1])}["layers"] == "disagrees"
+
+
+def test_a_receipt_is_taken_in_the_phase_the_run_is_in(box) -> None:
+    """With phases, the first one's settings are applied before the receipt, and a resume reads the second's."""
+    spec = _spec(box)
+    spec["phases"] = [
+        {"name": "one", "until_tokens": 768, "schedule": "constant", "lr_scale": 1.0, "mtp_weight": 0.2},
+        {"name": "two", "until_tokens": 1024, "schedule": "constant", "lr_scale": 0.5},
+    ]
+    spec["model"]["mtp"] = 1
+    rid = run_id(spec)
+    train_torch.train(spec, box.prep, rec=box.rec, stop_after=3)
+    box.rec.run({"run_id": rid, "tokens_seen": 768})
+    train_torch.train(spec, box.prep, rec=box.rec)
+    first, second = _receipts(box)
+    assert (first["phase_index"], first["mtp_weight"]) == (0, 0.2)
+    assert (second["phase_index"], second["mtp_weight"]) == (1, 0.3)
+    assert second["learning_rates"][-1]["lr"] == pytest.approx(0.0005)
+
+
+def test_the_whole_receipt_is_compared(box) -> None:
+    spec = _spec(box)
+    spec["eval"] = {"every_steps": 1000, "evaluators": [], "sets": []}
+    train_torch.train(spec, box.prep, rec=box.rec)
+    (receipt,) = _receipts(box)
+    assert R.compare_receipt(receipt, spec) == []
+
+    def why(change) -> str:
+        wrong = json.loads(json.dumps(receipt))
+        change(wrong)
+        return "; ".join(R.compare_receipt(wrong, spec))
+
+    assert "AdamW lr" in why(lambda r: r["optimizers"]["adamw"].update(learning_rate=0.5))
+    assert "AdamW weight_decay" in why(lambda r: r["optimizers"]["adamw"].update(weight_decay=0.0))
+    assert "layers: 1 built" in why(lambda r: r.update(layers=r["layers"][:1]))
+    assert "learning rate" in why(lambda r: r["learning_rates"][-1].update(lr=0.9))
+    laid_out = {**spec, "model": {**spec["model"], "layout": [{"mixer": "deltanet"}, {"mixer": "attention"}]}}
+    assert "layer 0 is" in "; ".join(R.compare_receipt(receipt, laid_out, check_fingerprint=False))
+    planned = {**spec, "eval": {**spec["eval"], "evaluators": ["bfcl"]}}
+    assert "bfcl missing" in "; ".join(R.compare_receipt(receipt, planned, check_fingerprint=False))
+
+
+def test_data_that_changes_between_hires_is_found_at_home(box) -> None:
+    for step, manifest in ((0, "one"), (3, "two")):
+        box.rec.artifact("d" * 40, step, "receipt", "", "", json.dumps({"phase_index": None, "data_manifest_sha256": manifest}))
+    assert box_watch._data_changed(box.rec, "d" * 40)
+
+
+def test_a_setting_no_trainer_reads_is_refused() -> None:
+    from nothingup.kernel.rl_settings import unread_settings
+
+    assert unread_settings({"rl": {"mode": "simpo", "simpo_beta": 2.0, "group_size": 8}}) == [
+        "rl.simpo_beta is set and no trainer reads it"
+    ]
+    assert unread_settings({"rl": {"mode": "grpo"}}) == [] == unread_settings({})
+
+
+def test_the_unread_list_matches_the_code() -> None:
+    """Every `rl` setting is read by a trainer module or is on the list; `verifiers` is a record, not a setting."""
+    import re
+    from pathlib import Path
+
+    from nothingup.kernel import rl_runner
+    from nothingup.kernel.rl_settings import UNREAD_RL_SETTINGS
+    from nothingup.kernel.spec import RLSpec
+
+    kernel = Path(rl_runner.__file__).parent
+    code = "".join((kernel / f).read_text(encoding="utf-8") for f in ("rl_runner.py", "grpo_torch.py", "pocket_rl.py"))
+    read = {f for f in RLSpec.model_fields if re.search(rf"""(\.get\(\s*|\[\s*)["']{f}["']""", code)}
+    assert set(RLSpec.model_fields) - read - {"verifiers"} == set(UNREAD_RL_SETTINGS)
+
+
+def test_an_rl_stage_never_starts_from_random_weights_when_its_parent_is_missing(tmp_path, monkeypatch) -> None:
+    from nothingup.kernel import rl_runner, seed_parent
+
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path))
+    monkeypatch.setattr(seed_parent, "seed_rows", lambda *_a, **_k: {"run_id": "p" * 40})
+    spec = {"seeded_from": {"run": "stage-before"}}
+    assert rl_runner.parent_checkpoint({}, "c" * 40) is None
+    with pytest.raises(LookupError, match="stage-before"):
+        rl_runner.parent_checkpoint(spec, "c" * 40)
+    from nothingup.kernel import train_mlx
+
+    parent = train_mlx.checkpoint_root("p" * 40) / "step-5"
+    parent.mkdir(parents=True)
+    (parent / "state.json").write_text("{}")
+    (parent / "model.safetensors").write_text("")
+    (parent / "optimizer.safetensors").write_text("")  # without it a step is not a usable checkpoint
+    assert rl_runner.parent_checkpoint(spec, "c" * 40) == parent

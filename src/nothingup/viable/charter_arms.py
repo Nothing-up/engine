@@ -163,23 +163,37 @@ def add_arm(size: str, key: str, *, sets: dict[str, Any], proves: list[str] | No
     gate = _gate(specs[0])
     if gate:
         raise ValueError("the gate refuses the spec: " + "; ".join(gate))
+    cap_cols, cap_vals, cap_params = _caps(token_cap, spend_cap)
     with store.session() as s:
         ordinal = (s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_variants where charter = :c"), {"c": S.key_of(size)}).scalar())
         s.execute(
             text(
                 "insert into fleet.charter_variants (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
-                "better, bar, kind, proves, version, delta, seeds, model, base, token_cap, spend_cap) values (:c, :k, :o, 'arm', :name, "
+                f"better, bar, kind, proves, version, delta, seeds, model, base{cap_cols}) values (:c, :k, :o, 'arm', :name, "
                 "cast(:settings as jsonb), :spec, :why, :expect, :rigged, :label, :metric, :better, :bar, :kind, :proves, :v, "
-                "cast(:delta as jsonb), :seeds, :model, :base, :token_cap, :spend_cap)"
+                f"cast(:delta as jsonb), :seeds, :model, :base{cap_vals})"
             ),
             {"c": S.key_of(size), "k": key, "o": ordinal, "name": row["name"], "settings": json.dumps(settings_of(cat, sets)),
              "spec": specs[0]["name"], "why": why, "expect": expect, "rigged": kind == "rigged", "label": label if kind == "rigged" else None,
              "metric": metric if kind == "rigged" else None, "better": better if kind == "rigged" else None,
              "bar": bar if kind == "rigged" else None, "kind": kind, "proves": proves, "v": v, "delta": json.dumps(sets), "seeds": seeds,
-             "model": model, "base": base, "token_cap": token_cap, "spend_cap": spend_cap},
+             "model": model, "base": base, **cap_params},
         )
     written = [(sp["name"], *R.write(sp)) for sp in specs] if write else [(sp["name"], None, False) for sp in specs]
     return {"arm": S.arm(size, key), "specs": written}
+
+
+def _caps(token_cap, spend_cap) -> tuple[str, str, dict]:
+    """The caps' columns, values and parameters. They exist from migration c1h4r7e8n9f0; before it a variant
+    cannot store a cap, and nothing enforces one, which is said."""
+    from nothingup.viable import charter_stages
+
+    if not charter_stages.database_has_launch_rows():
+        if token_cap is not None or spend_cap is not None:
+            print(f"WARNING: this database has not had the charter migration: caps (tokens {token_cap}, ${spend_cap}) "
+                  "are NOT stored or enforced")  # fmt: skip
+        return "", "", {}
+    return ", token_cap, spend_cap", ", :token_cap, :spend_cap", {"token_cap": token_cap, "spend_cap": spend_cap}
 
 
 def _gate(spec: dict) -> list[str]:
@@ -386,18 +400,19 @@ def rebase(size: str, to: int, *, write: bool = True) -> list[dict]:
         delta.pop("run.departures", None)
         row = {"key": key, "name": a["name"], "why": a["why"], "expect": a["expect"], "delta": delta}
         specs = [R.render(size, to, key, sd, cat=cat, values=new_values, delta=delta, arm_row=row) for sd in a["seeds"]]
+        cap_cols, cap_vals, cap_params = _caps(a.get("token_cap"), a.get("spend_cap"))
         with store.session() as s:
             ordinal = s.execute(text("select coalesce(max(ordinal), 0) + 1 from fleet.charter_variants where charter = :c"), {"c": S.key_of(size)}).scalar()
             s.execute(
                 text(
                     "insert into fleet.charter_variants (charter, key, ordinal, role, name, settings, spec, why, expect, rigged, label, metric, "
-                    "better, bar, kind, proves, version, delta, seeds, token_cap, spend_cap) values (:c, :k, :o, 'arm', :name, "
+                    f"better, bar, kind, proves, version, delta, seeds{cap_cols}) values (:c, :k, :o, 'arm', :name, "
                     "cast(:settings as jsonb), :spec, :why, :expect, false, null, null, null, null, 'experiment', :proves, :v, "
-                    "cast(:delta as jsonb), :seeds, :token_cap, :spend_cap)"
+                    f"cast(:delta as jsonb), :seeds{cap_vals})"
                 ),
                 {"c": S.key_of(size), "k": key, "o": ordinal, "name": a["name"], "settings": json.dumps(settings_of(cat, delta)),
                  "spec": specs[0]["name"], "why": a["why"], "expect": a["expect"], "proves": a["proves"], "v": to,
-                 "delta": json.dumps(delta), "seeds": a["seeds"], "token_cap": a.get("token_cap"), "spend_cap": a.get("spend_cap")},
+                 "delta": json.dumps(delta), "seeds": a["seeds"], **cap_params},
             )
         rep["specs"] = [(sp["name"], *R.write(sp)) if write else (sp["name"], None, False) for sp in specs]
         # an arm whose delta now changes a parameter it no longer proves is listed for Justin, not dropped silently

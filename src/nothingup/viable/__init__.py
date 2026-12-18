@@ -81,6 +81,12 @@ def _s2_charter_mod():
     return charter
 
 
+def _alert_fn(msg: str, **kw) -> None:
+    from nothingup.viable.s2_coordination import notifier
+
+    notifier.alert(msg, notify=False, **kw)
+
+
 def _s3_charter_mod():
     from nothingup.viable.s3_control import charter
 
@@ -254,6 +260,7 @@ _protocols.register_hook("ledger_mod", _ledger_mod)
 _protocols.register_hook("readings_mod", _readings_mod)
 _protocols.register_hook("s2_charter_mod", _s2_charter_mod)
 _protocols.register_hook("s3_charter_mod", _s3_charter_mod)
+_protocols.register_hook("alert_fn", _alert_fn)
 _protocols.register_hook("queue_store_mod", _queue_store_mod)
 _protocols.register_hook("fleet_mod", _fleet_mod)
 _protocols.register_hook("coordinated_mod", _coordinated_mod)

@@ -500,10 +500,18 @@ def _cmd_charter(args: argparse.Namespace) -> int:
         print(json.dumps({k: res.get(k) for k in ("run_id", "launch_id", "stage", "variant", "seed", "spec_path", "queued")},
                          indent=2, default=str))
         return 0
+    if action == "claims":
+        from nothingup.viable.flagship_claims import export_claims
+
+        res = export_claims(args.launch_id, args.path)
+        print(json.dumps({k: res[k] for k in ("launch_id", "charter", "state")}, indent=2))
+        return 1 if res["state"] == "disagrees" else 0
     if action == "import-locked":
         from nothingup.viable.charter_stages import import_locked_design
 
-        res = import_locked_design(args.path, size=args.size, label=args.label, note=args.note)
+        res = import_locked_design(
+            args.path, size=args.size, label=args.label, note=args.note, drop_unsupported=args.drop_unsupported
+        )
         print(json.dumps(res, indent=2, default=str))
         return 0
     if action == "attach":
@@ -884,7 +892,17 @@ def build_parser() -> argparse.ArgumentParser:
     s_ci.add_argument("--size", default="100m")
     s_ci.add_argument("--label", default=None)
     s_ci.add_argument("--note", default="")
+    s_ci.add_argument(
+        "--drop-unsupported",
+        action="store_true",
+        help="remove phase settings the data path would discard (named in the draft's note) instead of blocking on them",
+    )
     s_ci.set_defaults(fn=_cmd_charter)
+
+    s_cm = s_charter_sub.add_parser("claims", help="Write the page's claims for a launch row, read from Postgres")
+    s_cm.add_argument("launch_id")
+    s_cm.add_argument("path", help="e.g. nothingup-site/src/data/flagship-claims.json")
+    s_cm.set_defaults(fn=_cmd_charter)
 
     s_coord = sub.add_parser("coordinator", help="Run the S2 queue coordinator daemon against Postgres")
     s_coord.add_argument("--keep", action="store_true", help="Stay running when the queue drains (daemon mode)")

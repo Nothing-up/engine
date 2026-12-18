@@ -71,10 +71,10 @@ def upgrade() -> None:
                 RETURN old;
             END IF;
             IF old.status <> 'draft' THEN
-                -- The only legal change to an approved version is retiring the current version when
-                -- a new one is approved.  Everything else, values included, is an immutable fact.
+                -- An approved version may only move between 'current' and 'retired' (a newer one is approved,
+                -- or an earlier one is taken up again); it never returns to draft.  Everything else is fixed.
                 IF (to_jsonb(new) - 'status') IS DISTINCT FROM (to_jsonb(old) - 'status')
-                   OR (new.status <> old.status AND NOT (old.status = 'current' AND new.status = 'retired')) THEN
+                   OR new.status NOT IN ('current', 'retired') THEN
                     RAISE EXCEPTION 'charter % version % is approved and cannot be edited', old.charter, old.version;
                 END IF;
             END IF;
