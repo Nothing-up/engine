@@ -1,8 +1,8 @@
-"""Canonical fleet lifecycle helpers over `fleet.ship_classes` and `fleet.ship_bases`.
+"""Canonical fleet lifecycle helpers over the ship classes in `fleet.models` and `fleet.ship_bases`.
 
 Consolidates the retired Nov 18 Gen-2 `fleet.bases*` register onto the canonical ship registry:
   `fleet.models` (1:1 `model_key`)
-    <- `fleet.ship_classes` (4 Nothing Up classes)
+    <- the ship-class fields on `fleet.models` (4 Nothing Up classes)
     <- `fleet.ship_bases` (frozen bases with `licence_track` in `('research', 'commercial')`)
     <- `fleet.runs` & `fleet.model_variants` (inheriting monotonic `min(base, run)` `licence_track`)
 """
@@ -282,7 +282,7 @@ def backfill() -> dict[str, Any]:
 
 
 def summary() -> dict[str, Any]:
-    """Return a ground-truth summary of `fleet.ship_classes`, `fleet.ship_bases`, `fleet.ships`, and linked variants."""
+    """Return a ground-truth summary of the ship classes in `fleet.models`, `fleet.ship_bases`, `fleet.ships`, and linked variants."""
     classes = ship_registry.classes()
     by_class = []
     total_bases = 0

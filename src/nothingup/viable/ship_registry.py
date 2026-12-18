@@ -1,7 +1,7 @@
-"""Ship classes and their bases, read from `fleet.ship_classes` / `fleet.ship_bases` (upgraded 7 December).
+"""Ship classes and their bases, read from `fleet.models` / `fleet.ship_bases` (classes folded into models).
 
 Nothing Up's canonical fleet spine:
-  - `fleet.ship_classes`: `ned-kelly-400k`, `ned-kelly-7m`, `edith-cowan`, `fred-emery` (linked 1:1 to `fleet.models`).
+  - `fleet.models` rows of kind 'ship': `ned-kelly-400k`, `ned-kelly-7m`, `edith-cowan`, `fred-emery`.
   - `fleet.ship_bases`: frozen pretrained bases per `(class_id, licence_track)` (`'research'` vs `'commercial'`),
     carrying validated FKs to `library.tokenisers`, `fleet.run_specs`, and `fleet.runs`.
 """
@@ -210,8 +210,10 @@ def _fetch() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             dict(r)
             for r in s.execute(
                 text(
-                    "select id, model_key, title, size, slug, defaults, basis, visibility "
-                    "from fleet.ship_classes order by created_at, id"
+                    "select class_id as id, model_key, name as title, size, class_id as slug, "
+                    "defaults, basis, visibility "
+                    "from fleet.models where kind = 'ship' and class_id is not null "
+                    "order by created_at, class_id"
                 )
             )
             .mappings()
