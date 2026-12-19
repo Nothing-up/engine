@@ -54,6 +54,7 @@ from pathlib import Path
 
 from nothingup.kernel import paths
 from nothingup.viable import coordinated, store
+from nothingup.viable.s2_coordination import proc_table
 from nothingup.viable.s2_coordination.admission import (  # noqa: F401
     MAC_MIN_FREE_GB_LARGE,
     MAC_MIN_FREE_GB_SMALL,
@@ -623,51 +624,49 @@ def queue_deferred_scores(say, tried: set, at_sea_ids: set[str], queued: list[st
         return []
 
 
+_OUTSIDE_VOYAGE_ALERTED = False
+
+
 def outside_voyage() -> bool:
     """A `thorp run`, `thorp eval` or `thorp.train` at sea that this coordinator did not start
     (queue.sh's old wait). The direct `python -m thorp.train` form is caught too: the four manual
     voyages were started that way, so the coordinator did not see them and launched two more over
     them, putting four ships at sea on a two-seat lane (10 November)."""
-    mine = {str(p) for p in _children}
-    for pat in ("thorp run ", "thorp eval ", "thorp.train ", "thorp train "):
-        out = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True).stdout.split()
-        if any(pid not in mine and not _is_child_of_mine(pid) and _local(pid) for pid in out):
+    global _OUTSIDE_VOYAGE_ALERTED
+    try:
+        table = proc_table.read_table()
+    except proc_table.ProcTableUnavailable:
+        # Cannot look: hold the lane rather than start a second voyage, and say
+        # so once, not on every poll.
+        if not _OUTSIDE_VOYAGE_ALERTED:
+            _OUTSIDE_VOYAGE_ALERTED = True
+            alert("S2: could not list processes to check for a voyage started outside the queue; holding the Mac lane")
+        return True
+    _OUTSIDE_VOYAGE_ALERTED = False
+    excluded = proc_table.self_and_ancestors(table, os.getpid())
+    for proc in table.values():
+        if proc.pid in excluded or proc.pid in _children or _is_child_of_mine(proc.pid, table):
+            continue
+        if not _local(proc):
+            continue
+        if any(re.search(pat, proc.command) for pat in ("thorp run ", "thorp eval ", "thorp.train ", "thorp train ")):
             return True
     return False
 
 
-def _local(pid: str) -> bool:
+def _local(proc: proc_table.Proc) -> bool:
     """A voyage on this Mac, not the line a charter sends to a hired box over ssh (8 November, 14:22: the parity
     voyage's `ssh ... thorp run ...` held the Mac lane in port for an hour), nor a shell that only names it."""
-    try:
-        cmd = subprocess.run(
-            ["ps", "-o", "command=", "-p", pid], capture_output=True, text=True
-        ).stdout.strip()
-    except (PermissionError, FileNotFoundError, OSError):
-        return True  # cannot inspect the process list (a sandbox that blocks ps): treat it as local and stay safe
-    first = cmd.split(" ", 1)[0].rsplit("/", 1)[-1] if cmd else ""
-    return bool(cmd) and first not in ("ssh", "rsync", "scp", "sh", "zsh", "bash")
+    first = proc.command.split(" ", 1)[0].rsplit("/", 1)[-1] if proc.command else ""
+    return bool(proc.command) and first not in ("ssh", "rsync", "scp", "sh", "zsh", "bash")
 
 
 _children: set[int] = set()
 
 
-def _is_child_of_mine(pid: str) -> bool:
+def _is_child_of_mine(pid: int, table: dict[int, proc_table.Proc]) -> bool:
     """True when the process descends from one this coordinator started (uv runs thorp as a child)."""
-    seen = 0
-    p = pid
-    while p and p not in ("0", "1") and seen < 8:
-        if int(p) in _children:
-            return True
-        try:
-            p = subprocess.run(
-                ["ps", "-o", "ppid=", "-p", p], capture_output=True, text=True
-            ).stdout.strip()
-        except (PermissionError, FileNotFoundError, OSError):
-            return False  # cannot walk the tree: do not claim it as ours
-
-        seen += 1
-    return False
+    return bool(proc_table.self_and_ancestors(table, pid) & _children)
 
 
 _GATE_CACHE: dict[tuple, str | None] = {}

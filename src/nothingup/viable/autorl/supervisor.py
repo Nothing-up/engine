@@ -21,8 +21,8 @@ ledger. Each link is a record, and `lineage` reads the chain back out of the cha
 from __future__ import annotations
 
 import json
+import os
 import re
-import subprocess
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -31,6 +31,7 @@ from nothingup.viable import charter_render as R
 from nothingup.viable import charter_store as S
 from nothingup.viable.autorl.perceptors import Signal
 from nothingup.viable.autorl.stream import RunStream
+from nothingup.viable.s2_coordination import proc_table
 
 # ---------------------------------------------------------------- the candidates
 # One delta per fault kind, read off the current values so an arm is a change from where the ship is, not a
@@ -332,15 +333,18 @@ def act(
     return out
 
 
-def stop_run(run_id: str, *, pgrep=subprocess.run, kill=None) -> int:
+def stop_run(run_id: str, *, kill=None) -> int:
     """SIGTERM the process sailing this run, found by its run id in the command line.
 
     The trainer turns SIGTERM into a checkpoint and a stop (`train.stoppable`), which is the only live control it
     has. The caller waits for the ledger to show the run stopped before adding the arm: an arm grown from a
     checkpoint the voyage has not written yet would seed from the wrong step.
     """
-    found = pgrep(["pgrep", "-f", run_id], capture_output=True, text=True)
-    pids = [int(x) for x in (found.stdout or "").split() if x.strip().isdigit()]
+    # ProcTableUnavailable propagates: not being able to look is not the same
+    # as the voyage having already stopped.
+    table = proc_table.read_table()
+    excluded = proc_table.self_and_ancestors(table, os.getpid())
+    pids = sorted(proc.pid for proc in table.values() if proc.pid not in excluded and run_id in proc.command)
     if not pids:
         raise LookupError(f"no process is sailing {run_id[:8]}: the voyage has already stopped")
     for pid in pids:
@@ -348,7 +352,6 @@ def stop_run(run_id: str, *, pgrep=subprocess.run, kill=None) -> int:
             if kill is not None:
                 kill(pid)
                 continue
-            import os
             import signal
 
             os.kill(pid, signal.SIGTERM)

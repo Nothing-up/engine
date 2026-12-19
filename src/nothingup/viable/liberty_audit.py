@@ -14,6 +14,7 @@ import time
 
 from nothingup.kernel import paths
 from nothingup.viable.liberty_policy_checks import _named_fitout
+from nothingup.viable.s2_coordination import proc_table
 
 
 def _lm():
@@ -231,11 +232,15 @@ def expedition_states() -> dict[str, str]:
 def _sailing_without_helm(name: str) -> bool:
     """A voyage launched before the helm existed (16:35) is at sea without holding it: its process is
     alive. Not lost, and S2 lets it come home."""
-    import subprocess
-
-    out = subprocess.run(["pgrep", "-f", f"thorp run .*{name}"], capture_output=True, text=True)
-    if out.stdout.strip():
-        return True
+    try:
+        table = proc_table.read_table()
+    except proc_table.ProcTableUnavailable:
+        table = None  # cannot look: go on to the hired-GPU check below
+    if table is not None:
+        excluded = proc_table.self_and_ancestors(table, os.getpid())
+        pattern = re.compile(rf"thorp run .*{re.escape(name)}")
+        if any(proc.pid not in excluded and pattern.search(proc.command) for proc in table.values()):
+            return True
     with contextlib.suppress(
         Exception
     ):  # at sea on a hired GPU (the charter): it never takes this Mac's helm
