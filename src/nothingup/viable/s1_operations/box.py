@@ -184,6 +184,11 @@ class CardBusy(NeverBoarded):
 
 
 
+class RefusedHire(NeverBoarded):
+    """Vast.ai refused the hire but made an instance (`vast.HireRefused`, already released): the host is set aside and
+    the charter hires another. The market's cheapest offer is picked again otherwise, and refuses again."""
+
+
 class OfferGone(RuntimeError):
     """Vast.ai refused the hire because the offer is no longer there: nothing was hired."""
 
