@@ -126,6 +126,46 @@ def test_receipt_reads_the_live_build_and_matches_the_spec() -> None:
     assert R.compare_receipt(rec, _spec()) == []
 
 
+def _at_cooldown(adamw_lr=None, muon_lr=None):
+    """A receipt written where the second phase starts, after the schedule has moved both rates."""
+    from nothingup.kernel import curriculum
+
+    spec = _spec()
+    spec["phases"] = [
+        {"name": "main", "until_frac": 0.8, "lr_scale": [1.0, 0.85], "schedule": "linear"},
+        {"name": "cooldown", "until_frac": 1.0, "lr_scale": [0.85, 0.0], "schedule": "linear"},
+    ]
+    ctrl = curriculum.CurriculumController.from_spec(spec, total_steps=10, tokens_per_step=1024)
+
+    def lr_fn(step):
+        return train_common.scheduled_lr(spec["optim"], ctrl, step, 10)
+
+    opt, muon, at = AdamW(), Muon(), 8
+    opt.learning_rate = lr_fn(at - 1) if adamw_lr is None else adamw_lr
+    muon.learning_rate = lr_fn(at - 1) * (0.02 / 3e-4) if muon_lr is None else muon_lr
+    rec = R.build_receipt(
+        spec, model=_Model(), master={"layers.0.w": _Param("float32")}, opt=opt, muon=muon, muon_keys={"layers.0.w"},
+        stream=SimpleNamespace(total_steps=10, manifest={"sha256": "abc"}), lr_fn=lr_fn, total_steps=10, start_step=at,
+        phase_index=1, boundaries=(at,), stream_steps=10, tokens_per_step=1024,
+    )  # fmt: skip
+    return rec, spec
+
+
+def test_a_receipt_at_a_phase_change_takes_the_rate_the_schedule_moved_to() -> None:
+    rec, spec = _at_cooldown()
+    assert rec["optimizers"]["adamw"]["learning_rate"] != spec["optim"]["lr"]  # the schedule has moved it
+    assert R.compare_receipt(rec, spec) == []
+    rec, spec = _at_cooldown(adamw_lr=3e-4, muon_lr=0.02)  # a resume there: the optimisers as they were built
+    assert R.compare_receipt(rec, spec) == []
+
+
+def test_a_receipt_at_a_phase_change_still_stops_a_wrong_rate() -> None:
+    rec, spec = _at_cooldown(adamw_lr=1e-4)
+    assert any("AdamW lr" in p for p in R.compare_receipt(rec, spec))
+    rec, spec = _at_cooldown(muon_lr=0.01)
+    assert any("Muon lr" in p for p in R.compare_receipt(rec, spec))
+
+
 def test_receipt_stops_muon_present_in_spec_but_not_built() -> None:
     rec = _live(muon=False)
     problems = R.compare_receipt(rec, _spec())

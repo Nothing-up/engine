@@ -344,7 +344,8 @@ def build_receipt(
         live = _live_settings(muon, ("learning_rate", "momentum", "weight_decay", "decoupled_wd", "rms_match"))
         optimizers["muon"].update(live)
         if live.get("learning_rate") is not None and o.get("lr"):
-            muon_ratio = float(live["learning_rate"]) / float(o["lr"])
+            # both rates move together with the schedule, so their ratio is the same whenever it is read
+            muon_ratio = float(live["learning_rate"]) / float(optimizers["adamw"].get("learning_rate") or o["lr"])
     warmup = int(o.get("warmup_steps") or 0)
     return {
         "version": 2,
@@ -429,7 +430,8 @@ def compare_receipt(receipt: dict, spec: dict, *, check_fingerprint: bool = True
             for key, live_key in (("lr", "learning_rate"), ("momentum", "momentum"), ("weight_decay", "weight_decay"),
                                   ("decoupled_wd", "decoupled_wd"), ("rms_match", "rms_match")):  # fmt: skip
                 want = exp["muon"].get(key)
-                if want is not None and muon.get(live_key) != want:
+                ok = muon.get(live_key) == want or (key == "lr" and _rate_is_scheduled(muon.get(live_key), want, receipt, spec))
+                if want is not None and not ok:
                     out.append(f"optimizer: Muon {key} is {muon.get(live_key)!r}, spec says {want!r}")
     elif muon is not None or muon_tensors > 0:
         out.append("optimizer: the live trainer built Muon tensors but the spec names AdamW only")
@@ -457,6 +459,8 @@ def compare_receipt(receipt: dict, spec: dict, *, check_fingerprint: bool = True
     for key, live_key in (("lr", "learning_rate"), ("weight_decay", "weight_decay")):
         want, got = (spec.get("optim") or {}).get(key), adamw.get(live_key)
         if want is not None and got is not None and float(got) != float(want):
+            if key == "lr" and not rl and _rate_is_scheduled(got, want, receipt, spec):
+                continue
             out.append(f"optimizer: AdamW {key} is {got!r}, spec says {want!r}")
     out += _layer_problems(receipt, spec)
     out += [] if rl else _rate_problems(receipt, spec)
@@ -487,6 +491,34 @@ def _layer_problems(receipt: dict, spec: dict) -> list[str]:
         else:
             out.append(f"layers: {len(got)} built, the layout names {len(want)}")
     return out
+
+
+def _rate_is_scheduled(got: Any, base: Any, receipt: dict, spec: dict) -> bool:
+    """Whether a live rate that is not the recipe's starting one is where the recipe's schedule had moved it.
+
+    The trainer sets the rate before every step, so a receipt written at a phase change (or after a resume) reads
+    the step before's. 19 December: that was compared with `optim.lr` and stopped two voyages at their cooldown."""
+    from nothingup.kernel import curriculum, train_common
+
+    o, at = spec.get("optim") or {}, int(receipt.get("start_step") or 0)
+    if got is None or base is None or not o.get("lr") or at <= 0 or "total_steps" not in receipt:
+        return False
+    try:
+        ctrl = None
+        if spec.get("phases"):
+            ctrl = curriculum.CurriculumController.from_spec(
+                spec, total_steps=receipt["stream_steps"], tokens_per_step=receipt.get("tokens_per_step")
+            )
+        scale = float(base) / float(o["lr"])
+        return any(
+            math.isclose(
+                float(got), scale * float(train_common.scheduled_lr(o, ctrl, step, receipt["total_steps"])),
+                rel_tol=1e-6, abs_tol=1e-12,
+            )
+            for step in (at - 1, at)
+        )  # fmt: skip
+    except Exception:  # noqa: BLE001 - a schedule that cannot be worked out confirms nothing
+        return False
 
 
 def _rate_problems(receipt: dict, spec: dict) -> list[str]:
