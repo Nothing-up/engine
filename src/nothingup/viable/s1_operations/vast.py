@@ -50,6 +50,16 @@ class VastUnreachable(VastError):
     accepted it, so the caller must look for what it made; for a DELETE or a GET it may simply be sent again."""
 
 
+class HireRefused(VastError):
+    """Vast.ai answered a hire with `success: false` and yet made an instance (`new_contract`): it bills under the run's
+    label though no voyage holds it. `instance` is that instance, `asked` when it was asked for, and `released` whether
+    `Vast.hire` has already let it go (20 December: five of these were left billing, one machine refusing four times)."""
+
+    def __init__(self, message: str, instance: int, asked: float, released: bool):
+        super().__init__(message)
+        self.instance, self.asked, self.released = instance, asked, released
+
+
 API_FAULT = "Vast API unreachable"  # what a release row says when no host was seen to fail
 
 
@@ -260,7 +270,16 @@ class Vast:
                 + (f"; released instance(s) {gone} that carried its label" if gone else "")
             ) from e
         if not res.get("success") or not res.get("new_contract"):
-            raise VastError(f"hire of offer {offer_id} refused: {json.dumps(res)[:300]}")
+            said = f"hire of offer {offer_id} refused: {json.dumps(without_secrets(res))[:300]}"
+            if not res.get("new_contract"):
+                raise VastError(said)
+            made = int(res["new_contract"])  # refused, and made all the same: it bills until it is released
+            try:
+                self.release(made)
+            except Exception as e:  # noqa: BLE001 - the refusal is what is raised; this is told with it
+                raise HireRefused(f"{said}; RELEASE FAILED for the instance it made, {made} ({type(e).__name__}): "
+                                  "thorp charter audit --release-orphans", made, asked, False) from e  # fmt: skip
+            raise HireRefused(f"{said}; released the instance it made, {made}", made, asked, True)
         self._held.add(int(res["new_contract"]))
         return int(res["new_contract"])
 
@@ -478,6 +497,11 @@ def country_code(geolocation) -> str:
     upper-cased; empty when the offer gives none."""
     g = str(geolocation or "").strip()
     return g.rsplit(",", 1)[-1].strip().upper() if g else ""
+
+
+def without_secrets(res: dict) -> dict:
+    """An answer fit for a log: a hire's carries the instance's own API key (`instance_api_key`)."""
+    return {k: v for k, v in res.items() if not any(w in str(k).lower() for w in ("key", "token", "secret"))}
 
 
 def avoided(o: dict, avoid) -> bool:

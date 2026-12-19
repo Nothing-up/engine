@@ -78,6 +78,7 @@ from nothingup.viable.s1_operations.box import (  # noqa: F401
     CardBusy,
     NeverBoarded,
     OfferGone,
+    RefusedHire,
     SlowHost,
     SlowLine,
     env_words,
@@ -88,6 +89,7 @@ from nothingup.viable.s1_operations.box import (  # noqa: F401
 from nothingup.viable.s1_operations.preemption import Preempted  # noqa: E402  (it imports this module only inside its functions)
 from nothingup.viable.s1_operations.vast import (
     API_FAULT,
+    HireRefused,
     HostCannotRun,
     NoKey,
     Vast,  # noqa: F401  (re-exported: the coordinator's orphan check and the S3* sweep build their client from `charter.Vast`)
@@ -608,6 +610,14 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                     raise
                 avoid |= avoid_keys(q.get("offer_id"), None, prov(q))
                 why = "the last offer was taken"
+            except RefusedHire as e:
+                # refused, though an instance was made (and released): the host, as with a box that never boarded
+                never_boarded, last = never_boarded + 1, e
+                log(f"charter: {e}")
+                if never_boarded > rehires:
+                    raise
+                avoid |= avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q))
+                why = f"the last host refused the hire ({never_boarded} of {rehires + 1})"
             else:
                 if failure is None:
                     break
@@ -723,11 +733,30 @@ def bid_words(q: dict) -> dict:
     return {"price": float(q["bid_price"])} if q.get("bid_price") is not None else {}
 
 
+def _record_refused(e: HireRefused, q: dict, rid: str, spec: dict, p: dict, commit: str, log) -> None:
+    """A refused hire that made an instance, put on the spend log as a hire that died in `provision`: its cost is counted,
+    and `avoided_now` sets its offer and machine aside for the next `sail` too. One not yet released keeps an open hire, so
+    the audit finds it. Never raises: the refusal is the failure to tell."""
+    try:
+        hire = s3.record("hired", instance=e.instance, run_id=rid, name=spec.get("name"), gpu=q["gpu"], dph=q["dph"],
+                         preset=(spec.get("model") or {}).get("preset"), start_step=p["start"], offer=q["offer_id"],
+                         machine_id=q.get("machine_id"), storage_dph=q.get("storage_dph"), started=e.asked, quote=q["cost"],
+                         quote_hours=q["hours"], commit=commit, offer_type=q.get("offer_type") or "on-demand", provider=prov(q))  # fmt: skip
+        if e.released:
+            ended = time.time()
+            s3.record("released", instance=e.instance, run_id=rid, gpu=q["gpu"], dph=q["dph"], started=e.asked, ended=ended,
+                      cost=s3.cost_of(hire, ended), status="refused hire", failed_in="provision", provider=prov(q))  # fmt: skip
+    except Exception as err:  # noqa: BLE001
+        log(f"charter: the refused hire of instance {e.instance} could not be recorded ({err!r})")
+
+
 def _hire_rival(vast, rival: dict, image: str, t: dict, rid: str, spec: dict, p: dict, commit: str, key, log) -> dict | None:
     """The hedge's second hire, on the record as the first is; None when it could not be hired (nothing is spent)."""
     try:
         instance = vast.hire(rival["offer_id"], image, effective_disk_gb(t, spec), LABEL + rid, **bid_words(rival))
     except VastError as e:
+        if isinstance(e, HireRefused):
+            _record_refused(e, rival, rid, spec, p, commit, log)
         log(f"charter: the hedge's second offer {rival['offer_id']} could not be hired ({e}); one box it is")
         return None
     # 18 November (the audit): the rival is hired before anything is on record, and the caller only learns of it from
@@ -844,6 +873,9 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
         except VastError as e:
             if offer_gone(e):
                 raise OfferGone(str(e)) from e
+            if isinstance(e, HireRefused):
+                _record_refused(e, q, rid, spec, p, commit, log)
+                raise RefusedHire(str(e)) from e
             raise
     # the instance is on record against its run from here: in the voyage's own log (a file) and then in
     # S3's spend log, with all `attach` needs to take the ship up again (the step it set out from, the
