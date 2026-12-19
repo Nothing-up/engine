@@ -240,7 +240,7 @@ def phase_stream_kind(spec: dict) -> str:
         remote = ref.startswith(("hf://", "az://", "s3://", "file://")) or (
             not paths.resolve(ref).exists() and bool(shard_store_uri)
         )
-        return "rolling" if remote else "local_megashard"
+        return "rolling_single" if remote else "local_megashard"
     if d.get("stages"):
         return "rows" if d.get("mix") == "rows" else "staged"
     return "plain"
@@ -249,6 +249,7 @@ def phase_stream_kind(spec: dict) -> str:
 PHASE_STREAM_CAPABILITIES: dict[str, set[str]] = {
     # supported by the class's reconfigure; context and batch_tokens fold into "context"/"batch_tokens"
     "rolling": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "short_replay_frac"},
+    "rolling_single": set(),  # one remote pack: RollingMegashardStream has no reconfigure (the mixed one above has)
     "local_mixed": {"context", "batch_tokens", "weights", "min_span_tokens", "max_span_tokens", "atomic_pack"},
     "local_megashard": set(),  # MegashardStream has no reconfigure
     "plain": {"context", "batch_tokens"},

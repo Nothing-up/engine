@@ -157,6 +157,7 @@ def voyage(monkeypatch):
     monkeypatch.setattr(charter, "_close", lambda *_a, **_k: {"status": "home"})
     for name in ("gate", "passport_at_home", "_warm_for", "expected_words", "data_cargo", "class_of"):
         monkeypatch.setattr(charter, name, nothing)
+    monkeypatch.setattr(charter, "cap_left", lambda _rid: None)
     monkeypatch.setattr(charter, "vram_of", lambda *_a: 32.0)
     monkeypatch.setattr(charter.coordinated, "require", nothing)
     monkeypatch.setattr(charter.ckpt_home, "fetch_home", nothing)
