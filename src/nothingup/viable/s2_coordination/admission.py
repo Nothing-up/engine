@@ -71,6 +71,12 @@ def local_gpu_busy(ln=None, *, ollama=ollama_loaded, avail_gb=mac_available_gb) 
     """Read-only admission check for the local Mac lane (25 November): yield politely when Ollama has a model
     loaded in VRAM (e.g. Inkling local testing) or when unified memory is below the job's floor, so S2 never
     collides with interactive local GPU work. Set `NOTHINGUP_OLLAMA_YIELD=0` to disable."""
+    if getattr(ln, "lane", None) == "mac" and sys.platform != "darwin":
+        # The Mac lane only sails on a Mac; a coordinator on Linux (e.g. the
+        # cloud container) must not start its lines inside its own container.
+        # This is not about sharing the GPU with Ollama, so it holds even
+        # when NOTHINGUP_OLLAMA_YIELD=0.
+        return f"mac lane on a non-Mac ({sys.platform}) — holding the Mac lane"
     if os.environ.get("NOTHINGUP_OLLAMA_YIELD") == "0":
         return None
     loaded = ollama()
