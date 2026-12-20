@@ -36,7 +36,7 @@ from nothingup.eval.evaluators.samples import greedy
 from nothingup.eval.evaluators.tools import asked, spread
 
 # the definition's version (27 November): bump on any change to what is read or how it is scored
-VERSION = 2  # 18 December 2026: `bfcl/single_turn` needs all six splits
+VERSION = 3  # 21 December 2026: bare-JSON body support in bfcl.parse_call after _calls_in strips <tool_call> tags
 
 MAX_NEW = 160
 
@@ -66,7 +66,11 @@ def ask(model, tok, ids: list[int], context: int, max_new: int, parallel: int, s
         text += piece
         left -= len(out)
         last = text.rsplit(turns.CALL, 1)
-        pending = len(last) == 2 and not any(m in last[1] for m in ("<answer>", "<end>", turns.RESULT))
+        pending = (
+            len(last) == 2
+            and turns.CALL_CLOSE in last[1]
+            and not any(m in last[1] for m in ("<answer>", "<end>", turns.RESULT))
+        )
         if not pending or left <= 8 or rounds == 1:
             break
         text += turns.RESULT + "done"
