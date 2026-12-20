@@ -275,7 +275,7 @@ def main(argv: list[str]) -> int:
         from nothingup.kernel import compile_cache
 
         compile_cache.load(lambda *_a: None)  # the last box's graphs (NOTHINGUP_COMPILE_CACHE): the spec's own pass size compiles once
-    cards = max(1, int(spec.get("cards") or 1))
+    cards = max(1, int(os.environ.get("NOTHINGUP_TRIAL_CARDS") or spec.get("cards") or 1))
     from nothingup.kernel import execution
 
     defer_gen = execution.resolve_execution_profile(spec, world_size=cards).defer_generative_evals

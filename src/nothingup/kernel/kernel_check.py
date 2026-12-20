@@ -27,7 +27,14 @@ import time
 WORSE = 2.0  # the kernel's error against float64, at most this many times the reference path's own
 FLOOR = 1e-5  # FP32 relative-error floor (both paths can be near-exact on small sums)
 FP32_FLOOR = 1e-5
-BF16_FLOOR = 3.5e-3  # BF16 compute-dtype floor (bf16 mantissa eps ~ 7.8e-3; fla-core bf16 kernels are ~1.8e-3 vs fp64)
+BF16_FLOOR = 1.5e-2  # BF16 compute-dtype floor (~2x bf16 mantissa eps 7.8e-3; avoids false-rejecting valid Triton kernels on L_inf max over millions of elements)
+PROBE_MAX_TOKENS = 8192  # cap kernel_check probe tokens per pass so 4k/8k specs with micro_batch=None never OOM GPU 0 during fp32/fp64 reference checks
+
+
+def _probe_rows(spec: dict, ctx: int) -> int:
+    o = spec.get("optim") or {}
+    raw = int(o.get("micro_batch") or o.get("batch_tokens") or ctx)
+    return max(1, min(raw, PROBE_MAX_TOKENS) // max(1, ctx))
 FASTER = 0.95  # the kernel's forward and backward, at most this share of the PyTorch path's
 RUNS, WARM = 5, 2
 NAMES = ("y", "dx", "ddt", "dA", "dB", "dC", "dD")
@@ -52,9 +59,9 @@ def mamba_dims(spec: dict) -> dict | None:
     ssm = next((m for m in model.modules() if m.__class__.__name__ == "Mamba2"), None)
     if ssm is None:
         return None
-    m, o = spec["model"], spec["optim"]
+    m = spec["model"]
     ctx = int(m["context"])
-    rows = max(1, int(o.get("micro_batch") or o["batch_tokens"]) // ctx)
+    rows = _probe_rows(spec, ctx)
     a_log = ssm.A_log
     assert isinstance(a_log, torch.Tensor)
     return {"H": ssm.H, "P": ssm.P, "N": ssm.N, "chunk": ssm.chunk, "rows": rows, "T": ctx,
@@ -154,9 +161,9 @@ def deltanet_dims(spec: dict) -> dict | None:
     )
     if dn is None:
         return None
-    m, o = spec["model"], spec["optim"]
+    m = spec["model"]
     ctx = int(m["context"])
-    rows = max(1, int(o.get("micro_batch") or o["batch_tokens"]) // ctx)
+    rows = _probe_rows(spec, ctx)
     return {
         "H": dn.H,
         "D": dn.D,

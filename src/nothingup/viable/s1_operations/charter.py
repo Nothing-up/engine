@@ -1131,7 +1131,9 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 dph=hire["dph"],
             )
             log(f"charter: {spec.get('name')} is at sea on instance {instance}")
-            deadline = time.time() + q["hours"] * float(t["overrun"]) * 3600
+            # Floor voyage deadline at 60 min so short smoke/SFT/RL voyages aren't killed during cold torch.compile;
+            # spend_cap still strictly caps `deadline` via `latest` immediately below.
+            deadline = time.time() + max(q["hours"] * float(t["overrun"]) * 3600, 3600.0)
             left = None
             with contextlib.suppress(Exception):  # read strictly before the hire; a ship at sea is not lost to a store that blinks
                 left = cap_left(rid)

@@ -625,7 +625,8 @@ def box_trial(box, rid: str, spec: dict, q: dict, rec, hire: dict | None = None,
     else the best voyage at sea. `refuse_slow` False (the charter's last hire) keeps a slow box, and says so."""
     from nothingup.viable.s1_operations.charter import SlowHost
 
-    got = _run_pass_trial(box, rid, spec, log)
+    hired_cards = max(1, int(q.get("cards") or spec.get("cards") or 1))
+    got = _run_pass_trial(box, rid, spec, log, cards=hired_cards)
     if not got:
         return None
     tps = got.get("tokens_per_s")
@@ -649,7 +650,7 @@ def box_trial(box, rid: str, spec: dict, q: dict, rec, hire: dict | None = None,
                 raise SlowHost(f"its box trial read {tps:,.0f} tokens/s, under {slow_at():.0%} of {ref[0]:,.0f} ({ref[1]})")
             line += f": slow (under {slow_at():.0%}), kept: it is the last hire the charter may make"
         log(line)
-    return _micro_of(got, spec)
+    return _micro_of(got, spec, cards=hired_cards)
 
 
 # ---------------------------------------------------------------- the kernels, before the cargo
@@ -775,7 +776,7 @@ def node_check(box, rid: str, spec: dict, log=print) -> str:
 # ---------------------------------------------------------------- the pass trial (item 4), run on the box
 
 
-def _micro_of(got: dict, spec: dict) -> int | None:
+def _micro_of(got: dict, spec: dict, cards: int | None = None) -> int | None:
     choice = got.get("choice")
     if not choice:
         return None
@@ -784,20 +785,20 @@ def _micro_of(got: dict, spec: dict) -> int | None:
         return int(choice) if int(choice) != int(spec_micro) else None
     # Spec omitted micro_batch (defaulting to 1-pass = per-card batch_tokens): still honour pass_trial's split
     # when 1-pass exceeded VRAM headroom or OOM'd on this card.
-    cards = max(1, int(spec.get("cards") or 1))
+    n_cards = max(1, int(cards or spec.get("cards") or 1))
     bt = int((spec.get("optim") or {}).get("batch_tokens") or 0)
-    per_card = bt // cards if bt else 0
+    per_card = bt // n_cards if bt else 0
     return int(choice) if (per_card and int(choice) < per_card) else None
 
 
-def pass_trial(box, rid: str, spec: dict, log=print) -> int | None:
+def pass_trial(box, rid: str, spec: dict, log=print, cards: int | None = None) -> int | None:
     """The tokens one pass should read on this box (`thorp/pass_trial.py`, run on it before the voyage), or None to
     keep the spec's. NOTHINGUP_PASS_TRIAL=0 skips it."""
-    got = _run_pass_trial(box, rid, spec, log)
-    return _micro_of(got, spec) if got else None
+    got = _run_pass_trial(box, rid, spec, log, cards=cards)
+    return _micro_of(got, spec, cards=cards) if got else None
 
 
-def _run_pass_trial(box, rid: str, spec: dict, log=print) -> dict | None:
+def _run_pass_trial(box, rid: str, spec: dict, log=print, cards: int | None = None) -> dict | None:
     """The pass trial's JSON line from the box, or None (skipped, or it failed: the voyage keeps its spec's passes)."""
     from nothingup.viable.s1_operations.charter import REMOTE
 
@@ -806,7 +807,8 @@ def _run_pass_trial(box, rid: str, spec: dict, log=print) -> dict | None:
     from nothingup.viable.s1_operations.charter import env_words, group_flags
 
     eager_env = "NOTHINGUP_PASS_TRIAL_EAGER=1 " if "NOTHINGUP_PASS_TRIAL_EAGER" not in (getattr(box, "env", None) or {}) else ""
-    env_str = f"NOTHINGUP_DEVICE=cuda {eager_env}{env_words(getattr(box, 'env', None))}".strip()
+    cards_env = f"NOTHINGUP_TRIAL_CARDS={int(cards)} " if cards and int(cards) > 1 else ""
+    env_str = f"NOTHINGUP_DEVICE=cuda {eager_env}{cards_env}{env_words(getattr(box, 'env', None))}".strip()
     cmd = (
         f"cd {REMOTE}; export {env_str}; "
         f"if [ -x {REMOTE}/.venv/bin/python ]; then "
