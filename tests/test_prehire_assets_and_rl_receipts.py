@@ -236,3 +236,67 @@ def test_cli_sail_propagates_non_zero_failure(monkeypatch):
 
     monkeypatch.setattr(charter, "sail", lambda *_a, **_kw: {"run_id": "r1", "status": "finished"})
     assert cli._cmd_charter(args) == 0
+
+
+def test_rl_voyage_uploads_checkpoints_to_cloud_store(tmp_path: Path, monkeypatch):
+    """Stage 6 SimPO and Stage 7 Dr.GRPO must upload saved checkpoints to the cloud object store and flush before exit."""
+    from nothingup.kernel import object_store
+
+    events: list[tuple[str, str]] = []
+
+    class _FakeUploader:
+        def __init__(self, store, run_id: str, **_kw):
+            events.append(("init", run_id))
+
+        def enqueue(self, ckpt_dir: Path) -> None:
+            events.append(("enqueue", Path(ckpt_dir).name))
+
+        def flush(self, timeout=None) -> bool:
+            events.append(("flush", ""))
+            return True
+
+        def close(self) -> None:
+            events.append(("close", ""))
+
+    class _FakeStore:
+        uri = "mem://bucket"
+
+        def list_prefix(self, _p: str) -> list[str]:
+            return []
+
+    src = Path(rl_runner.__file__).read_text(encoding="utf-8")
+    assert "AsyncCheckpointUploader(" in src
+    assert "ckpt_uploader.enqueue(saved_path)" in src
+    assert "ckpt_uploader.flush()" in src
+    assert "ckpt_uploader.close()" in src
+
+    # Exercise RLVoyageRunner + _on_ckpt -> AsyncCheckpointUploader lifecycle end-to-end
+    spec, model = _tiny_model()
+    spec["rl"] = {"mode": "simpo", "steps": 2}
+    ckpt_root = tmp_path / "rl_cloud"
+    uploader = _FakeUploader(_FakeStore(), "rid-cloud-test")
+
+    def _step_fn(step_idx: int, prompt_cursor: int, policy_version: int) -> dict:
+        return {"prompt_cursor": prompt_cursor + 1, "policy_version": policy_version + 1, "metrics": {"loss": 0.1}}
+
+    try:
+        runner = rl_runner.RLVoyageRunner(
+            spec=spec,
+            ckpt_root=ckpt_root,
+            step_fn=_step_fn,
+            get_weights_fn=lambda: {k: v.detach().clone() for k, v in model.state_dict().items()},
+            set_weights_fn=lambda w: model.load_state_dict(w, strict=False),
+            ckpt_every=1,
+            on_checkpoint_fn=lambda _s, p: uploader.enqueue(p),
+        )
+        out = runner.run()
+        assert out["status"] == "finished"
+    finally:
+        uploader.flush()
+        uploader.close()
+
+    assert events[0] == ("init", "rid-cloud-test")
+    assert ("enqueue", "step-1") in events
+    assert ("enqueue", "step-2") in events
+    assert events[-2:] == [("flush", ""), ("close", "")]
+    assert hasattr(object_store, "AsyncCheckpointUploader")

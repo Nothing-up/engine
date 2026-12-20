@@ -638,6 +638,19 @@ def run_chartered_rl_voyage(
     if dist_ctx.is_distributed:
         distributed.barrier(dist_ctx)  # every card reads what the main card has just pulled
 
+    _ck = spec.get("checkpoint") or {}
+    ckpt_uploader = (
+        object_store.AsyncCheckpointUploader(
+            cloud_store,
+            rid,
+            log=log,
+            keep_last=_ck.get("cloud_keep_last"),
+            keep_every=int(_ck.get("keep_every") or 0),
+        )
+        if cloud_store is not None
+        else None
+    )
+
     # the stage it continues from, before the weights take the training precision
     parent = parent_checkpoint(spec, rid, log)
     if parent is not None:
@@ -974,6 +987,8 @@ def run_chartered_rl_voyage(
         if dist_ctx.is_main:
             buf.flush(strict=True)
             rec.artifact(rid, step_saved, "checkpoint", str(saved_path), "", "")
+            if ckpt_uploader is not None:
+                ckpt_uploader.enqueue(saved_path)
 
     def _write_receipt_file(step_val: int, phase_name: str) -> None:
         if dist_ctx.is_main:
@@ -1036,6 +1051,9 @@ def run_chartered_rl_voyage(
             main=dist_ctx.is_main,
         )
     finally:
+        if ckpt_uploader is not None:
+            ckpt_uploader.flush()
+            ckpt_uploader.close()
         post_opt.close()
         if verifier_reg is not None:
             verifier_reg.close()
