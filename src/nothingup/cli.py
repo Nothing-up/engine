@@ -511,6 +511,24 @@ def _cmd_charter(args: argparse.Namespace) -> int:
         res = export_claims(args.launch_id, args.path)
         print(json.dumps({k: res[k] for k in ("launch_id", "charter", "state")}, indent=2))
         return 1 if res["state"] == "disagrees" else 0
+    if action == "release":
+        from nothingup.viable.charter_release import ReleaseBlocked, run_flagship_release
+
+        metrics = json.loads(Path(args.metrics).read_text(encoding="utf-8")) if args.metrics else None
+        out_dir = Path(args.out) if args.out else Path("releases") / args.run_id
+        try:
+            res = run_flagship_release(
+                args.run_id,
+                args.ckpt,
+                out_dir,
+                metrics=metrics,
+                dry_run=not args.publish,
+            )
+        except ReleaseBlocked as exc:
+            print(json.dumps({"blocked": True, "error": str(exc), "failed_checks": exc.failed_checks}, indent=2))
+            return 1
+        print(json.dumps({"blocked": False, "passed": res["gate"]["passed"], "out_dir": str(out_dir)}, indent=2))
+        return 0 if res["gate"]["passed"] else 1
     if action == "import-locked":
         from nothingup.viable.charter_stages import import_locked_design
 
@@ -911,6 +929,16 @@ def build_parser() -> argparse.ArgumentParser:
     s_cm.add_argument("launch_id")
     s_cm.add_argument("path", help="e.g. nothingup-site/src/data/flagship-claims.json")
     s_cm.set_defaults(fn=_cmd_charter)
+
+    s_cr = s_charter_sub.add_parser(
+        "release", help="Export HF + Q4 WebGPU bundles, run the 10-lantern release gate, and write MODEL_CARD.md"
+    )
+    s_cr.add_argument("run_id")
+    s_cr.add_argument("--ckpt", required=True, help="Checkpoint directory or model.safetensors path")
+    s_cr.add_argument("--out", default=None, help="Output directory (defaults to releases/<run_id>)")
+    s_cr.add_argument("--metrics", default=None, help="Optional JSON file of evaluated gate metrics")
+    s_cr.add_argument("--publish", action="store_true", help="Disable dry-run and hard-gate publishing on all 10 lanterns")
+    s_cr.set_defaults(fn=_cmd_charter)
 
     s_coord = sub.add_parser("coordinator", help="Run the S2 queue coordinator daemon against Postgres")
     s_coord.add_argument("--keep", action="store_true", help="Stay running when the queue drains (daemon mode)")

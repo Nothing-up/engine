@@ -103,6 +103,12 @@ from nothingup.kernel.step_torch import (  # noqa: F401
     topk_batch_slice,
     transplant_heads,
 )
+from nothingup.kernel.torch_ckpt_helpers import save_torch_checkpoint, verify_torch_checkpoint  # noqa: F401
+from nothingup.kernel.torch_eval_helpers import (  # noqa: F401
+    run_torch_eval,
+    score_torch_unread,
+    write_training_receipt,
+)
 
 tokmod = protocols.hook_proxy("tokeniser_mod")
 _ledger = protocols.hook_proxy("ledger_mod")
@@ -1008,52 +1014,32 @@ def _train_body(
     sparse_hold: list[dict[str, torch.Tensor] | None] = [None]
 
     def _write_receipt(at: int) -> None:
-        if not dist_ctx.is_main:
-            return
-        from nothingup.kernel import receipt as receipt_mod
-
-        try:
-            live_receipt = receipt_mod.build_receipt(
-                spec,
-                model=raw_model,
-                master=master,
-                opt=opt,
-                muon=muon,
-                muon_keys=muon_keys,
-                stream=stream,
-                prep=prep,
-                lr_fn=_lr_for,
-                total_steps=total,
-                start_step=at,
-                mtp_weight=mtp_weight,
-                z_loss=z_weight,
-                parent_checkpoint=inherit.get("_checkpoint") if isinstance(inherit, dict) else None,
-                parent_use_ema=inherit.get("_use_ema") if isinstance(inherit, dict) else None,
-                resumed_from=ckpt,
-                phase_index=curriculum_ctrl.phase_for_step(at).index if curriculum_ctrl is not None else None,
-                boundaries=boundary_steps,
-                zero1_opt=zero1_opt,
-                stream_steps=curriculum_inputs[0],
-                tokens_per_step=curriculum_inputs[1],
-            )
-            problems = receipt_mod.compare_receipt(live_receipt, spec)
-            if problems and legacy_resume:
-                live_receipt["legacy_mismatches"] = problems
-                log("WARNING: existing run resumes with a receipt mismatch, as it has always trained: "
-                    + "; ".join(problems))  # fmt: skip
-            elif problems:
-                why = "trainer receipt does not match the launch spec: " + "; ".join(problems)
-                train_common.alert(log, "refused", f"run {rid[:12]}: {why}")
-                receipt_mod.record_receipt(rec, rid, at, live_receipt)  # the evidence comes home with the refusal
-                raise receipt_mod.ReceiptMismatch(why)
-            fingerprint = receipt_mod.record_receipt(rec, rid, at, live_receipt)
-            log(f"receipt: {fingerprint[:16]} at step {at}")
-        except receipt_mod.ReceiptMismatch:
-            raise
-        except Exception as e:  # noqa: BLE001
-            if not legacy_resume:
-                raise
-            log(f"WARNING: no receipt for this existing run ({e.__class__.__name__}: {e})")
+        write_training_receipt(
+            at=at,
+            spec=spec,
+            rid=rid,
+            raw_model=raw_model,
+            master=master,
+            opt=opt,
+            muon=muon,
+            muon_keys=muon_keys,
+            stream=stream,
+            prep=prep,
+            lr_fn=_lr_for,
+            total=total,
+            mtp_weight=mtp_weight,
+            z_weight=z_weight,
+            inherit=inherit,
+            ckpt=ckpt,
+            curriculum_ctrl=curriculum_ctrl,
+            boundary_steps=boundary_steps,
+            zero1_opt=zero1_opt,
+            curriculum_inputs=curriculum_inputs,
+            rec=rec,
+            log=log,
+            is_main=dist_ctx.is_main,
+            legacy_resume=legacy_resume,
+        )
 
     def _switch_qat(cfg: Any, at: int) -> None:
         nonlocal qat_enabled, fwd
@@ -1697,41 +1683,48 @@ def _train_body(
             return StepResult(loss=float(loss_v), tokens=int(used), lr=float(lr), extras={"step": step, "tokens_seen": tokens_seen})
 
         def run_eval(self, step_idx: int):
-            eval_due = step_idx % every_eval == 0 or step_idx == total or bool(light_every and step_idx % light_every == 0)
-            eval_master = (
-                zero1_opt.gather_master_cpu()
-                if (zero1_opt is not None and eval_due and (offline or defer_all_evals) and not train_common.checkpoint_due(spec, step_idx, total))
-                else master
+            return run_torch_eval(
+                step_idx=step_idx,
+                spec=spec,
+                rid=rid,
+                total=total,
+                every_eval=every_eval,
+                light_every=light_every,
+                raw_model=raw_model,
+                prep=prep,
+                rec=rec,
+                log=log,
+                offline=offline,
+                master=master,
+                buf=buf,
+                defer_all_evals=defer_all_evals,
+                is_main=dist_ctx.is_main,
+                zero1_opt=zero1_opt,
+                adapt=adapt,
+                last_xy=last_xy,
             )
-            latest = (
-                train_common.read_voyage(spec, rid, step_idx, total, raw_model, prep, rec, log, offline, eval_master, buf, defer_all=defer_all_evals)
-                if dist_ctx.is_main
-                else None
-            )
-            del eval_master
-            raw_model.train()
-            if adapt is not None and latest is not None and last_xy[0] is not None:
-                adapt.after_reading(step_idx, latest, raw_model, last_xy[0], last_xy[1])
-                raw_model.train()
-            return latest
 
         def score_checkpoint(self, step_idx: int):
             """The held-out loss on the charter's fixed unread set, whatever the training loss is doing."""
-            if not dist_ctx.is_main:
-                return
-            train_common.score_unread(spec, rid, step_idx, raw_model, prep, rec, log)
-            raw_model.train()
+            score_torch_unread(
+                step_idx=step_idx,
+                spec=spec,
+                rid=rid,
+                raw_model=raw_model,
+                prep=prep,
+                rec=rec,
+                log=log,
+                is_main=dist_ctx.is_main,
+            )
 
         def verify_checkpoint(self, path):
-            if async_ckpt_writer is not None:
-                async_ckpt_writer.flush()
-            from nothingup.kernel import checkpoint_guard
-
-            problems = checkpoint_guard.checkpoint_problems(path, spec)
-            if problems and legacy_resume:
-                log("WARNING: existing run, checkpoint kept as it always was: " + "; ".join(problems))
-                return []
-            return problems
+            return verify_torch_checkpoint(
+                path,
+                spec,
+                async_ckpt_writer=async_ckpt_writer,
+                legacy_resume=legacy_resume,
+                log=log,
+            )
 
         def save_checkpoint(
             self,
@@ -1745,80 +1738,31 @@ def _train_body(
             nonlocal ema_weights
             if ema_cpu_runner is not None:
                 ema_weights = ema_cpu_runner.flush()
-            z1_master_np = None
-            z1_opt_np = None
-            z1_ema_np = None
-            if zero1_opt is not None:
-                z1_master_np, z1_opt_np = zero1_opt.gather_flat_np()
-                if ema_weights is not None:
-                    z1_ema_np = zero1_opt.gather_dict_np(ema_weights)
-            if not dist_ctx.is_main:
-                return None
-            meta = train_common.checkpoint_metadata(
-                run_id=rid,
-                step=step_idx,
-                tokens_seen=toks,
-                wall_seconds=wall,
+            saved, ema_weights = save_torch_checkpoint(
+                rid=rid,
+                step_idx=step_idx,
+                toks=toks,
+                wall=wall,
+                total=total,
                 tokeniser_id=tok.id,
-                total_steps=total,
-                backend="torch",
-                extra={
-                    **({"plateau": True} if is_plateau else {}),
-                    **({"phase_boundary": True} if is_phase_boundary else {}),
-                    **({"align_adapt": adapt.state()} if adapt is not None and adapt.method != "fixed" else {}),
-                    **({"ema_updates": ema_updates, "ema_decay": ema_decay} if ema_weights is not None else {}),
-                },
+                master=master,
+                raw_model=raw_model,
+                opt=opt,
+                muon=muon,
+                ema_weights=ema_weights,
+                ema_updates=ema_updates,
+                ema_decay=ema_decay,
+                has_state=has_state,
+                is_main=dist_ctx.is_main,
+                zero1_opt=zero1_opt,
+                async_ckpt_writer=async_ckpt_writer,
+                async_scorer=async_scorer,
+                deferred_gen_evals=deferred_gen_evals,
+                ckpt_uploader=ckpt_uploader,
+                adapt=adapt,
+                is_plateau=is_plateau,
+                is_phase_boundary=is_phase_boundary,
             )
-            if zero1_opt is not None:
-                assert z1_master_np is not None and z1_opt_np is not None
-                saved = save_checkpoint_flat(
-                    rid, step_idx, {**z1_master_np, **state_np(raw_model)}, z1_opt_np, meta, ema_np=z1_ema_np
-                )
-            elif async_ckpt_writer is not None:
-                weights = {**master, **raw_model.state_tensors()} if has_state else master
-                opt_flat = dict(opt.state_flat())
-                if muon is not None:
-                    opt_flat.update(muon.state_flat())
-                bundle = {"master": weights, "ema": ema_weights, "opt": opt_flat}
-
-                def _write_snapshot(snap, _rid=rid, _step=step_idx, _meta=meta):
-                    m_np = {k: v.numpy() for k, v in snap["master"].items()}
-                    e_np = (
-                        {k: v.numpy() for k, v in snap["ema"].items()}
-                        if snap.get("ema") is not None
-                        else None
-                    )
-                    return save_checkpoint_flat(_rid, _step, m_np, snap["opt"], _meta, ema_np=e_np)
-
-                expected_path = T.checkpoint_root(rid) / f"step-{step_idx}"
-
-                def _enqueue_scorer(saved_p, _rid=rid, _step=step_idx) -> None:
-                    if saved_p is not None and async_scorer is not None and deferred_gen_evals:
-                        async_scorer.enqueue(
-                            _rid,
-                            _step,
-                            saved_p,
-                            deferred_gen_evals,
-                            dispatch=os.environ.get("NOTHINGUP_ASYNC_SCORE_DISPATCH", "0") == "1",
-                        )
-
-                async_ckpt_writer.submit(_write_snapshot, bundle, on_complete=_enqueue_scorer)
-                if step_idx == total or is_plateau or is_phase_boundary or ckpt_uploader is not None:
-                    saved = async_ckpt_writer.flush()
-                else:
-                    saved = expected_path
-                return saved
-            else:
-                weights = {**master, **raw_model.state_tensors()} if has_state else master
-                saved = save_checkpoint(rid, step_idx, weights, opt, meta, muon, ema=ema_weights)
-            if saved is not None and async_scorer is not None and deferred_gen_evals:
-                async_scorer.enqueue(
-                    rid,
-                    step_idx,
-                    saved,
-                    deferred_gen_evals,
-                    dispatch=os.environ.get("NOTHINGUP_ASYNC_SCORE_DISPATCH", "0") == "1",
-                )
             return saved
 
     def _sync_stop_recall(stopping_in: bool, recall_in: str | None) -> tuple[bool, str | None]:

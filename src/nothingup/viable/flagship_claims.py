@@ -148,6 +148,53 @@ def _safe_latest_scores(run_id: str | None) -> dict[str, float | str | None]:
         return {}
 
 
+def _safe_cost_summary(charter_key: str, version: int) -> dict | None:
+    try:
+        return dict(CS.stage_cost_summary(charter_key, int(version)))
+    except Exception:  # noqa: BLE001 - optional in older/mock stores
+        return None
+
+
+def _lantern_readings(scores: dict[str, float | str | None]) -> list[dict]:
+    """The 10 release-gate checks (9 original + 10th: Top-100 Real MCP) with targets and live readings."""
+    from nothingup.eval.flagship_100m_gate import Flagship100MThresholds
+
+    t = Flagship100MThresholds()
+    specs = (
+        ("bfcl_live", "BFCL v4 Live", ">=", t.bfcl_live_min, ("bfcl_live", "bfcl_v4/live_simple")),
+        ("bfcl_multiturn", "BFCL v4 Multi-Turn", ">=", t.bfcl_multiturn_min, ("bfcl_multiturn", "bfcl_v4/multi_turn")),
+        ("bfcl_irrelevance", "BFCL v4 Irrelevance", ">=", t.bfcl_irrelevance_min, ("bfcl_irrelevance", "bfcl_v4/irrelevance")),
+        ("js_assisted_math", "JS/Math Tool Accuracy", ">=", t.js_assisted_math_min, ("js_assisted_math",)),
+        ("think_median_tokens", "Median <think> Tokens", "<=", t.think_median_tokens_max, ("think_median_tokens",)),
+        ("think_loop_rate", "Reasoning Loop Rate", "<=", t.think_loop_rate_max, ("think_loop_rate",)),
+        ("webgpu_q4_mb", "WebGPU Q4 Size (MB)", "<=", t.webgpu_q4_max_mb, ("webgpu_q4_mb",)),
+        ("hf_parity_max_abs_diff", "HF Export Logit Drift", "<=", t.hf_parity_max_abs_diff, ("hf_parity_max_abs_diff",)),
+        ("schema_needle_recall", "20-Tool Schema Needle", ">=", t.schema_needle_recall_min, ("schema_needle_recall", "mcp_needle/recall")),
+        ("top100_mcp", "Top-100 Real MCP", ">=", t.top100_mcp_min, ("top100_mcp", "top100_mcp/pass_rate")),
+    )
+    lanterns: list[dict] = []
+    for key, label, op, target, aliases in specs:
+        val = None
+        for alias in aliases:
+            if alias in scores and scores[alias] is not None:
+                val = scores[alias]
+                break
+        passed: bool | None = None
+        if isinstance(val, (int, float)):
+            passed = (float(val) >= target) if op == ">=" else (float(val) <= target)
+        lanterns.append(
+            {
+                "key": key,
+                "label": label,
+                "op": op,
+                "target": target,
+                "value": val,
+                "passed": passed,
+            }
+        )
+    return lanterns
+
+
 def claims_for_current_charter(size: str = "100m") -> dict:
     """Unified live claims + stage summary + latest scores payload for the current charter version."""
     from nothingup.viable import charter_store as S
@@ -168,6 +215,8 @@ def claims_for_current_charter(size: str = "100m") -> dict:
             "claims": [],
             "stages": [],
             "scores": {},
+            "cost_summary": None,
+            "lanterns": _lantern_readings({}),
         }
 
     latest_run = store.one(
@@ -204,6 +253,8 @@ def claims_for_current_charter(size: str = "100m") -> dict:
 
     stage_summary = _safe_stage_summary(charter_key, int(version))
     scores = _safe_latest_scores(run_id)
+    cost_summary = _safe_cost_summary(charter_key, int(version))
+    lanterns = _lantern_readings(scores)
     return {
         "generated_at": generated_at,
         "charter": f"{charter_key} v{version}" + (f" stage {stage_num}" if stage_num is not None else ""),
@@ -214,6 +265,8 @@ def claims_for_current_charter(size: str = "100m") -> dict:
         "claims": claims,
         "stages": stage_summary,
         "scores": scores,
+        "cost_summary": cost_summary,
+        "lanterns": lanterns,
     }
 
 

@@ -588,3 +588,65 @@ def offer(o: dict, gpu: str, terms: dict | None = None) -> dict:
         "inet_down_cost": float(o.get("inet_down_cost", 0.0) or 0.0),
         "inet_up_cost": float(o.get("inet_up_cost", 0.0) or 0.0),
     }
+
+
+def rank_offers_by_value(
+    offers: list[dict],
+    *,
+    max_usd_per_hr: float | None = None,
+    min_tflops: float = 0.0,
+    min_reliability: float = 0.95,
+) -> list[dict]:
+    """Filter Vast offers by budget/TFLOPs/reliability and rank by lowest effective `$/TFLOP`.
+
+    Accepts either raw Vast bundle dicts (`dph_total`, `total_flops`) or normalised charter offer
+    dicts (`dph`, `tflops`/`total_flops`). Ties break by higher reliability, then lower hourly price.
+    """
+    eligible: list[tuple[tuple[float, float, float], dict]] = []
+    for raw in offers:
+        dph = float(raw.get("dph_total") if raw.get("dph_total") is not None else raw.get("dph", 0.0) or 0.0)
+        flops = float(raw.get("total_flops") if raw.get("total_flops") is not None else raw.get("tflops", 0.0) or 0.0)
+        rel = float(raw.get("reliability") if raw.get("reliability") is not None else raw.get("reliability2", 0.0) or 0.0)
+        if max_usd_per_hr is not None and dph > float(max_usd_per_hr):
+            continue
+        if flops < float(min_tflops):
+            continue
+        if rel < float(min_reliability):
+            continue
+        usd_per_tflop = dph / max(flops, 1e-6)
+        enriched = dict(raw)
+        enriched["usd_per_tflop"] = usd_per_tflop
+        eligible.append(((usd_per_tflop, -rel, dph), enriched))
+    eligible.sort(key=lambda pair: pair[0])
+    return [item for _, item in eligible]
+
+
+def check_stage_spend_cap(
+    spent_usd: float,
+    spend_cap_usd: float | None,
+    *,
+    warn_frac: float = 0.85,
+) -> dict[str, object]:
+    """Evaluate current stage spend against its optional USD cap (`ok` | `warn` | `stop`)."""
+    spent = float(spent_usd)
+    if spend_cap_usd is None:
+        return {
+            "status": "ok",
+            "spent_usd": spent,
+            "spend_cap_usd": None,
+            "remaining_usd": None,
+        }
+    cap = float(spend_cap_usd)
+    remaining = cap - spent
+    if cap <= 0.0 or spent >= cap:
+        status = "stop"
+    elif spent >= cap * float(warn_frac):
+        status = "warn"
+    else:
+        status = "ok"
+    return {
+        "status": status,
+        "spent_usd": spent,
+        "spend_cap_usd": cap,
+        "remaining_usd": remaining,
+    }

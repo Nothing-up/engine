@@ -14,8 +14,8 @@ import threading
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
 
 _CACHE_TTL_S = 60.0
 _CACHE_LOCK = threading.Lock()
@@ -346,6 +346,31 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
     @router.get("/api/flagship/claims")
     async def api_flagship_claims(size: str = Query(default="100m")):
         return await api_charter_live_status(size)
+
+    @router.post("/api/mcp/public-proxy")
+    async def api_mcp_public_proxy(request: Request, url: str = Query(..., min_length=1)):
+        from nothingup.factory.public_mcp_proxy import (
+            MAX_REQUEST_BYTES,
+            ProxyError,
+            relay_public_mcp,
+        )
+
+        raw_body = await request.body()
+        if len(raw_body) > MAX_REQUEST_BYTES:
+            return JSONResponse({"detail": f"request body exceeds {MAX_REQUEST_BYTES} bytes limit"}, status_code=413)
+        fwd_for = request.headers.get("x-forwarded-for", "")
+        client_ip = fwd_for.split(",", 1)[0].strip() if fwd_for else (request.client.host if request.client else "unknown")
+        try:
+            res = await asyncio.to_thread(
+                relay_public_mcp,
+                target_url=url,
+                raw_body=raw_body,
+                inbound_headers=dict(request.headers),
+                client_ip=client_ip,
+            )
+        except ProxyError as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        return Response(content=res.body, status_code=res.status_code, headers=res.headers)
 
     @router.get("/api/model-market")
     async def api_model_market() -> dict[str, Any]:

@@ -33,6 +33,7 @@ from nothingup.viable.s1_operations.vast import (
     frozen_limit,
     http_status,
     http_transport,
+    rank_offers_by_value,
     transient,
 )
 from nothingup.viable.s3_control import charter as s3
@@ -358,6 +359,15 @@ def _priced_from(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoi
             qs[i] = q = retimed(q, spec, home, float(disk), history, bid=str(t_eff.get("offer_type") or "").strip().lower() == "bid")
         q["breaks"] = s3.violations(q, t_eff)
     qs.sort(key=lambda q: float(q.get("expected_cost", q["cost"])))
+    max_usd_hr = t_eff.get("max_usd_per_hr")
+    if max_usd_hr not in (None, "") and any((q.get("total_flops") or q.get("tflops")) for q in qs):
+        ranked = rank_offers_by_value(
+            qs,
+            max_usd_per_hr=float(max_usd_hr),
+            min_reliability=float(t_eff.get("min_reliability") or 0.95),
+        )
+        if ranked:
+            return ranked
     return qs
 
 
