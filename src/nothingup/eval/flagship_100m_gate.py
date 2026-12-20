@@ -20,6 +20,7 @@ class Flagship100MThresholds:
     webgpu_q4_max_mb: float = 70.0
     hf_parity_max_abs_diff: float = 1e-3
     schema_needle_recall_min: float = 0.90
+    top100_mcp_min: float = 0.75
     require_commercial_clean: bool = True
 
 
@@ -206,6 +207,7 @@ def evaluate_flagship_100m_gate(
     metrics: dict[str, Any],
     *,
     thresholds: Flagship100MThresholds = Flagship100MThresholds(),
+    require_top100_mcp: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a candidate 100M checkpoint's release readiness across all 3 flagship pillars."""
     checks: list[dict[str, Any]] = []
@@ -230,6 +232,9 @@ def evaluate_flagship_100m_gate(
     _lte("HF Option C Export Max Logit Drift", "hf_parity_max_abs_diff", thresholds.hf_parity_max_abs_diff)
     # Mandatory: a missing reading is a failed check, not a reason to leave the check out.
     _gte("20-Tool Schema Needle Recall", "schema_needle_recall", thresholds.schema_needle_recall_min)
+    # Top-100 real MCP release eval: gated when provided or when `require_top100_mcp=True` (backward compatible).
+    if require_top100_mcp or "top100_mcp" in metrics:
+        _gte("Top-100 Real MCP Eval", "top100_mcp", thresholds.top100_mcp_min)
 
     if thresholds.require_commercial_clean:
         comm = bool(metrics.get("commercial_clean", False))
@@ -251,3 +256,17 @@ def evaluate_flagship_100m_gate(
         "failed_checks": failed,
         "checks": checks,
     }
+
+
+def evaluate_top100_mcp(runner, items=None) -> dict[str, Any]:
+    """Re-export of `top100_mcp_eval.evaluate_top100_mcp` for release-gate callers."""
+    from nothingup.eval.top100_mcp_eval import evaluate_top100_mcp as _eval
+
+    return _eval(runner, items=items)
+
+
+def score_top100_mcp_item(item: dict[str, Any], response_text: str) -> dict[str, Any]:
+    """Re-export of `top100_mcp_eval.score_top100_mcp_item` for release-gate callers."""
+    from nothingup.eval.top100_mcp_eval import score_top100_mcp_item as _score
+
+    return _score(item, response_text)

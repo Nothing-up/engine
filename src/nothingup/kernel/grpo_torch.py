@@ -426,6 +426,72 @@ def reward_think_budget(
     return -min(0.6, penalty)
 
 
+def _json_type_matches(value: Any, schema: dict[str, Any]) -> bool:
+    """Validate a JSON value against a subset of JSON Schema matching `tools.ts`."""
+    if "anyOf" in schema and isinstance(schema["anyOf"], list):
+        return any(_json_type_matches(value, opt) for opt in schema["anyOf"] if isinstance(opt, dict))
+    if "oneOf" in schema and isinstance(schema["oneOf"], list):
+        return sum(1 for opt in schema["oneOf"] if isinstance(opt, dict) and _json_type_matches(value, opt)) == 1
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if not any(json.dumps(e, sort_keys=True) == json.dumps(value, sort_keys=True) for e in schema["enum"]):
+            return False
+    t = schema.get("type")
+    if t is None:
+        return True
+    types = t if isinstance(t, list) else [t]
+    for tt in types:
+        if tt == "null" and value is None:
+            return True
+        if tt == "boolean" and isinstance(value, bool):
+            return True
+        if tt == "integer" and isinstance(value, int) and not isinstance(value, bool):
+            return True
+        if tt == "number" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            return True
+        if tt == "string" and isinstance(value, str):
+            return True
+        if tt == "array" and isinstance(value, list):
+            item_schema = schema.get("items")
+            if isinstance(item_schema, dict):
+                return all(_json_type_matches(el, item_schema) for el in value)
+            return True
+        if tt == "object" and isinstance(value, dict):
+            return True
+    return False
+
+
+def validate_tool_call_args(args: Any, schema: dict[str, Any]) -> list[str]:
+    """Return `tools.ts`-style schema error strings for `args` against JSON Schema `schema`."""
+    if not isinstance(args, dict):
+        return ["arguments must be an object"]
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+    problems: list[str] = []
+    for r in required:
+        if r not in args or args[r] is None:
+            problems.append(f"missing {r}")
+    for k, v in args.items():
+        if k not in props:
+            if props or "properties" in schema:
+                problems.append(f"no field {k}")
+            continue
+        p = props[k]
+        if not isinstance(p, dict):
+            continue
+        if not _json_type_matches(v, p):
+            if "enum" in p and isinstance(p["enum"], list):
+                opts = ", ".join(json.dumps(e) for e in p["enum"])
+                problems.append(f"{k} must be one of {opts}")
+            else:
+                expected = p.get("type") or "valid type"
+                if isinstance(expected, list):
+                    expected = " or ".join(expected)
+                elif "anyOf" in p:
+                    expected = " or ".join(str(o.get("type") or "value") for o in p["anyOf"] if isinstance(o, dict))
+                problems.append(f"{k} should be {expected}")
+    return problems
+
+
 def reward_multi_turn_tools(
     text: str,
     expected_calls: list[dict[str, Any]],
@@ -433,6 +499,7 @@ def reward_multi_turn_tools(
     gold_answer: str = "",
     restraint_mode: str | None = None,
     sandbox=None,
+    tool_schemas: dict[str, dict[str, Any]] | None = None,
 ) -> float:
     """Verifiable multi-turn tool-calling + restraint + final-answer grounding reward in `[0.0, 1.0]`.
 
@@ -441,6 +508,8 @@ def reward_multi_turn_tools(
       - Multi-step chains (`len(expected_calls) >= 1`): scores sequential tool-name + typed-argument fidelity
         (weight 0.65) plus final `<answer>` grounding against `gold_answer` (weight 0.35), with optional live
         JS sandbox verification for `js` / `browser.js` / `js.eval` calls.
+      - Strict extra-key penalty (`-0.15` per extra argument key not in `exp_args` or outside declared
+        `tool_schemas[name]["properties"]`) matching `tools.ts` strict schema rejection.
     """
     raw_matches = _TOOL_RE.findall(text)
     has_answer = "<answer>" in text
@@ -480,19 +549,29 @@ def reward_multi_turn_tools(
             continue
         exp_args = exp.get("arguments") if isinstance(exp.get("arguments"), dict) else {}
         got_args = got.get("arguments") if isinstance(got.get("arguments"), dict) else {}
+        schema = tool_schemas.get(exp_name) if isinstance(tool_schemas, dict) else None
+        schema_props = schema.get("properties") if isinstance(schema, dict) and isinstance(schema.get("properties"), dict) else None
+        extra_keys: set[str] = set()
+        if exp_args:
+            extra_keys.update(k for k in got_args if k not in exp_args)
+        if schema_props is not None:
+            extra_keys.update(k for k in got_args if k not in schema_props)
+        extra_penalty = 0.15 * len(extra_keys)
         if not exp_args:
-            per_step_scores.append(1.0)
+            step_s = max(0.0, 1.0 - extra_penalty)
+            per_step_scores.append(step_s)
         elif all(got_args.get(k) == v for k, v in exp_args.items()):
-            per_step_scores.append(1.0)
+            per_step_scores.append(max(0.0, 1.0 - extra_penalty))
         elif _is_js_tool_name(exp_name) and sandbox is not None and isinstance(got_args.get("code"), str) and gold_answer:
             res = sandbox.run(got_args["code"]) if hasattr(sandbox, "run") else sandbox(got_args["code"])
             ok = bool(getattr(res, "ok", True))
             out_s = str(getattr(res, "text", res)).strip()
-            per_step_scores.append(1.0 if (ok and (out_s == gold_answer or _num_equal(out_s, gold_answer))) else 0.45)
+            base_s = 1.0 if (ok and (out_s == gold_answer or _num_equal(out_s, gold_answer))) else 0.45
+            per_step_scores.append(max(0.0, base_s - extra_penalty))
         else:
             # Partial credit proportional to matching argument keys/values
             matched = sum(1 for k, v in exp_args.items() if got_args.get(k) == v)
-            per_step_scores.append(0.4 + 0.5 * (matched / max(1, len(exp_args))))
+            per_step_scores.append(max(0.0, 0.4 + 0.5 * (matched / max(1, len(exp_args))) - extra_penalty))
 
     extra_calls = max(0, len(parsed_calls) - len(expected_calls))
     call_score = max(0.0, (sum(per_step_scores) / len(expected_calls)) - 0.15 * extra_calls)
@@ -1008,6 +1087,7 @@ def composite_reward(
             gold_answer=gold_ans,
             restraint_mode=str(rmode) if rmode else None,
             sandbox=sandbox,
+            tool_schemas=item.get("tool_schemas") if isinstance(item.get("tool_schemas"), dict) else None,
         )
     elif resolved == "tools":
         exp_calls = item.get("expected_calls")
@@ -1455,6 +1535,17 @@ class PerItemToolExecutor:
     def execute_for_prompt(self, prompt_idx: int, call_obj: dict[str, Any], *, traj_idx: int = 0) -> Any:
         name = str(call_obj.get("name") or "")
         item = self.items[prompt_idx] if 0 <= prompt_idx < len(self.items) else {}
+        schemas = item.get("tool_schemas") if isinstance(item.get("tool_schemas"), dict) else None
+        if schemas and name in schemas and isinstance(schemas[name], dict):
+            args = call_obj.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = None
+            problems = validate_tool_call_args(args, schemas[name])
+            if problems:
+                return {"error": f"the arguments don't fit {name}: {'; '.join(problems)}"}
         mocks = item.get("tool_mocks") if isinstance(item.get("tool_mocks"), dict) else None
         if mocks and name in mocks:
             seq = mocks[name]
