@@ -27,7 +27,7 @@ def cache_path() -> Path:
     override = os.environ.get("NOTHINGUP_GPQA_CSV")
     if override:
         return Path(override)
-    return common.fetch_hf_file("wanfq/gpqa", "data/gpqa_diamond.csv", "gpqa/gpqa_diamond.csv")
+    return common.fetch_hf_file("Wanfq/gpqa", "gpqa_diamond.csv", "gpqa/gpqa_diamond.csv")
 
 
 def load_questions(limit: int | None = None, seed: int = 42) -> list[dict[str, Any]]:

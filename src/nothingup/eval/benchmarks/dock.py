@@ -81,18 +81,99 @@ def _default_evaluator_version(task: str) -> str:
     return "dock:v1"
 
 
+_EVALUATOR_METRIC_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
+    # task_key -> (evaluator_name, value_metric_key, n_metric_key, of_metric_key)
+    "blimp": ("blimp", "blimp/accuracy", "blimp/pairs", None),
+    "arc-ai2-easy": ("arc_ai2", "arc_easy/accuracy", "arc_easy/n", None),
+    "arc-ai2-challenge": ("arc_ai2", "arc_challenge/accuracy", "arc_challenge/n", None),
+    "when2call": ("when2call", "when2call/acc", "when2call/n", None),
+    "bfcl": ("bfcl", "bfcl/single_turn", None, None),
+    "bfcl-v4": ("bfcl_v4", "bfcl_v4/overall", None, None),
+    "ifeval": ("ifeval", "ifeval/prompt_strict", "ifeval/n_prompts", None),
+    "ifbench": ("ifbench", "ifbench/prompt_loose", "ifbench/n", None),
+    "aa-omniscience": ("aa_omniscience", "aa_omniscience/index", "aa_omniscience/n", None),
+    "omniscience-accuracy": ("aa_omniscience", "aa_omniscience/accuracy", "aa_omniscience/n", None),
+    "omniscience-honesty": ("aa_omniscience", "aa_omniscience/honesty", "aa_omniscience/n", None),
+    "arc-agi": ("arc", "arc/pass@1", "arc/tasks", None),
+}
+
+
+def _run_evaluator_task(
+    adapter: adapters.ModelAdapter,
+    task: str,
+    effective_limit: int | None,
+    eval_cache: dict[str, dict[str, float]],
+) -> dict[str, Any]:
+    from nothingup.eval import evaluators
+
+    if adapter.raw_model is None or adapter.raw_tokeniser is None:
+        raise ValueError(f"Task {task!r} requires a Thorp adapter with raw_model/raw_tokeniser")
+
+    ev_name, val_key, n_key, of_key = _EVALUATOR_METRIC_MAP[task]
+    if ev_name not in eval_cache:
+        opts: dict[str, Any] = {}
+        if effective_limit is not None:
+            if ev_name == "bfcl":
+                opts[ev_name] = {"limit": max(5, effective_limit // 6), "clean": "unwrap-v2"}
+            elif ev_name == "bfcl_v4":
+                opts[ev_name] = {"per_split": max(5, min(20, effective_limit // 10))}
+            elif ev_name == "blimp":
+                opts[ev_name] = {"limit": max(1, min(100, effective_limit))}
+            elif ev_name in ("arc_ai2", "when2call", "ifeval", "ifbench", "aa_omniscience", "arc"):
+                opts[ev_name] = {"limit": effective_limit, "clean": "unwrap-v2"}
+        else:
+            if ev_name in ("bfcl", "when2call"):
+                opts[ev_name] = {"clean": "unwrap-v2"}
+            elif ev_name == "bfcl_v4":
+                opts[ev_name] = {"per_split": 0}
+        ctx = evaluators.EvalContext(
+            run_id=adapter.run_id or adapter.name,
+            step=int(adapter.step or 0),
+            model=adapter.raw_model,
+            tokeniser=adapter.raw_tokeniser,
+            context=adapter.context,
+            sets={},
+            options=opts,
+        )
+        res = evaluators.get(ev_name)(ctx)
+        eval_cache[ev_name] = dict(res.metrics)
+
+    metrics = eval_cache[ev_name]
+    val = float(metrics.get(val_key, metrics.get("bfcl/subset", metrics.get("arc/solved_rate", 0.0))))
+    if n_key and n_key in metrics:
+        n = int(metrics[n_key])
+    elif ev_name == "bfcl":
+        n = int(sum(v for k, v in metrics.items() if k.startswith("bfcl/") and k.endswith("/n")))
+    elif ev_name == "bfcl_v4":
+        n = int(sum(v for k, v in metrics.items() if k.startswith("bfcl_v4/") and k.endswith("/n")))
+    else:
+        n = 0
+    out: dict[str, Any] = {
+        "value": val,
+        "n": n,
+        "se": common.proportion_se(val, n) if (0.0 <= val <= 1.0 and n > 1) else 0.0,
+        "metrics": metrics,
+    }
+    if of_key and of_key in metrics:
+        out["of"] = int(metrics[of_key])
+    return out
+
+
 def _run_single_task(
     adapter: adapters.ModelAdapter,
     task: str,
     effective_limit: int | None,
+    eval_cache: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     gen_limit = 0 if effective_limit is None else effective_limit
-    ind_key = task
+    if task in industry_suite.TASK_TO_BENCHMARK:
+        return industry_suite.run_task(adapter, task, effective_limit, gen_limit, return_items=True)
     spec = registry.by_key(task)
     if spec is not None and spec.runner in ("industry_suite", "coding_suite"):
-        ind_key = spec.evaluator_key
-    if ind_key in industry_suite.TASK_TO_BENCHMARK:
-        return industry_suite.run_task(adapter, ind_key, effective_limit, gen_limit, return_items=True)
+        if spec.evaluator_key in industry_suite.TASK_TO_BENCHMARK:
+            return industry_suite.run_task(adapter, spec.evaluator_key, effective_limit, gen_limit, return_items=True)
+    if task in _EVALUATOR_METRIC_MAP:
+        return _run_evaluator_task(adapter, task, effective_limit, eval_cache if eval_cache is not None else {})
     if task == "mcp_needle/recall":
         items = flagship_100m_gate.build_schema_needle_eval(
             n_items=(effective_limit if effective_limit is not None else 24)
@@ -129,6 +210,7 @@ def run_dock(
     full: bool = False,
     receipts_dir: Path | str | None = None,
     resume: bool = True,
+    continue_on_error: bool = False,
     metadata: dict[str, Any] | None = None,
     task_runner: Callable[[adapters.ModelAdapter, str, int | None], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -147,7 +229,8 @@ def run_dock(
     if rdir is not None:
         rdir.mkdir(parents=True, exist_ok=True)
 
-    runner = task_runner or _run_single_task
+    eval_cache: dict[str, dict[str, float]] = {}
+    runner = task_runner or (lambda ad, t, lim: _run_single_task(ad, t, lim, eval_cache))
     results: dict[str, dict[str, Any]] = {}
     cached_tasks: list[str] = []
     ran_tasks: list[str] = []
@@ -181,7 +264,13 @@ def run_dock(
             except (OSError, ValueError, KeyError):
                 pass
 
-        raw = runner(adapter, task, effective_limit)
+        try:
+            raw = runner(adapter, task, effective_limit)
+        except Exception as exc:  # noqa: BLE001
+            if not continue_on_error:
+                raise
+            results[task] = {"error": f"{type(exc).__name__}: {exc}", "cached": False}
+            continue
         n = int(raw.get("n", 0))
         of_raw = raw.get("of")
         of_val = int(of_raw) if of_raw is not None else None
@@ -252,18 +341,26 @@ def _load_adapter_from_args(args: argparse.Namespace) -> tuple[adapters.ModelAda
     ck_sha = common.sha256_file(weights)
     state_path = ck / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    run_id = args.run_id or ck.parent.name
-    step = int(args.step if args.step is not None else ck.name.removeprefix("step-"))
+    run_id = args.run_id or str(state.get("run_id") or ck.parent.name)
+    step = int(args.step if args.step is not None else state.get("step") or ck.name.removeprefix("step-"))
     run_name = args.run_name or str(state.get("run_name") or run_id)
     spec = state.get("spec") if isinstance(state.get("spec"), dict) else {}
+    if not spec:
+        spec_file = Path(args.spec) if getattr(args, "spec", None) else (ck / "spec.json")
+        if spec_file.exists():
+            spec = json.loads(spec_file.read_text(encoding="utf-8"))
 
     backend = args.backend
     if backend == "auto":
-        backend = "mlx" if sys.platform == "darwin" else "torch"
+        hint = str(state.get("backend") or (spec.get("model") or {}).get("backend") or "").lower()
+        if hint in ("mlx", "torch"):
+            backend = hint
+        else:
+            backend = "mlx" if sys.platform == "darwin" else "torch"
     if backend == "mlx":
-        ad = adapters.load_thorp_mlx(run_id, step, run_name=run_name, spec=spec, use_ema=bool(args.ema))
+        ad = adapters.load_thorp_mlx(run_id, step, run_name=run_name, spec=spec, use_ema=bool(args.ema), ck_dir=ck)
     else:
-        ad = adapters.load_thorp_torch(run_id, step, run_name=run_name, spec=spec, use_ema=bool(args.ema))
+        ad = adapters.load_thorp_torch(run_id, step, run_name=run_name, spec=spec, use_ema=bool(args.ema), ck_dir=ck)
     return ad, {
         "checkpoint_id": f"{run_id}:{step}",
         "checkpoint_sha256": ck_sha,
@@ -285,11 +382,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=None, help="Cap items per benchmark (pilot mode)")
     p.add_argument("--receipts-dir", type=Path, default=None, help="Directory for signed per-item eval receipts")
     p.add_argument("--no-resume", action="store_true", help="Ignore existing verified receipts and recompute")
+    p.add_argument("--continue-on-error", action="store_true", help="Record task errors and continue remaining tasks")
     p.add_argument("--json-out", type=Path, default=None, help="Optional path to write full summary JSON")
     p.add_argument("--backend", choices=("auto", "mlx", "torch"), default="auto", help="Thorp inference backend")
     p.add_argument("--run-id", default=None, help="Override run_id for local checkpoints")
     p.add_argument("--step", type=int, default=None, help="Override step number for local checkpoints")
     p.add_argument("--run-name", default=None, help="Override run_name for local checkpoints")
+    p.add_argument("--spec", default=None, help="Optional path to model spec.json if not in checkpoint dir")
     return p
 
 
@@ -304,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         full=bool(args.full),
         receipts_dir=args.receipts_dir,
         resume=not args.no_resume,
+        continue_on_error=bool(args.continue_on_error),
         metadata=meta,
     )
     rendered = json.dumps(out, indent=2, sort_keys=True)
