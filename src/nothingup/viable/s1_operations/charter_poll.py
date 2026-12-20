@@ -796,7 +796,7 @@ def passport_at_home(rid: str, prep, log=_say) -> dict:
                 "recorded version), so it has no passport")
             return {"ok": False, "why": "no corpus claimed at sailing"}
     try:
-        if claim.get("scope") == "run_documents" or corpus_digest.is_run_version(claim.get("version")):
+        if claim.get("scope") in ("run_documents", "megashard_manifest") or corpus_digest.is_run_version(claim.get("version")):
             corpus_digest.stamp_run(rid, claim["digest"], claim.get("version"))
         else:
             corpus_digest.stamp(rid, claim["version"], allow_holes=True)  # legacy global version matched at sailing

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -312,12 +313,36 @@ def passport_at_end(rid: str, rec, log) -> dict:
         return {"ok": False, "status": "unfinished: no passport", "why": str(e)}
 
 
-def _corpus_to_claim(log, *, book_ids: list[str] | None = None, rid: str | None = None) -> dict | None:
+def _megashard_manifest_sha(pack_refs: list[str], manifests: list[dict]) -> str:
+    """Compute a deterministic SHA-256 across one or more megashard pack manifests."""
+    parts: list[str] = []
+    for ref, mf in zip(pack_refs, manifests, strict=True):
+        mf_sha = str(mf.get("sha256") or mf.get("manifest_sha256") or "").strip()
+        if not mf_sha:
+            mf_sha = hashlib.sha256(
+                json.dumps(mf, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+        if len(manifests) == 1:
+            return mf_sha
+        parts.append(f"{ref}\t{mf_sha}")
+    return hashlib.sha256("\n".join(sorted(parts)).encode("utf-8")).hexdigest()
+
+
+def _corpus_to_claim(
+    log,
+    *,
+    book_ids: list[str] | None = None,
+    rid: str | None = None,
+    manifest_sha: str | None = None,
+) -> dict | None:
     """The corpus digest a voyage claims at sailing.
 
     Prefers the deterministic per-run digest computed strictly over the exact `library.documents` rows this run
     reads (`book_ids` / `fleet.run_documents`), so unrelated Library additions never invalidate a run's corpus hash.
-    Falls back to legacy global `library.corpus_versions` only when `book_ids` is empty or unmatched in Postgres.
+    For megashard specs whose pack IDs are not rows in `library.documents`, uses the deterministic manifest SHA-256
+    directly instead of falling back to a full-register `corpus_digest.verify()` scan (which can OOM coordinators).
+    Falls back to legacy global `library.corpus_versions` only for non-megashard specs when `book_ids` is empty
+    or unmatched in Postgres.
 
     On a hired box there is no store to ask (the ledger is SQLite): the voyage sails with no local digest and
     `charter_poll.passport_at_home()` stamps the per-run digest at home from `prep.corpus` / `fleet.run_documents`."""
@@ -341,6 +366,20 @@ def _corpus_to_claim(log, *, book_ids: list[str] | None = None, rid: str | None 
                     "holes": per_run["holes"],
                     "scope": "run_documents",
                 }
+
+        if manifest_sha:
+            ver = f"megashard:{manifest_sha[:12]}"
+            log(
+                f"corpus: {ver} ({manifest_sha[:12]}, {len(book_ids or []):,} pack entries) "
+                "— megashard manifest digest"
+            )
+            return {
+                "version": ver,
+                "digest": manifest_sha,
+                "rows": len(book_ids or []),
+                "holes": 0,
+                "scope": "megashard_manifest",
+            }
 
         version = corpus_digest.latest()
         if version is None:
@@ -511,11 +550,14 @@ def prepare(
             f"megashards: {wing_lbl}{total_shards} shard(s), {total_tokens:,} tokens "
             f"({dtype_lbl}), tokeniser {tok.id[:12]} vocab {tok.vocab_size}"
         )
+        manifest_sha = _megashard_manifest_sha(pack_refs, manifests)
         return Prepared(
             recipe=book_ids,
             eval_sets=eval_sets,
             tokeniser=tok,
-            corpus=_corpus_to_claim(log, book_ids=book_ids, rid=run_id(spec)),
+            corpus=_corpus_to_claim(
+                log, book_ids=book_ids, rid=run_id(spec), manifest_sha=manifest_sha
+            ),
         )
     # a line a step, so silence is never ambiguous: three voyages went quiet here for five minutes and were
     # read as hung (9 November). Each stage resolves once, and says how many books it found.

@@ -453,8 +453,60 @@ def read_register() -> list[dict]:
     return [vars(b) for b in manifest.all_books()]
 
 
+def _summarise_pg(batch_size: int = 5000) -> dict:
+    """Stream `library.documents` via a server-side cursor so digest checks stay O(1) in Python RAM."""
+    from sqlalchemy import text
+
+    store = _protocols.get_hook("store_mod")()
+    h = hashlib.sha256()
+    rows = 0
+    total = 0
+    holes_count = 0
+    unprovenanced = 0
+    nations: dict[str, int] = {}
+    rights: dict[str, int] = {}
+    stmt = text(
+        'SELECT id, sha256, source, nation, rights, bytes '
+        'FROM library.documents ORDER BY id COLLATE "C"'
+    )
+    with store.session() as s:
+        result = s.execute(stmt, execution_options={"stream_results": True, "yield_per": batch_size})
+        for doc_id, sha256, source, nation, doc_rights, nbytes in result:
+            line = "\t".join(
+                str(v) if v not in (None, "") else HOLE
+                for v in (doc_id, sha256, source, nation, doc_rights)
+            )
+            if rows:
+                h.update(b"\n")
+            h.update(line.encode("utf-8"))
+            rows += 1
+            b_str = "" if nbytes is None else str(nbytes)
+            total += int(b_str) if b_str.isdigit() else 0
+            if not (sha256 and nation and doc_rights):
+                holes_count += 1
+            nat = "" if nation is None else str(nation)
+            nations[nat] = nations.get(nat, 0) + 1
+            rig = "" if doc_rights is None else str(doc_rights)
+            rights[rig] = rights.get(rig, 0) + 1
+            if nat == UNPROVENANCED:
+                unprovenanced += 1
+    return {
+        "digest": h.hexdigest(),
+        "rows": rows,
+        "bytes": total,
+        "holes": holes_count,
+        "nations": dict(sorted(nations.items(), key=lambda kv: -kv[1])),
+        "rights": dict(sorted(rights.items(), key=lambda kv: -kv[1])),
+        "unprovenanced": unprovenanced,
+    }
+
+
 def now() -> dict:
     """The digest and shape of the register as it stands, without recording a version."""
+    from nothingup.corpus import manifest
+
+    if manifest._pg():
+        return _summarise_pg()
     return summarise(read_register())
 
 

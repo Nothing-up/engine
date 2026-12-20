@@ -106,7 +106,7 @@ def test_prepare_local_data_mix_dict_without_recipe(tmp_path: Path, monkeypatch)
     (w2 / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
 
     _patch_tok_bpe_hook(monkeypatch)
-    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid: {"books": len(book_ids)})
+    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid, **kw: {"books": len(book_ids)})
 
     logs: list[str] = []
     spec = _stage_mix_spec({str(w1): 0.6, str(w2): 0.4})
@@ -145,7 +145,7 @@ def test_prepare_cloud_data_mix_dict_manifest_only(tmp_path: Path, monkeypatch) 
     }
     monkeypatch.setattr(object_store, "open_store", lambda uri=None: stores[uri])
     _patch_tok_bpe_hook(monkeypatch)
-    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid: {"books": len(book_ids)})
+    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid, **kw: {"books": len(book_ids)})
 
     logs: list[str] = []
     spec = _stage_mix_spec({u1: 0.7, u2: 0.3})
@@ -174,7 +174,7 @@ def test_prepare_cloud_data_mix_list_manifest_only(tmp_path: Path, monkeypatch) 
     tok_dir.mkdir(parents=True)
     monkeypatch.setattr(object_store, "open_store", lambda uri=None: stores[uri])
     _patch_tok_bpe_hook(monkeypatch)
-    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid: {"books": len(book_ids)})
+    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid, **kw: {"books": len(book_ids)})
 
     spec = _stage_mix_spec(
         [
@@ -214,7 +214,7 @@ def test_charter_quote_plan_and_quote_with_cloud_data_mix(tmp_path: Path, monkey
     }
     monkeypatch.setattr(object_store, "open_store", lambda uri=None: stores[uri])
     _patch_tok_bpe_hook(monkeypatch)
-    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid: {"books": len(book_ids)})
+    monkeypatch.setattr(train, "_corpus_to_claim", lambda log, book_ids, rid, **kw: {"books": len(book_ids)})
 
     from nothingup.viable.s1_operations import ckpt_home
 
@@ -316,3 +316,117 @@ def test_charter_arms_delta_problems_allows_data_mix_dict_and_legacy_values() ->
         [{"name": "w1", "megashards": "az://thorp-shards/megashards/w1", "weight": 1.0}],
     ):
         assert charter_arms._delta_problems(cat, {"data.mix": val}) == []
+
+
+def test_megashard_corpus_to_claim_never_calls_full_register_verify(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("NOTHINGUP_SHIP_LOG", "1")
+    monkeypatch.setenv("NOTHINGUP_LEDGER", str(tmp_path / "ledger.sqlite"))
+    monkeypatch.delenv("NOTHINGUP_PAPERS", raising=False)
+
+    orig_require_hook = protocols.require_hook
+    calls: list[str] = []
+
+    def _boom(name: str):
+        calls.append(name)
+        raise AssertionError(f"must not call corpus_digest.{name} for unmatched megashard pack")
+
+    fake_cd = SimpleNamespace(
+        for_book_ids=lambda book_ids, run_id=None: (calls.append("for_book_ids"), None)[1],
+        latest=lambda: _boom("latest"),
+        verify=lambda vid=None: _boom("verify"),
+        read_register=lambda: _boom("read_register"),
+    )
+    fake_tok = SimpleNamespace(
+        load_byte_bpe=lambda tok_dir: SimpleNamespace(
+            id="tok-v6-100m", vocab_size=32768, eos_id=0, tok_dir=Path(tok_dir)
+        )
+    )
+    monkeypatch.setattr(
+        protocols,
+        "require_hook",
+        lambda name: (
+            (lambda: fake_cd)
+            if name == "corpus_digest_mod"
+            else ((lambda: fake_tok) if name == "tokeniser_bpe_mod" else orig_require_hook(name))
+        ),
+    )
+
+    u1 = "az://thorp-shards/megashards/mcp-100m-stage4a-sft-300m-v1"
+    u2 = "az://thorp-shards/megashards/mcp-100m-stage4a-sft-300m-v2"
+    m1 = {"dtype": "uint16", "tokeniser_id": "tok-v6-100m", "total_tokens": 16_384, "sha256": "a" * 64,
+          "shards": [{"name": "shard-00000.bin", "tokens": 16_384}], "books": [{"book_id": "sft:0"}]}
+    m2 = {"dtype": "uint16", "tokeniser_id": "tok-v6-100m", "total_tokens": 16_384, "sha256": "b" * 64,
+          "shards": [{"name": "shard-00000.bin", "tokens": 16_384}], "books": [{"book_id": "sft:1"}]}
+    stores = {
+        u1: _FakeWingStore(u1, {"manifest.json": json.dumps(m1).encode("utf-8"), "tokenizer/tokenizer.json": b"{}"}),
+        u2: _FakeWingStore(u2, {"manifest.json": json.dumps(m2).encode("utf-8")}),
+    }
+    monkeypatch.setattr(object_store, "open_store", lambda uri=None: stores[uri])
+
+    logs: list[str] = []
+    prep = train.prepare(_stage_mix_spec({u1: 0.5, u2: 0.5}), resolver=lambda p: ([], []), log=logs.append)
+    expected_sha = train._megashard_manifest_sha([u1, u2], [m1, m2])
+    assert expected_sha == train._megashard_manifest_sha([u2, u1], [m2, m1])
+    assert train._megashard_manifest_sha([u1], [m1]) == "a" * 64
+    assert calls == ["for_book_ids"]
+    assert prep.corpus == {
+        "version": f"megashard:{expected_sha[:12]}",
+        "digest": expected_sha,
+        "rows": 2,
+        "holes": 0,
+        "scope": "megashard_manifest",
+    }
+    assert any("megashard manifest digest" in line for line in logs)
+
+    # Verify charter_poll.passport_at_home uses stamp_run (not legacy stamp) for megashard_manifest scope
+    from nothingup.corpus import corpus_digest
+    from nothingup.viable import passport
+    from nothingup.viable.s1_operations import charter_poll
+
+    stamped: list[tuple] = []
+    monkeypatch.setattr(corpus_digest, "stamp_run", lambda rid, sha, ver: stamped.append((rid, sha, ver)))
+    monkeypatch.setattr(corpus_digest, "stamp", lambda *a, **k: _boom("stamp"))
+    monkeypatch.setattr(passport, "emit", lambda rid, log=print: {"ok": True, "why": "emitted"})
+    got = charter_poll.passport_at_home("r" * 40, prep, log=lambda *_: None)
+    assert got["ok"] is True
+    assert stamped == [("r" * 40, expected_sha, f"megashard:{expected_sha[:12]}")]
+
+
+def test_corpus_digest_now_streams_pg_matching_summarise(monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    from nothingup.corpus import corpus_digest, manifest
+
+    sample_rows = [
+        {"id": "a1", "sha256": "1" * 64, "source": "gutenberg", "nation": "AU", "rights": "pd", "bytes": 100},
+        {"id": "b2", "sha256": "", "source": "hansard", "nation": "unprovenanced", "rights": "", "bytes": 250},
+        {"id": "c3", "sha256": "3" * 64, "source": "wiki", "nation": "US", "rights": "cc-by-sa", "bytes": 50},
+    ]
+    seen_opts: list[dict | None] = []
+
+    class _FakeSession:
+        def execute(self, stmt, params=None, execution_options=None):
+            seen_opts.append(execution_options)
+            return [
+                (r["id"], r["sha256"], r["source"], r["nation"], r["rights"], r["bytes"])
+                for r in sample_rows
+            ]
+
+    class _FakeStore:
+        @contextmanager
+        def session(self):
+            yield _FakeSession()
+
+    orig_get_hook = protocols.get_hook
+    monkeypatch.setattr(manifest, "_pg", lambda: True)
+    monkeypatch.setattr(
+        protocols,
+        "get_hook",
+        lambda name: (lambda: _FakeStore()) if name == "store_mod" else orig_get_hook(name),
+    )
+
+    streamed = corpus_digest.now()
+    expected = corpus_digest.summarise(sample_rows)
+    assert streamed == expected
+    assert seen_opts == [{"stream_results": True, "yield_per": 5000}]
