@@ -136,6 +136,21 @@ def packed(root: Path, rels: list[str], log=print) -> Path:
 
 
 
+def _collect_mix_packs(mix, packs: list[str]) -> None:
+    if isinstance(mix, dict):
+        for k in mix:
+            if str(k) not in packs:
+                packs.append(str(k))
+    elif isinstance(mix, list):
+        for item in mix:
+            if isinstance(item, dict) and (p := item.get("megashards") or item.get("megashards_prefix") or item.get("path")):
+                if str(p) not in packs:
+                    packs.append(str(p))
+            elif isinstance(item, (list, tuple)) and item:
+                if str(item[0]) not in packs:
+                    packs.append(str(item[0]))
+
+
 def stage_megashard_packs(spec: dict) -> list[str]:
     """Return every megashard pack path/prefix referenced by `spec['data']` (flat, mixed, or staged)."""
     d = spec.get("data") or {}
@@ -144,25 +159,14 @@ def stage_megashard_packs(spec: dict) -> list[str]:
         if v := d.get(key):
             if str(v) not in packs:
                 packs.append(str(v))
-    mix = d.get("mix")
-    if isinstance(mix, dict):
-        for k in mix:
-            if str(k) not in packs:
-                packs.append(str(k))
-    elif isinstance(mix, list):
-        for item in mix:
-            if isinstance(item, dict) and (p := item.get("megashards") or item.get("path")):
-                if str(p) not in packs:
-                    packs.append(str(p))
-            elif isinstance(item, (list, tuple)) and item:
-                if str(item[0]) not in packs:
-                    packs.append(str(item[0]))
+    _collect_mix_packs(d.get("mix"), packs)
     for st in d.get("stages") or []:
         if isinstance(st, dict):
             for key in ("megashards", "megashards_prefix"):
                 if v := st.get(key):
                     if str(v) not in packs:
                         packs.append(str(v))
+            _collect_mix_packs(st.get("mix"), packs)
     return packs
 
 
@@ -577,7 +581,7 @@ def stage(rid: str, *, spec: dict | None = None) -> Path:
         src.close()
         dst.close()
     if not (st / "manifest.sqlite").exists():
-        uses_megashards = bool(((spec or {}).get("data") or {}).get("megashards"))
+        uses_megashards = bool(stage_megashard_packs(spec or {}) and not ((spec or {}).get("data") or {}).get("recipe"))
         has_eval_sets = bool(((spec or {}).get("eval") or {}).get("sets"))
         manifest_store.export_sqlite(st / "manifest.sqlite", empty=bool(uses_megashards and not has_eval_sets))
     return st

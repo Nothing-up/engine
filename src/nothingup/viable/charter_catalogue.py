@@ -180,7 +180,7 @@ PARAMS: list[dict] = [
     _p("data.licence", "reading", "data licence", "text", "The licence class of what is read; the run is bound by it.", None),
     _p("data.refuse", "reading", "refuses", "list", "Lists the ship must never read.", None, master="reads.refuse"),
     _p("data.stages", "reading", "stages", "list", "The recipe in stages, each its own list and passes.", None),
-    _p("data.mix", "reading", "mix", "enum", "How stages are read together: false (in turn), true (batch-mixed), or 'rows' (row-level mixed within each batch).", [False, True, "rows"]),
+    _p("data.mix", "reading", "mix", "json", "How stages are read together (false, true, or 'rows'), or a wing-weight dict/list of megashard pack URIs/paths for mixed streaming.", None),
     _p("data.opt_in", "reading", "opt-in note", "text", "The note a voyage carries for reading beyond the standard recipe.", None),
     _p("data.turns", "reading", "turns", "json", "The turn format the voyage was taught.", None),
     _p("data.first", "reading", "first", "text", "A list read first.", None),

@@ -348,20 +348,22 @@ def refusal(spec: dict) -> tuple[str | None, str | None]:
 
 def megashard_book_ids(spec: dict) -> list[str]:
     """Extract book IDs listed in any local megashard `manifest.json` referenced by `spec['data']`."""
-    from nothingup.kernel import paths
+    from nothingup.kernel import paths, train_common
 
     d = spec.get("data") or {}
     refs: list[str] = []
     for k in ("megashards", "megashards_prefix"):
         if d.get(k):
             refs.append(str(d[k]))
-    if isinstance(d.get("mix"), dict):
-        refs.extend(str(k) for k in d["mix"])
+    if isinstance(d.get("mix"), (dict, list)):
+        refs.extend(train_common._mix_refs(d["mix"]))
     for st in d.get("stages") or []:
         if isinstance(st, dict):
             for k in ("megashards", "megashards_prefix"):
                 if st.get(k):
                     refs.append(str(st[k]))
+            if isinstance(st.get("mix"), (dict, list)):
+                refs.extend(train_common._mix_refs(st["mix"]))
     out: list[str] = []
     for ref in refs:
         p = paths.resolve(ref)

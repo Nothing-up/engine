@@ -1097,7 +1097,7 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             if not cargo_sent:
                 put_cargo()
             ms_cfg = str((spec.get("data") or {}).get("megashards") or "")
-            uses_rolling = bool(
+            uses_rolling = uses_cloud_megashards_only(spec) or bool(
                 ms_cfg
                 and (
                     ms_cfg.startswith(("hf://", "az://", "s3://", "file://"))

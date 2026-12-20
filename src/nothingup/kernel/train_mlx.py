@@ -424,51 +424,72 @@ def prepare(
                     raise liberty_machine.GateRefused(f"S3 gate, policy 'charter': {'; '.join(problems)}")
         for note in liberty_machine.gate(spec, known_run=known):
             log(f"S3 gate: {note}")
-    # Megashards fast-path (25 November): when `data.megashards` is declared, read the packed manifest directly
-    # without resolving per-book CSV lists or re-encoding individual `.npy` shards.
-    if d.get("megashards"):
+    # Megashards fast-path (25 November): when `data.megashards` or wing-mixing `data.mix` (dict/list, no `data.recipe`)
+    # is declared, read the packed manifest(s) directly without resolving per-book CSV lists or re-encoding `.npy` shards.
+    mix_refs = train_common._mix_refs(d["mix"]) if isinstance(d.get("mix"), (dict, list)) else []
+    if d.get("megashards") or (mix_refs and not d.get("recipe")):
         tokeniser_bpe = protocols.require_hook("tokeniser_bpe_mod")()
+        single_pack = bool(d.get("megashards"))
+        pack_refs = [str(d["megashards"]).strip()] if single_pack else [str(r).strip() for r in mix_refs if str(r).strip()]
+        manifests: list[dict] = []
+        pack_dirs: list[Path] = []
+        for pack_ref in pack_refs:
+            is_cloud_uri = pack_ref.startswith(("az://", "hf://", "s3://"))
+            is_file_uri = pack_ref.startswith("file://")
+            if is_cloud_uri:
+                slug = pack_ref.rstrip("/").rsplit("/", 1)[-1]
+                pack_dir = paths.data_dir() / "megashards" / slug
+            elif is_file_uri:
+                pack_dir = Path(pack_ref[len("file://") :]).expanduser().resolve()
+            else:
+                pack_dir = paths.resolve(pack_ref)
+            pack_dirs.append(pack_dir)
+            mf_path = pack_dir / "manifest.json"
+            manifest_only = os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY") == "1" or is_cloud_uri
+            need_bins = (not manifest_only) and (not mf_path.is_file() or not any(pack_dir.glob("shard-*.bin")))
+            if not mf_path.is_file() or need_bins:
+                from nothingup.kernel import object_store
 
-        pack_ref = str(d["megashards"])
-        if pack_ref.startswith(("az://", "hf://", "s3://")):
-            slug = pack_ref.rstrip("/").rsplit("/", 1)[-1]
-            pack_dir = paths.data_dir() / "megashards" / slug
-        else:
-            pack_dir = paths.resolve(pack_ref)
-        mf_path = pack_dir / "manifest.json"
-        manifest_only = (
-            os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY") == "1"
-            or pack_ref.startswith(("az://", "hf://", "s3://"))
-        )
-        need_bins = (not manifest_only) and (not mf_path.is_file() or not any(pack_dir.glob("shard-*.bin")))
-        if not mf_path.is_file() or need_bins:
-            from nothingup.kernel import object_store
-
-            st = object_store.open_shard_store()
-            if st is None:
-                from nothingup.viable.s1_operations import shard_bucket
-
-                s_uri = shard_bucket.store_uri()
-                if s_uri:
-                    st = shard_bucket.open_store(s_uri, token=shard_bucket.box_token(s_uri) or None)
-            if st is not None:
-                prefix = str(d.get("megashards_prefix") or f"megashards/{pack_dir.name}")
-                pack_dir.mkdir(parents=True, exist_ok=True)
-                if manifest_only:
-                    log(f"megashards: fetching manifest & tokenizer from {st.uri}/{prefix} -> {pack_dir}")
-                    st.download_file(f"{prefix}/manifest.json", mf_path)
-                    for tf in ("tokenizer/tokenizer.json", "tokenizer/settings.json"):
-                        if st.exists(f"{prefix}/{tf}"):
-                            st.download_file(f"{prefix}/{tf}", pack_dir / tf)
+                if is_cloud_uri or is_file_uri:
+                    st = object_store.open_store(pack_ref)
+                    prefix = ""
                 else:
-                    log(f"megashards: syncing {prefix} from {st.uri} -> {pack_dir}")
-                    st.sync_down(prefix, pack_dir)
-        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                    st = object_store.open_shard_store()
+                    if st is None:
+                        from nothingup.viable.s1_operations import shard_bucket
+
+                        s_uri = shard_bucket.store_uri()
+                        if s_uri:
+                            st = shard_bucket.open_store(s_uri, token=shard_bucket.box_token(s_uri) or None)
+                    prefix = (
+                        str(d.get("megashards_prefix") or f"megashards/{pack_dir.name}")
+                        if single_pack
+                        else pack_ref.strip("/")
+                    )
+                if st is not None:
+                    pack_dir.mkdir(parents=True, exist_ok=True)
+                    mf_key = f"{prefix}/manifest.json" if prefix else "manifest.json"
+                    if manifest_only:
+                        loc = f"{st.uri}/{prefix}" if prefix else st.uri
+                        log(f"megashards: fetching manifest & tokenizer from {loc} -> {pack_dir}")
+                        st.download_file(mf_key, mf_path)
+                        for tf in ("tokenizer/tokenizer.json", "tokenizer/settings.json"):
+                            tkey = f"{prefix}/{tf}" if prefix else tf
+                            if st.exists(tkey):
+                                st.download_file(tkey, pack_dir / tf)
+                    else:
+                        log(f"megashards: syncing {prefix or st.uri} from {st.uri} -> {pack_dir}")
+                        st.sync_down(prefix, pack_dir)
+            manifests.append(json.loads(mf_path.read_text(encoding="utf-8")))
         t = spec["tokeniser"]
-        tok_id = str(t.get("id") or mf.get("tokeniser_id") or "")
+        mf_tok_id = next((str(mf.get("tokeniser_id") or "") for mf in manifests if mf.get("tokeniser_id")), "")
+        tok_id = str(t.get("id") or mf_tok_id)
         if t.get("kind") == "byte-bpe":
-            pack_tok = pack_dir / "tokenizer"
-            if (pack_tok / "tokenizer.json").is_file():
+            pack_tok = next(
+                (pd / "tokenizer" for pd in pack_dirs if (pd / "tokenizer" / "tokenizer.json").is_file()),
+                None,
+            )
+            if pack_tok is not None:
                 tok_dir = pack_tok
             elif t.get("path"):
                 tok_dir = paths.resolve(t["path"])
@@ -478,10 +499,17 @@ def prepare(
         else:
             tok = tokmod.load(tok_id)
         eval_sets = {set_name(p): resolver(p)[0] for p in (spec.get("eval") or {}).get("sets") or []}
-        book_ids = sorted({b["book_id"] for b in mf.get("books") or []}) or ["megashard"]
+        book_ids = sorted({b["book_id"] for mf in manifests for b in mf.get("books") or []}) or ["megashard"]
+        total_shards = sum(len(mf.get("shards") or []) for mf in manifests)
+        total_tokens = sum(
+            int(mf.get("total_tokens") or sum(int(s.get("tokens", 0)) for s in mf.get("shards") or []))
+            for mf in manifests
+        )
+        dtype_lbl = manifests[0].get("dtype") if manifests else None
+        wing_lbl = f"{len(manifests)} wing(s), " if not single_pack else ""
         log(
-            f"megashards: {len(mf.get('shards') or [])} shard(s), {mf.get('total_tokens', 0):,} tokens "
-            f"({mf.get('dtype')}), tokeniser {tok.id[:12]} vocab {tok.vocab_size}"
+            f"megashards: {wing_lbl}{total_shards} shard(s), {total_tokens:,} tokens "
+            f"({dtype_lbl}), tokeniser {tok.id[:12]} vocab {tok.vocab_size}"
         )
         return Prepared(
             recipe=book_ids,

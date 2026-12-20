@@ -229,7 +229,9 @@ def _iter_data_cloud_uris(spec: dict) -> list[str]:
                         out.append(v.rstrip("/"))
                         break
     elif isinstance(mix, dict):
-        for val in mix.values():
+        for key, val in mix.items():
+            if isinstance(key, str) and key.startswith(("az://", "s3://")):
+                out.append(key.rstrip("/"))
             if isinstance(val, str) and val.startswith(("az://", "s3://")):
                 out.append(val.rstrip("/"))
             elif isinstance(val, dict):

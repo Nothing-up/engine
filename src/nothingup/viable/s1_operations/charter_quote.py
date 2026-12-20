@@ -62,6 +62,9 @@ def _megashard_manifest_tokens(pack_ref: str) -> int | None:
     if ref.startswith(("az://", "hf://", "s3://")):
         slug = ref.rstrip("/").rsplit("/", 1)[-1]
         candidates.append(paths.data_dir() / "megashards" / slug / "manifest.json")
+    elif ref.startswith("file://"):
+        raw = Path(ref[len("file://") :]).expanduser()
+        candidates.append(raw / "manifest.json" if raw.is_dir() else raw)
     local = paths.resolve(ref)
     candidates.append(local / "manifest.json" if local.is_dir() else local)
     for mf in candidates:
@@ -73,10 +76,11 @@ def _megashard_manifest_tokens(pack_ref: str) -> int | None:
 
         from nothingup.kernel import object_store
 
-        uri = ref if ref.startswith(("az://", "hf://", "s3://")) else (os.environ.get("NOTHINGUP_SHARD_STORE") or os.environ.get("NOTHINGUP_OBJECT_STORE") or "")
+        is_uri = ref.startswith(("az://", "hf://", "s3://", "file://"))
+        uri = ref if is_uri else (os.environ.get("NOTHINGUP_SHARD_STORE") or os.environ.get("NOTHINGUP_OBJECT_STORE") or "")
         store = object_store.open_store(uri) if uri else object_store.open_store()
         if store is not None:
-            key = "manifest.json" if ref.startswith(("az://", "hf://", "s3://")) else f"{ref.strip('/')}/manifest.json"
+            key = "manifest.json" if is_uri else f"{ref.strip('/')}/manifest.json"
             with tempfile.TemporaryDirectory() as td:
                 dst = Path(td) / "manifest.json"
                 store.download_file(key, dst)
@@ -107,12 +111,14 @@ def plan(spec: dict, prep) -> dict:
     start = ckpt_home.home_step(rid)  # this host's newest checkpoint or the bucket's newest committed one (a restart wipes the disk)
 
     # Fast path: megashard manifest-header planning (single pack, stages, or wing mix)
+    from nothingup.kernel import train_common
+
     ms_packs: list[tuple[str, float]] = []
     if d.get("megashards") or d.get("megashards_prefix"):
         ms_packs.append((str(d.get("megashards") or d.get("megashards_prefix")), float(d.get("passes") or 1)))
-    elif isinstance(d.get("mix"), dict) and all(isinstance(k, str) for k in d["mix"]):
-        for k in d["mix"]:
-            ms_packs.append((str(k), float(d.get("passes") or 1)))
+    elif isinstance(d.get("mix"), (dict, list)) and not d.get("recipe"):
+        for ref in train_common._mix_refs(d["mix"]):
+            ms_packs.append((str(ref), float(d.get("passes") or 1)))
     elif d.get("stages") and all(isinstance(st, dict) and (st.get("megashards") or st.get("megashards_prefix")) for st in d["stages"]):
         for st in d["stages"]:
             ms_packs.append((str(st.get("megashards") or st.get("megashards_prefix")), float(st.get("passes") or 1)))
@@ -128,6 +134,20 @@ def plan(spec: dict, prep) -> dict:
         return total_steps
 
     if ms_packs:
+        if (
+            d.get("steps") is not None
+            and not d.get("megashards")
+            and not d.get("megashards_prefix")
+            and isinstance(d.get("mix"), (dict, list))
+        ):
+            total_steps = _clamp_phases(max(1, int(d["steps"])), tokens_per_step)
+            return {
+                "run_id": rid,
+                "total_steps": total_steps,
+                "start": start,
+                "tokens_per_step": tokens_per_step,
+                "tokens_left": max(0, total_steps - start) * tokens_per_step,
+            }
         total_windows = 0
         resolved_all = True
         for ref, passes in ms_packs:
@@ -240,8 +260,15 @@ def quote(spec_path: str, gpu: str | None = None, vast=None, resolver=None, log=
     if resolver is None or heldout_leak.report_path(train.run_id(spec)).exists():
         heldout_leak.ensure_clean(spec, auto_scan=(resolver is None), log=log)
     t = s5.terms()
+    from nothingup.kernel import train_common
+
     prev_mo = os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY")
-    if resolver is None and (spec.get("data") or {}).get("megashards"):
+    data_cfg = spec.get("data") or {}
+    has_ms_or_mix = bool(
+        data_cfg.get("megashards")
+        or (isinstance(data_cfg.get("mix"), (dict, list)) and train_common._mix_refs(data_cfg["mix"]) and not data_cfg.get("recipe"))
+    )
+    if resolver is None and has_ms_or_mix:
         os.environ["NOTHINGUP_MEGASHARD_MANIFEST_ONLY"] = "1"
     try:
         prep = train.prepare(spec, **({"resolver": resolver} if resolver else {}), log=log)
