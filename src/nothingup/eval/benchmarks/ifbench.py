@@ -7,34 +7,25 @@ and `prompt_strict`, plus `instruction_loose` and `instruction_strict`.
 
 from __future__ import annotations
 
-import math
-import os
 from pathlib import Path
 from typing import Any
 
-from nothingup.kernel import paths
+from nothingup.eval.benchmarks import common
 
 VERSION = 1
 FULL_COUNT = 300
 
 
 def cache_path() -> Path:
-    d = paths.data_dir() / "benchmarks" / "ifbench"
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / "ifbench_test.parquet"
-    if not p.exists():
-        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-        from huggingface_hub import hf_hub_download
-
-        src = hf_hub_download("allenai/IFBench_test", "data/train-00000-of-00001.parquet", repo_type="dataset")
-        p.write_bytes(Path(src).read_bytes())
-    return p
+    return common.fetch_hf_file(
+        "allenai/IFBench_test",
+        "data/train-00000-of-00001.parquet",
+        "ifbench/ifbench_test.parquet",
+    )
 
 
 def load_cases(limit: int | None = None) -> list[dict[str, Any]]:
-    import pyarrow.parquet as pq
-
-    rows = pq.read_table(cache_path()).to_pylist()
+    rows = common.read_parquet(cache_path())
     rows.sort(key=lambda r: int(r["key"]) if str(r["key"]).isdigit() else str(r["key"]))
     if limit is None or limit <= 0 or limit >= len(rows):
         return rows
@@ -127,7 +118,7 @@ def score_responses(cases: list[dict[str, Any]], responses: list[str], stopped_f
     n = len(cases) or 1
     pl = p_loose / n
     ps = p_strict / n
-    se = math.sqrt(pl * (1.0 - pl) / n) if n > 1 else 0.0
+    se = common.proportion_se(pl, n)
     stopped_rate = (sum(int(x) for x in stopped_flags) / n) if stopped_flags is not None else 1.0
     metrics = {
         "ifbench/prompt_loose": round(pl, 6),

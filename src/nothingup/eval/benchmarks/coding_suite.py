@@ -37,6 +37,12 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from nothingup.eval.benchmarks import common
+from nothingup.eval.benchmarks.adapters import (
+    assemble_humaneval_code,
+    batch_generate,
+    strip_ship_thought,
+)
 from nothingup.kernel import paths
 
 CODING_TASKS = ("humaneval-plus", "mbpp-plus", "multipl-e-js", "cruxeval-o", "livecodebench")
@@ -48,25 +54,15 @@ LCB_FILE = "test6.jsonl"  # release v6: 175 problems, 2025-01-04 to 2025-04-06
 
 
 def _fetch(repo: str, filename: str, local_name: str) -> Path:
-    from huggingface_hub import hf_hub_download
-
-    dest = paths.data_dir() / "benchmarks" / local_name
-    if not dest.exists():
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        src = hf_hub_download(repo_id=repo, filename=filename, repo_type="dataset")
-        shutil.copyfile(src, dest)
-    return dest
+    return common.fetch_hf_file(repo, filename, local_name)
 
 
 def _parquet(repo: str, filename: str, local_name: str) -> list[dict[str, Any]]:
-    import pyarrow.parquet as pq
-
-    return pq.read_table(_fetch(repo, filename, local_name)).to_pylist()
+    return common.read_parquet(_fetch(repo, filename, local_name))
 
 
 def _jsonl(repo: str, filename: str, local_name: str) -> list[dict[str, Any]]:
-    p = _fetch(repo, filename, local_name)
-    return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+    return common.read_jsonl(_fetch(repo, filename, local_name))
 
 
 def leaks_path() -> Path:
@@ -85,15 +81,9 @@ def leaked_ids(task: str) -> set[str]:
 
 
 def _sample(rows: list[dict[str, Any]], limit: int | None, task: str, seed: int = 42) -> list[dict[str, Any]]:
-    import random
-
     gone = leaked_ids(task)
     rows = [r for r in rows if str(r["id"]) not in gone]
-    if limit is None or limit <= 0 or len(rows) <= limit:
-        return rows
-    idx = list(range(len(rows)))
-    random.Random(seed).shuffle(idx)
-    return [rows[i] for i in sorted(idx[:limit])]
+    return common.sample_rows(rows, limit, seed=seed)
 
 
 # ------------------------------------------------------------------------------------------------ loaders
@@ -262,14 +252,11 @@ def run_node(src: str, timeout: float = 10.0) -> tuple[bool, str]:
 
 
 def _score(ok: int, n: int) -> dict[str, float]:
-    acc = ok / n if n else 0.0
-    return {"value": acc, "n": n, "se": math.sqrt(acc * (1.0 - acc) / n) if n > 1 else 0.0}
+    return common.proportion_score(ok, n)
 
 
 def _strip(gen: str) -> str:
-    from nothingup.eval.industry_suite import _strip_ship_thought
-
-    return _strip_ship_thought(gen) if ("</think>" in gen or "<answer>" in gen) else gen
+    return strip_ship_thought(gen) if ("</think>" in gen or "<answer>" in gen) else gen
 
 
 def _fenced(s: str) -> str | None:
@@ -281,12 +268,10 @@ def _fenced(s: str) -> str | None:
 
 
 def eval_humaneval_plus(adapter: Any, items: list[dict[str, Any]]) -> dict[str, float]:
-    from nothingup.eval.industry_suite import _assemble_humaneval_code, batch_generate
-
     gens = batch_generate(adapter, [it["prompt"] for it in items], 256)
     ok = 0
     for it, gen in zip(items, gens, strict=True):
-        cand = _assemble_humaneval_code(it["prompt"], gen, it["entry_point"])
+        cand = assemble_humaneval_code(it["prompt"], gen, it["entry_point"])
         if run_python(f"{cand}\n\n{it['test']}\ncheck({it['entry_point']})\n", timeout=20.0)[0]:
             ok += 1
     return _score(ok, len(items))
@@ -309,8 +294,6 @@ def _mbpp_code(prompt: str, gen: str, entry: str) -> str:
 
 
 def eval_mbpp_plus(adapter: Any, items: list[dict[str, Any]]) -> dict[str, float]:
-    from nothingup.eval.industry_suite import batch_generate
-
     prompts = [mbpp_plus_prompt(it) for it in items]
     gens = batch_generate(adapter, prompts, 256)
     ok = 0
@@ -333,8 +316,6 @@ def _js_completion(gen: str, stops: list[str]) -> str:
 
 
 def eval_multipl_e_js(adapter: Any, items: list[dict[str, Any]]) -> dict[str, float]:
-    from nothingup.eval.industry_suite import batch_generate
-
     gens = batch_generate(adapter, [it["prompt"] for it in items], 256)
     ok = 0
     for it, gen in zip(items, gens, strict=True):
@@ -384,8 +365,6 @@ def crux_answer(gen: str) -> str:
 
 
 def eval_cruxeval_o(adapter: Any, items: list[dict[str, Any]]) -> dict[str, float]:
-    from nothingup.eval.industry_suite import batch_generate
-
     prompts = [CRUX_PROMPT.format(code=it["code"], input=it["input"]) for it in items]
     gens = batch_generate(adapter, prompts, 96)
     ok = 0
@@ -461,8 +440,6 @@ def lcb_passes(it: dict[str, Any], code: str, time_per_test: float = 6.0) -> boo
 
 
 def eval_livecodebench(adapter: Any, items: list[dict[str, Any]]) -> dict[str, float]:
-    from nothingup.eval.industry_suite import batch_generate
-
     prompts = [lcb_prompt(it) for it in items]
     gens = batch_generate(adapter, prompts, 768)
     ok = 0

@@ -40,9 +40,10 @@ import ast
 import json
 import os
 import re
-import urllib.request
 from pathlib import Path
+from typing import Any
 
+from nothingup.eval.benchmarks import common
 from nothingup.kernel import paths
 from nothingup.kernel.errors import NotFound
 
@@ -62,20 +63,15 @@ def root() -> Path:
 def ensure(base: Path | None = None) -> Path:
     """The six splits and their possible answers, downloaded once (about 1.6 MB) at the pinned commit."""
     base = Path(base) if base else root()
-    want = [(f"BFCL_v4_{s}.json", base / f"BFCL_v4_{s}.json") for s in SPLITS]
-    want += [(f"possible_answer/BFCL_v4_{s}.json", base / "possible_answer" / f"BFCL_v4_{s}.json")
-             for s in SPLITS if s not in NO_CALL]  # fmt: skip
-    for rel, p in want:
-        if p.exists():
-            continue
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(f"{BASE_URL}/{rel}", timeout=60) as r:  # noqa: S310  a pinned https URL
-            p.write_bytes(r.read())
+    want = [f"BFCL_v4_{s}.json" for s in SPLITS]
+    want += [f"possible_answer/BFCL_v4_{s}.json" for s in SPLITS if s not in NO_CALL]
+    for rel in want:
+        common.fetch_url_file(f"{BASE_URL}/{rel}", rel, timeout=60.0, cache_root=base)
     return base
 
 
 def _jsonl(p: Path) -> list[dict]:
-    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return common.read_jsonl(p)
 
 
 def load(split: str, base: Path | None = None) -> list[dict]:
@@ -145,62 +141,180 @@ def _value(node: ast.AST):
         return _UNREADABLE
 
 
-def parse_call(text: str, functions: list[dict] | None = None) -> dict | None:
-    """A written call as {"name", "args"} (positional arguments named in the function's parameter order when the
-    function is known), or None when it is not a call this reads. Never evaluated.
+_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)```", re.DOTALL)
 
-    Checks in order:
-    1. Tagged standard form (`<tool_call>{"name", "arguments"}</tool_call>`), read by `corpus/marks.py`.
-    2. Bare JSON object (`{"name"|"function": ..., "arguments"|"args": dict|json-str}`), which
-       `evaluators/bfcl.py::_calls_in()` produces after stripping `<tool_call>` and `</tool_call>`.
-    3. Legacy Python call (`spotify.play('Taylor Swift', 20)`) via `ast.parse(..., mode="eval")`."""
-    from nothingup.corpus import marks
 
-    got = marks.parse_calls(text or "")
-    if got:
-        return {"name": got[0]["name"], "args": dict(got[0].get("arguments") or {})}
-    s = (text or "").strip()
-    if s.startswith("{"):
+def _normalize_json_call(obj: Any, *, strip_namespace: bool = False) -> dict[str, Any] | None:
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("name") or obj.get("function")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    raw_args = obj.get("arguments", obj.get("args", obj.get("parameters", {})))
+    if isinstance(raw_args, str):
         try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
+            raw_args = json.loads(raw_args)
+        except (ValueError, TypeError):
             return None
-        if not isinstance(obj, dict):
-            return None
-        name = obj.get("name") or obj.get("function")
-        if not isinstance(name, str) or not name:
-            return None
-        raw_args = obj.get("arguments", obj.get("args", {}))
-        if isinstance(raw_args, str):
-            try:
-                raw_args = json.loads(raw_args)
-            except json.JSONDecodeError:
-                return None
-        if not isinstance(raw_args, dict):
-            return None
-        return {"name": name, "args": dict(raw_args)}
+    if not isinstance(raw_args, dict):
+        return None
+    clean_name = name.strip().split(".")[-1] if strip_namespace else name.strip()
+    return {"name": clean_name, "arguments": dict(raw_args)}
+
+
+def _extract_json_calls_from_text(text: str, *, strip_namespace: bool = False) -> list[dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    calls: list[dict[str, Any]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        next_brace = text.find("{", pos)
+        next_bracket = text.find("[", pos)
+        candidates = [i for i in (next_brace, next_bracket) if i != -1]
+        if not candidates:
+            break
+        start = min(candidates)
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            norm = _normalize_json_call(obj, strip_namespace=strip_namespace)
+            if norm is not None:
+                calls.append(norm)
+        elif isinstance(obj, list):
+            for el in obj:
+                norm = _normalize_json_call(el, strip_namespace=strip_namespace)
+                if norm is not None:
+                    calls.append(norm)
+        pos = max(end, start + 1)
+    return calls
+
+
+def _parse_python_call_line(
+    call_str: str,
+    functions: list[dict] | None = None,
+    *,
+    strip_namespace: bool = False,
+    strict_literals: bool = True,
+    pos_prefix: str = "_pos_",
+) -> dict[str, Any] | None:
     try:
-        tree = ast.parse(s, mode="eval")
+        tree = ast.parse(call_str.strip(), mode="eval")
     except SyntaxError:
         return None
     call = tree.body
     if not isinstance(call, ast.Call):
         return None
-    name = _name(call.func)
-    if not name:
+    raw_name = _name(call.func)
+    if not raw_name:
         return None
+    fn_name = raw_name.split(".")[-1] if strip_namespace else raw_name
     order: list[str] = []
     for f in functions or []:
-        if f.get("name") == name:
+        fname = f.get("name")
+        if fname == raw_name or (strip_namespace and isinstance(fname, str) and fname.split(".")[-1] == fn_name):
             order = list(((f.get("parameters") or {}).get("properties") or {}).keys())
-    args: dict = {}
+            break
+    args: dict[str, Any] = {}
     for i, a in enumerate(call.args):
-        args[order[i] if i < len(order) else f"_{i}"] = _value(a)
+        val = _value(a)
+        if strict_literals and val is _UNREADABLE:
+            return None
+        args[order[i] if i < len(order) else f"{pos_prefix}{i}"] = val
     for kw in call.keywords:
         if kw.arg is None:  # **kwargs: not a call BFCL would read
             return None
-        args[kw.arg] = _value(kw.value)
-    return {"name": name, "args": args}
+        val = _value(kw.value)
+        if strict_literals and val is _UNREADABLE:
+            return None
+        args[kw.arg] = val
+    return {"name": fn_name, "arguments": args}
+
+
+def extract_calls(
+    text: str,
+    functions: list[dict] | None = None,
+    *,
+    strip_namespace: bool = False,
+    strict_literals: bool = True,
+    pos_prefix: str = "_pos_",
+) -> list[dict[str, Any]]:
+    """Canonical tool-call extractor shared by `bfcl` and `bfcl_v4`.
+
+    Checks in order:
+    1. Strip reasoning prefix up to and including `</think>`.
+    2. Tagged `<tool_call>…</tool_call>` blocks via `corpus/marks.py`.
+    3. Markdown fenced JSON (```` ```json ... ``` ````) and raw/embedded JSON objects or arrays
+       using `json.JSONDecoder().raw_decode` (handles nested braces cleanly without regex greed).
+    4. Python AST call lines (`func(a=1, b='x')`) via safe `ast.parse(..., mode="eval")` (never `eval`).
+    """
+    from nothingup.corpus import marks
+
+    s = (text or "").strip()
+    if not s:
+        return []
+    if "</think>" in s:
+        s = s.split("</think>", 1)[1].strip()
+    if not s:
+        return []
+
+    got = marks.parse_calls(s)
+    if got:
+        out: list[dict[str, Any]] = []
+        for c in got:
+            cname = str(c["name"]).split(".")[-1] if strip_namespace else str(c["name"])
+            out.append({"name": cname, "arguments": dict(c.get("arguments") or {})})
+        return out
+
+    # Markdown fenced JSON blocks take priority over scanning surrounding prose
+    fenced_calls: list[dict[str, Any]] = []
+    for match in _FENCE_RE.finditer(s):
+        body = match.group(1).strip()
+        if body.startswith(("{", "[")):
+            fenced_calls.extend(_extract_json_calls_from_text(body, strip_namespace=strip_namespace))
+    if fenced_calls:
+        return fenced_calls
+
+    # Raw or prose-embedded JSON objects / arrays
+    if "{" in s or "[" in s:
+        json_calls = _extract_json_calls_from_text(s, strip_namespace=strip_namespace)
+        if json_calls:
+            return json_calls
+
+    # Python AST call lines (single-line or multi-line)
+    py_calls: list[dict[str, Any]] = []
+    for line in s.splitlines():
+        cand = line.strip().strip("`")
+        if not cand or "(" not in cand or not cand.endswith(")"):
+            continue
+        parsed = _parse_python_call_line(
+            cand,
+            functions,
+            strip_namespace=strip_namespace,
+            strict_literals=strict_literals,
+            pos_prefix=pos_prefix,
+        )
+        if parsed is not None:
+            py_calls.append(parsed)
+    return py_calls
+
+
+def parse_call(text: str, functions: list[dict] | None = None) -> dict | None:
+    """A written call as {"name", "args"} (positional arguments named in the function's parameter order when the
+    function is known), or None when it is not a call this reads. Never evaluated."""
+    calls = extract_calls(
+        text,
+        functions,
+        strip_namespace=False,
+        strict_literals=False,
+        pos_prefix="_",
+    )
+    if not calls:
+        return None
+    first = calls[0]
+    return {"name": first["name"], "args": dict(first.get("arguments") or {})}
 
 
 # ---- the check

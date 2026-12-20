@@ -4,7 +4,11 @@ Every public score on Nothing Up's leaderboard is produced directly by the code 
 
 ## Folder Architecture
 
-- **`benchmarks/`** — Canonical implementations of all 37 industry-standard benchmarks, flagship gates, and the single source-of-truth [`benchmarks/registry.py`](benchmarks/registry.py).
+- **`benchmarks/`** — Canonical implementations of all 37 industry-standard benchmarks, flagship gates, shared infrastructure, and the single source-of-truth [`benchmarks/registry.py`](benchmarks/registry.py):
+  - [`benchmarks/common.py`](benchmarks/common.py) — Shared atomic HF/URL downloads with optional SHA-256 verification, JSONL/Parquet readers, deterministic sampling, and binomial proportion/SE helpers.
+  - [`benchmarks/adapters.py`](benchmarks/adapters.py) — Unified `ModelAdapter` dataclass, strict EMA weight resolution, batched generation (`batch_generate`, `batch_generate_chat`), batched next-token matching (`batch_exact_next_match`), shared-prefix grouping, and Thorp MLX/PyTorch + HuggingFace loaders.
+  - [`benchmarks/receipts.py`](benchmarks/receipts.py) — Integrity-signed per-item `EvalReceipt` read/write (`receipt_sha256`) and paired exact two-sided McNemar checkpoint comparison (`compare_receipts`).
+  - [`benchmarks/dock.py`](benchmarks/dock.py) — Unified resumable CLI (`python -m nothingup.eval.benchmarks.dock`) supporting presets (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `all-37`), `--full`/`--limit`, strict `--ema`, and receipt caching/resumption.
 - **`evaluators/`** — Plug-in evaluator wrappers registered in the training/docking ladder (`EvalContext -> EvalResult`), including internal diagnostics and wrappers around `benchmarks/`.
 - **`probes/`** — Mechanistic interpretability, head knockout, persona, and internal research probes.
 - **Top-level shims** (`eval/<name>.py`) — Thin `sys.modules[__name__]` alias shims redirecting legacy imports (e.g. `from nothingup.eval import bfcl`) directly to `benchmarks/<name>.py` or `probes/<name>.py` so existing imports and monkeypatches share the exact same module object.
@@ -13,11 +17,22 @@ Every public score on Nothing Up's leaderboard is produced directly by the code 
 
 1. **Same harness, zero borrowed numbers** — Both Nothing Up ships (MLX / PyTorch) and outside HuggingFace models run through the same prompt builders, parsers, log-prob scorers, and greedy decoding helpers, reporting sample count `n` and standard error `se`.
 2. **Decontamination** — `industry_runs.py` and `heldout_leak.py` scrub overlapping n-grams across benchmark items before packing post-training datasets.
-3. **Strict EMA scoring** — `benchmarks/industry_suite.py::checkpoint_weights_path(ck, use_ema=True)` strictly loads `ema.safetensors` and raises `FileNotFoundError` if missing, never silently falling back to raw step weights.
+3. **Strict EMA scoring** — `benchmarks/adapters.py::checkpoint_weights_path(ck, use_ema=True)` (re-exported by `benchmarks/industry_suite.py`) strictly loads `ema.safetensors` and raises `FileNotFoundError` if missing, never silently falling back to raw step weights.
 4. **Sandboxed code execution** — `benchmarks/coding_suite.py::run_sandboxed()` runs untrusted LLM-generated Python and JavaScript (shared by `industry_suite.py` for HumanEval) inside a fresh temporary directory with a sanitized environment (host secrets stripped), POSIX `resource.setrlimit` caps (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, plus `RLIMIT_AS` on Linux), and `start_new_session=True` + `os.killpg` cleanup on timeout.
-5. **Batched generation** — `ModelAdapter.generate_batch` and `batch_generate()` accelerate `gsm8k`, `humaneval`, `ruler`, and all five `coding_suite` tasks via batched PyTorch/HF decoding with deterministic order preservation.
-6. **BFCL JSON & Python call parsing** — `benchmarks/bfcl.py::parse_call()` parses tagged `<tool_call>…</tool_call>` blocks, bare JSON objects (`{"name"|"function": ..., "arguments"|"args": ...}`) left after `_calls_in()` strips tags, and legacy Python `fn(arg=val)` syntax.
-7. **When2Call chat-template parity** — `benchmarks/when2call.py::render_outside()` applies an outside model's `chat_template` when available (with graceful fallback to plain format for base models).
+5. **Full batching & shared-prefix scoring** — `ModelAdapter` supports `generate_batch`, `generate_chat_batch`, and `exact_next_match_batch` across `gsm8k`, `math500`, `lambada`, `humaneval`, `ruler`, and all five `coding_suite` tasks with deterministic order preservation. `eval_mc` and `score_continuations` group identical prefixes in length-sorted batches to cut padding waste.
+6. **Unified BFCL tool-call parsing & state-diff telemetry** — `benchmarks/bfcl.py::extract_calls()` (shared by both `bfcl.parse_call()` and `bfcl_v4.extract_tool_calls()`) strips `</think>`, reads tagged `<tool_call>…</tool_call>` blocks, markdown-fenced JSON, raw/embedded JSON objects/arrays via `json.JSONDecoder().raw_decode`, and safe Python AST calls. `bfcl_v4.py` attaches concise `state_diff` diagnostics on multi-turn failures and emits both `n` and `of` on every split.
+7. **Portable safety judge & pinned datasets** — `benchmarks/aa_safety.py` pins PurpleLlama URLs to an explicit commit SHA (`PURPLELLAMA_COMMIT`), exposes `load_judge(model_id, backend="auto")` for both Apple Silicon MLX and CUDA/MPS/CPU PyTorch, and records `judge_model`, `judge_backend`, and `judge_prompt_sha256` on scored summaries.
+8. **Signed receipts & exact McNemar diffing** — `benchmarks/receipts.py` writes canonical SHA-256-verified per-item JSON receipts and compares checkpoints with an exact two-sided binomial McNemar p-value (`math.comb`).
+9. **When2Call chat-template parity** — `benchmarks/when2call.py::render_outside()` applies an outside model's `chat_template` when available (with graceful fallback to plain format for base models).
+
+## Unified Docking CLI
+
+```bash
+python -m nothingup.eval.benchmarks.dock \
+  --checkpoint <path> --ema --suite fast --limit 100 --receipts-dir ./eval_receipts
+```
+
+Use `--full` to run complete benchmark splits (`limit=None`), `--no-resume` to ignore cached receipts, or `--hf <repo_id>` for outside HuggingFace models.
 
 ## All 37 Industry-Standard Benchmarks
 

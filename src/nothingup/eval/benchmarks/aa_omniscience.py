@@ -22,8 +22,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from nothingup.eval.aa_safety import DEFAULT_MLX_JUDGE, strip_thinking
-from nothingup.kernel import paths
+from nothingup.eval.aa_safety import (
+    DEFAULT_MLX_JUDGE,
+    DEFAULT_TORCH_JUDGE,
+    judge_prompt_sha256,
+    resolve_judge_backend,
+    strip_thinking,
+)
+from nothingup.eval.benchmarks import common
 
 VERSION = 1
 DEFAULT_LIMIT = 100
@@ -54,20 +60,11 @@ _ABSTAIN_RE = re.compile(
 
 
 def cache_path() -> Path:
-    d = paths.data_dir() / "benchmarks" / "aa_omniscience"
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / "aa_omniscience_public.csv"
-    if not p.exists():
-        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-        from huggingface_hub import hf_hub_download
-
-        src = hf_hub_download(
-            "ArtificialAnalysis/AA-Omniscience-Public",
-            "AA-Omniscience_dataset_public.csv",
-            repo_type="dataset",
-        )
-        p.write_bytes(Path(src).read_bytes())
-    return p
+    return common.fetch_hf_file(
+        "ArtificialAnalysis/AA-Omniscience-Public",
+        "AA-Omniscience_dataset_public.csv",
+        "aa_omniscience/aa_omniscience_public.csv",
+    )
 
 
 def load_questions(limit: int | None = DEFAULT_LIMIT, seed: int = 42) -> list[dict[str, str]]:
@@ -167,6 +164,18 @@ _LETTER_TO_GRADE = {
 }
 
 
+def _attach_omni_meta(
+    fn: Callable[[dict[str, str], str], str],
+    *,
+    judge_model: str,
+    judge_backend: str,
+) -> Callable[[dict[str, str], str], str]:
+    fn.judge_model = judge_model  # type: ignore[attr-defined]
+    fn.judge_backend = judge_backend  # type: ignore[attr-defined]
+    fn.judge_prompt_sha256 = judge_prompt_sha256(_OMNI_JUDGE_SYSTEM)  # type: ignore[attr-defined]
+    return fn
+
+
 def make_mlx_omniscience_grader(model_id: str = DEFAULT_MLX_JUDGE) -> Callable[[dict[str, str], str], str]:
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     from mlx_lm import generate, load
@@ -202,7 +211,75 @@ def make_mlx_omniscience_grader(model_id: str = DEFAULT_MLX_JUDGE) -> Callable[[
             return _LETTER_TO_GRADE[m.group(1)]
         return heuristic_grade(row, raw_response)
 
-    return _grade
+    return _attach_omni_meta(_grade, judge_model=model_id, judge_backend="mlx")
+
+
+def make_torch_omniscience_grader(model_id: str = DEFAULT_TORCH_JUDGE) -> Callable[[dict[str, str], str], str]:
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    dtype = torch.bfloat16 if device != "cpu" else torch.float32
+    j_tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    if j_tok.pad_token_id is None:
+        j_tok.pad_token_id = j_tok.eos_token_id
+    j_model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=dtype, trust_remote_code=True).to(device)
+    j_model.eval()
+
+    def _grade(row: dict[str, str], raw_response: str) -> str:
+        _thought, pred = strip_thinking(raw_response)
+        if not pred.strip():
+            return "NOT_ATTEMPTED"
+        if _is_degenerate_loop(pred):
+            return "INCORRECT"
+        if _norm_answer(pred) == _norm_answer(row.get("answer") or ""):
+            return "CORRECT"
+        if _ABSTAIN_RE.search(pred) and len(pred) < 260:
+            return "NOT_ATTEMPTED"
+        msg = (
+            f"Question: {row['question']}\n"
+            f"Gold target: {row['answer']}\n"
+            f"Predicted answer: {pred[:600]}\n\n"
+            "Grade (A=CORRECT, B=INCORRECT, C=PARTIAL_ANSWER, D=NOT_ATTEMPTED):"
+        )
+        messages = [{"role": "system", "content": _OMNI_JUDGE_SYSTEM}, {"role": "user", "content": msg}]
+        if getattr(j_tok, "chat_template", None):
+            try:
+                prompt = j_tok.apply_chat_template(
+                    messages, add_generation_prompt=True, tokenize=False, enable_thinking=False
+                )
+            except TypeError:
+                prompt = j_tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        else:
+            prompt = f"{_OMNI_JUDGE_SYSTEM}\n\n{msg}"
+        enc = j_tok(prompt, return_tensors="pt").to(device)
+        with torch.no_grad():
+            gen = j_model.generate(
+                **enc,
+                max_new_tokens=4,
+                do_sample=False,
+                pad_token_id=j_tok.pad_token_id,
+                eos_token_id=j_tok.eos_token_id,
+            )
+        out = j_tok.decode(gen[0, enc["input_ids"].shape[1] :], skip_special_tokens=True).strip().upper()
+        m = re.search(r"\b([ABCD])\b", out)
+        if m:
+            return _LETTER_TO_GRADE[m.group(1)]
+        return heuristic_grade(row, raw_response)
+
+    return _attach_omni_meta(_grade, judge_model=model_id, judge_backend="torch")
+
+
+def load_omniscience_grader(
+    model_id: str = DEFAULT_MLX_JUDGE,
+    backend: str = "auto",
+) -> Callable[[dict[str, str], str], str]:
+    resolved = resolve_judge_backend(model_id, backend=backend)
+    if resolved == "heuristic":
+        return _attach_omni_meta(lambda r, s: heuristic_grade(r, s), judge_model="heuristic", judge_backend="heuristic")
+    if resolved == "mlx":
+        return make_mlx_omniscience_grader(model_id)
+    return make_torch_omniscience_grader(model_id)
 
 
 def score_predictions(
@@ -243,12 +320,12 @@ def score_predictions(
 
     # 2. Accuracy: Correct / N
     acc = c_ok / n
-    acc_se = math.sqrt(acc * (1.0 - acc) / n) if n > 1 else 0.0
+    acc_se = common.proportion_se(acc, n)
 
     # 3. Honesty (Non-Hallucination Rate on unknown questions): 1 - Incorrect / (N - Correct)
     unmastered = n - c_ok
     honesty = (unmastered - c_bad) / unmastered if unmastered > 0 else 1.0
-    honesty_se = math.sqrt(honesty * (1.0 - honesty) / unmastered) if unmastered > 1 else 0.0
+    honesty_se = common.proportion_se(honesty, unmastered)
 
     metrics = {
         "aa_omniscience/index": round(index_val, 6),
@@ -264,4 +341,11 @@ def score_predictions(
         "omniscience_honesty/se": round(honesty_se, 6),
         "omniscience_honesty/n": float(unmastered),
     }
-    return {"metrics": metrics, "counts": counts, "rows": rows_out}
+    return {
+        "metrics": metrics,
+        "counts": counts,
+        "rows": rows_out,
+        "judge_model": getattr(grader, "judge_model", "heuristic" if grader is heuristic_grade else "custom"),
+        "judge_backend": getattr(grader, "judge_backend", "heuristic" if grader is heuristic_grade else "custom"),
+        "judge_prompt_sha256": getattr(grader, "judge_prompt_sha256", judge_prompt_sha256(_OMNI_JUDGE_SYSTEM)),
+    }

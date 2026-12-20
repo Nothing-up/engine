@@ -16,7 +16,7 @@ import random
 from pathlib import Path
 from typing import Any
 
-from nothingup.kernel import paths
+from nothingup.eval.benchmarks import common
 
 VERSION = 1
 TOTAL_COUNT = 198
@@ -27,16 +27,7 @@ def cache_path() -> Path:
     override = os.environ.get("NOTHINGUP_GPQA_CSV")
     if override:
         return Path(override)
-    d = paths.data_dir() / "benchmarks" / "gpqa"
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / "gpqa_diamond.csv"
-    if not p.exists():
-        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-        from huggingface_hub import hf_hub_download
-
-        src = hf_hub_download("wanfq/gpqa", "data/gpqa_diamond.csv", repo_type="dataset")
-        p.write_bytes(Path(src).read_bytes())
-    return p
+    return common.fetch_hf_file("wanfq/gpqa", "data/gpqa_diamond.csv", "gpqa/gpqa_diamond.csv")
 
 
 def load_questions(limit: int | None = None, seed: int = 42) -> list[dict[str, Any]]:
@@ -71,9 +62,4 @@ def load_questions(limit: int | None = None, seed: int = 42) -> list[dict[str, A
                 "answer": ans_idx,
             }
         )
-    if limit is not None and 0 < limit < len(items):
-        rng_s = random.Random(seed)
-        order = list(range(len(items)))
-        rng_s.shuffle(order)
-        items = [items[i] for i in sorted(order[:limit])]
-    return items
+    return common.sample_rows(items, limit, seed=seed)

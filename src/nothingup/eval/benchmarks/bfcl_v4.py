@@ -14,11 +14,9 @@ Headline metric (`overall`) follows BFCL v4's three-pillar macro average:
 
 from __future__ import annotations
 
-import ast
 import copy
 import inspect
 import json
-import math
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -26,6 +24,7 @@ from typing import Any
 
 from nothingup.corpus import marks
 from nothingup.eval import bfcl as bfcl_st
+from nothingup.eval.benchmarks import common
 from nothingup.eval.bfcl_v4_env.gorilla_file_system import GorillaFileSystem
 from nothingup.eval.bfcl_v4_env.math_api import MathAPI
 from nothingup.eval.bfcl_v4_env.message_api import MessageAPI
@@ -73,18 +72,17 @@ FUNC_DOC_FILES: dict[str, str] = {
 }
 
 STATELESS_CLASSES = frozenset({"MathAPI"})
+FULL_SPLIT: int | None = None
 DEFAULT_PER_SPLIT = 20
 MAX_STEPS_PER_TURN = 5
 
 
 def _jsonl(p: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return common.read_jsonl(p)
 
 
 def _even_sample(items: list[dict[str, Any]], limit: int | None) -> list[dict[str, Any]]:
-    if limit is None or limit <= 0 or len(items) <= limit:
-        return items
-    return [items[i * len(items) // limit] for i in range(limit)]
+    return common.sample_rows(items, limit, even=True)
 
 
 def load_func_docs(class_name: str, base: Path | None = None) -> list[dict[str, Any]]:
@@ -110,93 +108,30 @@ def load_v4_split(split: str, limit: int | None = DEFAULT_PER_SPLIT, base: Path 
 
 
 # ---------------------------------------------------------------------------
-# Safe Tool-Call Parsing & Execution (AST-only, zero `eval`)
+# Safe Tool-Call Parsing & Execution (delegates to canonical `bfcl.extract_calls`)
 # ---------------------------------------------------------------------------
-
-_JSON_OBJ_RE = re.compile(r"\{[^{}]*\"name\"\s*:\s*\"[^\"]+\".*\}", re.DOTALL)
 
 
 def extract_tool_calls(text: str, available_funcs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Extract `[{"name": str, "arguments": dict}, ...]` from Qwen `<tool_call>`, raw JSON, or Python call syntax."""
-    s = (text or "").strip()
-    if "</think>" in s:
-        s = s.split("</think>", 1)[1].strip()
-
-    got = marks.parse_calls(s)
-    if got:
-        return [{"name": str(c["name"]).split(".")[-1], "arguments": dict(c.get("arguments") or {})} for c in got]
-
-    # Check raw JSON tool call (e.g. Qwen/Llama/Gemma chat-template JSON output without `<tool_call>` wrapper)
-    if s.startswith(("{", "[")):
-        try:
-            obj = json.loads(s)
-            if isinstance(obj, dict) and "name" in obj:
-                args = obj.get("arguments", obj.get("parameters", {}))
-                if isinstance(args, str):
-                    args = json.loads(args)
-                return [{"name": str(obj["name"]).split(".")[-1], "arguments": dict(args or {})}]
-            if isinstance(obj, list) and obj and all(isinstance(x, dict) and "name" in x for x in obj):
-                out = []
-                for x in obj:
-                    args = x.get("arguments", x.get("parameters", {}))
-                    if isinstance(args, str):
-                        args = json.loads(args)
-                    out.append({"name": str(x["name"]).split(".")[-1], "arguments": dict(args or {})})
-                return out
-        except (ValueError, TypeError):
-            pass
-
-    # Check Python call lines: `cd(folder='document')`
-    calls: list[dict[str, Any]] = []
-    for line in s.splitlines():
-        cand = line.strip().strip("`")
-        if not cand or "(" not in cand or not cand.endswith(")"):
-            continue
-        parsed = parse_python_call_str(cand, available_funcs)
-        if parsed is not None:
-            calls.append(parsed)
-    return calls
+    """Extract `[{"name": str, "arguments": dict}, ...]` via the canonical `bfcl.extract_calls()` parser."""
+    return bfcl_st.extract_calls(
+        text,
+        available_funcs,
+        strip_namespace=True,
+        strict_literals=True,
+        pos_prefix="_pos_",
+    )
 
 
 def parse_python_call_str(call_str: str, available_funcs: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
     """Safely parse `func(a=1, b='x')` via `ast.parse` + `ast.literal_eval` (never `eval`)."""
-    try:
-        tree = ast.parse(call_str.strip(), mode="eval")
-    except SyntaxError:
-        return None
-    body = tree.body
-    if not isinstance(body, ast.Call):
-        return None
-    if isinstance(body.func, ast.Name):
-        fn_name = body.func.id
-    elif isinstance(body.func, ast.Attribute):
-        fn_name = body.func.attr
-    else:
-        return None
-
-    param_order: list[str] = []
-    for f in available_funcs or []:
-        if f.get("name") == fn_name:
-            param_order = list(((f.get("parameters") or {}).get("properties") or {}).keys())
-            break
-
-    args_dict: dict[str, Any] = {}
-    for idx, arg_node in enumerate(body.args):
-        try:
-            val = ast.literal_eval(arg_node)
-        except (ValueError, SyntaxError, TypeError):
-            return None
-        key = param_order[idx] if idx < len(param_order) else f"_pos_{idx}"
-        args_dict[key] = val
-
-    for kw in body.keywords:
-        if kw.arg is None:
-            return None
-        try:
-            args_dict[kw.arg] = ast.literal_eval(kw.value)
-        except (ValueError, SyntaxError, TypeError):
-            return None
-    return {"name": fn_name, "arguments": args_dict}
+    return bfcl_st._parse_python_call_line(
+        call_str,
+        available_funcs,
+        strip_namespace=True,
+        strict_literals=True,
+        pos_prefix="_pos_",
+    )
 
 
 def _invoke_on_instances(
@@ -391,6 +326,44 @@ def agentic_check(model_response: str, possible_answers: list[str]) -> bool:
     return False
 
 
+def _snapshot_instances(insts: dict[str, Any]) -> dict[str, Any]:
+    snap: dict[str, Any] = {}
+    for cls_name, obj in sorted(insts.items()):
+        if isinstance(obj, dict):
+            snap[cls_name] = {k: v for k, v in obj.items() if not str(k).startswith("_")}
+        else:
+            snap[cls_name] = {k: v for k, v in vars(obj).items() if not str(k).startswith("_")}
+    return snap
+
+
+def _diff_state(actual: dict[str, Any], expected: dict[str, Any], *, max_mismatched: int = 8) -> dict[str, Any]:
+    """Compare final environment state snapshots and return concise failure diagnostics."""
+    missing_keys: list[str] = []
+    extra_keys: list[str] = []
+    mismatched: list[dict[str, Any]] = []
+
+    def _walk(prefix: str, act: dict[str, Any], exp: dict[str, Any]) -> None:
+        exp_keys = set(exp)
+        act_keys = set(act)
+        for k in sorted(exp_keys - act_keys):
+            missing_keys.append(f"{prefix}{k}")
+        for k in sorted(act_keys - exp_keys):
+            extra_keys.append(f"{prefix}{k}")
+        for k in sorted(exp_keys & act_keys):
+            av, ev = act[k], exp[k]
+            if isinstance(av, dict) and isinstance(ev, dict):
+                _walk(f"{prefix}{k}.", av, ev)
+            elif av != ev and len(mismatched) < max_mismatched:
+                mismatched.append({"key": f"{prefix}{k}", "actual": av, "expected": ev})
+
+    _walk("", actual, expected)
+    return {
+        "missing_keys": missing_keys,
+        "extra_keys": extra_keys,
+        "mismatched": mismatched,
+    }
+
+
 def _instances_match(m_insts: dict[str, Any], gt_insts: dict[str, Any]) -> bool:
     for cls_name, gt_obj in gt_insts.items():
         m_obj = m_insts.get(cls_name)
@@ -439,7 +412,13 @@ def _make_multi_turn_env(item: dict[str, Any], long_context: bool) -> tuple[dict
     return instances, method_map
 
 
-def eval_multi_turn_item(item: dict[str, Any], split: str, chat_gen: ChatGenFn, base: Path | None = None) -> bool:
+def eval_multi_turn_item_detail(
+    item: dict[str, Any],
+    split: str,
+    chat_gen: ChatGenFn,
+    base: Path | None = None,
+) -> dict[str, Any]:
+    """Run one multi-turn item and return `{\"id\", \"ok\", \"reason\", \"state_diff\"?}`."""
     long_ctx = "long_context" in split
     m_insts, method_map = _make_multi_turn_env(item, long_ctx)
     gt_insts, gt_method_map = _make_multi_turn_env(item, long_ctx)
@@ -460,8 +439,9 @@ def eval_multi_turn_item(item: dict[str, Any], split: str, chat_gen: ChatGenFn, 
 
     turns_q = item.get("question") or []
     turns_gt = item.get("ground_truth") or []
+    item_id = str(item.get("id", ""))
     if not turns_gt or len(turns_q) != len(turns_gt):
-        return False
+        return {"id": item_id, "ok": False, "reason": "turn_count_mismatch"}
 
     for t_idx, (turn_msgs, gt_calls_str) in enumerate(zip(turns_q, turns_gt, strict=True)):
         # Reveal any held-out functions scheduled for this turn (`multi_turn_miss_func`)
@@ -498,23 +478,37 @@ def eval_multi_turn_item(item: dict[str, Any], split: str, chat_gen: ChatGenFn, 
         if not gt_calls_str:
             # Irrelevance / miss_param / miss_func turn: model must abstain from calling tools
             if turn_calls_made:
-                return False
+                return {"id": item_id, "ok": False, "reason": f"turn_{t_idx}_unexpected_call"}
             continue
 
         if not turn_calls_made:
-            return False
+            return {"id": item_id, "ok": False, "reason": f"turn_{t_idx}_no_call"}
 
         parsed_gt = [parse_python_call_str(s, all_docs) for s in gt_calls_str]
         if any(x is None for x in parsed_gt):
-            return False
+            return {"id": item_id, "ok": False, "reason": f"turn_{t_idx}_gt_parse_error"}
         gt_exec_res = _invoke_on_instances([x for x in parsed_gt if x is not None], gt_insts, gt_method_map)
 
         if not _instances_match(m_insts, gt_insts):
-            return False
+            return {
+                "id": item_id,
+                "ok": False,
+                "reason": f"turn_{t_idx}_state_mismatch",
+                "state_diff": _diff_state(_snapshot_instances(m_insts), _snapshot_instances(gt_insts)),
+            }
         if not _is_subseq_unordered(gt_exec_res, all_model_exec_results):
-            return False
+            return {
+                "id": item_id,
+                "ok": False,
+                "reason": f"turn_{t_idx}_result_mismatch",
+                "state_diff": _diff_state(_snapshot_instances(m_insts), _snapshot_instances(gt_insts)),
+            }
 
-    return True
+    return {"id": item_id, "ok": True, "reason": "ok"}
+
+
+def eval_multi_turn_item(item: dict[str, Any], split: str, chat_gen: ChatGenFn, base: Path | None = None) -> bool:
+    return bool(eval_multi_turn_item_detail(item, split, chat_gen, base=base)["ok"])
 
 
 def eval_web_search_split(
@@ -558,7 +552,12 @@ def eval_web_search_split(
             ok += 1
     n = len(sampled)
     acc = ok / max(1, n)
-    return {"accuracy": acc, "n": float(n), "se": math.sqrt(acc * (1.0 - acc) / max(1, n))}
+    return {
+        "accuracy": acc,
+        "n": float(n),
+        "of": float(len(full_items)),
+        "se": common.proportion_se(acc, n),
+    }
 
 
 def _load_prereq_notes(base: Path) -> dict[str, list[str]]:
@@ -586,7 +585,8 @@ def eval_memory_split(
     root = Path(base) if base else bfcl_st.root()
     prereqs = _load_prereq_notes(root)
     docs = load_func_docs("MemoryAPI_kv", base=root)
-    sampled = load_v4_split("memory", limit=limit, base=root)
+    full_mem = load_v4_split("memory", limit=FULL_SPLIT, base=root)
+    sampled = _even_sample(full_mem, limit)
 
     ok = 0
     for it in sampled:
@@ -624,7 +624,12 @@ def eval_memory_split(
             ok += 1
     n = len(sampled)
     acc = ok / max(1, n)
-    return {"accuracy": acc, "n": float(n), "se": math.sqrt(acc * (1.0 - acc) / max(1, n))}
+    return {
+        "accuracy": acc,
+        "n": float(n),
+        "of": float(len(full_mem)),
+        "se": common.proportion_se(acc, n),
+    }
 
 
 def evaluate_v4_suite(
@@ -660,11 +665,12 @@ def evaluate_v4_suite(
     mt_scores: dict[str, float] = {}
     mt_total = mt_full = 0
     for sp in MULTI_TURN_SPLITS:
-        full = load_v4_split(sp, limit=None, base=root)
+        full = load_v4_split(sp, limit=FULL_SPLIT, base=root)
         mt_full += len(full)
         items = _even_sample(full, per_split)
         ok = sum(int(eval_multi_turn_item(it, sp, chat_gen, base=root)) for it in items)
         mt_scores[sp] = ok / max(1, len(items))
+        counts[sp] = (len(items), len(full))
         mt_total += len(items)
     multi_turn_acc = sum(mt_scores.values()) / len(mt_scores)
     counts["multi_turn"] = (mt_total, mt_full)
@@ -672,11 +678,15 @@ def evaluate_v4_suite(
     # 3. Agentic: web_search + memory
     ws = eval_web_search_split(chat_gen, limit=per_split, base=root)
     mem = eval_memory_split(chat_gen, limit=per_split, base=root)
+    ws_n = float(ws["n"])
+    mem_n = float(mem["n"])
+    counts["web_search"] = (int(ws_n), int(ws.get("of", ws_n)))
+    counts["memory"] = (int(mem_n), int(mem.get("of", mem_n)))
     agentic_acc = 0.5 * (ws["accuracy"] + mem["accuracy"])
 
     overall = (float(single_turn_acc) + multi_turn_acc + agentic_acc) / 3.0
-    total_n = float(mt_total + int(ws["n"]) + int(mem["n"]))
-    se = math.sqrt(max(0.0, overall * (1.0 - overall)) / max(1.0, total_n))
+    total_n = float(mt_total + ws_n + mem_n)
+    se = common.proportion_se(overall, int(total_n))
 
     metrics: dict[str, float] = {
         "bfcl_v4/overall": round(overall, 6),
