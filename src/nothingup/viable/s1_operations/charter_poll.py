@@ -200,25 +200,72 @@ def _pull_every_min() -> float:
     return float(_c.PULL_EVERY_MIN)
 
 def checkpoints_carried(rid: str, spec: dict, rec: Ledger) -> list[str]:
-    """The latest checkpoint of the voyage and of each run it reads from, relative to data/."""
+    """The latest checkpoint of the voyage and of each run it reads from, relative to data/.
+
+    Skips packing checkpoints that are already committed in cloud object storage (the GPU box pulls them
+    directly via `_maybe_pull_cloud_checkpoint` / `_maybe_pull_seed_cloud_checkpoint`), and when
+    `seeded_from` names an explicit `step`, never falls back to packing the parent's latest local step."""
     # each parent by its id or its name, as the papers carry it (s2.related_rows, 11 November): a parent pinned by
     # run id was looked up as a name here, found nothing, and sailed without its checkpoint
-    from nothingup.kernel import seed_parent
+    from nothingup.kernel import object_store, seed_parent
     from nothingup.kernel import train_mlx as train
+    from nothingup.viable.s1_operations import ckpt_home
 
     rids = [rid] + [r["run_id"] for r in s2.related_rows(spec, rec)]
+    seed = spec.get("seeded_from") if isinstance(spec.get("seeded_from"), dict) else {}
+    seed_ref = str(seed.get("run") or "").strip() if seed else ""
+    seed_step = seed.get("step") if seed else None
+    seed_want_file = "ema.safetensors" if (seed and seed.get("use_ema")) else "model.safetensors"
+    seed_rid: str | None = None
+    if seed_ref:
+        if seed_ref in rids and seed_ref != rid:
+            seed_rid = seed_ref
+        else:
+            with contextlib.suppress(Exception):
+                srow = seed_parent._row(seed_ref, rec)
+                if srow and srow.get("run_id"):
+                    seed_rid = str(srow["run_id"])
+
+    cloud_store = ckpt_home._store()
     out = []
     for r in rids:
-        # a seed named at a step carries that step (the plateau), not the parent's latest (26 November)
-        ck = (seed_parent.carried_checkpoint(spec, r) if r != rid else None) or train.latest_checkpoint(r)
-        if ck and r == rid:
-            # not the voyage's own checkpoint when the bucket holds a newer committed one: the box resumes from the bucket,
-            # and a stale copy carried from home would roll the run back (the box now prefers the newer, but it need not be sent)
-            from nothingup.viable.s1_operations import ckpt_home
+        is_seed = seed_rid is not None and r == seed_rid
+        if is_seed and seed_step is not None:
+            # Explicit seed step: NEVER fall back to the parent's latest local checkpoint (it may live in cloud).
+            ck = seed_parent.carried_checkpoint(spec, r)
+        elif r != rid:
+            ck = seed_parent.carried_checkpoint(spec, r) or train.latest_checkpoint(r)
+        else:
+            ck = train.latest_checkpoint(r)
 
+        if ck and r == rid:
+            local_step = int(ck.name.split("-")[1])
+            skip = False
             with contextlib.suppress(Exception):
-                if ckpt_home.home_step(rid) > int(ck.name.split("-")[1]):
-                    ck = None
+                if ckpt_home.home_step(rid) > local_step:
+                    skip = True
+            if not skip and cloud_store is not None:
+                with contextlib.suppress(Exception):
+                    committed = object_store.committed_steps(cloud_store, rid)
+                    if local_step in committed or (committed and max(committed) > local_step):
+                        skip = True
+            if skip:
+                ck = None
+        elif ck and is_seed and cloud_store is not None:
+            local_step = int(ck.name.split("-")[1])
+            with contextlib.suppress(Exception):
+                committed = object_store.committed_steps(cloud_store, r)
+                cloud_has_step = (
+                    (local_step in committed)
+                    if seed_step is not None
+                    else bool(committed and local_step == max(committed))
+                )
+                if cloud_has_step:
+                    weight_key = f"checkpoints/{r}/step-{local_step}/{seed_want_file}"
+                    exists_fn = getattr(cloud_store, "exists", None)
+                    if not callable(exists_fn) or exists_fn(weight_key):
+                        ck = None
+
         if ck:
             out += [str(f.relative_to(paths.data_dir())) for f in sorted(ck.rglob("*")) if f.is_file()]
     return out

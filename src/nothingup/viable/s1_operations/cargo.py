@@ -75,6 +75,7 @@ def _zstd_wire(stderr: str) -> int | None:
 # by every file's name, size and modification time, so a cargo that changes is packed again, and the newest few are kept
 # for the next hire, a rehire or a hedge, and a screen's arms, which share one cargo.
 CARGO_KEEP = 6
+CARGO_ZSTD_LEVEL = 3
 LINE_CHECK_MB = 8  # the line timed before the cargo (Box.line_check)
 LINE_FLOOR_MB_S = 0.2  # lowered from 1.0 (22 November, Justin: "do it"): this Mac's uplink measured ~1.0-1.2 MB/s under
 # three concurrent fit-outs, so a 1.0 floor turned away nearly every box before cargo; 0.5 accepts a slower line rather
@@ -99,40 +100,68 @@ def cargo_key(root: Path, rels: list[str]) -> str:
     return h.hexdigest()[:20]
 
 
+def cargo_zstd_level() -> int:
+    """Compression level for cargo archives (defaults to 3; float weights barely benefit from -19)."""
+    raw = (os.environ.get("NOTHINGUP_CARGO_ZSTD_LEVEL") or "").strip()
+    if not raw:
+        return CARGO_ZSTD_LEVEL
+    try:
+        return max(1, min(19, int(raw)))
+    except ValueError:
+        return CARGO_ZSTD_LEVEL
+
+
 def packed(root: Path, rels: list[str], log=print) -> Path:
-    """The files `rels` under `root` as one `tar | zstd -19` file in `cargo_dir()`, packed now unless it is there."""
+    """The files `rels` under `root` as one `tar | zstd -<level>` file in `cargo_dir()`, packed now unless it is there."""
     out = cargo_dir() / f"{cargo_key(root, rels)}.tar.zst"
     if out.exists():
         os.utime(out)  # the newest are the ones kept
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
-    lst = out.with_suffix(".txt")
-    lst.write_text("\n".join(rels) + "\n")
-    tmp = out.with_name(f".{out.name}.{os.getpid()}.part")
+    lock_path = out.with_name(f".{out.name}.lock")
     try:
-        tar = subprocess.Popen(TAR + ["-cf", "-", "-C", str(root), f"--files-from={lst}"], stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, env={**os.environ, "COPYFILE_DISABLE": "1"})  # fmt: skip
+        import fcntl
+
+        lock_f = open(lock_path, "a+")
+    except ImportError:
+        lock_f = None
+    try:
+        if lock_f is not None:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        if out.exists():
+            os.utime(out)
+            return out
+        t0 = time.time()
+        level = cargo_zstd_level()
+        lst = out.with_name(f".{out.name}.{os.getpid()}.txt")
+        lst.write_text("\n".join(rels) + "\n")
+        tmp = out.with_name(f".{out.name}.{os.getpid()}.part")
         try:
-            z = subprocess.run(["zstd", "-19", "-T0", "-q", "-o", str(tmp)], stdin=tar.stdout, capture_output=True)
-        except FileNotFoundError as e:
-            tar.kill()
-            raise BoxError("zstd is not installed on this Mac: install it (brew install zstd) or the data cannot sail") from e
+            tar = subprocess.Popen(TAR + ["-cf", "-", "-C", str(root), f"--files-from={lst}"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env={**os.environ, "COPYFILE_DISABLE": "1"})  # fmt: skip
+            try:
+                z = subprocess.run(["zstd", f"-{level}", "-T0", "-q", "-o", str(tmp)], stdin=tar.stdout, capture_output=True)
+            except FileNotFoundError as e:
+                tar.kill()
+                raise BoxError("zstd is not installed on this Mac: install it (brew install zstd) or the data cannot sail") from e
+            finally:
+                tar.stdout.close()
+                tar.wait()
+            if tar.returncode or z.returncode:
+                raise BoxError(f"packing the cargo failed: tar {tar.returncode}, zstd {z.returncode}: "
+                               f"{(tar.stderr.read() or b'').decode()[-300:]} {z.stderr.decode()[-300:]}")  # fmt: skip
+            tmp.rename(out)
         finally:
-            tar.stdout.close()
-            tar.wait()
-        if tar.returncode or z.returncode:
-            raise BoxError(f"packing the cargo failed: tar {tar.returncode}, zstd {z.returncode}: "
-                           f"{(tar.stderr.read() or b'').decode()[-300:]} {z.stderr.decode()[-300:]}")  # fmt: skip
-        tmp.rename(out)
+            tmp.unlink(missing_ok=True)
+            lst.unlink(missing_ok=True)
+        log(f"charter: packed the cargo ({len(rels)} files, {_size(root, rels) / 1e6:,.0f} MB raw, "
+            f"{out.stat().st_size / 1e6:,.0f} MB packed, zstd -{level}) in {time.time() - t0:.0f}s, before the hire")
+        for old in sorted(cargo_dir().glob("*.tar.zst"), key=lambda p: p.stat().st_mtime, reverse=True)[CARGO_KEEP:]:
+            old.unlink(missing_ok=True)
+        return out
     finally:
-        tmp.unlink(missing_ok=True)
-        lst.unlink(missing_ok=True)
-    log(f"charter: packed the cargo ({len(rels)} files, {_size(root, rels) / 1e6:,.0f} MB raw, "
-        f"{out.stat().st_size / 1e6:,.0f} MB packed) in {time.time() - t0:.0f}s, before the hire")
-    for old in sorted(cargo_dir().glob("*.tar.zst"), key=lambda p: p.stat().st_mtime, reverse=True)[CARGO_KEEP:]:
-        old.unlink(missing_ok=True)
-    return out
+        if lock_f is not None:
+            lock_f.close()
 
 
 
