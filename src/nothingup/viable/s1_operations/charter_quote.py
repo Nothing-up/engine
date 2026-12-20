@@ -109,9 +109,9 @@ def plan(spec: dict, prep) -> dict:
 
     # Fast path: RLSpec ("Path B" — SimPO / Dr.GRPO / RFT) with no book recipe/stream or optim.batch_tokens
     if spec.get("rl") is not None:
-        from nothingup.kernel import rl_runner
+        from nothingup.kernel import train_common
 
-        if rl_runner.is_rl_spec(spec):
+        if train_common.is_rl_spec(spec):
             rl = spec.get("rl") or {}
             total_steps = max(1, int(rl.get("steps") or 1))
             rl_tps = int(

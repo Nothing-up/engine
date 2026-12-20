@@ -157,3 +157,26 @@ def test_rl_spec_prepare_fetches_tokenizer_from_store_and_stages_empty_manifest(
     st_dir = cargo.stage("rl-test-run", spec=spec)
     assert (st_dir / "manifest.sqlite").exists()
     assert exported == [True]
+
+
+def test_rl_spec_prepare_and_plan_do_not_require_torch(tmp_path: Path, monkeypatch) -> None:
+    """Stateless CPU coordinator containers omit torch; RL quote/prepare/plan must never import torch."""
+    import sys
+
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("NOTHINGUP_SHIP_LOG", "1")
+    monkeypatch.setenv("NOTHINGUP_LEDGER", str(tmp_path / "ledger.sqlite"))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.delitem(sys.modules, "nothingup.kernel.rl_runner", raising=False)
+
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    _patch_tok_bpe(monkeypatch)
+    monkeypatch.setattr("nothingup.viable.s1_operations.ckpt_home.home_step", lambda rid: 0)
+
+    spec = _charter_v6_simpo_spec(tok_path=str(tok_dir))
+    prep = train.prepare(spec, resolver=lambda p: ([], []), log=lambda _m: None)
+    p = charter_quote.plan(spec, prep)
+    assert p["total_steps"] == 600
+    assert "nothingup.kernel.rl_runner" not in sys.modules

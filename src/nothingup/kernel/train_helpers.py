@@ -89,7 +89,7 @@ def run_with_oom_backoff(
     on_oom_reset=None,
     on_update_mb=None,
     log=None,
-    max_halvings: int = 4,
+    max_halvings: int = 8,
 ):
     """Run `fn(micro_batch_tokens)` with in-process CUDA OOM auto-backoff on step 0 or context transitions.
 

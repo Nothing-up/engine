@@ -563,9 +563,7 @@ def prepare(
     # `data.mix`, or `data.recipe`, resolve the byte-bpe tokeniser and build a deterministic corpus claim from
     # `rl.prompts_sha256` without running a 909k-row register verify() or reading book recipes.
     if spec.get("rl") is not None and not d.get("recipe"):
-        from nothingup.kernel import rl_runner
-
-        if rl_runner.is_rl_spec(spec):
+        if train_common.is_rl_spec(spec):
             tokeniser_bpe = protocols.require_hook("tokeniser_bpe_mod")()
             rl_cfg = spec.get("rl") or {}
             t = spec["tokeniser"]

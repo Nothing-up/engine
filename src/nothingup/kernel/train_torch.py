@@ -380,6 +380,16 @@ def _train_body(
     o_pass = dict(o)
     if os.environ.get("NOTHINGUP_MICRO_BATCH"):
         o_pass["micro_batch"] = int(os.environ["NOTHINGUP_MICRO_BATCH"])
+    elif not o_pass.get("micro_batch") and dev.type == "cuda":
+        # Defensive cap when both optim.micro_batch and NOTHINGUP_MICRO_BATCH are unset (e.g. pass_trial skipped):
+        # never start a 1-pass micro-step above max(ctx, 16384) tokens on CUDA (prevents 524k-token instant OOM at 8k ctx).
+        ctx0 = int(m["context"])
+        card_bt0 = max(1, stream.tokens_per_step // ctx0) // dist_ctx.world_size * ctx0
+        safe_cap = max(ctx0, 16384)
+        if card_bt0 > safe_cap and card_bt0 % safe_cap == 0:
+            o_pass["micro_batch"] = safe_cap
+        elif card_bt0 > ctx0 and card_bt0 % ctx0 == 0:
+            o_pass["micro_batch"] = ctx0
     rows_here = max(1, stream.tokens_per_step // int(m["context"])) // dist_ctx.world_size
     if dist_ctx.is_distributed and (stream.tokens_per_step // int(m["context"])) % dist_ctx.world_size:
         raise UnsupportedSpec(f"{stream.tokens_per_step // int(m['context'])} windows a step do not share evenly over "

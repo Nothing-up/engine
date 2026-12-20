@@ -213,6 +213,15 @@ def _mix_refs(mix_cfg) -> list[str]:
     return refs
 
 
+def is_rl_spec(spec: dict) -> bool:
+    """True when a RunSpec declares a chartered `rl` block (Path B: SimPO / Dr.GRPO / RFT).
+
+    Kept in `train_common` (zero torch dependency) so the stateless CPU coordinator can plan
+    and quote RL voyages without importing `rl_runner` / `torch`.
+    """
+    return spec.get("rl") is not None
+
+
 def phase_stream_kind(spec: dict) -> str:
     """Which stream implementation `build_stream` will choose for this spec (without opening it).
 
