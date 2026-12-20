@@ -1087,7 +1087,14 @@ def seeded_master(spec: dict, seed: dict, master: dict, vocab: int, log, tokenis
                 f"seeded_from: {seed['run']} has no checkpoint at step {seed['step']}"
             )
     assert ck is not None
-    src = {k: v.astype(np.float32) for k, v in load_flat(ck / "model.safetensors").items()}
+    use_ema = bool(seed.get("use_ema"))
+    weights_file = ck / ("ema.safetensors" if use_ema else "model.safetensors")
+    if use_ema and not weights_file.exists():
+        raise FileNotFoundError(
+            f"seeded_from.use_ema: {seed['run']} at {ck.name} has no ema.safetensors: the stage asks for the "
+            "averaged weights and will not fall back to model.safetensors"
+        )
+    src = {k: v.astype(np.float32) for k, v in load_flat(weights_file).items()}
     # the seed's training state (an expert routing bias, 3 December) is not a weight: growth would refuse it as one it
     # cannot carry, so it is left behind and this run's state starts from its own starting value
     state_names = {n for c in gpt_torch_ext.KeepsState.__subclasses__() for n in c.STATE}
@@ -1098,7 +1105,8 @@ def seeded_master(spec: dict, seed: dict, master: dict, vocab: int, log, tokenis
     new, mask = growth.inherit(src, src_cfg, _flat_np(master), dst_cfg)  # whole for a same-shape seed, refused when grow cannot carry it
     share = sum(m.sum() for m in mask.values()) / sum(m.size for m in mask.values())
     log(
-        f"seeded from {seed['run']} ({src_rid[:12]}, {src_cfg.layers}x{src_cfg.width}), mode {seed.get('mode', 'free')}: {share:.1%} of the weights inherited"
+        f"seeded from {seed['run']} ({src_rid[:12]}, {src_cfg.layers}x{src_cfg.width}), "
+        f"mode {seed.get('mode', 'free')}{' from EMA' if use_ema else ''}: {share:.1%} of the weights inherited"
     )
     dev = next(iter(master.values())).device
     grown = {
@@ -1107,6 +1115,7 @@ def seeded_master(spec: dict, seed: dict, master: dict, vocab: int, log, tokenis
     }
     inherit = {
         "_checkpoint": str(ck),
+        "_use_ema": use_ema,
         "mask": {
             k: torch.as_tensor(v, dtype=torch.float32, device=dev)
             for k, v in mask.items()

@@ -17,6 +17,7 @@ Upgrades (24 November):
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -202,11 +203,15 @@ class ModelCache:
 class TiedEmbedding(nn.Embedding):
     # job 5 of the phone-chips plan (26 November): a device format (thorp.device.schemes) the table is rounded to
     # while it trains, in both of its uses, the lookup and the output layer. None, the default, leaves it as it was.
-    squeeze: str | None = None
+    # The rounder may also be a callable (`quant_train.enable_qat` with `embeddings` and no device scheme):
+    # it is handed the weight and returns the rounded table, the same function for lookup and the LM head.
+    squeeze: str | Callable[[torch.Tensor], torch.Tensor] | None = None
 
     def table(self) -> torch.Tensor:
         if self.squeeze is None:
             return self.weight
+        if callable(self.squeeze):
+            return self.squeeze(self.weight)
         from nothingup.kernel.device import schemes
 
         return schemes.fake(self.weight, self.squeeze)

@@ -325,6 +325,7 @@ def build_receipt(
     mtp_weight: float = 0.0,
     z_loss: float = 0.0,
     parent_checkpoint: str | Path | None = None,
+    parent_use_ema: bool | None = None,
     resumed_from: str | Path | None = None,
     phase_index: int | None = None,
     boundaries: Any = (),
@@ -371,6 +372,7 @@ def build_receipt(
         "data_manifest_sha256": _data_manifest_hash(stream, prep),
         "planned_evals": _planned_evals(spec),
         "parent_checkpoint": checkpoint_hash(parent_checkpoint),
+        "parent_use_ema": parent_use_ema,
         "resumed_from": checkpoint_hash(resumed_from),
     }
 
@@ -469,6 +471,12 @@ def compare_receipt(receipt: dict, spec: dict, *, check_fingerprint: bool = True
     out += _eval_problems(receipt, spec)
     if spec.get("seeded_from") and not receipt.get("parent_checkpoint") and not (rl and receipt.get("resumed_from")):
         out.append("parent checkpoint: the stage starts from one, but none was loaded")
+    if spec.get("seeded_from") and receipt.get("parent_checkpoint") and receipt.get("parent_use_ema") is not None:
+        want_ema = bool((spec.get("seeded_from") or {}).get("use_ema"))
+        if bool(receipt["parent_use_ema"]) != want_ema:
+            out.append(
+                f"parent weights: use_ema is {bool(receipt['parent_use_ema'])!s}, spec says {want_ema!s}"
+            )
     return out
 
 
