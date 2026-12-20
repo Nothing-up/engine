@@ -473,9 +473,12 @@ def _cmd_charter(args: argparse.Namespace) -> int:
 
     action = args.charter_cmd
     if action == "sail":
+        from nothingup.viable.s1_operations.charter_poll import ended_well
+
         res = charter.sail(args.spec, gpu=args.gpu)
         print(json.dumps(res, indent=2, default=str))
-        return 0
+        st = res.get("status")
+        return 0 if (st == "finished" or ended_well(st)) else 1
     if action == "quote":
         res = charter.quote(args.spec, gpu=args.gpu)
         out = {

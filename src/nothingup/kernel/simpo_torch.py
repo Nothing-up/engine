@@ -16,8 +16,10 @@ Key properties (Meng et al., NeurIPS 2024):
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -174,25 +176,110 @@ class SimPOTrainer:
         stats["grad_norm"] = gnorm
         return stats
 
-    def train(self, pairs: list[dict], *, log=None) -> list[dict[str, float]]:
+    def train(
+        self,
+        pairs: list[dict],
+        *,
+        log=None,
+        ckpt_dir: Path | None = None,
+        every_minutes: float | None = None,
+        spec: dict[str, Any] | None = None,
+        parent_use_ema: bool | None = None,
+        prompts_sha256: str | None = None,
+        resume: bool = True,
+        stop_after: int | None = None,
+        clock=time.monotonic,
+    ) -> list[dict[str, float]]:
+        from nothingup.kernel import train_common
+
         encoded = encode_pairs(pairs, self.tok, max_length=min(self.cfg.max_length, self.context))
         if not encoded:
             return []
         rng = random.Random(self.cfg.seed)
-        history: list[dict[str, float]] = []
         bs = max(1, int(self.cfg.batch_size))
+        schedule: list[tuple[int, list[tuple[list[int], list[int], list[int]]]]] = []
         for ep in range(max(1, int(self.cfg.epochs))):
             order = list(encoded)
             rng.shuffle(order)
             for i in range(0, len(order), bs):
-                st = self.step(order[i : i + bs])
-                st["epoch"] = float(ep + 1)
-                history.append(st)
-                if log is not None and (len(history) == 1 or len(history) % 10 == 0):
-                    log(
-                        f"simpo step {len(history)} (ep {ep + 1}): loss={st['loss']:.4f} "
-                        f"margin={st['margin']:+.4f} acc={st['reward_acc']:.1%} sft_nll={st['sft_nll']:.3f}"
-                    )
+                schedule.append((ep + 1, order[i : i + bs]))
+
+        start_step = 0
+        out_root = Path(ckpt_dir) if ckpt_dir is not None else None
+        if out_root is not None:
+            out_root.mkdir(parents=True, exist_ok=True)
+            if resume:
+                start_step, _ = _load_simpo_resume(self.model, self.opt, out_root)
+            start_receipt = build_simpo_receipt(
+                self.model,
+                self.cfg,
+                spec=spec,
+                step=start_step,
+                phase="start",
+                parent_use_ema=parent_use_ema,
+                prompts_sha256=prompts_sha256,
+            )
+            _write_receipt_json(out_root, start_receipt)
+
+        eff_every_min = every_minutes if every_minutes is not None else (
+            train_common.checkpoint_minutes(spec) if spec else None
+        )
+        interval_s = (float(eff_every_min) * 60.0) if (eff_every_min is not None and float(eff_every_min) > 0) else None
+        last_save_t = clock()
+
+        history: list[dict[str, float]] = []
+        limit = min(len(schedule), start_step + int(stop_after)) if stop_after is not None else len(schedule)
+        cur_step = start_step
+        for idx in range(start_step, limit):
+            ep_num, batch = schedule[idx]
+            st = self.step(batch)
+            cur_step = idx + 1
+            st["epoch"] = float(ep_num)
+            st["step"] = float(cur_step)
+            history.append(st)
+            if log is not None and (len(history) == 1 or cur_step % 10 == 0):
+                log(
+                    f"simpo step {cur_step} (ep {ep_num}): loss={st['loss']:.4f} "
+                    f"margin={st['margin']:+.4f} acc={st['reward_acc']:.1%} sft_nll={st['sft_nll']:.3f}"
+                )
+            if out_root is not None and interval_s is not None and (clock() - last_save_t) >= interval_s:
+                rec_payload = build_simpo_receipt(
+                    self.model,
+                    self.cfg,
+                    spec=spec,
+                    step=cur_step,
+                    phase="checkpoint",
+                    parent_use_ema=parent_use_ema,
+                    prompts_sha256=prompts_sha256,
+                )
+                save_simpo_checkpoint(
+                    self.model,
+                    out_root / f"step-{cur_step}",
+                    {"method": "simpo", "step": cur_step, "epoch": ep_num, "metrics": st},
+                    opt=self.opt,
+                    receipt_payload=rec_payload,
+                )
+                last_save_t = clock()
+
+        if out_root is not None:
+            final_receipt = build_simpo_receipt(
+                self.model,
+                self.cfg,
+                spec=spec,
+                step=cur_step,
+                phase="final",
+                parent_use_ema=parent_use_ema,
+                prompts_sha256=prompts_sha256,
+            )
+            _write_receipt_json(out_root, final_receipt)
+            if history and (cur_step != start_step):
+                save_simpo_checkpoint(
+                    self.model,
+                    out_root / f"step-{cur_step}",
+                    {"method": "simpo", "step": cur_step, "metrics": history[-1]},
+                    opt=self.opt,
+                    receipt_payload=final_receipt,
+                )
         return history
 
 
@@ -250,8 +337,149 @@ def mine_pairs_from_checkpoint(
     return pairs
 
 
-def save_simpo_checkpoint(model, out_dir: Path, meta: dict) -> Path:
-    """Save updated weights in portable Thorp checkpoint format (`model.safetensors`, `state.json`, receipt)."""
+def _live_qat_summary(model) -> dict[str, Any]:
+    """Read live QAT status from `model` with consistent `active`/`embeddings_rounded` keys."""
+    try:
+        from nothingup.kernel import quant_train
+
+        raw = quant_train.qat_state(model)
+    except Exception:  # noqa: BLE001
+        raw = {
+            "enabled": False,
+            "bits": None,
+            "group_size": None,
+            "scheme": None,
+            "embeddings": None,
+            "embeddings_rounded": False,
+            "layers": 0,
+            "missing": [],
+        }
+    return {
+        **raw,
+        "active": bool(raw.get("enabled")),
+        "embeddings": bool(raw.get("embeddings")),
+        "embeddings_rounded": bool(raw.get("embeddings_rounded")),
+        "missing": list(raw.get("missing") or []),
+    }
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    py_ver, py_inner, py_gauss = random.getstate()
+    np_name, np_keys, np_pos, np_has_gauss, np_cached = np.random.get_state()
+    pt_blob = base64.b64encode(torch.get_rng_state().numpy().tobytes()).decode("ascii")
+    return {
+        "py": [py_ver, list(py_inner), py_gauss],
+        "np": [str(np_name), np_keys.tolist(), int(np_pos), int(np_has_gauss), float(np_cached)],
+        "torch_cpu": pt_blob,
+    }
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    if not state:
+        return
+    if "py" in state:
+        py_ver, py_inner, py_gauss = state["py"]
+        random.setstate((int(py_ver), tuple(int(x) for x in py_inner), py_gauss))
+    if "np" in state:
+        np_name, np_keys, np_pos, np_has_gauss, np_cached = state["np"]
+        np.random.set_state((str(np_name), np.array(np_keys, dtype=np.uint32), int(np_pos), int(np_has_gauss), float(np_cached)))
+    if "torch_cpu" in state:
+        raw = base64.b64decode(state["torch_cpu"])
+        arr = np.frombuffer(raw, dtype=np.uint8).copy()
+        torch.set_rng_state(torch.from_numpy(arr))
+
+
+def build_simpo_receipt(
+    model,
+    cfg: SimPOConfig,
+    *,
+    spec: dict[str, Any] | None = None,
+    step: int = 0,
+    phase: str = "start",
+    parent_use_ema: bool | None = None,
+    prompts_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Build a structured Stage 6 SimPO `receipt.json` payload from live model state."""
+    sp = spec if isinstance(spec, dict) else {}
+    optim = sp.get("optim") if isinstance(sp.get("optim"), dict) else {}
+    rl = sp.get("rl") if isinstance(sp.get("rl"), dict) else {}
+    seed_cfg = sp.get("seeded_from") if isinstance(sp.get("seeded_from"), dict) else {}
+    eff_ema = parent_use_ema if parent_use_ema is not None else (
+        bool(seed_cfg.get("use_ema")) if seed_cfg else None
+    )
+    eff_sha = prompts_sha256 if prompts_sha256 is not None else rl.get("prompts_sha256")
+    return {
+        "mode": "simpo",
+        "phase": phase,
+        "step": int(step),
+        "parent_use_ema": eff_ema,
+        "qat": _live_qat_summary(model),
+        "lr": float(cfg.lr),
+        "warmup_steps": int(optim.get("warmup_steps") or 0),
+        "prompts_sha256": eff_sha,
+        "max_sequence_tokens": int(rl.get("max_sequence_tokens") or cfg.max_length),
+        "max_turns": int(rl.get("max_turns") or 1),
+        "ppo_epochs": int(rl.get("ppo_epochs") or 1),
+        "dr_grpo": bool(rl.get("dr_grpo", False)),
+        "simpo_beta": float(cfg.beta),
+        "simpo_gamma": float(cfg.gamma),
+        "sft_alpha": float(cfg.sft_alpha),
+    }
+
+
+def _latest_simpo_step(ckpt_dir: Path) -> Path | None:
+    if not ckpt_dir.exists():
+        return None
+    best_step = -1
+    best_dir: Path | None = None
+    for d in ckpt_dir.iterdir():
+        if not d.is_dir() or not d.name.startswith("step-"):
+            continue
+        suffix = d.name.removeprefix("step-")
+        if not suffix.isdigit():
+            continue
+        if not (d / "model.safetensors").exists() or not (d / "state.json").exists():
+            continue
+        s = int(suffix)
+        if s > best_step:
+            best_step = s
+            best_dir = d
+    return best_dir
+
+
+def _load_simpo_resume(model, opt, ckpt_dir: Path) -> tuple[int, dict[str, Any]]:
+    from safetensors.numpy import load_file
+
+    latest = _latest_simpo_step(ckpt_dir)
+    if latest is None:
+        return 0, {}
+    raw = load_file(str(latest / "model.safetensors"))
+    sd = model.state_dict()
+    with torch.no_grad():
+        for k, arr in raw.items():
+            if k in sd:
+                sd[k].copy_(torch.from_numpy(arr).to(device=sd[k].device, dtype=sd[k].dtype))
+    opt_path = latest / "optimizer.safetensors"
+    if opt_path.exists() and hasattr(opt, "load_master_tensors"):
+        opt_raw = load_file(str(opt_path))
+        opt.load_master_tensors({k: torch.from_numpy(v) for k, v in opt_raw.items()})
+    state = json.loads((latest / "state.json").read_text(encoding="utf-8"))
+    _restore_rng_state(state.get("rng_state") or {})
+    return int(state.get("step", 0)), state
+
+
+def _write_receipt_json(out_dir: Path, payload: dict[str, Any]) -> Path:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / ".receipt.json.tmp"
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    target = out_dir / "receipt.json"
+    tmp.replace(target)
+    return target
+
+
+def save_simpo_checkpoint(model, out_dir: Path, meta: dict, *, opt=None, receipt_payload: dict | None = None) -> Path:
+    """Save updated weights in portable Thorp checkpoint format (`model.safetensors`, `state.json`, `receipt.json`)."""
     from safetensors.numpy import save_file
 
     out_dir = Path(out_dir)
@@ -259,8 +487,17 @@ def save_simpo_checkpoint(model, out_dir: Path, meta: dict) -> Path:
     sd = model.inference_state_dict() if hasattr(model, "inference_state_dict") else model.state_dict()
     flat = {k: v.detach().float().cpu().numpy().astype(np.float32) for k, v in sd.items()}
     save_file(flat, str(out_dir / "model.safetensors"))
-    (out_dir / "state.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if opt is not None and hasattr(opt, "master_tensors"):
+        opt_flat = {k: v.detach().float().cpu().numpy().astype(np.float32) for k, v in opt.master_tensors().items()}
+        if opt_flat:
+            save_file(opt_flat, str(out_dir / "optimizer.safetensors"))
+    state_payload = {**meta, "rng_state": _capture_rng_state()}
+    tmp_st = out_dir / ".state.json.tmp"
+    tmp_st.write_text(json.dumps(state_payload, indent=2), encoding="utf-8")
+    tmp_st.replace(out_dir / "state.json")
     (out_dir / "simpo_receipt.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if receipt_payload is not None:
+        _write_receipt_json(out_dir, receipt_payload)
     return out_dir
 
 
@@ -364,7 +601,8 @@ def main(argv: list[str] | None = None) -> int:
         "final": hist[-1] if hist else {},
         "config": cfg.__dict__,
     }
-    out_dir = save_simpo_checkpoint(model, Path(paths.resolve(a.out)), meta)
+    rec_payload = build_simpo_receipt(model, cfg, step=int(loaded["step"]) + len(hist), phase="final")
+    out_dir = save_simpo_checkpoint(model, Path(paths.resolve(a.out)), meta, opt=trainer.opt, receipt_payload=rec_payload)
     print(f"saved SimPO checkpoint ({len(hist)} steps) -> {out_dir}")
     return 0
 

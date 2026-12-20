@@ -203,6 +203,126 @@ def forget() -> None:
         _cache.update(at=0.0, why=None, known=False)
 
 
+def _split_cloud_uri(uri: str) -> tuple[str, str]:
+    """Split `az://container/path/to/obj` into `(az://container, path/to/obj)`."""
+    scheme, rest = uri.split("://", 1)
+    bucket, _, key = rest.partition("/")
+    return f"{scheme}://{bucket}", key.strip("/")
+
+
+def _iter_data_cloud_uris(spec: dict) -> list[str]:
+    """Collect `az://` / `s3://` megashard and mix prefixes declared by `spec['data']`."""
+    data = spec.get("data") if isinstance(spec.get("data"), dict) else {}
+    out: list[str] = []
+    ms = data.get("megashards") or data.get("megashards_prefix")
+    if isinstance(ms, str) and ms.startswith(("az://", "s3://")):
+        out.append(ms.rstrip("/"))
+    mix = data.get("mix")
+    if isinstance(mix, list):
+        for entry in mix:
+            if isinstance(entry, str) and entry.startswith(("az://", "s3://")):
+                out.append(entry.rstrip("/"))
+            elif isinstance(entry, dict):
+                for k in ("megashards", "prefix", "uri", "path"):
+                    v = entry.get(k)
+                    if isinstance(v, str) and v.startswith(("az://", "s3://")):
+                        out.append(v.rstrip("/"))
+                        break
+    elif isinstance(mix, dict):
+        for val in mix.values():
+            if isinstance(val, str) and val.startswith(("az://", "s3://")):
+                out.append(val.rstrip("/"))
+            elif isinstance(val, dict):
+                for k in ("megashards", "prefix", "uri", "path"):
+                    v = val.get(k)
+                    if isinstance(v, str) and v.startswith(("az://", "s3://")):
+                        out.append(v.rstrip("/"))
+                        break
+    return list(dict.fromkeys(out))
+
+
+def _store_for_uri(uri: str, store_obj):
+    if store_obj is not None:
+        return store_obj
+    from nothingup.kernel import object_store
+
+    base, _ = _split_cloud_uri(uri)
+    return object_store.open_store(base)
+
+
+def check_voyage_assets(spec: dict, *, store_obj=None) -> list[str]:
+    """Verify every cloud asset needed by `spec` exists using HEAD/listing checks only (no weight downloads)."""
+    from nothingup.kernel import object_store
+
+    problems: list[str] = []
+    default_store = store_obj if store_obj is not None else object_store.open_store()
+
+    # 1. seeded_from checkpoint (ema.safetensors when use_ema=True, else model.safetensors)
+    seed = spec.get("seeded_from")
+    if isinstance(seed, dict) and seed.get("run"):
+        raw_run = str(seed["run"]).strip()
+        src_rid = raw_run
+        # Resolve charter stage names to run_id when the ledger is reachable (safe fallback to literal run id).
+        try:
+            from nothingup.kernel import seed_parent
+            from nothingup.viable.ledger import reader
+
+            row = seed_parent._row(raw_run, reader())
+            if row and row.get("run_id"):
+                src_rid = str(row["run_id"])
+        except Exception:  # noqa: BLE001
+            src_rid = raw_run
+        want_file = "ema.safetensors" if seed.get("use_ema") else "model.safetensors"
+        step = seed.get("step")
+        if default_store is None:
+            problems.append(f"seeded_from checkpoint for {raw_run!r} requires NOTHINGUP_OBJECT_STORE to be openable")
+        elif step is not None:
+            key = f"checkpoints/{src_rid}/step-{int(step)}/{want_file}"
+            if not default_store.exists(key):
+                problems.append(f"missing seeded_from checkpoint in object store: {key}")
+        else:
+            pfx = f"checkpoints/{src_rid}/"
+            list_fn = getattr(default_store, "list_keys", None) or getattr(default_store, "list_prefix", None)
+            keys = list_fn(pfx) if callable(list_fn) else []
+            has_step = any(k.endswith(f"/{want_file}") and "/step-" in k for k in keys)
+            if not has_step:
+                problems.append(f"missing seeded_from checkpoint with {want_file} under {pfx}")
+
+    # 2. data.megashards / data.mix cloud prefixes -> manifest.json
+    for uri in _iter_data_cloud_uris(spec):
+        st = _store_for_uri(uri, store_obj)
+        if st is None:
+            problems.append(f"cannot open object store for data prefix: {uri}")
+            continue
+        _, rel_prefix = _split_cloud_uri(uri)
+        key = f"{rel_prefix}/manifest.json" if rel_prefix else "manifest.json"
+        if not st.exists(key):
+            problems.append(f"missing megashard manifest.json in object store: {uri}/manifest.json")
+
+    # 3. rl.prompts_path when cloud URI
+    rl = spec.get("rl")
+    if isinstance(rl, dict):
+        p_uri = rl.get("prompts_path")
+        if isinstance(p_uri, str) and p_uri.startswith(("az://", "s3://")):
+            st = _store_for_uri(p_uri, store_obj)
+            if st is None:
+                problems.append(f"cannot open object store for rl.prompts_path: {p_uri}")
+            else:
+                _, rel_key = _split_cloud_uri(p_uri)
+                if not st.exists(rel_key):
+                    problems.append(f"missing rl.prompts_path in object store: {p_uri}")
+
+    return problems
+
+
+def require_voyage_assets(spec: dict, *, store_obj=None, log=lambda *a: None) -> None:
+    """Refuse to hire a GPU if any cloud asset referenced by `spec` is missing."""
+    problems = check_voyage_assets(spec, store_obj=store_obj)
+    if problems:
+        raise StoreNotReady("pre-hire asset check failed: " + "; ".join(problems))
+    log("charter: pre-hire cloud asset checks passed (seed, manifests, prompts)")
+
+
 def require(log=lambda *a: None) -> None:
     """Refuse a voyage before anything is hired when the store is not ready."""
     forget()

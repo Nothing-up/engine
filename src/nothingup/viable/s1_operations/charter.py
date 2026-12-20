@@ -571,6 +571,8 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
             packed(paths.data_dir(), aboard_pre, log)
     if os.environ.get("NOTHINGUP_SKIP_STORE_PREFLIGHT") != "1":
         store_preflight.require(log)  # a store that refuses the box's credentials refuses the voyage before a hire
+        if store_preflight.configured():
+            store_preflight.require_voyage_assets(spec, log=log)
     commit = train.git_commit()
     avoid = set(q0.get("avoid") or ())
     never_boarded, gone, preemptions, api_faults = 0, 0, 0, 0

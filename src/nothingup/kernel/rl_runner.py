@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -226,6 +227,75 @@ def build_rl_process_groups(
     )
 
 
+def emit_rl_receipt_file(
+    out_dir: Path,
+    *,
+    spec: dict[str, Any],
+    model: Any,
+    step: int = 0,
+    phase: str = "start",
+    parent_use_ema: bool | None = None,
+    lr: float | None = None,
+    warmup_steps: int | None = None,
+    prompts_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Write a universal Stage 6/7 `receipt.json` capturing live QAT state and RL settings."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rl: Any = spec.get("rl") or {}
+    if hasattr(rl, "to_raw_dict"):
+        rl = rl.to_raw_dict()
+    optim = spec.get("optim") if isinstance(spec.get("optim"), dict) else {}
+    seed_cfg = spec.get("seeded_from") if isinstance(spec.get("seeded_from"), dict) else {}
+    try:
+        from nothingup.kernel import quant_train
+
+        qat_raw = quant_train.qat_state(model)
+    except Exception:  # noqa: BLE001
+        qat_raw = {
+            "enabled": False,
+            "bits": None,
+            "group_size": None,
+            "scheme": None,
+            "embeddings": None,
+            "embeddings_rounded": False,
+            "layers": 0,
+            "missing": [],
+        }
+    eff_ema = parent_use_ema if parent_use_ema is not None else (
+        bool(seed_cfg.get("use_ema")) if seed_cfg else None
+    )
+    eff_lr = float(lr) if lr is not None else (float(optim["lr"]) if optim.get("lr") is not None else None)
+    eff_warmup = int(warmup_steps) if warmup_steps is not None else int(optim.get("warmup_steps") or 0)
+    eff_sha = prompts_sha256 if prompts_sha256 is not None else rl.get("prompts_sha256")
+    payload: dict[str, Any] = {
+        "mode": str(rl.get("mode") or "grpo"),
+        "phase": str(phase),
+        "step": int(step),
+        "parent_use_ema": eff_ema,
+        "qat": {
+            **qat_raw,
+            "active": bool(qat_raw.get("enabled")),
+            "embeddings": bool(qat_raw.get("embeddings")),
+            "embeddings_rounded": bool(qat_raw.get("embeddings_rounded")),
+            "missing": list(qat_raw.get("missing") or []),
+        },
+        "lr": eff_lr,
+        "warmup_steps": eff_warmup,
+        "prompts_sha256": eff_sha,
+        "max_sequence_tokens": rl.get("max_sequence_tokens"),
+        "max_turns": int(rl.get("max_turns") or 1),
+        "ppo_epochs": int(rl.get("ppo_epochs") or 1),
+        "dr_grpo": bool(rl.get("dr_grpo", True)),
+        "simpo_beta": rl.get("simpo_beta"),
+        "simpo_gamma": rl.get("simpo_gamma"),
+    }
+    tmp = out_dir / ".receipt.json.tmp"
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(out_dir / "receipt.json")
+    return payload
+
+
 class RLVoyageRunner:
     """Preemption-safe driver for chartered RL voyages (`rl:` block in `RunSpec`)."""
 
@@ -240,9 +310,14 @@ class RLVoyageRunner:
         get_opt_state_fn=None,
         set_opt_state_fn=None,
         ckpt_every: int = 25,
+        every_minutes: float | None = None,
+        receipt_fn=None,
+        clock=time.monotonic,
         tokeniser_id: str = "",
         on_checkpoint_fn=None,
     ):
+        from nothingup.kernel import train_common
+
         rl: Any = spec.get("rl") or {}
         if hasattr(rl, "to_raw_dict"):
             rl = rl.to_raw_dict()
@@ -257,6 +332,9 @@ class RLVoyageRunner:
         self.total_steps = int(rl.get("steps", 600))
         self.mode = str(rl.get("mode", "grpo"))
         self.ckpt_every = max(1, int(ckpt_every))
+        self.every_minutes = every_minutes if every_minutes is not None else train_common.checkpoint_minutes(spec)
+        self.receipt_fn = receipt_fn
+        self.clock = clock
         self.tokeniser_id = str(tokeniser_id)
         self.on_checkpoint_fn = on_checkpoint_fn
 
@@ -277,6 +355,17 @@ class RLVoyageRunner:
             policy_version = st.policy_version
             last_metrics = st.metrics
 
+        if self.receipt_fn is not None:
+            self.receipt_fn(step, "start")
+
+        interval_s = (
+            float(self.every_minutes) * 60.0
+            if (self.every_minutes is not None and float(self.every_minutes) > 0)
+            else None
+        )
+        last_save_t = self.clock()
+        last_saved_step = step
+
         limit = min(self.total_steps, step + stop_after) if stop_after is not None else self.total_steps
         stopped_by_sig = False
         while step < limit:
@@ -288,7 +377,8 @@ class RLVoyageRunner:
             prompt_cursor = int(res.get("prompt_cursor", prompt_cursor + 1))
             policy_version = int(res.get("policy_version", policy_version + 1))
             last_metrics = {k: float(v) for k, v in (res.get("metrics") or {}).items()}
-            if step % self.ckpt_every == 0 or step == limit:
+            timed_due = interval_s is not None and (self.clock() - last_save_t) >= interval_s
+            if step % self.ckpt_every == 0 or timed_due or step == limit:
                 saved = save_rl_checkpoint(
                     self.ckpt_root / f"step-{step}",
                     step=step,
@@ -300,10 +390,12 @@ class RLVoyageRunner:
                     metrics=last_metrics,
                     tokeniser_id=self.tokeniser_id,
                 )
+                last_save_t = self.clock()
+                last_saved_step = step
                 if self.on_checkpoint_fn is not None:
                     self.on_checkpoint_fn(step, saved)
 
-        if stopped_by_sig and step > 0 and step % self.ckpt_every != 0:
+        if stopped_by_sig and step > 0 and step != last_saved_step:
             saved = save_rl_checkpoint(
                 self.ckpt_root / f"step-{step}",
                 step=step,
@@ -317,6 +409,9 @@ class RLVoyageRunner:
             )
             if self.on_checkpoint_fn is not None:
                 self.on_checkpoint_fn(step, saved)
+
+        if self.receipt_fn is not None:
+            self.receipt_fn(step, "final")
 
         return {
             "status": "finished" if (step >= self.total_steps and not stopped_by_sig) else "stopped",
@@ -880,6 +975,24 @@ def run_chartered_rl_voyage(
             buf.flush(strict=True)
             rec.artifact(rid, step_saved, "checkpoint", str(saved_path), "", "")
 
+    def _write_receipt_file(step_val: int, phase_name: str) -> None:
+        if dist_ctx.is_main:
+            emit_rl_receipt_file(
+                ckpt_root,
+                spec=spec,
+                model=raw_model,
+                step=step_val,
+                phase=phase_name,
+                parent_use_ema=(
+                    bool((spec.get("seeded_from") or {}).get("use_ema"))
+                    if isinstance(spec.get("seeded_from"), dict)
+                    else None
+                ),
+                lr=lr,
+                warmup_steps=int(o.get("warmup_steps") or 0),
+                prompts_sha256=rl.get("prompts_sha256"),
+            )
+
     try:
         with execution_mod.activate_profile(exec_profile):
             runner = RLVoyageRunner(
@@ -892,6 +1005,8 @@ def run_chartered_rl_voyage(
                 get_opt_state_fn=post_opt.master_tensors,
                 set_opt_state_fn=post_opt.load_master_tensors,
                 ckpt_every=ckpt_every,
+                every_minutes=train_common.checkpoint_minutes(spec),
+                receipt_fn=_write_receipt_file,
                 tokeniser_id=tok.id,
                 on_checkpoint_fn=_on_ckpt,
             )

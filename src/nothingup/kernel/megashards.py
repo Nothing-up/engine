@@ -907,6 +907,109 @@ class PrefetchedLoader:
             th.join(timeout=2.0)
 
 
+class ShardPrefetcher:
+    """Single-background-thread, bounded-queue (`maxsize=1`) next-shard prefetcher.
+
+    Prefetches the next shard's `.bin` and optional `.spans.npz` sidecar while the current shard
+    is being consumed, surfacing any background I/O exception on `wait()` and shutting down cleanly
+    on `close()` or garbage collection.
+    """
+
+    def __init__(self, fetch_fn, *, name: str = "thorp-shard-prefetch") -> None:
+        self._fetch_fn = fetch_fn
+        self._queue: queue.Queue = queue.Queue(maxsize=1)
+        self._lock = threading.Lock()
+        self._done: set = set()
+        self._inflight: object | None = None
+        self._errors: dict = {}
+        self._stop = threading.Event()
+        self._cv = threading.Condition(self._lock)
+        self._thread = threading.Thread(target=self._worker, daemon=True, name=name)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is None:
+                self._queue.task_done()
+                break
+            with self._cv:
+                self._inflight = item
+            try:
+                self._fetch_fn(item)
+            except BaseException as exc:  # noqa: BLE001 - re-raised to caller in wait()
+                with self._cv:
+                    self._errors[item] = exc
+            finally:
+                with self._cv:
+                    self._done.add(item)
+                    self._inflight = None
+                    self._cv.notify_all()
+                self._queue.task_done()
+
+    def submit(self, item) -> bool:
+        """Schedule `item` for prefetch if not already queued, running, or completed."""
+        with self._cv:
+            if self._stop.is_set() or item in self._done or item == self._inflight:
+                return False
+        try:
+            self._queue.put_nowait(item)
+            return True
+        except queue.Full:
+            return False
+
+    def wait(self, item) -> None:
+        """Ensure `item` has been fetched (running synchronously if it was not yet queued) and raise errors."""
+        should_run_sync = False
+        with self._cv:
+            if item in self._errors:
+                raise self._errors.pop(item)
+            if item in self._done:
+                return
+            if self._inflight == item:
+                while item not in self._done and not self._stop.is_set():
+                    self._cv.wait(timeout=0.1)
+                if item in self._errors:
+                    raise self._errors.pop(item)
+                return
+            should_run_sync = True
+        if should_run_sync:
+            self._fetch_fn(item)
+            with self._cv:
+                self._done.add(item)
+                self._cv.notify_all()
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def close(self) -> None:
+        self._stop.set()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+
+    def __enter__(self) -> ShardPrefetcher:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class RollingMegashardStream:
     """Dual-store rolling super-block megashard stream (Phase 6.3, `disk_gb: 120` for 300B tokens).
 
@@ -1097,6 +1200,11 @@ class RollingMegashardStream:
         self._prefetch_lock = threading.Lock()
         self._prefetch_threads: dict[int, threading.Thread] = {}
         self._prefetch_errors: list[BaseException] = []
+        self._shard_prefetcher: ShardPrefetcher | None = (
+            ShardPrefetcher(self._download_block, name="thorp-sb-prefetch")
+            if self._coord_rank == 0
+            else None
+        )
 
     def _pass_seed(self, p: int, salt: int) -> int:
         return ((self.seed * 0x9E3779B97F4A7C15) ^ (int(p) * 0xBF58476D1CE4E5B9) ^ int(salt)) & 0xFFFFFFFFFFFFFFFF
@@ -1105,31 +1213,24 @@ class RollingMegashardStream:
         return f"{self.remote_prefix}/{name}" if self.remote_prefix else name
 
     def _download_block(self, bid: int) -> None:
-        """Download all shards of super-block `bid` into `cache_dir` atomically (Rank 0 only)."""
+        """Download all shards (and optional `.spans.npz` sidecars) of super-block `bid` into `cache_dir` atomically (Rank 0 only)."""
         for sr in self._blocks[bid]:
-            dst = self.cache_dir / sr["name"]
-            if dst.exists():
-                continue
-            tmp = self.cache_dir / f".{sr['name']}.part"
-            self.remote_store.download_file(self._shard_key(sr["name"]), tmp)
-            tmp.replace(dst)
+            names = [sr["name"]]
+            if sr.get("spans"):
+                names.append(str(sr["spans"]))
+            for fname in names:
+                dst = self.cache_dir / fname
+                if dst.exists():
+                    continue
+                tmp = self.cache_dir / f".{fname}.part"
+                self.remote_store.download_file(self._shard_key(fname), tmp)
+                tmp.replace(dst)
 
     def _ensure_block_async(self, bid: int) -> None:
         if self._coord_rank != 0 or bid < 0 or bid >= self.num_blocks:
             return
-        with self._prefetch_lock:
-            if bid in self._prefetch_threads and self._prefetch_threads[bid].is_alive():
-                return
-
-            def _worker():
-                try:
-                    self._download_block(bid)
-                except BaseException as exc:  # noqa: BLE001
-                    self._prefetch_errors.append(exc)
-
-            th = threading.Thread(target=_worker, daemon=True, name=f"thorp-sb-prefetch-{bid}")
-            self._prefetch_threads[bid] = th
-            th.start()
+        if self._shard_prefetcher is not None:
+            self._shard_prefetcher.submit(bid)
 
     @staticmethod
     def _write_marker(path: Path, text: str = "ok") -> None:
@@ -1152,13 +1253,18 @@ class RollingMegashardStream:
         error_path = self._coord_dir / f"error-{sched_idx}-b{bid}"
         if self._coord_rank == 0:
             try:
-                th = None
-                with self._prefetch_lock:
-                    th = self._prefetch_threads.pop(bid, None)
-                if th is not None:
-                    th.join()
-                if self._prefetch_errors:
-                    raise self._prefetch_errors.pop(0)
+                if self._shard_prefetcher is not None:
+                    self._shard_prefetcher.wait(bid)
+                else:
+                    th = None
+                    with self._prefetch_lock:
+                        th = self._prefetch_threads.pop(bid, None)
+                    if th is not None:
+                        th.join()
+                    if self._prefetch_errors:
+                        raise self._prefetch_errors.pop(0)
+                    self._download_block(bid)
+                # Verify local files exist even after a prior eviction cycle re-requests the same block.
                 self._download_block(bid)
             except BaseException as exc:
                 if self._coord_world_size > 1:
@@ -1276,6 +1382,9 @@ class RollingMegashardStream:
         return sorted(p.name for p in self.cache_dir.glob("shard_*.bin"))
 
     def close(self) -> None:
+        if self._shard_prefetcher is not None:
+            self._shard_prefetcher.close()
+            self._shard_prefetcher = None
         with self._prefetch_lock:
             threads = list(self._prefetch_threads.values())
             self._prefetch_threads.clear()
@@ -1283,6 +1392,12 @@ class RollingMegashardStream:
             th.join(timeout=5.0)
         self._active_mmaps = []
         self._active_bid = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @dataclass(frozen=True)

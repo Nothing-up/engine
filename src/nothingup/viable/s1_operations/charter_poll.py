@@ -492,7 +492,7 @@ def _recallable(log):
 
 def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, deadline: float, log, sleep, poll_s: float,
            trial=None, vast=None, offer_type: str = "on-demand", batch_tokens: int | None = None,
-           home_check=None) -> tuple[str, dict]:  # fmt: skip
+           home_check=None, anomaly_detector=None, anomaly_abort: bool | None = None) -> tuple[str, dict]:  # fmt: skip
     """A voyage at sea on its box, watched to its end: asked every `poll_s` whether it is in, its rows pulled
     home every PULL_EVERY_MIN. Returns (how it ended, the last mid-run pull's counts): "home", "failed (exit
     N)", or "overran" at the deadline.
@@ -506,6 +506,13 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
     misses, silent_since = 0, 0.0
     restarts = 0
     wd = watchdog.Watchdog(started=time.time())  # 16 December (audit finding 4): a stuck trainer, a failing card, a vanished box
+    warmup_steps = int(((getattr(trial, "spec", None) or {}).get("optim") or {}).get("warmup_steps") or 0)
+    ad = anomaly_detector if anomaly_detector is not None else watchdog.AnomalyDetector(warmup_steps=warmup_steps)
+    abort_on_anomaly = (
+        bool(anomaly_abort)
+        if anomaly_abort is not None
+        else (os.environ.get("NOTHINGUP_ANOMALY_CIRCUIT_BREAKER") == "1")
+    )
     until = time.strftime("%d %b %H:%M", time.localtime(deadline))
     if batch_tokens is None and trial is not None:
         batch_tokens = int(((getattr(trial, "spec", None) or {}).get("optim") or {}).get("batch_tokens") or 0) or None
@@ -590,6 +597,21 @@ def _watch(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, dead
                 est_tokens = (telem["step"] * int(batch_tokens)) if batch_tokens else None
                 wall_min = (now_ts - float(hire.get("started") or now_ts)) / 60.0
                 update_run_live_progress(rid, tokens_seen=est_tokens, wall_minutes=wall_min, status="sailing")
+                verdict = ad.feed(
+                    step=int(telem["step"]),
+                    loss=telem.get("loss"),
+                    grad_norm=telem.get("grad_norm"),
+                    tokens_per_s=telem.get("tokens_per_s"),
+                )
+                if verdict:
+                    msg = f"charter: anomaly detected on instance {hire.get('instance')}: {verdict} (step {telem['step']})"
+                    log(msg)
+                    with contextlib.suppress(Exception):
+                        from nothingup.viable.s2_coordination import lanes
+
+                        lanes.alert(f"[vast] {msg}", kind="anomaly", severity="error", lane="vast")
+                    if abort_on_anomaly:
+                        return f"failed ({verdict})", counts
         if trial is not None and not misses:
             # the sea trial (26 November): the voyage's own first steps say how fast this box is; a slow host is
             # given back, a voyage the budget cannot finish at this speed comes home, and the deadline follows the speed

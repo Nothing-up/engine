@@ -51,3 +51,38 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --group dev
       - run: uv run pytest -q
+
+  postgres-ci:
+    name: Postgres Migration & Charter CI
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: nothingup_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NOTHINGUP_PG: postgresql://postgres:ci@localhost:5432/nothingup_ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --group dev
+      - name: Verify Alembic upgrade, downgrade -1, and re-upgrade
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade -1
+          uv run alembic upgrade head
+      - name: Run Postgres charter & migration tests
+        run: |
+          uv run pytest -q \
+            tests/test_charter_stage_launch_pg.py \
+            tests/test_charter_enforcement.py \
+            tests/test_charter_stage_hardware_and_integrity.py

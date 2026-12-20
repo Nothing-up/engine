@@ -4,6 +4,11 @@ The tables are Alembic's (migration b8d1f3a5c7e9); this module reads and writes 
 A version's values are `fleet.charter_values`: signed (Justin's words and date), open (the current best, with the arm and the
 runs that earned it) or default (never examined). A JSON null value means the key is not written to a spec.
 A version that is not a draft cannot have a value changed (a trigger): change a value in a new version.
+
+NOTE (legacy compatibility layer): `fleet.charter_values` is retained strictly for historical versions and
+parameter-diff compatibility. New stage-scoped hardware profiles (`gpu`, `cards`, `max_usd_per_hr`,
+`spend_cap_usd`) and corpus SHA-256 integrity checks are routed through `nothingup.viable.charter_stages`
+(`fleet.charter_stages` / `library.corpus_builds` / `fleet.charter_stage_summary`).
 """
 
 from __future__ import annotations

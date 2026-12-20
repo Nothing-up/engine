@@ -498,6 +498,12 @@ def _train_body(
     _total_params_est = int(counts.get("total") or 0)
     ema_on_cpu = exec_profile.ema_device == "cpu"
     ema_cpu_runner: execution_mod.AsyncCpuEma | None = None
+    from nothingup.kernel.async_ckpt import AsyncCheckpointWriter
+
+    async_save_enabled = bool((spec.get("checkpoint") or {}).get("async_save", True)) and zero1_opt is None
+    async_ckpt_writer: AsyncCheckpointWriter | None = (
+        AsyncCheckpointWriter() if (async_save_enabled and dist_ctx.is_main) else None
+    )
     if ema_cfg:
         if isinstance(ema_cfg, (int, float)):
             ema_decay = float(ema_cfg)
@@ -1717,6 +1723,8 @@ def _train_body(
             raw_model.train()
 
         def verify_checkpoint(self, path):
+            if async_ckpt_writer is not None:
+                async_ckpt_writer.flush()
             from nothingup.kernel import checkpoint_guard
 
             problems = checkpoint_guard.checkpoint_problems(path, spec)
@@ -1766,6 +1774,40 @@ def _train_body(
                 saved = save_checkpoint_flat(
                     rid, step_idx, {**z1_master_np, **state_np(raw_model)}, z1_opt_np, meta, ema_np=z1_ema_np
                 )
+            elif async_ckpt_writer is not None:
+                weights = {**master, **raw_model.state_tensors()} if has_state else master
+                opt_flat = dict(opt.state_flat())
+                if muon is not None:
+                    opt_flat.update(muon.state_flat())
+                bundle = {"master": weights, "ema": ema_weights, "opt": opt_flat}
+
+                def _write_snapshot(snap, _rid=rid, _step=step_idx, _meta=meta):
+                    m_np = {k: v.numpy() for k, v in snap["master"].items()}
+                    e_np = (
+                        {k: v.numpy() for k, v in snap["ema"].items()}
+                        if snap.get("ema") is not None
+                        else None
+                    )
+                    return save_checkpoint_flat(_rid, _step, m_np, snap["opt"], _meta, ema_np=e_np)
+
+                expected_path = T.checkpoint_root(rid) / f"step-{step_idx}"
+
+                def _enqueue_scorer(saved_p, _rid=rid, _step=step_idx) -> None:
+                    if saved_p is not None and async_scorer is not None and deferred_gen_evals:
+                        async_scorer.enqueue(
+                            _rid,
+                            _step,
+                            saved_p,
+                            deferred_gen_evals,
+                            dispatch=os.environ.get("NOTHINGUP_ASYNC_SCORE_DISPATCH", "0") == "1",
+                        )
+
+                async_ckpt_writer.submit(_write_snapshot, bundle, on_complete=_enqueue_scorer)
+                if step_idx == total or is_plateau or is_phase_boundary or ckpt_uploader is not None:
+                    saved = async_ckpt_writer.flush()
+                else:
+                    saved = expected_path
+                return saved
             else:
                 weights = {**master, **raw_model.state_tensors()} if has_state else master
                 saved = save_checkpoint(rid, step_idx, weights, opt, meta, muon, ema=ema_weights)
@@ -1826,6 +1868,10 @@ def _train_body(
         )
         if ema_cpu_runner is not None:
             ema_cpu_runner.flush()
+        if async_ckpt_writer is not None:
+            async_ckpt_writer.flush()
         return res_out
     finally:
+        if async_ckpt_writer is not None:
+            async_ckpt_writer.flush()
         execution_mod._ACTIVE_PROFILE.reset(_exec_prof_token)

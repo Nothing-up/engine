@@ -79,6 +79,53 @@ def _model_columns(model: dict) -> dict:
     }
 
 
+def hardware_profile(stage_row: dict | None) -> dict[str, object]:
+    """Extract normalized per-stage hardware and spend defaults from a `fleet.charter_stages` row."""
+    row = stage_row if isinstance(stage_row, dict) else {}
+    gpu_raw = row.get("gpu")
+    gpu = str(gpu_raw).strip() if gpu_raw not in (None, "") else None
+    cards_raw = row.get("cards")
+    cards = int(cards_raw) if cards_raw not in (None, "") else None
+    if cards is not None and cards < 1:
+        raise ValueError(f"charter stage cards must be >= 1, got {cards!r}")
+    max_hr_raw = row.get("max_usd_per_hr")
+    max_usd_per_hr = float(max_hr_raw) if max_hr_raw not in (None, "") else None
+    if max_usd_per_hr is not None and max_usd_per_hr <= 0:
+        raise ValueError(f"charter stage max_usd_per_hr must be > 0, got {max_usd_per_hr!r}")
+    cap_raw = row.get("spend_cap_usd")
+    spend_cap_usd = float(cap_raw) if cap_raw not in (None, "") else None
+    if spend_cap_usd is not None and spend_cap_usd <= 0:
+        raise ValueError(f"charter stage spend_cap_usd must be > 0, got {spend_cap_usd!r}")
+    return {
+        "gpu": gpu,
+        "cards": cards,
+        "max_usd_per_hr": max_usd_per_hr,
+        "spend_cap_usd": spend_cap_usd,
+    }
+
+
+def verify_stage_corpus_sha256(stage_row: dict | None, corpus_build_row: dict | None) -> list[str]:
+    """Return integrity errors if both the stage's `rl.prompts_sha256` and `corpus_build.sha256` exist and differ."""
+    st = stage_row if isinstance(stage_row, dict) else {}
+    cb = corpus_build_row if isinstance(corpus_build_row, dict) else {}
+    cb_sha = str(cb.get("sha256") or "").strip().lower()
+    rl = st.get("rl")
+    if isinstance(rl, str):
+        try:
+            rl = json.loads(rl)
+        except ValueError:
+            rl = None
+    rl_sha = str((rl or {}).get("prompts_sha256") or "").strip().lower() if isinstance(rl, dict) else ""
+    if cb_sha and rl_sha and cb_sha != rl_sha:
+        stage_name = st.get("name") or st.get("ordinal") or "unknown"
+        cb_id = cb.get("id") or st.get("corpus_build_id") or "unknown"
+        return [
+            f"stage {stage_name!r} corpus SHA-256 mismatch: rl.prompts_sha256={rl_sha[:16]} "
+            f"!= library.corpus_builds[{cb_id!r}].sha256={cb_sha[:16]}"
+        ]
+    return []
+
+
 def stages(size: str, version: int) -> list[dict]:
     rows = store.rows(
         "select s.*, " + _MODEL_JSON + " as model, "
@@ -469,8 +516,18 @@ def launch(
     row = create_launch_row(size, version, stage_ordinal, variant, seed)
     from nothingup.viable import charter_render as R
 
+    # Inherit per-stage hardware profile defaults when explicit CLI/caller overrides are omitted.
+    stage_hw: dict[str, object] = {}
+    if gpu is None or cards is None:
+        try:
+            stage_hw = hardware_profile(stage(size, version, stage_ordinal))
+        except Exception:  # noqa: BLE001 - mock/legacy DBs without the new columns keep existing launch behavior
+            stage_hw = {}
+    eff_gpu = gpu if gpu is not None else stage_hw.get("gpu")
+    eff_cards = cards if cards is not None else stage_hw.get("cards")
+
     spec = copy.deepcopy(row["spec"])
-    machine = {k: v for k, v in (("gpu", gpu), ("cards", cards)) if v is not None}
+    machine = {k: v for k, v in (("gpu", eff_gpu), ("cards", eff_cards)) if v is not None}
     spec.update(machine)
     path, created = R.write(spec, created_by="charter_launch")
     if machine and not created:  # already stored: its recipe stays, its hardware may change until it runs

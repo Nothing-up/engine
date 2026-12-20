@@ -16,8 +16,10 @@ Three judgements, each from data the poll already has or one more ssh round trip
 
 from __future__ import annotations
 
+import math
 import re
 import statistics
+from collections import deque
 
 STALL_MIN_S = 600.0  # never called stuck before this long without a step
 STALL_STEP_FACTOR = 5.0  # ... or before this many median steps, plus the longest pause seen
@@ -167,3 +169,132 @@ class Watchdog:
             return None  # the trainer is still writing: slow, not stuck
         busy = f"; cards at {', '.join(f'{u}%' for u, _ in gpus)}" if gpus else ""
         return f"no new step for {still / 60:.0f} min (step {p.step}, limit {need / 60:.0f} min){busy}"
+
+
+class AnomalyDetector:
+    """Telemetry anomaly circuit breaker for live voyages.
+
+    Detects five runaway failure modes without false positives during warmup, eval dips,
+    or normal noisy loss descent:
+    - ``anomaly:nan_loss``: non-finite loss (checked immediately, including warmup).
+    - ``anomaly:loss_divergence``: loss > ``rolling_ema + divergence_delta`` for ``divergence_strikes`` consecutive logs.
+    - ``anomaly:grad_explosion``: grad_norm > ``max(grad_floor, grad_factor * rolling_median)`` for ``grad_strikes`` logs.
+    - ``anomaly:throughput_drop``: post-warmup tok/s < ``slow_fraction * baseline_median`` for ``slow_strikes`` polls.
+    - ``anomaly:loss_stall``: loss moves < ``stall_tol`` over ``stall_window`` consecutive post-warmup logs.
+    """
+
+    def __init__(
+        self,
+        *,
+        warmup_steps: int = 0,
+        divergence_delta: float = 0.35,
+        divergence_strikes: int = 3,
+        grad_strikes: int = 5,
+        grad_floor: float = 50.0,
+        grad_factor: float = 10.0,
+        slow_strikes: int = 3,
+        slow_fraction: float = 0.65,
+        stall_window: int = 20,
+        stall_tol: float = 1e-5,
+        ema_alpha: float = 0.2,
+        window_size: int = 30,
+    ) -> None:
+        self.warmup_steps = max(0, int(warmup_steps))
+        self.divergence_delta = float(divergence_delta)
+        self.divergence_strikes = max(1, int(divergence_strikes))
+        self.grad_strikes = max(1, int(grad_strikes))
+        self.grad_floor = float(grad_floor)
+        self.grad_factor = float(grad_factor)
+        self.slow_strikes = max(1, int(slow_strikes))
+        self.slow_fraction = float(slow_fraction)
+        self.stall_window = max(2, int(stall_window))
+        self.stall_tol = float(stall_tol)
+        self.ema_alpha = float(ema_alpha)
+        self._window_size = max(5, int(window_size))
+
+        self._loss_ema: float | None = None
+        self._loss_window: deque[float] = deque(maxlen=self.stall_window)
+        self._grad_history: deque[float] = deque(maxlen=self._window_size)
+        self._tps_history: deque[float] = deque(maxlen=self._window_size)
+
+        self._div_count = 0
+        self._grad_count = 0
+        self._slow_count = 0
+        self.last_verdict: str | None = None
+
+    def feed(
+        self,
+        *,
+        step: int | None = None,
+        loss: float | None = None,
+        grad_norm: float | None = None,
+        tokens_per_s: float | None = None,
+        is_warmup: bool = False,
+        is_eval: bool = False,
+    ) -> str | None:
+        """Feed one telemetry sample and return an anomaly verdict string, or None when healthy."""
+        # NaN / Inf loss is always fatal immediately (even during warmup).
+        if loss is not None and not math.isfinite(float(loss)):
+            self.last_verdict = "anomaly:nan_loss"
+            return self.last_verdict
+
+        if is_eval or is_warmup or (step is not None and int(step) < self.warmup_steps):
+            return None
+
+        # 1. Sustained loss divergence + 5. Loss stall
+        if loss is not None:
+            lf = float(loss)
+            if self._loss_ema is None:
+                self._loss_ema = lf
+            elif lf > self._loss_ema + self.divergence_delta:
+                self._div_count += 1
+                if self._div_count >= self.divergence_strikes:
+                    self.last_verdict = "anomaly:loss_divergence"
+                    return self.last_verdict
+            else:
+                self._div_count = 0
+                self._loss_ema = self.ema_alpha * lf + (1.0 - self.ema_alpha) * self._loss_ema
+
+            self._loss_window.append(lf)
+            if len(self._loss_window) >= self.stall_window:
+                if (max(self._loss_window) - min(self._loss_window)) < self.stall_tol:
+                    self.last_verdict = "anomaly:loss_stall"
+                    return self.last_verdict
+
+        # 2. Repeated grad-norm explosion
+        if grad_norm is not None:
+            gf = float(grad_norm)
+            if not math.isfinite(gf):
+                self._grad_count += 1
+                if self._grad_count >= self.grad_strikes:
+                    self.last_verdict = "anomaly:grad_explosion"
+                    return self.last_verdict
+            else:
+                med = statistics.median(self._grad_history) if self._grad_history else 0.0
+                limit = max(self.grad_floor, self.grad_factor * med)
+                if gf > limit:
+                    self._grad_count += 1
+                    if self._grad_count >= self.grad_strikes:
+                        self.last_verdict = "anomaly:grad_explosion"
+                        return self.last_verdict
+                else:
+                    self._grad_count = 0
+                    self._grad_history.append(gf)
+
+        # 3. Post-warmup throughput collapse
+        if tokens_per_s is not None and float(tokens_per_s) > 0.0:
+            tps = float(tokens_per_s)
+            if len(self._tps_history) >= 3:
+                base = statistics.median(self._tps_history)
+                if tps < self.slow_fraction * base:
+                    self._slow_count += 1
+                    if self._slow_count >= self.slow_strikes:
+                        self.last_verdict = "anomaly:throughput_drop"
+                        return self.last_verdict
+                else:
+                    self._slow_count = 0
+                    self._tps_history.append(tps)
+            else:
+                self._tps_history.append(tps)
+
+        return None
