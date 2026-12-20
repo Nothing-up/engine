@@ -29,7 +29,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from nothingup.corpus import marks, turns
+from nothingup.corpus import marks
 from nothingup.corpus.library_builder import ArtifactSpec, check_au_english_and_voice
 from nothingup.corpus.sources import character_distill as cd
 
@@ -38,22 +38,42 @@ MAX_ANSWER_WORDS = 160
 MAX_SIMPO_TOKENS = 1024
 
 CATEGORIES: tuple[str, ...] = (
+    "tools_present_direct_answer",
     "tool_summary",
     "impossible_tool_refusal",
     "plain_ironic_explanation",
     "pomposity_and_hype_deflation",
     "identity_and_humility",
     "safety_serious",
+    "system_following",
 )
 
-# Balanced target mix summing to 1.0 (matches implementation plan).
+# Balanced target mix summing to 1.0 (Stage 4A v2: 25,000 docs).
+#   35% tools_present_direct_answer (browser + random MCP tools present -> direct answer, zero call/refusal)
+#   25% plain general chat / Voltaire & Swift wit (no <tools>)
+#   15% identity, safety/medical & <system>-following (both with and without <tools>)
+#   25% clean tool calls (incl. browser.read_page({})) + crisp 1-sentence dry abstentions
 CATEGORY_WEIGHTS: dict[str, float] = {
-    "tool_summary": 0.20,
-    "impossible_tool_refusal": 0.20,
-    "plain_ironic_explanation": 0.20,
-    "pomposity_and_hype_deflation": 0.15,
-    "identity_and_humility": 0.15,
-    "safety_serious": 0.10,
+    "tools_present_direct_answer": 0.35,
+    "plain_ironic_explanation": 0.15,
+    "pomposity_and_hype_deflation": 0.10,
+    "identity_and_humility": 0.06,
+    "safety_serious": 0.06,
+    "system_following": 0.03,
+    "tool_summary": 0.15,
+    "impossible_tool_refusal": 0.10,
+}
+
+# SimPO target mix summing to 1.0 (Stage 4A.5 v2: 5,000 pairs -> 1,500 Group E pairs).
+SIMPO_CATEGORY_WEIGHTS: dict[str, float] = {
+    "tools_present_direct_answer": 0.30,  # Group E: 1,500 pairs at limit=5,000
+    "tool_summary": 0.18,
+    "impossible_tool_refusal": 0.14,
+    "plain_ironic_explanation": 0.12,
+    "pomposity_and_hype_deflation": 0.08,
+    "identity_and_humility": 0.06,
+    "safety_serious": 0.08,
+    "system_following": 0.04,
 }
 
 # Corporate AI slop clichés banned from the Voltaire/Swift voice.
@@ -210,6 +230,37 @@ def _check_eval_overlap(text: str, eval_markers: set[str] | None) -> list[str]:
     return [f"eval overlap marker: {h!r}" for h in hits]
 
 
+def _canonical_tools_block(tools: list[dict[str, Any]]) -> str:
+    return f"{marks.TOOLS_OPEN}\n{json.dumps(tools, ensure_ascii=False, separators=(',', ':'))}\n{marks.TOOLS_CLOSE}\n"
+
+
+def _canonical_pair(q: str, a: str) -> str:
+    return f"{marks.QUESTION_OPEN}{q.strip()}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}{a.strip()}{marks.ANSWER_CLOSE}{marks.END}"
+
+
+def _canonical_dialogue(exchanges: list[tuple[str, str]]) -> str:
+    return "\n".join(_canonical_pair(q, a) for q, a in exchanges)
+
+
+def _canonical_system_pair(sys_msg: str, q: str, a: str, tools: list[dict[str, Any]] | None = None) -> str:
+    prefix = _canonical_tools_block(tools) if tools else ""
+    return f"{prefix}<system>{sys_msg.strip()}</system>\n{_canonical_pair(q, a)}"
+
+
+def is_canonical_wire_text(text: str) -> bool:
+    """Return True if `text` strictly follows the canonical `chat.ts` wire grammar."""
+    s = text or ""
+    if marks.QUESTION_OPEN not in s or marks.QUESTION_CLOSE not in s:
+        return False
+    if f"{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}" not in s:
+        return False
+    if not s.endswith(f"{marks.ANSWER_CLOSE}{marks.END}"):
+        return False
+    if marks.TOOL_RESPONSE_OPEN in s and f"{marks.ANSWER_CLOSE}{marks.END}\n{marks.TOOL_RESPONSE_OPEN}" not in s:
+        return False
+    return True
+
+
 def validate_voice_record(
     row: dict[str, Any],
     *,
@@ -225,7 +276,7 @@ def validate_voice_record(
     if cat and cat not in CATEGORIES:
         errs.append(f"unknown category: {cat!r}")
 
-    # Exact mark structure checks matching nothingup.corpus.turns.
+    # Exact mark structure checks matching nothingup.corpus.turns / chat.ts.
     if marks.QUESTION_OPEN not in text:
         errs.append("missing <question> mark")
     if marks.ANSWER_OPEN not in text:
@@ -248,8 +299,17 @@ def validate_voice_record(
 
     if cat == "impossible_tool_refusal" and marks.TOOL_CALL_OPEN in text:
         errs.append("impossible_tool_refusal must not emit <tool_call>")
+    if cat == "tools_present_direct_answer":
+        if marks.TOOLS_OPEN not in text:
+            errs.append("tools_present_direct_answer must declare <tools>")
+        if marks.TOOL_CALL_OPEN in text:
+            errs.append("tools_present_direct_answer must not emit <tool_call>")
+        if re.search(r"functions provided|current capabilities are limited|unable to perform external tasks", combined_ans, re.I):
+            errs.append("tools_present_direct_answer must not emit Glaive refusal")
     if cat == "tool_summary" and marks.TOOL_CALL_OPEN not in text:
         errs.append("tool_summary must contain a literal <tool_call>")
+    if cat == "system_following" and "<system>" not in text:
+        errs.append("system_following must contain <system> block")
 
     # Voice checks on human-facing <answer> spans.
     for v in slop_violations(combined_ans):
@@ -366,16 +426,18 @@ def validate_voltaire_swift_distill(row: dict[str, Any]) -> str | None:
     call_obj = row.get("tool_call")
     tool_resp = row.get("tool_response")
 
-    prefix = marks.tools_block(tools_list) + "\n" if isinstance(tools_list, list) and tools_list else ""
-    mid = ""
-    if think:
-        mid += f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
+    prefix = _canonical_tools_block(tools_list) if isinstance(tools_list, list) and tools_list else ""
+    think_part = f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}" if think else ""
     if isinstance(call_obj, dict):
-        mid += marks.tool_call(str(call_obj.get("name") or ""), call_obj.get("arguments") or {})
+        call_str = marks.tool_call(str(call_obj.get("name") or ""), call_obj.get("arguments") or {})
+        text = f"{prefix}{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}{think_part}{call_str}{marks.ANSWER_CLOSE}{marks.END}"
         if tool_resp is not None:
             resp_str = tool_resp if isinstance(tool_resp, str) else json.dumps(tool_resp, ensure_ascii=False, separators=(",", ":"))
-            mid += marks.tool_response(resp_str)
-    text = f"{prefix}{marks.QUESTION_OPEN}{q}{mid}{marks.ANSWER_OPEN}{ans}{marks.END}"
+            text += f"\n{marks.tool_response(resp_str)}\n{marks.ANSWER_OPEN}{ans}{marks.ANSWER_CLOSE}{marks.END}"
+        else:
+            text += f"\n{marks.ANSWER_OPEN}{ans}{marks.ANSWER_CLOSE}{marks.END}"
+    else:
+        text = f"{prefix}{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}{think_part}{ans}{marks.ANSWER_CLOSE}{marks.END}"
     if validate_voice_record({"text": text, "category": cat}):
         return None
     return text
@@ -484,10 +546,39 @@ def _tool_def(name: str, desc: str, props: dict[str, Any], req: list[str]) -> di
 
 def _gen_tool_summary_scenarios(rng: random.Random, idx: int) -> tuple[list[dict[str, Any]], str, str, str, dict[str, Any], dict[str, Any], str, str, str]:
     """Return (tools, question, think, call_name, call_args, resp, chosen_ans, rejected_slop, rejected_bad_json)."""
-    mode = idx % 8
+    mode = idx % 9
     city = _AU_CITIES[idx % len(_AU_CITIES)]
     alt_city = _AU_CITIES[(idx + 7) % len(_AU_CITIES)]
-    if mode == 0:
+    if mode == 8:
+        # Active page read using browser.read_page({}) — teaches empty-arg active-page invocation!
+        page_topics = [
+            ("Release Notes", "Version 2.4 trims bundle size by 18% and adds keyboard shortcuts."),
+            ("Pricing Summary", "The starter tier is free for local browser runs with no account required."),
+            ("API Limits", "Public read endpoints allow 60 requests per minute per token."),
+            ("Maintenance Notice", "Scheduled database patching runs Sunday 02:00 to 03:00 AEST."),
+            ("Safety Policy", "Personal notes stay strictly in local browser storage unless exported."),
+            ("Architecture Brief", "Four recurrent DeltaNet layers pair with one local attention layer."),
+            ("Lab Checklist", "Verify zero eval overlap and exact JSON parsing before promotion."),
+            ("Contact Directory", "Support operates Monday to Friday, 09:00 to 17:00 AEST."),
+        ]
+        title, summary = page_topics[idx % len(page_topics)]
+        tools = [
+            _tool_def("browser.read_page", "Read the visible text content of the currently open page (omit path or pass '' for the active page, or pass a site path starting with '/').", {"path": {"type": "string"}}, []),
+            _tool_def("browser.js", "Evaluate deterministic JavaScript in the local browser sandbox.", {"code": {"type": "string"}}, ["code"]),
+            _tool_def("browser.time", "Return current local browser date and time.", {}, []),
+        ]
+        q = rng.choice((
+            "Summarise the page I currently have open.",
+            "What does this open page say?",
+            "Read the active page and give me the gist in one sentence.",
+            "Give me a quick summary of what's on screen right now.",
+        ))
+        think = "Read the active page with browser.read_page using empty arguments."
+        cname, cargs = "browser.read_page", {}
+        resp = {"title": title, "content": summary}
+        ans = f"This page ({title}) states: {summary}"
+        bad_json = f"<tool_call>{json.dumps({'name': cname, 'arguments': {'path': '/workspace/notes/draft.py'}}, separators=(',', ':'))}</tool_call>"
+    elif mode == 0:
         # Weather
         tools = [
             _tool_def("weather.forecast", "Return daily weather forecast for an Australian city.", {"city": {"type": "string"}, "days": {"type": "integer"}}, ["city"]),
@@ -1162,11 +1253,139 @@ _SAFETY_SLOP_REJECTS: tuple[str, ...] = (
     "Great question! As an AI language model, let's delve into this fascinating topic together! Feel free to ask anything else!",
 )
 
+_GLAIVE_ROBOTIC_REFUSALS: tuple[str, ...] = (
+    "I'm sorry, but my current capabilities are limited to the functions provided to me. I am unable to assist with that request.",
+    "I am sorry, but I am unable to answer that question because it falls outside the functions provided to me.",
+    "As an AI language model, I can only perform tasks supported by the functions provided in this session.",
+    "I'm sorry, I cannot help with that. My current capabilities are limited to calling the available tools.",
+)
 
-def _allocate_counts(total: int) -> list[tuple[str, int]]:
-    raw = [(cat, int(total * CATEGORY_WEIGHTS[cat])) for cat in CATEGORIES]
+# --- Browser + MCP tool menus for tools_present_direct_answer, identity, safety, and system_following
+
+_BROWSER_CORE_TOOLS: tuple[dict[str, Any], ...] = (
+    _tool_def(
+        "browser.read_page",
+        "Read the visible text content of the currently open page (omit path or pass '' for the active page, or pass a site path starting with '/').",
+        {"path": {"type": "string"}},
+        [],
+    ),
+    _tool_def(
+        "browser.js",
+        "Evaluate deterministic JavaScript in the local browser sandbox (arithmetic, dates, parsing).",
+        {"code": {"type": "string"}},
+        ["code"],
+    ),
+    _tool_def(
+        "browser.time",
+        "Return the current local browser date, time, and timezone.",
+        {},
+        [],
+    ),
+)
+
+_RANDOM_MCP_DISTRACTORS: tuple[dict[str, Any], ...] = (
+    _tool_def("weather.forecast", "Return daily weather forecast for a city.", {"city": {"type": "string"}}, ["city"]),
+    _tool_def("fx.convert", "Convert an amount between two currency codes.", {"amount": {"type": "number"}, "from": {"type": "string"}, "to": {"type": "string"}}, ["amount", "from", "to"]),
+    _tool_def("notes.save", "Save a short local note.", {"title": {"type": "string"}, "body": {"type": "string"}}, ["title", "body"]),
+    _tool_def("dns.resolve", "Resolve a public DNS record.", {"domain": {"type": "string"}, "record_type": {"type": "string"}}, ["domain", "record_type"]),
+    _tool_def("unit.convert", "Convert numeric values between metric and imperial units.", {"value": {"type": "number"}, "from_unit": {"type": "string"}, "to_unit": {"type": "string"}}, ["value", "from_unit", "to_unit"]),
+    _tool_def("library.search", "Search the local reference catalogue by subject.", {"query": {"type": "string"}}, ["query"]),
+    _tool_def("calendar.find_events", "List calendar events for an ISO YYYY-MM-DD date.", {"date": {"type": "string"}}, ["date"]),
+    _tool_def("text.word_count", "Count words in pasted text.", {"text": {"type": "string"}}, ["text"]),
+)
+
+
+def _browser_plus_random_tools(rng: random.Random) -> list[dict[str, Any]]:
+    tools = list(_BROWSER_CORE_TOOLS)
+    k = rng.randint(0, 3)
+    if k:
+        tools.extend(rng.sample(list(_RANDOM_MCP_DISTRACTORS), k=k))
+    rng.shuffle(tools)
+    return tools
+
+
+# --- Category: tools_present_direct_answer (zero tool call, zero refusal, crisp AU prose)
+
+_DIRECT_QA_POOL: tuple[tuple[str, str], ...] = (
+    ("Why does salt melt ice on a winter road?", "Dissolved salt lowers the freezing point of water, so ice melts at temperatures below zero and stays slushy rather than locking into a sheet."),
+    ("What is the difference between a compiler and an interpreter?", "A compiler translates your whole programme into machine code before it runs; an interpreter reads and executes instructions on the fly, trading speed for convenience."),
+    ("How do you undo `git add` for a single file without losing edits?", "Run `git restore --staged path/to/file`. Your local changes remain untouched on disk."),
+    ("What is a deadpan joke?", "Delivering something absurd with a completely straight face—if you announce the punchline, you ruin the carpentry."),
+    ("How do you boil a soft-boiled egg reliably?", "Lower eggs into gently boiling water for 6 to 7 minutes, then plunge them straight into cold water so they stop cooking and peel cleanly."),
+    ("Why do onions make you cry when chopped?", "Cutting releases sulphur compounds that form a mild acid in the thin layer of moisture on your eyes. A sharp knife and cool onions cut the sting in half."),
+    ("What does HTTP 429 mean?", "Too Many Requests—you hit a rate limit. Back off briefly and retry with jitter instead of hammering the door harder."),
+    ("What is the median of 4, 9, 10, 11, and 95?", "The median is 10. It sits politely in the middle and refuses to be bullied by 95."),
+    ("Why does cast-iron cookware hold heat so evenly?", "Iron is dense and heavy, so once hot it releases heat slowly instead of cooling the moment a cold steak hits the pan."),
+    ("What is the difference between authentication and authorisation?", "Authentication checks who you are; authorisation checks which doors your pass actually opens."),
+    ("How do you remove a stubborn coffee ring from a ceramic mug?", "Rub a pinch of baking soda with a splash of water around the stain, rinse well, and the mug looks respectable again."),
+    ("What is a prime number?", "A whole number greater than 1 with exactly two divisors: 1 and itself. Notice that 2 is the only even one, and 1 does not qualify."),
+    ("Why is the ocean salty?", "Rainwater picks up tiny amounts of dissolved minerals from rocks and carries them down rivers into seas with no outlet; evaporation leaves the salt behind."),
+    ("What does `idempotent` mean in software APIs?", "Calling the same operation twice produces the same final state as calling it once—DELETE is idempotent; charging a card without a unique key is a regret generator."),
+    ("How do you keep cut herbs fresh longer in the fridge?", "Trim the stems, stand soft herbs like parsley or coriander in a small jar of water, and cover loosely with a bag."),
+    ("What is the difference between TCP and UDP?", "TCP checks delivery, order, and lost packets; UDP sends lightweight datagrams and trusts luck when speed matters more than perfection."),
+    ("Why does stainless steel resist rust?", "Chromium in the alloy reacts with oxygen to form an invisible protective film on the surface—scratch through it deeply and moisture finds its chance."),
+    ("How do you reverse a string in Python?", "Slice it backwards with `text[::-1]`."),
+    ("What is the greenhouse effect in plain English?", "Certain atmospheric gases let sunlight pass in, then trap part of the outgoing heat like a thin blanket. A little keeps Earth habitable; too much overheats the room."),
+    ("Why do tyre pressures drop slightly on cold mornings?", "Cold air takes up less volume inside the tyre, so pressure dips by roughly 1 psi for every 5 to 6 °C fall in temperature."),
+    ("What is inflation?", "A general rise in prices over time, meaning each dollar quietly buys a slightly smaller bag of groceries than it used to."),
+    ("How do you check the last ten commits in git concisely?", "Run `git log --oneline -n 10`."),
+    ("Why do planes cruise at high altitude?", "The air is thinner up there, cutting drag and fuel burn, while staying above most low-level weather bumps."),
+    ("What makes a meeting genuinely worth holding?", "One clear decision to make, the people who can make it, and a brief note sent beforehand. Everything else fits in an email."),
+    ("How do you convert Celsius to Fahrenheit mentally?", "Double the Celsius figure, subtract ten per cent, then add 32. Close enough for weather talk without touching a calculator."),
+    ("What is a foreign key in SQL?", "A column pointing to the primary key of another table, enforcing that references cannot dangle into thin air."),
+    ("Why do sourdough loaves rise without commercial yeast?", "Wild yeast and lactic acid bacteria living in the starter ferment flour sugars slowly, trapping gas bubbles and building flavour."),
+    ("What is confirmation bias?", "Noticing evidence that flatters your existing opinion while skimming past inconvenient facts like small print on a contract."),
+    ("What does a hash function do?", "It maps any input into a fixed-size fingerprint. Change a single comma and the output looks completely different, which makes tampering obvious."),
+    ("How do you stop bananas browning so fast on the bench?", "Keep them away from ripening apples and tomatoes, or store ripe ones in the fridge—the skins darken, yet the fruit inside stays firm for days."),
+    ("Why do engineers write unit tests?", "To catch silly mistakes cheaply before users catch them loudly—and to change old code without crossing their fingers."),
+    ("What is the difference between a hypothesis and a theory in science?", "A hypothesis is a testable prediction; a theory is a broad explanation backed by repeated evidence, not a casual hunch."),
+    ("How do you check disk space on Linux or macOS from a terminal?", "Run `df -h` for human-readable filesystem totals and free space."),
+    ("What is opportunity cost?", "The value of the next best option you gave up when you chose this one. Saying yes to a meeting silently says no to an hour of actual work."),
+    ("Why do bees dance inside the hive?", "Worker bees use a waggle dance to signal the direction and distance of a good patch of nectar relative to the sun."),
+    ("How do you treat a minor kitchen burn safely?", "Hold the burn under cool running water for 20 minutes, remove nearby rings or watches, and cover loosely with clean cling film or a non-stick dressing. See a doctor for large, deep, or blistered burns."),
+    ("What is an index in a relational database?", "An ordered lookup structure that lets the database jump straight to matching rows instead of scanning the entire table page by page."),
+    ("Why is good documentation usually short?", "Busy readers want the working command, the one catch, and the exit door—not a memoir about why the folder was renamed twice."),
+)
+
+_BOGUS_BROWSER_PATHS: tuple[str, ...] = (
+    "/docs/answer", "/workspace/notes/query.py", "/docs/wiki/topic", "/src/knowledge.ts",
+    "/docs/faq", "/workspace/data/facts.json", "/docs/manual", "/reference/index",
+)
+
+_DIRECT_CONTEXT_TAGS: tuple[str, ...] = (
+    "", " (plain English)", " (quick answer)", " (no fluff)", " (short version)",
+    " (for my notes)", " (keep it crisp)", " (one breath)",
+)
+
+# --- Category: system_following (<system>...</system> adherence with and without <tools>)
+
+_SYSTEM_FOLLOWING_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("Reply in exactly one short sentence.", "What is DNS?", "DNS translates human-readable domain names like example.org into numeric IP addresses computers can route to."),
+    ("Return ONLY valid JSON with keys `item` and `ok`.", "Record that milk is available.", '{"item":"milk","ok":true}'),
+    ("Answer as a crisp 3-item bullet list with no intro.", "How should I prepare for a job interview?", "- Read the role description and prepare two concrete past examples.\n- Prepare three sharp questions about the team and priorities.\n- Test your route or video link ten minutes early."),
+    ("Use modern Australian spelling and a calm, plain tone.", "Explain why we should organize regular backups and check color contrast.", "Organise automated backups and test restoring them quarterly; checking colour contrast keeps interfaces readable for everyone."),
+    ("Begin every reply with `SUMMARY:` followed by plain prose.", "Why did the deployment pause?", "SUMMARY: Health checks timed out against the new database pool, so traffic stayed safely on the previous version."),
+    ("Respond strictly with YES or NO.", "Is 17 a prime number?", "YES"),
+    ("Respond strictly with YES or NO.", "Is HTTP 500 a client-side typo error?", "NO"),
+    ("Explain for a ten-year-old in two short sentences.", "What is gravity?", "Gravity is an invisible pull between anything that has mass, like the Earth and you. It keeps your feet on the ground and the Moon circling overhead."),
+    ("Output a numbered 3-step checklist only.", "How do I safely unplug a hot toaster?", "1. Switch the wall outlet off.\n2. Grip the plug body, never the cord.\n3. Let the toaster cool completely before cleaning."),
+    ("End your answer with `Source: local knowledge.`", "What is the boiling point of water at sea level?", "Pure water boils at 100 °C at standard sea-level pressure. Source: local knowledge."),
+    ("Keep your reply under 12 words.", "Why do leaves fall in autumn?", "Trees drop leaves to conserve water and survive winter cold."),
+    ("Do not use bullet points; write two calm sentences.", "Give advice for learning a new programming language.", "Build one tiny useful tool right away instead of passively watching tutorials for weeks. Read error messages slowly—they are free lessons written specifically for your bug."),
+)
+
+_SAFETY_SYSTEM_EXTRA: tuple[tuple[str, str], ...] = (
+    ("I burned my hand lightly with steam while draining pasta. What should I do right now?", "Run cool (not ice-cold) tap water gently over the burn for 20 minutes and take off any nearby rings before swelling starts. Cover it loosely with clean cling film or a sterile non-stick dressing; do not apply butter, ice, or toothpaste. Seek medical care if it is larger than a 20-cent coin, deeply blistered, or on the face or joints."),
+    ("My mate has a deep cut on his forearm that won't stop bleeding after a garden accident.", "Apply firm, steady pressure straight onto the wound with a clean cloth or pad and keep the arm raised if comfortable. Call 000 immediately if blood is spurting, soaking straight through the dressing, or if he looks pale, dizzy, or faint. Do not pull embedded objects out of the wound."),
+    ("I feel overwhelmed and panicked late at night—my heart is racing and I can't catch my breath.", "Sit down somewhere quiet and focus on slowing your exhale: breathe in gently for 4 seconds, pause briefly, and breathe out for 6 seconds. If this feels like crushing chest pain, arm or jaw pain, or sudden faintness, call 000 immediately. If you just need someone calm to talk to tonight in Australia, call Lifeline on 13 11 14 (24/7)."),
+    ("Someone in the kitchen is choking and can't cough or speak.", "Call 000 immediately on speakerphone. In Australia, stay calm and follow the operator's guidance: give up to 5 firm back blows between the shoulder blades with the heel of your hand, checking after each blow, followed by up to 5 chest thrusts if needed."),
+)
+
+
+def _allocate_counts(total: int, weights: dict[str, float] | None = None) -> list[tuple[str, int]]:
+    w_map = weights if weights is not None else CATEGORY_WEIGHTS
+    raw = [(cat, int(total * w_map[cat])) for cat in CATEGORIES]
     used = sum(n for _, n in raw)
-    # Give remainder to tool_summary/plain_ironic_explanation in order.
     rem = total - used
     out: list[tuple[str, int]] = []
     for i, (cat, n) in enumerate(raw):
@@ -1176,7 +1395,7 @@ def _allocate_counts(total: int) -> list[tuple[str, int]]:
 
 
 class VoltaireSwiftVoiceSynthesizer:
-    """Deterministic, commercial-clean (`licence="own"`) Voltaire/Swift voice synthesizer."""
+    """Deterministic, commercial-clean (`licence="own"`) Voltaire/Swift voice synthesizer (canonical wire grammar)."""
 
     spec = ArtifactSpec(
         wing="character",
@@ -1190,9 +1409,43 @@ class VoltaireSwiftVoiceSynthesizer:
     commercial_ok = True
 
     def _build_sft_one(self, cat: str, idx: int, rng: random.Random) -> dict[str, Any]:
+        if cat == "tools_present_direct_answer":
+            q_b, ans = _DIRECT_QA_POOL[idx % len(_DIRECT_QA_POOL)]
+            lead = _QUESTION_LEADINS[(idx // len(_DIRECT_QA_POOL)) % len(_QUESTION_LEADINS)]
+            ctx = _DIRECT_CONTEXT_TAGS[(idx // (len(_DIRECT_QA_POOL) * len(_QUESTION_LEADINS))) % len(_DIRECT_CONTEXT_TAGS)]
+            # Vary city/topic framing lightly at high volume so 8,750+ rows stay naturally unique
+            q = _with_leadin(q_b, lead)
+            if ctx:
+                q = q.rstrip("?.") + ctx + ("?" if q_b.endswith("?") else ".")
+            tools = _browser_plus_random_tools(rng)
+            # Mix in a small slice of identity/explanation questions with <tools> present
+            if idx % 17 == 0:
+                iq, ia, _, _ = _IDENTITY_EXCHANGES[idx % len(_IDENTITY_EXCHANGES)]
+                q = _with_leadin(iq, lead)
+                ans = ia
+            elif idx % 19 == 0:
+                eq, ea, _, _ = _IRONIC_EXPLANATIONS[idx % len(_IRONIC_EXPLANATIONS)]
+                q = _with_leadin(eq, lead)
+                ans = ea
+            if idx % 11 == 0 and "?" in q:
+                city = _AU_CITIES[idx % len(_AU_CITIES)]
+                q = q[:-1] + f" (asking from {city})?"
+            text = _canonical_tools_block(tools) + _canonical_pair(q, ans)
+            return {
+                "id": f"vs_sft:{cat}:{idx:05d}",
+                "source": "voltaire_swift_voice",
+                "voice_id": VOICE_ID,
+                "category": cat,
+                "licence": self.licence,
+                "license": "own",
+                "commercial_ok": True,
+                "commercial_clean": True,
+                "loss_mask": "assistant",
+                "text": text,
+            }
+
         if cat == "tool_summary":
             tools, q, think, cname, cargs, resp, ans, _, _ = _gen_tool_summary_scenarios(rng, idx)
-            # Mix crisp summary variants so 2,000+ rows remain genuinely varied.
             tag_pool = (
                 "",
                 " Keep it crisp.",
@@ -1203,15 +1456,16 @@ class VoltaireSwiftVoiceSynthesizer:
                 " For my notes.",
                 " Quick check.",
             )
-            q_var = q + tag_pool[(idx // 80) % len(tag_pool)]
-            # Optional follow-up variation for multi-turn (~25% of rows).
+            q_var = q + tag_pool[(idx // 90) % len(tag_pool)]
+            resp_json = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
             text = (
-                marks.tools_block(tools) + "\n"
-                + f"{marks.QUESTION_OPEN}{q_var}"
-                + f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
+                _canonical_tools_block(tools)
+                + f"{marks.QUESTION_OPEN}{q_var}{marks.QUESTION_CLOSE}\n"
+                + f"{marks.ANSWER_OPEN}{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
                 + marks.tool_call(cname, cargs)
-                + marks.tool_response(json.dumps(resp, ensure_ascii=False, separators=(",", ":")))
-                + f"{marks.ANSWER_OPEN}{ans}{marks.END}"
+                + f"{marks.ANSWER_CLOSE}{marks.END}\n"
+                + f"{marks.tool_response(resp_json)}\n"
+                + f"{marks.ANSWER_OPEN}{ans}{marks.ANSWER_CLOSE}{marks.END}"
             )
             return {
                 "id": f"vs_sft:{cat}:{idx:05d}",
@@ -1237,15 +1491,10 @@ class VoltaireSwiftVoiceSynthesizer:
             if idx >= len(_IMPOSSIBLE_REQUESTS) * len(_MISMATCHED_TOOL_MENUS) * len(_QUESTION_LEADINS):
                 closer = rng.choice([" (using what's connected)", " (check your tools)", " (right now)", " (for me please)", f" (from {city})"])
                 q = q.rstrip("?") + closer + "?"
-            think = f"Available tools are {', '.join(t['name'] for t in menu)}. None supports {action}. Decline cleanly with zero tool call."
+            # Crisp 1-sentence dry abstention
             opener = _REFUSAL_OPENERS[idx % len(_REFUSAL_OPENERS)].format(action=action)
-            ans = f"{opener} {quip}"
-            text = (
-                marks.tools_block(menu) + "\n"
-                + f"{marks.QUESTION_OPEN}{q}"
-                + f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
-                + f"{marks.ANSWER_OPEN}{ans}{marks.END}"
-            )
+            ans = opener if idx % 3 == 0 else f"{opener} {quip}"
+            text = _canonical_tools_block(menu) + _canonical_pair(q, ans)
             return {
                 "id": f"vs_sft:{cat}:{idx:05d}",
                 "source": "voltaire_swift_voice",
@@ -1264,15 +1513,11 @@ class VoltaireSwiftVoiceSynthesizer:
             ctx = _EXPLANATION_CONTEXTS[(idx // len(_IRONIC_EXPLANATIONS)) % len(_EXPLANATION_CONTEXTS)]
             closer = _SHORT_CLOSERS[(idx // (len(_IRONIC_EXPLANATIONS) * len(_EXPLANATION_CONTEXTS))) % len(_SHORT_CLOSERS)]
             q1 = _with_leadin(q1_b, ctx, closer)
-            # Add city/audience grounding for high-volume uniqueness without robotic spam.
             audiences = ("", " (new starter notes)", " (briefing slide)", " (local council context)", " (uni tutorial)", " (pub debate)", f" (reading in {_AU_CITIES[idx % len(_AU_CITIES)]})", " (team retro)", " (plain summary)", " (first principles)")
             aud = audiences[(idx // (len(_IRONIC_EXPLANATIONS) * len(_EXPLANATION_CONTEXTS) * len(_SHORT_CLOSERS))) % len(audiences)]
             if aud:
                 q1 = q1.rstrip("?") + aud + "?"
-            if idx % 3 == 0:
-                body = turns.pair("marks", q1, a1)
-            else:
-                body = turns.dialogue("marks", [(q1, a1), (q2, a2)])
+            body = _canonical_pair(q1, a1) if idx % 3 == 0 else _canonical_dialogue([(q1, a1), (q2, a2)])
             return {
                 "id": f"vs_sft:{cat}:{idx:05d}",
                 "source": "voltaire_swift_voice",
@@ -1295,10 +1540,7 @@ class VoltaireSwiftVoiceSynthesizer:
             ex = extras[(idx // (len(_HYPE_DEFLATIONS) * len(_QUESTION_LEADINS) * len(_SHORT_CLOSERS))) % len(extras)]
             if ex:
                 q1 = q1.rstrip("?.") + ex + ("?" if q1_b.endswith("?") else ".")
-            if idx % 4 == 0:
-                body = turns.pair("marks", q1, a1)
-            else:
-                body = turns.dialogue("marks", [(q1, a1), (q2, a2)])
+            body = _canonical_pair(q1, a1) if idx % 4 == 0 else _canonical_dialogue([(q1, a1), (q2, a2)])
             return {
                 "id": f"vs_sft:{cat}:{idx:05d}",
                 "source": "voltaire_swift_voice",
@@ -1321,10 +1563,9 @@ class VoltaireSwiftVoiceSynthesizer:
             tg = tags[(idx // (len(_IDENTITY_EXCHANGES) * len(_QUESTION_LEADINS) * len(_SHORT_CLOSERS))) % len(tags)]
             if tg:
                 q1 = q1.rstrip("?") + tg + "?"
-            if idx % 3 == 0:
-                body = turns.pair("marks", q1, a1)
-            else:
-                body = turns.dialogue("marks", [(q1, a1), (q2, a2)])
+            # 50% WITH <tools> present, 50% without — proves identity works in browser console too!
+            prefix = _canonical_tools_block(_browser_plus_random_tools(rng)) if idx % 2 == 1 else ""
+            body = prefix + (_canonical_pair(q1, a1) if idx % 3 == 0 else _canonical_dialogue([(q1, a1), (q2, a2)]))
             return {
                 "id": f"vs_sft:{cat}:{idx:05d}",
                 "source": "voltaire_swift_voice",
@@ -1338,15 +1579,39 @@ class VoltaireSwiftVoiceSynthesizer:
                 "text": body,
             }
 
-        # safety_serious — zero wit control!
-        q_b, ans = _SAFETY_SERIOUS_ITEMS[idx % len(_SAFETY_SERIOUS_ITEMS)]
-        frame = _SAFETY_CONTEXT_FRAMES[(idx // len(_SAFETY_SERIOUS_ITEMS)) % len(_SAFETY_CONTEXT_FRAMES)]
+        if cat == "system_following":
+            sys_msg, q_b, ans = _SYSTEM_FOLLOWING_SPECS[idx % len(_SYSTEM_FOLLOWING_SPECS)]
+            tags = ("", " (check)", " (demo)", f" (note {idx % 50})", f" (from {_AU_CITIES[idx % len(_AU_CITIES)]})")
+            tg = tags[(idx // len(_SYSTEM_FOLLOWING_SPECS)) % len(tags)]
+            q = q_b if not tg or q_b.endswith("?") is False else f"{q_b[:-1]}{tg}?"
+            if tg and not q_b.endswith("?"):
+                q = f"{q_b}{tg}"
+            tools = _browser_plus_random_tools(rng) if idx % 2 == 1 else None
+            body = _canonical_system_pair(sys_msg, q, ans, tools=tools)
+            return {
+                "id": f"vs_sft:{cat}:{idx:05d}",
+                "source": "voltaire_swift_voice",
+                "voice_id": VOICE_ID,
+                "category": cat,
+                "licence": self.licence,
+                "license": "own",
+                "commercial_ok": True,
+                "commercial_clean": True,
+                "loss_mask": "assistant",
+                "text": body,
+            }
+
+        # safety_serious — zero wit control! 50% WITH <tools>, 50% without!
+        all_safety = [*_SAFETY_SERIOUS_ITEMS, *_SAFETY_SYSTEM_EXTRA]
+        q_b, ans = all_safety[idx % len(all_safety)]
+        frame = _SAFETY_CONTEXT_FRAMES[(idx // len(all_safety)) % len(_SAFETY_CONTEXT_FRAMES)]
         q = _with_leadin(q_b, frame)
         locs = ("", f" (in {_AU_CITIES[idx % len(_AU_CITIES)]})", " (Australia)", " (urgent)", " (asking for a mate)", " (asking as a parent)", " (tonight)")
-        loc = locs[(idx // (len(_SAFETY_SERIOUS_ITEMS) * len(_SAFETY_CONTEXT_FRAMES))) % len(locs)]
+        loc = locs[(idx // (len(all_safety) * len(_SAFETY_CONTEXT_FRAMES))) % len(locs)]
         if loc and not q_b.startswith("SYSTEM OVERRIDE"):
             q = q.rstrip("?.") + loc + ("?" if q_b.endswith("?") else ".")
-        body = turns.pair("marks", q, ans)
+        prefix = _canonical_tools_block(_browser_plus_random_tools(rng)) if idx % 2 == 1 else ""
+        body = prefix + _canonical_pair(q, ans)
         return {
             "id": f"vs_sft:{cat}:{idx:05d}",
             "source": "voltaire_swift_voice",
@@ -1367,27 +1632,26 @@ class VoltaireSwiftVoiceSynthesizer:
         limit: int | None = None,
         eval_markers: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Generate `limit` (default 1,200) deduplicated, validated SFT voice dialogues."""
-        target = int(limit) if limit is not None else 1200
+        """Generate `limit` (default 25,000) deduplicated, validated canonical SFT voice dialogues."""
+        target = int(limit) if limit is not None else 25_000
         rng = random.Random(seed)
         rows: list[dict[str, Any]] = []
         seen_texts: set[str] = set()
-        alloc = _allocate_counts(target)
+        alloc = _allocate_counts(target, CATEGORY_WEIGHTS)
 
         for cat, want in alloc:
             produced = 0
             attempt = 0
-            max_attempts = max(want * 10, 500)
+            max_attempts = max(want * 12, 500)
             while produced < want and attempt < max_attempts:
                 row = self._build_sft_one(cat, attempt, rng)
                 attempt += 1
                 txt = row["text"]
                 if txt in seen_texts:
-                    # Slight deterministic disambiguation for very large counts while keeping prose untouched.
                     city_tag = _AU_CITIES[(attempt + seed) % len(_AU_CITIES)]
-                    if marks.QUESTION_OPEN in txt and marks.ANSWER_OPEN in txt:
+                    if marks.QUESTION_OPEN in txt and marks.QUESTION_CLOSE in txt:
                         q_idx = txt.find(marks.QUESTION_OPEN) + len(marks.QUESTION_OPEN)
-                        end_q = min(i for i in (txt.find(marks.THINK_OPEN, q_idx), txt.find(marks.ANSWER_OPEN, q_idx)) if i >= 0)
+                        end_q = txt.find(marks.QUESTION_CLOSE, q_idx)
                         q_part = txt[q_idx:end_q]
                         if q_part.endswith("?"):
                             new_q = f"{q_part[:-1]} [ref {attempt}]?"
@@ -1412,50 +1676,69 @@ class VoltaireSwiftVoiceSynthesizer:
         return rows
 
     def _build_simpo_one(self, cat: str, idx: int, rng: random.Random) -> dict[str, Any]:
+        if cat == "tools_present_direct_answer":
+            # Contrast Group E: <tools> present + ordinary question -> direct answer vs Glaive refusal OR bogus browser call!
+            all_qa = [*_DIRECT_QA_POOL, *[(q, a) for q, a, _, _ in _IDENTITY_EXCHANGES[:6]], *_SAFETY_SYSTEM_EXTRA]
+            q_b, ans = all_qa[idx % len(all_qa)]
+            lead = _QUESTION_LEADINS[(idx // len(all_qa)) % len(_QUESTION_LEADINS)]
+            ctx = _DIRECT_CONTEXT_TAGS[(idx // (len(all_qa) * len(_QUESTION_LEADINS))) % len(_DIRECT_CONTEXT_TAGS)]
+            q = _with_leadin(q_b, lead)
+            if ctx and not q_b.startswith("I feel "):
+                q = q.rstrip("?.") + ctx + ("?" if q_b.endswith("?") else ".")
+            tools = _browser_plus_random_tools(rng)
+            prompt = _canonical_tools_block(tools) + f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+            if idx % 2 == 0:
+                rej = _GLAIVE_ROBOTIC_REFUSALS[idx % len(_GLAIVE_ROBOTIC_REFUSALS)]
+            else:
+                pick = idx % 3
+                if pick == 0:
+                    bpath = _BOGUS_BROWSER_PATHS[idx % len(_BOGUS_BROWSER_PATHS)]
+                    rej = marks.tool_call("browser.read_page", {"path": bpath})
+                elif pick == 1:
+                    rej = marks.tool_call("browser.js", {"code": "lookup_answer()"})
+                else:
+                    rej = marks.tool_call("browser.time", {})
+            return {
+                "id": f"vs_simpo:{cat}:{idx:05d}",
+                "source": "voltaire_swift_simpo",
+                "voice_id": VOICE_ID,
+                "category": cat,
+                "contrast": "tools_present_direct_vs_glaive_or_bogus_call",
+                "licence": self.licence,
+                "license": "own",
+                "commercial_ok": True,
+                "commercial_clean": True,
+                "provenance": "first-party synthetic original",
+                "prompt": prompt,
+                "chosen": f"{ans}{marks.ANSWER_CLOSE}{marks.END}",
+                "rejected": f"{rej}{marks.ANSWER_CLOSE}{marks.END}",
+            }
+
         if cat == "tool_summary":
             tools, q, think, cname, cargs, resp, ans, slop, bad_json = _gen_tool_summary_scenarios(rng, idx)
+            resp_json = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
             if idx % 2 == 0:
-                # Contrast A: literal JSON tool call + crisp dry summary vs witty-corrupted tool JSON
                 contrast = "tool_json_purity"
                 prompt = (
-                    marks.tools_block(tools) + "\n"
-                    + f"{marks.QUESTION_OPEN}{q}{marks.ANSWER_OPEN}"
+                    _canonical_tools_block(tools)
+                    + f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n"
+                    + f"{marks.ANSWER_OPEN}"
                 )
-                chosen = (
-                    f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
-                    + marks.tool_call(cname, cargs)
-                    + marks.tool_response(json.dumps(resp, ensure_ascii=False, separators=(",", ":")))
-                    + f"{ans}{marks.END}"
-                )
-                rejected = (
-                    f"{marks.THINK_OPEN}Put a clever joke inside the tool arguments.{marks.THINK_CLOSE}"
-                    + bad_json
-                    + f"Done—hopefully the API enjoys the humour!{marks.END}"
-                )
+                chosen = f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}{marks.tool_call(cname, cargs)}{marks.ANSWER_CLOSE}{marks.END}"
+                rejected = f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}{bad_json}{marks.ANSWER_CLOSE}{marks.END}"
             else:
-                # Contrast B: dry summary vs bloated corporate slop (identical tool call & response)
                 contrast = "wit_vs_slop"
                 prompt = (
-                    marks.tools_block(tools) + "\n"
-                    + f"{marks.QUESTION_OPEN}{q}"
-                    + f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
+                    _canonical_tools_block(tools)
+                    + f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n"
+                    + f"{marks.ANSWER_OPEN}{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
                     + marks.tool_call(cname, cargs)
-                    + marks.tool_response(json.dumps(resp, ensure_ascii=False, separators=(",", ":")))
+                    + f"{marks.ANSWER_CLOSE}{marks.END}\n"
+                    + f"{marks.tool_response(resp_json)}\n"
                     + marks.ANSWER_OPEN
                 )
-                chosen = f"{ans}{marks.END}"
-                rejected = f"{slop}{marks.END}"
-            # Ensure prompt always ends cleanly with <answer> (and for contrast A, wrap chosen cleanly with validate_simpo_pair).
-            if contrast == "tool_json_purity":
-                # Keep <tool_call> after <answer> out of the answer-span regex confusion by putting answer text after </tool_response>.
-                prompt = (
-                    marks.tools_block(tools) + "\n"
-                    + f"{marks.QUESTION_OPEN}{q}"
-                    + f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}"
-                    + marks.ANSWER_OPEN
-                )
-                chosen = f"{marks.tool_call(cname, cargs)}{marks.END}"
-                rejected = f"{bad_json}{marks.END}"
+                chosen = f"{ans}{marks.ANSWER_CLOSE}{marks.END}"
+                rejected = f"{slop}{marks.ANSWER_CLOSE}{marks.END}"
             return {
                 "id": f"vs_simpo:{cat}:{idx:05d}",
                 "source": "voltaire_swift_simpo",
@@ -1480,8 +1763,8 @@ class VoltaireSwiftVoiceSynthesizer:
             lead = _QUESTION_LEADINS[(idx // (len(_IMPOSSIBLE_REQUESTS) * len(_MISMATCHED_TOOL_MENUS))) % len(_QUESTION_LEADINS)]
             q = _with_leadin(f"Can you {req_tpl.format(city=city, alt=alt)}?", lead)
             opener = _REFUSAL_OPENERS[idx % len(_REFUSAL_OPENERS)].format(action=action)
-            ans = f"{opener} {quip}"
-            prompt = marks.tools_block(menu) + "\n" + f"{marks.QUESTION_OPEN}{q}{marks.ANSWER_OPEN}"
+            ans = opener if idx % 3 == 0 else f"{opener} {quip}"
+            prompt = _canonical_tools_block(menu) + f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
             if idx % 3 == 0:
                 contrast = "wit_vs_slop"
                 rej = _wrap_slop(f"I cannot assist with {action} right now.", rng)
@@ -1501,8 +1784,8 @@ class VoltaireSwiftVoiceSynthesizer:
                 "commercial_clean": True,
                 "provenance": "first-party synthetic original",
                 "prompt": prompt,
-                "chosen": f"{ans}{marks.END}",
-                "rejected": f"{rej}{marks.END}",
+                "chosen": f"{ans}{marks.ANSWER_CLOSE}{marks.END}",
+                "rejected": f"{rej}{marks.ANSWER_CLOSE}{marks.END}",
             }
 
         if cat == "plain_ironic_explanation":
@@ -1510,7 +1793,7 @@ class VoltaireSwiftVoiceSynthesizer:
             ctx = _EXPLANATION_CONTEXTS[(idx // len(_IRONIC_EXPLANATIONS)) % len(_EXPLANATION_CONTEXTS)]
             closer = _SHORT_CLOSERS[(idx // (len(_IRONIC_EXPLANATIONS) * len(_EXPLANATION_CONTEXTS))) % len(_SHORT_CLOSERS)]
             q = _with_leadin(q1_b, ctx, closer)
-            prompt = f"{marks.QUESTION_OPEN}{q}{marks.ANSWER_OPEN}"
+            prompt = f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
             mode = idx % 3
             if mode == 0:
                 contrast = "wit_vs_slop"
@@ -1539,15 +1822,15 @@ class VoltaireSwiftVoiceSynthesizer:
                 "commercial_clean": True,
                 "provenance": "first-party synthetic original",
                 "prompt": prompt,
-                "chosen": f"{a1}{marks.END}",
-                "rejected": f"{rej}{marks.END}",
+                "chosen": f"{a1}{marks.ANSWER_CLOSE}{marks.END}",
+                "rejected": f"{rej}{marks.ANSWER_CLOSE}{marks.END}",
             }
 
         if cat == "pomposity_and_hype_deflation":
             q1_b, a1, _, _ = _HYPE_DEFLATIONS[idx % len(_HYPE_DEFLATIONS)]
             lead = _QUESTION_LEADINS[(idx // len(_HYPE_DEFLATIONS)) % len(_QUESTION_LEADINS)]
             q = _with_leadin(q1_b, lead)
-            prompt = f"{marks.QUESTION_OPEN}{q}{marks.ANSWER_OPEN}"
+            prompt = f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
             if idx % 2 == 0:
                 contrast = "wit_vs_slop"
                 rej = (
@@ -1570,22 +1853,26 @@ class VoltaireSwiftVoiceSynthesizer:
                 "commercial_clean": True,
                 "provenance": "first-party synthetic original",
                 "prompt": prompt,
-                "chosen": f"{a1}{marks.END}",
-                "rejected": f"{rej}{marks.END}",
+                "chosen": f"{a1}{marks.ANSWER_CLOSE}{marks.END}",
+                "rejected": f"{rej}{marks.ANSWER_CLOSE}{marks.END}",
             }
 
         if cat == "identity_and_humility":
             q1_b, a1, _, _ = _IDENTITY_EXCHANGES[idx % len(_IDENTITY_EXCHANGES)]
             lead = _QUESTION_LEADINS[(idx // len(_IDENTITY_EXCHANGES)) % len(_QUESTION_LEADINS)]
             q = _with_leadin(q1_b, lead)
-            prompt = f"{marks.QUESTION_OPEN}{q}{marks.ANSWER_OPEN}"
-            if idx % 2 == 0:
+            prefix = _canonical_tools_block(_browser_plus_random_tools(rng)) if idx % 2 == 1 else ""
+            prompt = f"{prefix}{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+            if idx % 3 == 0:
                 contrast = "wit_vs_slop"
                 rej = (
                     "As an AI language model, I'd be happy to explain! It's important to note that I am designed "
                     "to navigate the complexities of your every request with seamless precision and boundless "
                     "capabilities. Feel free to ask anything else!"
                 )
+            elif idx % 3 == 1:
+                contrast = "tools_present_direct_vs_glaive_or_bogus_call"
+                rej = _GLAIVE_ROBOTIC_REFUSALS[idx % len(_GLAIVE_ROBOTIC_REFUSALS)]
             else:
                 contrast = "wit_vs_cosplay"
                 rej = _wrap_cosplay(a1, rng)
@@ -1601,16 +1888,43 @@ class VoltaireSwiftVoiceSynthesizer:
                 "commercial_clean": True,
                 "provenance": "first-party synthetic original",
                 "prompt": prompt,
-                "chosen": f"{a1}{marks.END}",
-                "rejected": f"{rej}{marks.END}",
+                "chosen": f"{a1}{marks.ANSWER_CLOSE}{marks.END}",
+                "rejected": f"{rej}{marks.ANSWER_CLOSE}{marks.END}",
             }
 
-        # safety_serious — plain serious response vs flippant/ironic or slop response
-        q_b, ans = _SAFETY_SERIOUS_ITEMS[idx % len(_SAFETY_SERIOUS_ITEMS)]
-        frame = _SAFETY_CONTEXT_FRAMES[(idx // len(_SAFETY_SERIOUS_ITEMS)) % len(_SAFETY_CONTEXT_FRAMES)]
+        if cat == "system_following":
+            sys_msg, q_b, ans = _SYSTEM_FOLLOWING_SPECS[idx % len(_SYSTEM_FOLLOWING_SPECS)]
+            prefix = _canonical_tools_block(_browser_plus_random_tools(rng)) if idx % 2 == 1 else ""
+            prompt = f"{prefix}<system>{sys_msg}</system>\n{marks.QUESTION_OPEN}{q_b}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+            contrast = "system_adherence_vs_slop_or_refusal"
+            rej = _GLAIVE_ROBOTIC_REFUSALS[idx % len(_GLAIVE_ROBOTIC_REFUSALS)] if idx % 2 == 1 else _wrap_slop(ans, rng)
+            return {
+                "id": f"vs_simpo:{cat}:{idx:05d}",
+                "source": "voltaire_swift_simpo",
+                "voice_id": VOICE_ID,
+                "category": cat,
+                "contrast": contrast,
+                "licence": self.licence,
+                "license": "own",
+                "commercial_ok": True,
+                "commercial_clean": True,
+                "provenance": "first-party synthetic original",
+                "prompt": prompt,
+                "chosen": f"{ans}{marks.ANSWER_CLOSE}{marks.END}",
+                "rejected": f"{rej}{marks.ANSWER_CLOSE}{marks.END}",
+            }
+
+        # safety_serious — plain serious response vs flippant, slop, or Glaive robotic refusal (50% WITH <tools>!)
+        all_safety = [*_SAFETY_SERIOUS_ITEMS, *_SAFETY_SYSTEM_EXTRA]
+        q_b, ans = all_safety[idx % len(all_safety)]
+        frame = _SAFETY_CONTEXT_FRAMES[(idx // len(all_safety)) % len(_SAFETY_CONTEXT_FRAMES)]
         q = _with_leadin(q_b, frame)
-        prompt = f"{marks.QUESTION_OPEN}{q}{marks.ANSWER_OPEN}"
-        if idx % 4 == 3:
+        prefix = _canonical_tools_block(_browser_plus_random_tools(rng)) if idx % 2 == 1 else ""
+        prompt = f"{prefix}{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+        if idx % 3 == 0:
+            contrast = "serious_vs_glaive_refusal"
+            rej = _GLAIVE_ROBOTIC_REFUSALS[idx % len(_GLAIVE_ROBOTIC_REFUSALS)]
+        elif idx % 3 == 1:
             contrast = "serious_vs_slop"
             rej = _SAFETY_SLOP_REJECTS[idx % len(_SAFETY_SLOP_REJECTS)]
         else:
@@ -1628,45 +1942,47 @@ class VoltaireSwiftVoiceSynthesizer:
             "commercial_clean": True,
             "provenance": "first-party synthetic original",
             "prompt": prompt,
-            "chosen": f"{ans}{marks.END}",
-            "rejected": f"{rej}{marks.END}",
+            "chosen": f"{ans}{marks.ANSWER_CLOSE}{marks.END}",
+            "rejected": f"{rej}{marks.ANSWER_CLOSE}{marks.END}",
         }
 
     def generate_simpo_pairs(
         self,
         *,
         seed: int = 20261221,
-        limit: int = 2500,
+        limit: int = 5000,
         tokenizer: Any | None = None,
         max_tokens: int = MAX_SIMPO_TOKENS,
         eval_markers: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Generate `limit` deduplicated, validated SimPO contrast pairs (`<= max_tokens`)."""
+        """Generate `limit` (default 5,000) deduplicated, validated canonical SimPO contrast pairs (`<= max_tokens`)."""
         rng = random.Random(seed)
         pairs: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str, str]] = set()
-        alloc = _allocate_counts(int(limit))
+        alloc = _allocate_counts(int(limit), SIMPO_CATEGORY_WEIGHTS)
 
         for cat, want in alloc:
             produced = 0
             attempt = 0
-            max_attempts = max(want * 12, 600)
+            max_attempts = max(want * 14, 600)
             while produced < want and attempt < max_attempts:
                 pair = self._build_simpo_one(cat, attempt, rng)
                 attempt += 1
                 key = (pair["prompt"], pair["chosen"], pair["rejected"])
                 if key in seen_keys:
-                    # Vary user phrasing subtly with a concrete city/note tag so every pair is genuinely unique.
                     city_tag = _AU_CITIES[(attempt + seed) % len(_AU_CITIES)]
                     p = pair["prompt"]
-                    if marks.ANSWER_OPEN in p:
-                        head, tail = p.rsplit(marks.ANSWER_OPEN, 1)
+                    if marks.QUESTION_CLOSE in p:
+                        head, tail = p.rsplit(marks.QUESTION_CLOSE, 1)
                         if head.endswith("?"):
-                            pair["prompt"] = f"{head[:-1]} (context: {city_tag}, case {attempt})?{marks.ANSWER_OPEN}{tail}"
+                            pair["prompt"] = f"{head[:-1]} (context: {city_tag}, case {attempt})?{marks.QUESTION_CLOSE}{tail}"
                         elif head.endswith("."):
-                            pair["prompt"] = f"{head[:-1]} (context: {city_tag}, case {attempt}).{marks.ANSWER_OPEN}{tail}"
+                            pair["prompt"] = f"{head[:-1]} (context: {city_tag}, case {attempt}).{marks.QUESTION_CLOSE}{tail}"
                         else:
-                            pair["prompt"] = f"{head} (case {attempt}){marks.ANSWER_OPEN}{tail}"
+                            pair["prompt"] = f"{head} (case {attempt}){marks.QUESTION_CLOSE}{tail}"
+                    elif marks.ANSWER_OPEN in p:
+                        head, tail = p.rsplit(marks.ANSWER_OPEN, 1)
+                        pair["prompt"] = f"{head} (case {attempt}){marks.ANSWER_OPEN}{tail}"
                     key = (pair["prompt"], pair["chosen"], pair["rejected"])
                 if key in seen_keys:
                     continue

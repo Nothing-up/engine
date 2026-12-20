@@ -201,7 +201,13 @@ def stage_megashard_packs(spec: dict) -> list[str]:
 
 def uses_cloud_megashards_only(spec: dict) -> bool:
     """True when every training source in `spec['data']` is a remote/cloud megashard pack (`hf://`, `az://`, `s3://`,
-    or `NOTHINGUP_OBJECT_STORE` / `NOTHINGUP_SHARD_STORE`), so 0 bytes of training shards cross the home uplink."""
+    or `NOTHINGUP_OBJECT_STORE` / `NOTHINGUP_SHARD_STORE`), OR when an `RLSpec` pulls its prompts from cloud storage
+    (`az://`, `s3://`, `hf://`), so 0 bytes of training shards cross the home uplink."""
+    rl = spec.get("rl")
+    if isinstance(rl, dict):
+        prompts_path = str(rl.get("prompts_path") or "").strip()
+        if prompts_path.startswith(("az://", "s3://", "hf://")):
+            return True
     d = spec.get("data") or {}
     packs = stage_megashard_packs(spec)
     if not packs:
@@ -610,8 +616,10 @@ def stage(rid: str, *, spec: dict | None = None) -> Path:
         src.close()
         dst.close()
     if not (st / "manifest.sqlite").exists():
-        uses_megashards = bool(stage_megashard_packs(spec or {}) and not ((spec or {}).get("data") or {}).get("recipe"))
+        spec_d = (spec or {}).get("data") or {}
+        uses_megashards = bool(stage_megashard_packs(spec or {}) and not spec_d.get("recipe"))
+        uses_rl = bool((spec or {}).get("rl") is not None and not spec_d.get("recipe"))
         has_eval_sets = bool(((spec or {}).get("eval") or {}).get("sets"))
-        manifest_store.export_sqlite(st / "manifest.sqlite", empty=bool(uses_megashards and not has_eval_sets))
+        manifest_store.export_sqlite(st / "manifest.sqlite", empty=bool((uses_megashards or uses_rl) and not has_eval_sets))
     return st
 

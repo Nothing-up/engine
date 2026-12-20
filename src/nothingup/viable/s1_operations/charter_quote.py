@@ -102,13 +102,33 @@ def plan(spec: dict, prep) -> dict:
 
     o, m = spec["optim"], spec["model"]
     d = spec["data"]
-    ctx = int(m["context"])
-    batch_rows = max(1, int(o["batch_tokens"]) // ctx)
-    tokens_per_step = batch_rows * ctx
     rid = train.run_id(spec)
     from nothingup.viable.s1_operations import ckpt_home
 
     start = ckpt_home.home_step(rid)  # this host's newest checkpoint or the bucket's newest committed one (a restart wipes the disk)
+
+    # Fast path: RLSpec ("Path B" — SimPO / Dr.GRPO / RFT) with no book recipe/stream or optim.batch_tokens
+    if spec.get("rl") is not None:
+        from nothingup.kernel import rl_runner
+
+        if rl_runner.is_rl_spec(spec):
+            rl = spec.get("rl") or {}
+            total_steps = max(1, int(rl.get("steps") or 1))
+            rl_tps = int(
+                o.get("batch_tokens")
+                or (int(rl.get("prompts_per_step", 16)) * int(rl.get("max_sequence_tokens", 1024)))
+            )
+            return {
+                "run_id": rid,
+                "total_steps": total_steps,
+                "start": start,
+                "tokens_per_step": rl_tps,
+                "tokens_left": max(0, total_steps - start) * rl_tps,
+            }
+
+    ctx = int(m["context"])
+    batch_rows = max(1, int(o["batch_tokens"]) // ctx)
+    tokens_per_step = batch_rows * ctx
 
     # Fast path: megashard manifest-header planning (single pack, stages, or wing mix)
     from nothingup.kernel import train_common

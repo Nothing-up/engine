@@ -559,6 +559,80 @@ def prepare(
                 log, book_ids=book_ids, rid=run_id(spec), manifest_sha=manifest_sha
             ),
         )
+    # RLSpec fast-path (Path B — SimPO / Dr.GRPO / RFT): when `spec["rl"]` is set with no `data.megashards`,
+    # `data.mix`, or `data.recipe`, resolve the byte-bpe tokeniser and build a deterministic corpus claim from
+    # `rl.prompts_sha256` without running a 909k-row register verify() or reading book recipes.
+    if spec.get("rl") is not None and not d.get("recipe"):
+        from nothingup.kernel import rl_runner
+
+        if rl_runner.is_rl_spec(spec):
+            tokeniser_bpe = protocols.require_hook("tokeniser_bpe_mod")()
+            rl_cfg = spec.get("rl") or {}
+            t = spec["tokeniser"]
+            tok_id = str(t.get("id") or _seed_tokeniser(spec.get("seed_from") or spec.get("init") or spec.get("from")) or "")
+            if t.get("kind") == "byte-bpe":
+                tok_dir: Path | None = None
+                if t.get("path"):
+                    cand = paths.resolve(t["path"])
+                    if (cand / "tokenizer.json").is_file():
+                        tok_dir = cand
+                if tok_dir is None and tok_id:
+                    cand = paths.tokenisers_dir() / tok_id
+                    if (cand / "tokenizer.json").is_file():
+                        tok_dir = cand
+                if tok_dir is None and tok_id:
+                    # Fallback: fetch `tokenizer/` from NOTHINGUP_SHARD_STORE / NOTHINGUP_OBJECT_STORE if configured
+                    from nothingup.kernel import object_store
+
+                    st = object_store.open_shard_store() or object_store.open_store()
+                    if st is not None:
+                        dst_dir = paths.tokenisers_dir() / tok_id
+                        for prefix in (f"tokenisers/{tok_id}", f"tokenizers/{tok_id}", "tokenizer", ""):
+                            tkey = f"{prefix}/tokenizer.json" if prefix else "tokenizer.json"
+                            if st.exists(tkey):
+                                dst_dir.mkdir(parents=True, exist_ok=True)
+                                st.download_file(tkey, dst_dir / "tokenizer.json")
+                                skey = f"{prefix}/settings.json" if prefix else "settings.json"
+                                if st.exists(skey):
+                                    st.download_file(skey, dst_dir / "settings.json")
+                                if (dst_dir / "tokenizer.json").is_file():
+                                    tok_dir = dst_dir
+                                    break
+                if tok_dir is None:
+                    tok_dir = paths.resolve(t["path"]) if t.get("path") else (paths.tokenisers_dir() / tok_id)
+                tok = tokeniser_bpe.load_byte_bpe(tok_dir)
+            else:
+                tok = tokmod.load(tok_id)
+            eval_sets = {set_name(p): resolver(p)[0] for p in (spec.get("eval") or {}).get("sets") or []}
+            prompts_sha = str(rl_cfg.get("prompts_sha256") or "").strip().lower()
+            if len(prompts_sha) < 12:
+                seed_str = json.dumps(
+                    {
+                        "prompts_path": str(rl_cfg.get("prompts_path") or ""),
+                        "mode": str(rl_cfg.get("mode") or ""),
+                        "steps": int(rl_cfg.get("steps") or 0),
+                    },
+                    sort_keys=True,
+                )
+                prompts_sha = hashlib.sha256(seed_str.encode("utf-8")).hexdigest()
+            ver = f"rl_prompts:{prompts_sha[:12]}"
+            corpus = {
+                "version": ver,
+                "digest": prompts_sha,
+                "rows": int(rl_cfg.get("prompts_count") or 0),
+                "holes": 0,
+                "scope": "rl_prompts",
+            }
+            log(
+                f"rl: mode={rl_cfg.get('mode')} prompts={rl_cfg.get('prompts_path')} "
+                f"sha={prompts_sha[:12]} tokeniser={tok.id[:12]} vocab={tok.vocab_size}"
+            )
+            return Prepared(
+                recipe=["rl_prompts"],
+                eval_sets=eval_sets,
+                tokeniser=tok,
+                corpus=corpus,
+            )
     # a line a step, so silence is never ambiguous: three voyages went quiet here for five minutes and were
     # read as hung (9 November). Each stage resolves once, and says how many books it found.
     stage_recipes = []

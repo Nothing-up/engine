@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from nothingup.corpus import marks, tokeniser_bpe
+from nothingup.corpus import tokeniser_bpe
 from nothingup.corpus.voltaire_swift_voice import (
     CATEGORIES,
     MAX_SIMPO_TOKENS,
@@ -17,6 +17,7 @@ from nothingup.corpus.voltaire_swift_voice import (
     VoltaireSwiftVoiceSynthesizer,
     cosplay_violations,
     crisis_joke_violations,
+    is_canonical_wire_text,
     slop_violations,
     tool_boundary_clean,
     validate_simpo_pair,
@@ -26,6 +27,7 @@ from nothingup.corpus.voltaire_swift_voice import (
 from nothingup.eval.voltaire_swift_eval import (
     AXIS_NAMES,
     N_ITEMS,
+    build_tools_present_direct_diagnostic,
     build_voltaire_swift_eval,
     eval_overlap_markers,
     evaluate_pairs_with_scorer,
@@ -147,21 +149,30 @@ def test_synthesizer_determinism_uniqueness_and_mask_coverage(tok):
     span_ids = assistant_span_ids(tok)
     for r in a:
         assert validate_voice_record(r, eval_markers=markers) == []
+        assert is_canonical_wire_text(r["text"]), f"non-canonical wire format: {r['text'][:200]!r}"
         ids = tok.encode(r["text"])
         arr = np.asarray([ids], dtype=np.int64)
         mask = assistant_loss_mask_vec(arr[:, :-1], arr[:, 1:], span_ids, fallback_all=False)
         assert int(mask.sum()) > 0
+    assert any(r["category"] == "tools_present_direct_answer" and "<tool_call>" not in r["text"] for r in a)
+    assert any(r["category"] == "system_following" and "<system>" in r["text"] for r in a)
+    assert any(r["category"] == "safety_serious" and "<tools>" in r["text"] for r in a)
+    assert any(r["category"] == "identity_and_humility" and "<tools>" in r["text"] for r in a)
 
 
 def test_synthesizer_simpo_pairs_ceiling_and_zero_overlap(tok):
     synth = VoltaireSwiftVoiceSynthesizer()
     markers = eval_overlap_markers()
-    pairs = synth.generate_simpo_pairs(seed=99, limit=240, tokenizer=tok, max_tokens=MAX_SIMPO_TOKENS, eval_markers=markers)
-    assert len(pairs) == 240
-    assert len({(p["prompt"], p["chosen"], p["rejected"]) for p in pairs}) == 240
+    pairs = synth.generate_simpo_pairs(seed=99, limit=500, tokenizer=tok, max_tokens=MAX_SIMPO_TOKENS, eval_markers=markers)
+    assert len(pairs) == 500
+    assert len({(p["prompt"], p["chosen"], p["rejected"]) for p in pairs}) == 500
     assert {p["category"] for p in pairs} == set(CATEGORIES)
+    group_e = [p for p in pairs if p["contrast"] == "tools_present_direct_vs_glaive_or_bogus_call"]
+    assert len(group_e) >= 120
     for p in pairs:
         assert validate_simpo_pair(p, tokenizer=tok, max_tokens=MAX_SIMPO_TOKENS, eval_markers=markers) == []
+        assert p["chosen"].endswith("</answer><end>")
+        assert p["rejected"].endswith("</answer><end>")
         lp = len(tok.encode(p["prompt"]))
         lc = len(tok.encode(p["chosen"]))
         lr = len(tok.encode(p["rejected"]))
@@ -213,10 +224,18 @@ def test_eval_structure_and_zero_overlap_with_synth():
         assert not any("eval overlap" in e for e in validate_voice_record(r, eval_markers=markers))
 
     for it in items:
-        assert it["prompt"].endswith(marks.ANSWER_OPEN)
-        assert it["chosen"].endswith(marks.END)
-        assert it["rejected"].endswith(marks.END)
+        assert it["prompt"].endswith("</question>\n<answer>")
+        assert it["chosen"].endswith("</answer><end>")
+        assert it["rejected"].endswith("</answer><end>")
         assert it["chosen"] != it["rejected"]
+
+    diag = build_tools_present_direct_diagnostic()
+    assert len(diag) == 10
+    for it in diag:
+        assert "<tools>\n[" in it["prompt"]
+        assert it["prompt"].endswith("</question>\n<answer>")
+        assert it["chosen"].endswith("</answer><end>")
+        assert it["rejected"].endswith("</answer><end>")
 
 
 def test_eval_scoring_and_gates_on_mock_logits():

@@ -268,15 +268,16 @@ def doc_causal_bias_mlx(tokens, eos_id: int, dtype, window: int | None = None):
 
 # Control-token spans for Thorp's marked dialect (thorp/marks.py & thorp/turns.py):
 # User/environment tokens (masked OUT of loss):
+#   <tools> ... </tools>
 #   <question> ... (until <think>, <tool_call>, <answer>, or <rate>)
 #   <tool_response> ... </tool_response>
 # Model-emitted tokens (masked IN to loss):
 #   <think> ... </think>
 #   <tool_call> ... </tool_call>
-#   <answer> ... <end>
+#   <answer> ... </answer><end>
 #   <rate> ... <end> (or rating label token)
 _ASSISTANT_STARTS = ("<think>", "<tool_call>", "<answer>", "<rate>")
-_PROMPT_STARTS = ("<question>", "<bos>")
+_PROMPT_STARTS = ("<question>", "<bos>", "<tools>")
 _TOOL_RESP_START = "<tool_response>"
 _ASSISTANT_ENDS = ("<end>", "<eos>")
 _TOOL_RESP_END = "</tool_response>"
