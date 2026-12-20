@@ -31,11 +31,11 @@ MODEL_CLASSES: dict[str, dict[str, Any]] = {
     "edge": {
         "id": "edge",
         "label": "Edge",
-        "target_size": "70m",
-        "size_badge": "70M",
-        "range": "≤ 80M",
-        "library_size": "70m",
-        "ship_class_id": "edith-cowan",
+        "target_size": "100m",
+        "size_badge": "100M",
+        "range": "≤ 120M",
+        "library_size": "100m",
+        "ship_class_id": "ned-kelly-100m",
         "about": "Embedded boards, drones, edge controllers and local appliances running in tight memory and power envelopes.",
     },
     "mobile": {
@@ -169,10 +169,10 @@ def normalise_model_class(raw: str | None) -> str:
     key = str(raw or "edge").strip().lower()
     aliases = {
         "robotics": "edge",
-        "70m": "edge",
+        "100m": "edge",
         "xsmall": "edge",
-        "edith-cowan": "edge",
-        "edith-70m": "edge",
+        "ned-kelly-100m": "edge",
+        "ned-100m": "edge",
         "300m": "mobile",
         "mobile-device": "mobile",
         "fred-emery": "mobile",

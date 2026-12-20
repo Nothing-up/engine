@@ -60,8 +60,8 @@ def _sample_cluster(mode: str = "mode_a_rest") -> dict[str, Any]:
 
 def _sample_spec() -> dict[str, Any]:
     return {
-        "name": "70m@au-slurm-smoke",
-        "ship": "edith-cowan/70m",
+        "name": "100m@au-slurm-smoke",
+        "ship": "ned-kelly/100m",
         "residency": "au-only",
         "cards": 4,
         "gpu": "H100 SXM",

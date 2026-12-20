@@ -45,10 +45,9 @@ major versions are released almost yearly shouldn't have their docus included bu
 the exa tool call"): tool-nodejs, tool-react, tool-typescript, tool-vue, tool-svelte, tool-shadcn, tool-deno,
 tool-bun, tool-vite and tool-astro. Their adapters stay (a register row already gathered still resolves) but the
 catalogue marks them "set aside" (catalog.FAST_MOVING), so the gather refuses them, and no list names them; their raw
-downloads stay on the drive. Edith is to look such docs up live, with an Exa search among her tools.
+downloads stay on the drive. The model looks such docs up live, with an Exa search among its tools.
 
-The devices Edith is to run on (28 November; Justin: "Android Dev, ios dev, linux and edge devices. Particularly
-devices Edith would be able to be deployed on"), fetched by tool_corpus_fetch.py devices and listed together in
+Target edge devices (28 November; browser runtimes, Android Dev, iOS Dev, Linux and edge devices), fetched by tool_corpus_fetch.py devices and listed together in
 lists/tool-devices-v1.csv. WebGPU, WGSL, WebAssembly 2.0 and WebNN are W3C reports tool-w3c already reads.
 
     tool-transformers-js   the Transformers.js docs                          Apache-2.0
@@ -315,7 +314,7 @@ SOURCES: dict[str, dict] = {
         "licence": "MIT", "licence_url": "https://github.com/withastro/docs/blob/main/LICENSE",
         "by": "Copyright (c) 2022 withastro.",
     },
-    # the devices Edith is to run on (28 November): browser runtimes, Android, Apple's open tools, Linux and edge
+    # target edge devices (28 November): browser runtimes, Android, Apple's open tools, Linux and edge
     "tool-transformers-js": {
         "prefix": "tc-transformersjs-", "name": "Transformers.js docs", "authors": "Hugging Face and Transformers.js "
         "contributors", "rights": "apache-2.0", "publisher": "Hugging Face (Transformers.js)",
@@ -1560,7 +1559,7 @@ LISTS = {
     # (Deno, Bun, Vite and Astro set aside, 28 November: catalog.FAST_MOVING)
     "lists/tool-web-docs-v2.csv": ["tool-webdev", "tool-chrome-dev", "tool-w3c-notes", "tool-github-docs",
                                    "tool-python-docs", "tool-web-almanac"],
-    # the devices Edith is to run on (28 November), one list for The web's workings
+    # target edge devices (28 November), one list for The web's workings
     "lists/tool-devices-v1.csv": ["tool-transformers-js", "tool-litert", "tool-android", "tool-swift",
                                   "tool-llama-cpp", "tool-mlx", "tool-coremltools", "tool-raspberry-pi",
                                   "tool-ubuntu-desktop", "tool-linux-docs", "tool-man-pages", "tool-arch-wiki",

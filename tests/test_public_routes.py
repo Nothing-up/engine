@@ -83,8 +83,8 @@ def test_public_routes_cloud_mode_delegation():
             "updated_at": None,
         },
         "benchmarks": [{"key": "hellaswag", "name": "HellaSwag"}],
-        "models": [{"model_key": "nothing-up/edith-cowan", "name": "Edith Cowan"}],
-        "scores": [{"benchmark_key": "hellaswag", "rank": 1, "model_name": "Edith Cowan", "value": 0.42}],
+        "models": [{"model_key": "nothing-up/ned-kelly-100m", "name": "Ned Kelly 100M"}],
+        "scores": [{"benchmark_key": "hellaswag", "rank": 1, "model_name": "Ned Kelly 100M", "value": 0.42}],
     }
     sample_records = {"records": [{"id": "smallest-tool-caller", "status": "held"}], "class": {"name": "Ned Kelly"}}
     sample_labs = {"as_of": "2026-12-14", "as_of_label": "14 December 2026", "houses": [{"key": "nothing-up", "name": "Nothing Up"}], "next": []}

@@ -404,9 +404,9 @@ class MemoryLMSSynthesizer:
             ("Australian Constitution section 51",
              "[1] Australian Constitution s 51: Parliament has power to make laws for the peace, order, and good government of the Commonwealth with respect to 39 heads of power.",
              "Section 51 grants the Commonwealth Parliament power to make laws for the peace, order, and good government of the Commonwealth across 39 enumerated heads of power."),
-            ("Edith Cowan parliament",
-             "[1] Edith Cowan (1861–1932): Elected to the Western Australian Legislative Assembly in 1921 as the first woman in an Australian parliament.",
-             "Edith Cowan became the first woman elected to an Australian parliament when she entered the Western Australian Legislative Assembly in 1921."),
+            ("Eureka Stockade 1854",
+             "[1] Eureka Stockade (1854): Gold miners at Ballarat protested arbitrary licence fees and taxation without representation, leading to jury acquittals and parliamentary reform in Victoria.",
+             "At the 1854 Eureka Stockade in Ballarat, gold miners protested arbitrary licence fees and taxation without representation, accelerating parliamentary reform in Victoria."),
             ("Mabo v Queensland 1992",
              "[1] Mabo v Queensland (No 2) (1992): The High Court recognised native title under Australian common law and overturned the doctrine of terra nullius.",
              "In Mabo v Queensland (No 2) (1992), the High Court recognised native title in Australian common law and overturned terra nullius."),
@@ -449,8 +449,8 @@ class MemoryLMSSynthesizer:
             ("Nothing Up Tool Ontology", "rbac",
              "Nothing Up Tool Ontology\nRBAC enforces five tiers: visitor, learner, operator, auditor, and sovereign, with S5 sign-off reserved for sovereign.",
              "The page explains that RBAC enforces five tiers (visitor, learner, operator, auditor, sovereign) and reserves S5 sign-off for sovereign."),
-            ("Edith Cowan Model Card", "tokeniser",
-             'the page "Edith Cowan Model Card" does not mention "quantum"',
+            ("Ned Kelly 100M Model Card", "tokeniser",
+             'the page "Ned Kelly 100M Model Card" does not mention "quantum"',
              "The current page does not mention anything about 'quantum'."),
         ]
 
@@ -672,7 +672,7 @@ class WorldDispatchSynthesizer:
         ]
         timeless_qa = [
             ("When did the Australian colonies federate?", "The six Australian colonies federated on 1 January 1901."),
-            ("Who was the first woman elected to an Australian parliament?", "Edith Cowan was elected to the Western Australian Legislative Assembly in 1921."),
+            ("In what year did the Eureka Stockade take place at Ballarat?", "The Eureka Stockade took place in Ballarat in 1854."),
             ("Which court decided Mabo v Queensland (No 2)?", "The High Court of Australia decided Mabo v Queensland (No 2) in 1992."),
             ("Who formulated the Viable System Model?", "British cybernetician Stafford Beer formulated the Viable System Model."),
             ("What is the capital city of Tasmania?", "Hobart is the capital city of Tasmania."),
@@ -990,7 +990,7 @@ class CraftGameSynthesizer:
         inky_harbours = ["harbour-01", "harbour-02", "harbour-03", "fremantle-cove", "botany-bay", "moreton-pier", "derwent-quay"]
         inky_modes = ["story", "sandbox", "puzzle"]
         cards = ["purpose", "charter", "culture", "library", "leaderboard", "governance", "models", "voyages", "safety", "bench"]
-        casual_leads = ["", "Mate, ", "Hey Edith, ", "Please ", "Can you ", "Reckon you could ", "Let's "]
+        casual_leads = ["", "Mate, ", "Hey Ned, ", "Please ", "Can you ", "Reckon you could ", "Let's "]
 
         game_info_notool = [
             ("What kind of game is Drake's World?", "Drake's World is an Age of Sail real-time strategy game where you harvest timber, build shipyards, and command fleets."),

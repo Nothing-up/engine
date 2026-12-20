@@ -9,7 +9,7 @@ Layout, in one container (Azure Blob `library-private`, or any `ObjectStore` roo
     v1/<source>/_index.parquet       id -> key, row_group, row_in_group, sha1 (the backup describes itself)
     v1/<source>/_parts.json          the parts the index points into, with their sizes and sha256
 
-The export is incremental, keyed on document id and sha1 (the Edith session, 9 December: each gather exported after
+The export is incremental, keyed on document id and sha1 (9 December: each gather exported after
 it lands): a run writes only new and changed documents, into new parts, and takes out of the bytes any document that
 has left the register. `export_library_parquet.py --source X` after a gather.
 

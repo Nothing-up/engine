@@ -28,10 +28,10 @@ MAINTENANCE_RE = re.compile(r"restart_coordinator\.sh")
 # The fleet's models by the charter's size key (frontend/src/data/ship-models.json's `sizes`): a voyage's hull is a
 # ship of one model. A spec that names its model (`chartered.model`, the hull experiments do) is taken at its word.
 MODEL_OF_SIZE = {
-    "50m": "edith-cowan", "70m": "edith-cowan", "500m": "edith-cowan", "0.5b": "edith-cowan",
-    "300k": "ned-kelly", "400k": "ned-kelly", "9m": "ned-kelly", "7m": "ned-kelly",
+    "100m": "ned-kelly", "300k": "ned-kelly", "400k": "ned-kelly", "9m": "ned-kelly", "7m": "ned-kelly",
+    "500m": "fred-emery", "0.5b": "fred-emery",
 }
-MODEL_NAMES = {"edith-cowan": "Edith Cowan", "ned-kelly": "Ned Kelly", "fred-emery": "Fred Emery"}
+MODEL_NAMES = {"ned-kelly": "Ned Kelly", "fred-emery": "Fred Emery"}
 
 _PURSER_WORLD: dict = {}
 

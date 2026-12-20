@@ -86,7 +86,7 @@ _L = {
                 # yearbooks, Common Corpus's land shelf, and FAO's open publications (NC ones lab use only)
                 "lists/land-au-gov-v1.csv", "lists/land-usda-v1.csv", "lists/land-common-corpus-v1.csv",
                 "lists/land-fao-v1.csv",
-                # plain-level knowledge for the 70m (3 December, the Edith Base B plan's workstream A;
+                # plain-level knowledge (3 December, workstream A;
                 # thorp/sources/plain_knowledge.py): open textbooks, wikis, Stack Exchange and science sentences,
                 # its OpenStax NC-SA books and the ARC Corpus lab use only (each row of the list names its rights)
                 "lists/70m-plain-knowledge-v1.csv"],
@@ -118,7 +118,7 @@ _L = {
         "lists/7m-tools-js-b-au-v1.csv", "lists/7m-topup-five-v4-au-v1.csv", "lists/7m-units-v1.csv",
         "lists/fc-open-v1.csv", "lists/fc-xlam-v1.csv", "lists/tools-marked-v2.csv", "lists/7m-leg-rehearse-pack1-v1.csv",
         # the same open sets' single asks with their functions as inline signatures, the form the BFCL reading asks
-        # in (3 December, the Edith Base B plan's workstream C; scripts/make_fc_pack.py --set inline)
+        # in (3 December, workstream C; scripts/make_fc_pack.py --set inline)
         "lists/fc-inline-v1.csv",
         "lists/7m-leg-rehearse-pack2-v1.csv", "lists/7m-leg-rehearse-console-v1.csv",
         # the tool-calling corpus as text (28 November, thorp/sources/tool_corpus.py): the web's standards, the JS
@@ -132,7 +132,7 @@ _L = {
         # the second web docs (28 November): web.dev, Chrome, W3C Notes, GitHub Docs, Python and the Web Almanac
         # (thorp/sources/tool_corpus.py; Deno, Bun, Vite and Astro set aside the same day, catalog.FAST_MOVING)
         "lists/tool-web-docs-v2.csv",
-        # the devices Edith is to run on (28 November, thorp/sources/tool_corpus.py): browser runtimes, Android,
+        # target edge devices (28 November, thorp/sources/tool_corpus.py): browser runtimes, Android,
         # Apple's open tools, Linux and edge boards
         "lists/tool-devices-v1.csv",
     ],
@@ -155,7 +155,7 @@ _L = {
              # The art of conversation (28 November, Justin: "I'd gather all those books and put them into the
              # conversation wing"): Mahaffy, Swift, Cowper, Hazlitt, Chesterfield, Hume, the Spectator, Johnson, Selden
              "lists/conversation-art-v1.csv",
-             # First-person Edith Cowan dialogues across the 4 empty Chat rooms (30 November, au-v10)
+             # First-person Australian dialogues across the 4 Chat rooms (30 November, au-v10)
              "lists/70m-chat-categories-au-v1.csv"],
     "who": ["lists/7m-identity-au-v1.csv", "lists/character-en.csv", "lists/compass-en-v1.csv",
             # the house and the class book a ship size (26 November, decision 570; scripts/make_who_she_is.py)

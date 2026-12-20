@@ -174,7 +174,7 @@ def validate_distill_record(source_key: str, row: dict[str, Any]) -> str | None:
         body = (b_res[0] if isinstance(b_res, tuple) else b_res).strip()
         if len(body) < MIN_ANSWER_CHARS:
             return None
-        if check_au_english_and_voice({"text": body}, "edith-first-person"):
+        if check_au_english_and_voice({"text": body}, "au-first-person"):
             return None
         if q:
             q_res = pk.scrub(q, min_chars=0)
@@ -192,7 +192,7 @@ def validate_distill_record(source_key: str, row: dict[str, Any]) -> str | None:
             return None
         if len(think) > SHORT_THINK_CHARS:
             return None
-        if check_au_english_and_voice({"text": f"{think}\n{ans}"}, "edith-first-person"):
+        if check_au_english_and_voice({"text": f"{think}\n{ans}"}, "au-first-person"):
             return None
         return (
             f"{marks.QUESTION_OPEN}{q}"

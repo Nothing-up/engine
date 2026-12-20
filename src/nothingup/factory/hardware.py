@@ -174,14 +174,14 @@ def probe_hardware() -> dict[str, Any]:
         or ("pro" in chip_lower and os_name == "Darwin")
     )
     ned_scratch_eta = "~10–25m" if is_fast else "~25–60m"
-    edith_scratch_eta = "~1–3 weeks" if is_fast else "~4–7 weeks"
-    edith_lora_eta = "~12–30m" if is_fast else "~25m–1.5h"
+    ned100m_scratch_eta = "~1–3 weeks" if is_fast else "~4–7 weeks"
+    ned100m_lora_eta = "~12–30m" if is_fast else "~25m–1.5h"
     emery_lora_eta = "~30m–1.5h" if is_fast else "~1–3h"
     oneb_lora_eta = "~45m–2h" if is_fast else "~2–4h"
 
     specs = [
         ("ned-7m", "Ned Kelly", "7M", 0.6, ned_scratch_eta, False, 0.35, "~2–5m"),
-        ("edith-70m", "Edith Cowan", "70M", 3.2, edith_scratch_eta, True, 1.4, edith_lora_eta),
+        ("ned-100m", "Ned Kelly", "100M", 3.8, ned100m_scratch_eta, True, 1.6, ned100m_lora_eta),
         ("emery-300m", "Fred Emery", "300M", 9.5, "~6+ months", True, 3.6, emery_lora_eta),
         ("onprem-1b", "On-Premise / HF", "1B+", 24.0, "~2+ years", True, 7.5, oneb_lora_eta),
     ]

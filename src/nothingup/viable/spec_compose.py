@@ -57,23 +57,23 @@ CHOICES: tuple[str, ...] = (
 INTERMEDIATE_CHOICES: tuple[str, ...] = ("teach", "tokeniser", "provider")
 
 MODEL_CLASS_TO_SHIP_CLASS: dict[str, str] = {
-    "edge": "edith-cowan",
-    "robotics": "edith-cowan",  # legacy URL/API alias
+    "edge": "ned-kelly-100m",
+    "robotics": "ned-kelly-100m",  # legacy URL/API alias
     "mobile": "fred-emery",
     "on-premise": "on-premise-1b",
     "cloud": "cloud-3b",
 }
 
 SHIP_CLASS_TO_MODEL_CLASS: dict[str, str] = {
-    "edith-cowan": "edge",
+    "ned-kelly-100m": "edge",
     "fred-emery": "mobile",
     "on-premise-1b": "on-premise",
     "cloud-3b": "cloud",
 }
 
-# Total token budgets for the Edith Base B 3-stage progressive context curriculum (`2k -> 4k -> 8k`) when `from_scratch=True`.
+# Total token budgets for the 3-stage progressive context curriculum (`2k -> 4k -> 8k`) when `from_scratch=True`.
 _SCRATCH_TOKEN_BUDGETS: dict[str, tuple[int, int, int]] = {
-    "edith-cowan": (64_000_000_000, 72_000_000_000, 80_000_000_000),
+    "ned-kelly-100m": (75_000_000_000, 92_000_000_000, 100_000_000_000),
     "fred-emery": (400_000_000_000, 450_000_000_000, 500_000_000_000),  # the 500m at 1,000 tokens a weight (decisions 562, 605)
     "on-premise-1b": (800_000_000_000, 900_000_000_000, 1_000_000_000_000),
     "cloud-3b": (2_400_000_000_000, 2_700_000_000_000, 3_000_000_000_000),
@@ -376,7 +376,7 @@ def _auto_shares(verticals: list[str]) -> dict[str, float]:
 
 
 def _stage_shifted_mix(base_shares: dict[str, float], delta_skills: float) -> dict[str, float] | None:
-    """Shift wing weights across Stage 1 (2k) -> Stage 2 (4k) -> Stage 3 (8k) like Edith Base B (`70m@c30`)."""
+    """Shift wing weights across Stage 1 (2k) -> Stage 2 (4k) -> Stage 3 (8k) for progressive context pretraining."""
     if not base_shares:
         return None
     if len(base_shares) <= 1:
@@ -403,7 +403,7 @@ def _scratch_three_stage_phases(
     *,
     total_tokens_override: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Build Edith Base B's 3-stage progressive context curriculum (`2048 -> 4096 -> 8192`) for from-scratch runs."""
+    """Build the 3-stage progressive context curriculum (`2048 -> 4096 -> 8192`) for from-scratch runs."""
     if total_tokens_override and total_tokens_override > 0:
         t3 = int(total_tokens_override)
         t1 = int(round(t3 * 0.80))
@@ -1002,7 +1002,7 @@ def wire_teach(spec: dict[str, Any], teach: dict[str, Any]) -> dict[str, Any]:
     spec["teach"] = t.model_dump(mode="json", exclude_none=True)
     fitout = spec.get("fitout")
     key = fitout.get("key") if isinstance(fitout, dict) else fitout
-    # A base's charter may carry its RL block without a fit-out label (Edith's Gate A1 does), so an `rl` block is
+    # A base's charter may carry its RL block without a fit-out label, so an `rl` block is
     # enough. The base's own verifiers stay: the teach checks are added after them, never put in their place.
     if key == "rocket-rlvr" or isinstance(spec.get("rl"), dict):
         rl = dict(spec.get("rl") or {})
@@ -1018,12 +1018,12 @@ def sailable_status(cls: ship_registry.ShipClass, *, scratch: bool) -> tuple[boo
     if cls.id in _STARTER_CLASSES:
         return (
             False,
-            f"{cls.title} ({cls.size.upper()}) can be configured and inspected now; GPU training lanes above 70M unlock once Edith Cowan (70M) clears Gate B.",
+            f"{cls.title} ({cls.size.upper()}) can be configured and inspected now; GPU training lanes above 100M unlock once Ned Kelly (100M) clears its release gate.",
         )
     if bool((cls.defaults or {}).get("locked")):
         return (
             False,
-            f"{cls.title} ({cls.size.upper()}) is inspectable now, with GPU hiring gated until Edith Cowan (70M) clears Gate B.",
+            f"{cls.title} ({cls.size.upper()}) is inspectable now, with GPU hiring gated until Ned Kelly (100M) clears its release gate.",
         )
     return (True, None)
 

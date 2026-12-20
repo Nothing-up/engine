@@ -218,7 +218,7 @@ def payload(by: str = "day", now: float | None = None) -> dict:
 TRAINING_CATEGORIES = ("experiments", "pretraining", "posttraining")
 SIZE_BUCKETS: tuple[tuple[str, str], ...] = (
     ("7m", "7M · Ned Kelly"),
-    ("70m", "70M · Edith Cowan"),
+    ("100m", "100M · Ned Kelly"),
     ("500m", "500M · Fred Emery"),
     ("other", "Micro / Other"),
 )
@@ -258,11 +258,11 @@ _POSTTRAIN_TOKENS = (
 
 
 def classify_size_key(preset: str | None, name: str | None) -> str:
-    """Bucket a hire into canonical Thorp ship size (`7m`, `70m`, `500m`, or `other`); the retired 300m's hires count as Fred Emery's."""
+    """Bucket a hire into canonical Thorp ship size (`7m`, `100m`, `500m`, or `other`); the retired 300m's hires count as Fred Emery's."""
     p = str(preset or "").strip().lower()
     n = str(name or "").strip().lower()
-    if p in ("50m", "70m") or n.startswith(("70m", "50m", "edith")):
-        return "70m"
+    if p in ("100m",) or n.startswith(("100m", "ned-100m", "ned-kelly-100m")):
+        return "100m"
     if p in ("7m", "9m") or n.startswith(("7m", "9m", "ned")):
         return "7m"
     if p in ("250m", "300m", "500m", "0.5b") or n.startswith(("500m", "300m", "250m", "fred", "emery", "stafford")):

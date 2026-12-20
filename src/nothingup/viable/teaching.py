@@ -90,7 +90,7 @@ class Band:
         }
 
 
-# Ned Kelly (7m), Edith Cowan (70m), Fred Emery (500m), the 1B class. A small student cannot hold a large teacher's
+# Ned Kelly (7m / 100m), Fred Emery (500m), the 1B class. A small student cannot hold a large teacher's
 # long answers, so the cap on a lesson's length rises with her.
 BANDS: tuple[Band, ...] = (
     Band(20, 0.3, 7, 14, 128),

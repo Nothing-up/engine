@@ -261,7 +261,7 @@ def _board_rows(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """What the leaderboard shows (18 December 2026): the outside models and Ned Kelly 100M.
 
-    Ned Kelly 400k and 7m, Edith Cowan and Fred Emery come off it, with the tests that were built for them. Their rows
+    Retired ships come off it, with the tests that were built for them. Their rows
     stay in the registry. Ranks are worked out again over what is left, so no gap shows where a model was."""
     from nothingup.viable.s4_intelligence import record_book
 

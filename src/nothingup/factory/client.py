@@ -205,7 +205,7 @@ class FactoryClient:
         self,
         *,
         axis: str = "hull",
-        ship: str = "edith-70m",
+        ship: str = "ned-100m",
         tokens: str = "2B",
         cap_usd: float = 5.0,
         seed: int = 42,
@@ -262,5 +262,5 @@ class FactoryClient:
     def save_pipeline_yaml(self, yaml_text: str) -> dict[str, Any]:
         return self.post("/api/factory/local/pipelines", {"yaml": yaml_text})
 
-    def openshell_policy(self, *, model: str = "edith-70m", posture: str = "airgapped") -> dict[str, Any]:
+    def openshell_policy(self, *, model: str = "ned-100m", posture: str = "airgapped") -> dict[str, Any]:
         return self.post("/api/factory/openshell-policy", {"model": model, "posture": posture})

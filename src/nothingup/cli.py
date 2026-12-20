@@ -686,7 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_exp = sub.add_parser("experiment", help="Plan or save a controlled multi-arm experiment")
     s_exp.add_argument("--axis", choices=sorted(EXPERIMENT_AXES.keys()), default="hull")
-    s_exp.add_argument("--ship", default="edith-70m")
+    s_exp.add_argument("--ship", default="ned-100m")
     s_exp.add_argument("--tokens", default="2B")
     s_exp.add_argument("--cap-usd", type=float, default=5.0)
     s_exp.add_argument("--seed", type=int, default=42)

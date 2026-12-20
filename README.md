@@ -34,7 +34,7 @@ uv run nothingup smoke --steps 20
 uv run nothingup serve --host 127.0.0.1 --port 8787 --local
 
 # Plan a controlled multi-arm experiment
-uv run nothingup experiment --axis hull --ship edith-70m --tokens 2B --cap-usd 5
+uv run nothingup experiment --axis hull --ship ned-100m --tokens 2B --cap-usd 5
 
 # Preflight & prepare a local Hugging Face LoRA fine-tune
 uv run nothingup finetune Qwen/Qwen2.5-0.5B --posture commercial --method lora

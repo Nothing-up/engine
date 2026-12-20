@@ -6,7 +6,7 @@ from transformers import PretrainedConfig
 
 
 class NedKellyConfig(PretrainedConfig):
-    """Configuration class for Nothing Up's Ned Kelly (7M) and Edith Cowan (70M) parallel Attention + Mamba-2 hulls."""
+    """Configuration class for Nothing Up's Ned Kelly parallel Attention + Mamba-2 hulls."""
 
     model_type = "ned_kelly"
 

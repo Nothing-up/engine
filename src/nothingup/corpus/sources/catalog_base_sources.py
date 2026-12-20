@@ -751,8 +751,8 @@ BASE_SOURCES: list[dict] = [
         "name": "Ubuntu IRC (Common Pile)",
         "holds": "Ubuntu's IRC channel logs, a day's log a record, before December 2022; bots, joins and parts out, "
                  "two people and 500 characters a log at least",
-        "after_rule": "public domain by Common Pile's record (Ubuntu's IRC logs); opted in by Justin, 8 December 2026: "
-                      "\"I need conversation to be at least 10% for Edith B\"",
+        "after_rule": "public domain by Common Pile's record (Ubuntu's IRC logs); opted in by Justin, 8 December 2026 "
+                      "to keep conversation share >= 10%",
         "licence": "Public domain",
         "access": "huggingface.co/datasets/common-pile/ubuntu_irc_filtered, by scripts/make/fetch_common_pile_talk.py",
         "status": "admitted",

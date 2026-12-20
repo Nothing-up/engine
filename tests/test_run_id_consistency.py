@@ -40,10 +40,10 @@ def test_canonical_capabilities_and_openshell_policy() -> None:
     client = TestClient(create_app(local_mode=True))
     caps = client.get("/api/factory/capabilities").json()
     ship_ids = {s["id"] for s in caps["ship_classes"]}
-    assert {"ned-7m", "edith-70m", "emery-500m"}.issubset(ship_ids)
+    assert {"ned-7m", "ned-100m", "emery-500m"}.issubset(ship_ids)
     assert "post-train" in caps["experiment_axes"]
 
-    pol = client.post("/api/factory/openshell-policy", json={"model": "edith-70m", "posture": "airgapped"})
+    pol = client.post("/api/factory/openshell-policy", json={"model": "ned-100m", "posture": "airgapped"})
     assert pol.status_code == 200
     yaml_text = pol.json()["yaml"]
     assert "apiVersion: openshell.nvidia.com/v1alpha1" in yaml_text

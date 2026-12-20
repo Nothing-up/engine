@@ -565,9 +565,9 @@ def test_sovereign_multimodal_scratch_spec_projector_and_mmproj_manifest() -> No
 
 def test_mmproj_gguf_binary_export_header_and_alignment(tmp_path: Path) -> None:
     spec = {
-        "name": "edith-70m-vision",
+        "name": "ned-100m-vision",
         "model": {
-            "preset": "70m",
+            "preset": "100m",
             "vision": {
                 "encoder": "google/siglip2-base-patch16-224",
                 "hidden_size": 768,
@@ -582,7 +582,7 @@ def test_mmproj_gguf_binary_export_header_and_alignment(tmp_path: Path) -> None:
         "vision_projector.0.weight": np.ones((64, 768), dtype=np.float32),
         "vision_projector.2.weight": np.ones((64, 64), dtype=np.float32),
     }
-    out_gguf = mm_models.export_mmproj_gguf(spec, weights, tmp_path / "edith-mmproj.gguf", quant="f16")
+    out_gguf = mm_models.export_mmproj_gguf(spec, weights, tmp_path / "ned-mmproj.gguf", quant="f16")
     raw = out_gguf.read_bytes()
     magic, version, n_tensors, n_kv = struct.unpack_from("<IIQQ", raw, 0)
     assert magic == 0x46554747  # "GGUF"

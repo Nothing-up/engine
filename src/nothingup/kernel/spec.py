@@ -159,9 +159,9 @@ class CharteredRef(SpecModel):
     stage: StrictInt | None = spec_field(None, ge=1)
     variant: str | None = spec_field(None)
     launch_id: str | None = spec_field(None, min_length=1)
-    model: Literal["ned-kelly", "edith-cowan", "fred-emery"] | str | None = spec_field(
+    model: Literal["ned-kelly", "fred-emery"] | str | None = spec_field(
         None,
-        description="Canonical ship class / model name (e.g. 'ned-kelly', 'edith-cowan', 'fred-emery').",
+        description="Canonical ship class / model name (e.g. 'ned-kelly', 'fred-emery').",
     )
     base: str | None = spec_field(
         None,

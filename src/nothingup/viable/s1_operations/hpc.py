@@ -176,14 +176,14 @@ _SAFE_PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 
 # Starter template specs by model class for instant browser/CLI script generation
 STARTER_SPECS: dict[str, dict[str, Any]] = {
-    "70m": {
-        "name": "70m@edith-cowan-hpc",
-        "ship": "edith-cowan/70m",
+    "100m": {
+        "name": "100m@ned-kelly-hpc",
+        "ship": "ned-kelly/100m",
         "residency": "au-only",
         "cards": 2,
         "data": {"recipe": "english", "passes": 1},
-        "model": {"family": "gpt", "preset": "50m", "backend": "torch"},
-        "optim": {"lr": 6e-4, "batch_tokens": 131072, "weight_decay": 0.1, "grad_clip": 1.0},
+        "model": {"family": "gpt", "preset": "100m", "backend": "torch"},
+        "optim": {"lr": 2e-3, "batch_tokens": 131072, "weight_decay": 0.1, "grad_clip": 1.0},
         "execution": {"kernels": "auto", "dist_strategy": "auto", "grad_comm_dtype": "bf16", "sync_every": 16},
     },
     "500m": {
@@ -294,11 +294,12 @@ def normalise_target(target: str) -> str:
 
 def starter_spec_for_class(model_class: str, *, name: str | None = None, target: str = "gadi") -> dict[str, Any]:
     tkey = normalise_target(target)
-    key = str(model_class or "70m").strip().lower()
+    key = str(model_class or "100m").strip().lower()
     aliases = {
-        "70m": "70m",
-        "edge": "70m",
-        "edith-cowan": "70m",
+        "100m": "100m",
+        "edge": "100m",
+        "ned-kelly": "100m",
+        "ned-kelly-100m": "100m",
         "500m": "500m",
         "300m": "500m",  # retired 10 December (decision 605)
         "mobile": "500m",
@@ -310,7 +311,7 @@ def starter_spec_for_class(model_class: str, *, name: str | None = None, target:
         "cloud": "3b",
         "cloud-3b": "3b",
     }
-    cls_key = aliases.get(key, "70m")
+    cls_key = aliases.get(key, "100m")
     doc = json.loads(json.dumps(STARTER_SPECS[cls_key]))
     doc["provider"] = HPC_TARGETS[tkey]["provider_id"]
     if name and name.strip():

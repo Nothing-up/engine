@@ -279,4 +279,4 @@ def test_the_audit_still_asks_the_charter_when_it_cannot_look(monkeypatch):
     blind(monkeypatch)
     monkeypatch.setattr("nothingup.viable.s3_control.charter.out_now", lambda: [{"name": "ned"}])
     assert liberty_audit._sailing_without_helm("ned") is True
-    assert liberty_audit._sailing_without_helm("edith") is False
+    assert liberty_audit._sailing_without_helm("other-ship") is False

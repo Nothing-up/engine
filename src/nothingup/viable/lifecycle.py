@@ -28,10 +28,9 @@ SIZE_TO_CLASS_ID: dict[str, str] = {
     "9m": "ned-kelly-7m",
     "ned-kelly": "ned-kelly-7m",
     "ned-kelly-7m": "ned-kelly-7m",
-    "50m": "edith-cowan",
-    "70m": "edith-cowan",
-    "edith-70m": "edith-cowan",
-    "edith-cowan": "edith-cowan",
+    "100m": "ned-kelly-100m",
+    "ned-100m": "ned-kelly-100m",
+    "ned-kelly-100m": "ned-kelly-100m",
     "300m": "fred-emery",
     "500m": "fred-emery",
     "emery-300m": "fred-emery",
@@ -138,11 +137,11 @@ def render(base_id: str) -> dict[str, Any]:
     return copy.deepcopy(b.spec)
 
 
-def post_training_view(size: str = "edith-cowan", family: str = "") -> dict[str, Any]:
+def post_training_view(size: str = "ned-kelly-100m", family: str = "") -> dict[str, Any]:
     """Inspect curriculum & post-training stages for a ship class's canonical bases (`GET /api/post_training`)."""
     from nothingup.kernel import paths as _paths
 
-    cid = resolve_class_id(size) or "edith-cowan"
+    cid = resolve_class_id(size) or "ned-kelly-100m"
     cls = ship_registry.class_by_id(cid)
     if cls is None:
         return {"size": size, "class_id": cid, "family": family or cid, "bases": []}

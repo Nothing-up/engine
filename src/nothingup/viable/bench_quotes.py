@@ -24,7 +24,7 @@ from nothingup.viable import pricing
 COMPUTE_TIERS: tuple[str, ...] = ("economy", "balanced", "fast")
 
 DEFAULT_TOKENISER_BY_CLASS: dict[str, str] = {
-    "edith-cowan": "byte-bpe-32k",
+    "ned-kelly-100m": "byte-bpe-32k",
     "fred-emery": "byte-bpe-32k",
     "on-premise-1b": "byte-bpe-49k",
     "cloud-3b": "byte-bpe-65k",
@@ -32,7 +32,7 @@ DEFAULT_TOKENISER_BY_CLASS: dict[str, str] = {
 
 # Hull backbone geometry `(non_embed_params, width, mtp_heads)` matching `train_torch.build_model(..., device="meta")`.
 _CLASS_HULL_GEOM: dict[str, tuple[int, int, int]] = {
-    "edith-cowan": (61_774_978, 576, 1),
+    "ned-kelly-100m": (86_322_720, 512, 1),
     "fred-emery": (464_640_000, 1152, 1),
     "on-premise-1b": (1_045_752_624, 1792, 0),
     "cloud-3b": (2_653_816_768, 2560, 0),
@@ -98,7 +98,7 @@ TOKENISER_PRESETS: dict[str, dict[str, Any]] = {
         "code_bpt": 2.37,
         "byte_fallback_pct": 0.18,
         "about": (
-            "Legacy Edith Cowan Base A (70m@c29) tokeniser — compact 13.3% embedding share, superseded on Base B "
+            "Legacy 16k SentencePiece tokeniser — compact embedding share, superseded on Ned Kelly 100M "
             "by Unified 32k Byte-BPE."
         ),
     },
@@ -134,7 +134,7 @@ TOKENISER_PRESETS: dict[str, dict[str, Any]] = {
         "code_bpt": 3.54,
         "byte_fallback_pct": 0.0,
         "about": (
-            "Official Edith Cowan Base B (70m@c30) & Fred Emery (500M) tokeniser — Qwen/GPT-4 regex byte-level BPE "
+            "Official Ned Kelly 100M & Fred Emery (500M) tokeniser — Qwen/GPT-4 regex byte-level BPE "
             "pre-sharded across the commercial-clean Library and all 4 verticals with native HuggingFace/GGUF parity."
         ),
     },
@@ -176,7 +176,7 @@ TOKENISER_PRESETS: dict[str, dict[str, Any]] = {
 
 # Token budgets by ship class: `(finetune_tokens, scratch_total_tokens)`
 _CLASS_TOKENS: dict[str, tuple[int, int]] = {
-    "edith-cowan": (1_200_000_000, 80_000_000_000),
+    "ned-kelly-100m": (1_200_000_000, 100_000_000_000),
     "fred-emery": (6_000_000_000, 500_000_000_000),
     "on-premise-1b": (15_000_000_000, 1_000_000_000_000),
     "cloud-3b": (40_000_000_000, 3_000_000_000_000),
@@ -185,7 +185,7 @@ _CLASS_TOKENS: dict[str, tuple[int, int]] = {
 # Accepted synthetic lesson token target per uncached vertical by class (`teaching.TOKEN_STEPS`), with H100 SXM rate ($2.55/h).
 _TEACH_TOKENS_BY_CLASS: dict[str, tuple[int, float]] = {
     # class_slug -> (accepted_tokens_per_vertical, hours_on_1x_h100)
-    "edith-cowan": (20_000_000, 1.8),
+    "ned-kelly-100m": (20_000_000, 1.8),
     "fred-emery": (50_000_000, 4.2),
     "on-premise-1b": (100_000_000, 8.0),
     "cloud-3b": (250_000_000, 16.0),
@@ -195,14 +195,14 @@ _TEACH_H100_DPH = 2.55
 # Hardware specs `(gpu_name, cards, offer_type, dph_total_usd, throughput_tok_s)` grounded in measured sea-trial rates.
 # Strictly monotonic in every class: economy = lowest cost / longest hours, balanced = middle ground, fast = quickest / highest cost.
 _TIER_PROFILES: dict[tuple[str, bool, str], tuple[str, int, str, float, float]] = {
-    # ---- Edge 70M (edith-cowan): Fine-tune (1.2B domain fit-out, or 250M RLVR sprint) ------------------------
-    ("edith-cowan", False, "economy"): ("RTX 4090", 1, "bid", 0.30, 110_000),
-    ("edith-cowan", False, "balanced"): ("RTX 5090", 2, "bid", 1.12, 265_000),
-    ("edith-cowan", False, "fast"): ("H100 SXM", 2, "ondemand", 5.10, 680_000),
-    # ---- Edge 70M (edith-cowan): From scratch (80B 3-stage 2k->4k->8k) ---------------------------------------
-    ("edith-cowan", True, "economy"): ("RTX 5090", 1, "bid", 0.50, 148_900),
-    ("edith-cowan", True, "balanced"): ("RTX 5090", 4, "bid", 2.04, 495_000),
-    ("edith-cowan", True, "fast"): ("H100 SXM", 8, "ondemand", 19.60, 1_850_000),
+    # ---- Edge 100M (ned-kelly-100m): Fine-tune (1.2B domain fit-out, or 250M RLVR sprint) ---------------------
+    ("ned-kelly-100m", False, "economy"): ("RTX 4090", 1, "bid", 0.30, 110_000),
+    ("ned-kelly-100m", False, "balanced"): ("RTX 5090", 2, "bid", 1.12, 265_000),
+    ("ned-kelly-100m", False, "fast"): ("H100 SXM", 2, "ondemand", 5.10, 680_000),
+    # ---- Edge 100M (ned-kelly-100m): From scratch (100B 3-stage 2k->4k->8k) ------------------------------------
+    ("ned-kelly-100m", True, "economy"): ("RTX 5090", 1, "bid", 0.50, 148_900),
+    ("ned-kelly-100m", True, "balanced"): ("RTX 5090", 4, "bid", 2.04, 495_000),
+    ("ned-kelly-100m", True, "fast"): ("H100 SXM", 8, "ondemand", 19.60, 1_850_000),
     # ---- Fred Emery (fred-emery): Fine-tune (6B tokens). Figures are the retired 300M's; re-quote from the 500m screen
     ("fred-emery", False, "economy"): ("RTX 5090", 1, "bid", 0.52, 42_000),
     ("fred-emery", False, "balanced"): ("RTX 5090", 4, "bid", 2.08, 145_000),
@@ -351,7 +351,7 @@ def _vertical_code_share(verticals: list[str]) -> float:
 
 
 def _tokeniser_active_cost(class_slug: str, vocab: int) -> float:
-    non_embed, width, mtp = _CLASS_HULL_GEOM.get(class_slug, _CLASS_HULL_GEOM["edith-cowan"])
+    non_embed, width, mtp = _CLASS_HULL_GEOM.get(class_slug, _CLASS_HULL_GEOM["ned-kelly-100m"])
     return float(non_embed) + (1.0 + float(mtp)) * float(vocab * width) * 1.15
 
 
@@ -375,7 +375,7 @@ def _preset_metrics(
     base_tok_s: float,
 ) -> dict[str, Any]:
     p = TOKENISER_PRESETS[preset_id]
-    non_embed, width, _ = _CLASS_HULL_GEOM.get(class_slug, _CLASS_HULL_GEOM["edith-cowan"])
+    non_embed, width, _ = _CLASS_HULL_GEOM.get(class_slug, _CLASS_HULL_GEOM["ned-kelly-100m"])
     vocab = int(p["vocab"])
     embed_params = vocab * width
     total_params = non_embed + embed_params
@@ -433,11 +433,11 @@ def build_tokeniser_stats(
     sel_id = normalise_tokeniser_preset(preset_id, class_slug, default_preset=def_id)
     code_share = _vertical_code_share(verticals)
 
-    _, sc_toks = _CLASS_TOKENS.get(class_slug, _CLASS_TOKENS["edith-cowan"])
+    _, sc_toks = _CLASS_TOKENS.get(class_slug, _CLASS_TOKENS["ned-kelly-100m"])
     train_tokens = sc_toks if scratch else finetune_tokens_for_base(class_slug, base_id)
     _, _, _, dph, base_tok_s = _TIER_PROFILES.get(
         (class_slug, scratch, tier_key),
-        _TIER_PROFILES[("edith-cowan", scratch, tier_key)],
+        _TIER_PROFILES[("ned-kelly-100m", scratch, tier_key)],
     )
     setup_hrs = 0.25 if not scratch else 0.60
 
@@ -502,15 +502,15 @@ def build_tokeniser_stats(
 
 def teach_target_for_class(class_slug: str) -> tuple[int, float, float]:
     """Return `(accepted_tokens, hours_on_1x_h100, cost_usd)` for teaching one vertical in `class_slug`."""
-    tok, hrs = _TEACH_TOKENS_BY_CLASS.get(class_slug, _TEACH_TOKENS_BY_CLASS["edith-cowan"])
+    tok, hrs = _TEACH_TOKENS_BY_CLASS.get(class_slug, _TEACH_TOKENS_BY_CLASS["ned-kelly-100m"])
     return tok, round(hrs, 1), round(hrs * _TEACH_H100_DPH, 2)
 
 
 def finetune_tokens_for_base(class_slug: str, base_id: str | None) -> int:
     """Return fine-tune token budget for `(class_slug, base_id)` — RLVR sprint bases run a compact 250M-token sprint."""
-    ft_toks, _ = _CLASS_TOKENS.get(class_slug, _CLASS_TOKENS["edith-cowan"])
+    ft_toks, _ = _CLASS_TOKENS.get(class_slug, _CLASS_TOKENS["ned-kelly-100m"])
     bid = str(base_id or "").strip().lower()
-    if bid and "rlvr" in bid and class_slug == "edith-cowan":
+    if bid and "rlvr" in bid and class_slug == "ned-kelly-100m":
         return 250_000_000
     return ft_toks
 
@@ -750,7 +750,7 @@ def quote_teaching_leg(
 def tier_hardware(class_slug: str, *, scratch: bool, compute_tier: str) -> tuple[str, int]:
     """Return `(gpu, cards)` for `(class_slug, scratch, compute_tier)`."""
     t = normalise_compute_tier(compute_tier)
-    prof = _TIER_PROFILES.get((class_slug, scratch, t)) or _TIER_PROFILES[("edith-cowan", scratch, t)]
+    prof = _TIER_PROFILES.get((class_slug, scratch, t)) or _TIER_PROFILES[("ned-kelly-100m", scratch, t)]
     return prof[0], prof[1]
 
 
@@ -767,7 +767,7 @@ def build_quotes(
 ) -> dict[str, Any]:
     """Build teaching-leg breakdown + 3 time-vs-cost training quotes (`economy`, `balanced`, `fast`)."""
     tier_key = normalise_compute_tier(selected_tier)
-    _, sc_toks = _CLASS_TOKENS.get(class_slug, _CLASS_TOKENS["edith-cowan"])
+    _, sc_toks = _CLASS_TOKENS.get(class_slug, _CLASS_TOKENS["ned-kelly-100m"])
     train_tokens = sc_toks if scratch else finetune_tokens_for_base(class_slug, base_id)
     tok_mult = tokeniser_speed_multiplier(class_slug, tokeniser_preset)
 
@@ -779,7 +779,7 @@ def build_quotes(
     for t_id in COMPUTE_TIERS:
         gpu, cards, offer_type, dph, base_tok_s = _TIER_PROFILES.get(
             (class_slug, scratch, t_id),
-            _TIER_PROFILES[("edith-cowan", scratch, t_id)],
+            _TIER_PROFILES[("ned-kelly-100m", scratch, t_id)],
         )
         tok_s = max(1.0, round(base_tok_s * tok_mult))
         setup_hrs = 0.25 if not scratch else 0.60

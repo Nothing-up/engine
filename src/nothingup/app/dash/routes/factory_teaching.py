@@ -318,7 +318,7 @@ def post_factory_teaching_vertical(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "General Core lessons are already in the Library for free — enter a custom domain name to train a bespoke teaching leg."}
 
     mc_raw = str(body.get("model_class") or "edge").strip().lower()
-    class_slug = spec_compose.MODEL_CLASS_TO_SHIP_CLASS.get(mc_raw, "edith-cowan")
+    class_slug = spec_compose.MODEL_CLASS_TO_SHIP_CLASS.get(mc_raw, "ned-kelly-100m")
     lic_raw = str(body.get("licence") or "commercial").strip().lower()
     posture = "commercial_attributed" if lic_raw == "commercial" else "non_commercial"
 
@@ -371,10 +371,10 @@ def post_factory_teaching_vertical(body: dict[str, Any]) -> dict[str, Any]:
             },
         }
 
-    student_size_map = {"edith-cowan": "70m", "fred-emery": "500m", "on-premise-1b": "1b", "cloud-3b": "3b"}
-    size_str = student_size_map.get(class_slug, "70m")
+    student_size_map = {"ned-kelly-100m": "100m", "fred-emery": "500m", "on-premise-1b": "1b", "cloud-3b": "3b"}
+    size_str = student_size_map.get(class_slug, "100m")
     try:
-        st = _teaching_student({"class_id": class_slug if class_slug in ("edith-cowan", "fred-emery") else None, "size": size_str})
+        st = _teaching_student({"class_id": class_slug if class_slug in ("ned-kelly-100m", "fred-emery") else None, "size": size_str})
         seed_jsonl = _harvest_vertical_seed_jsonl(v_key, other_note or None)
         pack_label = f"vert-{v_key}" if v_key != "other" else f"vert-other-{re.sub(r'[^a-z0-9]+', '-', other_note.lower()).strip('-')[:24]}"
         pack = teaching_jobs.add_pack(

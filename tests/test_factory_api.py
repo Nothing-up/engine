@@ -96,7 +96,7 @@ def test_inspect_pretraining_spec(client: FactoryClient) -> None:
 
 
 def test_experiment_plan_and_persistence(client: FactoryClient) -> None:
-    res = client.plan_experiment(axis="hull", ship="edith-70m", tokens="2B", cap_usd=5.0, save=True)
+    res = client.plan_experiment(axis="hull", ship="ned-100m", tokens="2B", cap_usd=5.0, save=True)
     assert res["ok"] is True
     assert res["plan"]["axis"] == "hull"
     assert "nothingup experiment" in res["plan"]["command"]

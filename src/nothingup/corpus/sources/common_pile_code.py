@@ -1,6 +1,6 @@
 """Common Pile's Stack v2 Edu: educational code under permissive licences, the text held inline (9 December 2026)
 
-Justin, 9 December ("Yes, fetch those"): code is the one gap in Edith's Base B, and the Stack-Edu gather (stack_edu.py)
+Justin, 9 December ("Yes, fetch those"): code was the gap in the commercial Base B corpus, and the Stack-Edu gather (stack_edu.py)
 stalled because it fetches every file from Software Heritage one at a time. Common Pile's `stackv2_edu_filtered` is
 the same Stack-Edu selection (files a classifier scored as teaching code), kept only where the file's licence is
 permissive, with the text in the shard. A file is read when its licence type is permissive, it is not generated or

@@ -1,7 +1,7 @@
 {
-  "edith-cowan": {
-    "shipSlug": "edith-cowan",
-    "shipSize": "70m",
+  "ned-kelly-100m": {
+    "shipSlug": "ned-kelly-100m",
+    "shipSize": "100m",
     "stageCtx": [
       2048,
       4096,

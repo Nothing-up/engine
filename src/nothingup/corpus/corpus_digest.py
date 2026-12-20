@@ -101,7 +101,7 @@ RIGHTS_BY_SOURCE = {
     "tool-bun": "mit",
     "tool-vite": "mit",
     "tool-astro": "mit",
-    # the devices Edith is to run on (28 November, thorp/sources/tool_corpus.py): each source's own licence
+    # target edge devices (28 November, thorp/sources/tool_corpus.py): each source's own licence
     "tool-transformers-js": "apache-2.0",
     "tool-litert": "apache-2.0",
     "tool-android": "cc-by-2.5",

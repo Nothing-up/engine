@@ -1,6 +1,6 @@
 """People talking, from Common Pile: Ubuntu IRC, Stack Exchange threads and GitHub issues (8 December).
 
-Justin, 8 December: "I need conversation to be at least 10% for Edith B", and for the 1B "plan for having enough content
+Justin, 8 December: conversation share >= 10% across the commercial corpus, and for the 1B "plan for having enough content
 across the board"; human-written only ("nah I don't want anything built with llama or built with qwen"). These three
 Common Pile subsets are the large pools of people talking to one another under open terms:
 

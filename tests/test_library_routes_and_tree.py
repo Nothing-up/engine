@@ -127,7 +127,7 @@ def test_subject_classifier_places_textbooks_and_local_lessons():
         ("U.S. History", "OpenStax", "openstax-ushist", "knowledge/history/the-americas"),
         ("Australian History: Colonial Foundations", "ACARA", "acara-hist", "knowledge/history/australias-past"),
         ("ROS 2 Autonomous Navigation", "Lab", "local-ros2-01", "skills/robotics-and-machines/builders-questions"),
-        ("Who she is: Edith Cowan", "Nothing Up", "au-identity-01", "character/who-she-is/identity"),
+        ("Who she is: Ned Kelly", "Nothing Up", "au-identity-01", "character/who-she-is/identity"),
         ("Chat lessons: everyday talk", "Nothing Up", "local-chat-01", "conversation/everyday-talk/chat-lessons"),
         ("Population Health for Nurses (OpenStax)", "OpenStax", "kno-openstax-population-health-001", "knowledge/science-and-health/medicine-and-health"),
         ("College Success (OpenStax)", "OpenStax", "kno-openstax-college-success-001", "knowledge/society-law-culture/education-and-work"),

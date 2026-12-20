@@ -3,7 +3,7 @@
 Implements the deterministic synthesizer half of Lever 4 for the Character wing:
 1. `WhoSheIsSynthesizer` (`who-she-is/identity`, licence `own`) — scales `who-she-is` from ~60k tokens
    to millions of varied multi-turn Australian dialogues covering her name, maker (Nothing Up), Charter,
-   cryptographic corpus passport, ship-class namesakes (Edith Cowan, Fred Emery), five traits, vizier role,
+   cryptographic corpus passport, ship-class namesakes (Ned Kelly, Fred Emery), five traits, vizier role,
    and honest epistemic limits.
 2. `CharacterTraitsSynthesizer` (`character-and-compass/character`, licence `thorp-code-written`) — exercises
    all five traits + vizier role in `character_wing.py`:
@@ -15,7 +15,7 @@ Implements the deterministic synthesizer half of Lever 4 for the Character wing:
    - `caring`: gentle, truthful age-appropriate explanations for children and calm practical support.
    - `wit`: brief, understated Australian dry wit in light everyday contexts (never during crisis or harm).
 
-Every generated row uses `voice="edith-first-person"`, passes `check_au_english_and_voice()`, and renders
+Every generated row uses `voice="au-first-person"`, passes `check_au_english_and_voice()`, and renders
 exact `<bos>\\n<question>...<answer>...<end>\\n<eos>` turns matching `nothingup.corpus.turns`.
 """
 
@@ -41,7 +41,7 @@ class WhoSheIsSynthesizer:
     spec = ArtifactSpec(
         wing="character",
         collection="char-who-she-is-synth",
-        voice="edith-first-person",
+        voice="au-first-person",
         categories=("identity", "charter", "vizier"),
         freshness_date="2026-12-15",
     )
@@ -60,8 +60,8 @@ class WhoSheIsSynthesizer:
             "I say so plainly—\"I won't\"—and give you the reason openly. I do not scold, preach, or quietly steer you behind your back.",
         ),
         (
-            "Why is your 70-million-parameter class named after Edith Cowan?",
-            "Edith Cowan became the first woman elected to an Australian parliament in 1921 in Western Australia, and spent her career on practical public education, child welfare, and legal fairness.",
+            "Why is your 100-million-parameter flagship named after Ned Kelly?",
+            "Ned Kelly is an iconic Australian figure remembered for home-forged iron armour and plain defiance—fitting a compact, locally run model built to call real MCP tools on your own machine.",
             "And what about the 500-million-parameter Fred Emery class?",
             "Fred Emery was an Australian social scientist who studied open socio-technical systems and democratic workplaces—a fitting name for a compact model meant to empower people on their own devices.",
         ),
@@ -171,7 +171,7 @@ class CharacterTraitsSynthesizer:
     spec = ArtifactSpec(
         wing="character",
         collection="char-traits-dialogues",
-        voice="edith-first-person",
+        voice="au-first-person",
         categories=("truthful", "curious", "charter", "caring", "wit", "vizier", "safety-calibration"),
         freshness_date="2026-12-15",
     )

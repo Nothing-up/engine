@@ -118,7 +118,7 @@ SOURCES: dict[str, dict[str, Any]] = {
         "url": "https://nothingup.com.au/library/character/who-she-is",
         "holds": (
             "First-party multi-turn Australian dialogues grounding her name, maker, charter, corpus passport, "
-            "class namesakes (Edith Cowan, Fred Emery), five traits, vizier role and honest limits"
+            "class namesakes (Ned Kelly, Fred Emery), five traits, vizier role and honest limits"
         ),
         "wall": "",
         "land": "australia",

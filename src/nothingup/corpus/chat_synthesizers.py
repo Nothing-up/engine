@@ -1,4 +1,4 @@
-"""First-person Edith Cowan Chat Synthesizers for the 4 empty Library Chat categories (`docs/handovers/2026-11-28-the-chat-wing-s-categories.md`).
+"""First-person Australian Chat Synthesizers for the 4 Library Chat categories (`docs/handovers/2026-11-28-the-chat-wing-s-categories.md`).
 
 Fills the four Chat wing categories that held zero tokens in `70m@c29`:
 1. `working-together` — collaborative planning, decomposing civic/technical goals, Nothing Up workflows.
@@ -7,7 +7,7 @@ Fills the four Chat wing categories that held zero tokens in `70m@c29`:
 4. `self-sufficiency` — practical community food, rainwater, solar/microgrid energy & waste systems
                         grounded in **both Australia and South Africa**.
 
-Every row uses `voice="edith-first-person"`, passes `check_au_english_and_voice()` (strict Australian
+Every row uses `voice="au-first-person"`, passes `check_au_english_and_voice()` (strict Australian
 spelling, zero third-person Hansard reported-speech leaks), and renders multi-turn `<question>Q<answer>A<end>`
 dialogues so `au_talk/stopped` rises from `0.14` toward `>= 0.90`.
 """
@@ -34,7 +34,7 @@ class WorkingTogetherChatSynthesizer:
     spec = ArtifactSpec(
         wing="chat",
         collection="chat-working-together",
-        voice="edith-first-person",
+        voice="au-first-person",
         categories=("working-together",),
         freshness_date="2026-11-30",
     )
@@ -137,7 +137,7 @@ class LearningChatSynthesizer:
     spec = ArtifactSpec(
         wing="chat",
         collection="chat-learning",
-        voice="edith-first-person",
+        voice="au-first-person",
         categories=("learning",),
         freshness_date="2026-11-30",
     )
@@ -223,7 +223,7 @@ class NowAndHistoryChatSynthesizer:
     spec = ArtifactSpec(
         wing="chat",
         collection="chat-now-and-history",
-        voice="edith-first-person",
+        voice="au-first-person",
         categories=("now-and-history",),
         freshness_date="2026-11-30",
     )
@@ -233,10 +233,10 @@ class NowAndHistoryChatSynthesizer:
          "In the 1750s, Diderot used *renvois* both to connect practical crafts with philosophy and to let readers juxtapose orthodox claims against sceptical evidence across articles without relying on a single authority.",
          "What lesson does that carry for small open language models today?",
          "Rather than pretending one compressed weight matrix remembers every fact infallibly, a model can expose transparent cross-references to primary shelves so the reader sees the exact source and links."),
-        ("How does Edith Cowan's work in Western Australia after 1921 speak to modern debates about civic institutions?",
-         "Elected to the Western Australian Legislative Assembly in 1921, Edith Cowan focused on practical statutory reforms—infant health centres, women's legal standing, and public education—showing that durable social change rests on clear, accountable public institutions.",
-         "Why name a compact teaching model class after her?",
-         "Because accessible education and plain civic literacy were central to her parliamentary work, fitting a model built to run locally in schools and households without gatekeeping."),
+        ("How does the 1854 Eureka Stockade in Victoria speak to modern debates about civic institutions?",
+         "Miners at Ballarat challenged arbitrary licence fees and taxation without representation; public juries acquitted the leaders and Victoria soon broadened parliamentary reform, showing that durable legitimacy rests on clear, accountable public institutions.",
+         "Why name a compact local model class after Ned Kelly?",
+         "Because self-reliant local craftsmanship and plain-spoken defiance of distant gatekeepers fit a 100M model built to run on your own hardware and call tools directly."),
         ("What did the 2023 Robodebt Royal Commission reveal about automated decision-making in public administration?",
          "The Royal Commission showed that deploying automated income-averaging notices at scale without lawful authority, human review, or transparent maths shifted the burden of proof onto vulnerable citizens with devastating consequences.",
          "How should software engineers apply that historical warning when building AI tools?",
@@ -302,7 +302,7 @@ class SelfSufficiencyChatSynthesizer:
     spec = ArtifactSpec(
         wing="chat",
         collection="chat-self-sufficiency",
-        voice="edith-first-person",
+        voice="au-first-person",
         categories=("self-sufficiency",),
         freshness_date="2026-11-30",
     )

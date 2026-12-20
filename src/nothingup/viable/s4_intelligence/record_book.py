@@ -1,7 +1,7 @@
 """The Nothing Up record book: one record, MCP tool calling, attempted by Ned Kelly 100M.
 
 18 December 2026, Justin: "The only record we care about is tool calling and specifically MCP tool calling", and the
-leaderboard drops Ned Kelly 7m, Edith Cowan and Fred Emery. Before that the book held five records (16 November to
+leaderboard drops retired ship classes. Before that the book held five records (16 November to
 18 December): smallest tool caller, speaks Australian, smallest reasoner, child safe and transparent on evil. They are
 in this file's history; the models that attempted them keep their own pages.
 

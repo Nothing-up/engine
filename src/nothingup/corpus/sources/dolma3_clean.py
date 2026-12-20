@@ -1,6 +1,6 @@
 """Dolma 3's cool-down sets with the 37 industry tests' items taken out, a piece at a time (11 December 2026).
 
-Decision 607 (Justin, 11 December: "Yes, include them"): Edith Cowan 70m Base B's cool-down, the last 16B of her
+Decision 607 (Justin, 11 December: "Yes, include them"): cool-down mixtures read the best text we hold,
 80B tokens, reads the best text we hold, Apache-written sets included, and every cool-down list passes the leak filter
 against the 37 industry tests before it is sharded.
 

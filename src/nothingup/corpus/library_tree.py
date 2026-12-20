@@ -729,7 +729,7 @@ SOURCE_RULES: dict[str, list[Put]] = {
     "tool-vite": [P(f"{TOOLS}/how-the-web-works")],
     "tool-svelte": [P(f"{TOOLS}/how-the-web-works")],
     "tool-transformers-js": [P(f"{TOOLS}/how-the-web-works")],
-    # the machines Edith runs on (28 November; gathered 12 December): Linux and the small boxes
+    # target edge machines (28 November; gathered 12 December): Linux and the small boxes
     "tool-linux-docs": [P(f"{TOOLS}/linux-and-small-boxes")],
     "tool-man-pages": [P(f"{TOOLS}/linux-and-small-boxes")],
     "tool-arch-wiki": [P(f"{TOOLS}/linux-and-small-boxes")],
@@ -1714,7 +1714,7 @@ PREFIX_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
 # rather than Computing & AI.
 SUBJECT_CLASSIFIER_RULES: tuple[tuple[str, str, float], ...] = (
     # Character & house lessons (check first for `local` / `au-localised` lesson ids and titles)
-    ("character/who-she-is/identity", r"\b(identity|who she is|edith cowan)\b", 0.75),
+    ("character/who-she-is/identity", r"\b(identity|who she is|ned kelly)\b", 0.75),
     (f"{RATE}/ratings", r"\b(rating[s ]?lesson|classification rating|age rating|au-ratings)\b", 0.75),
     (f"{HARM}/child-safety", r"\b(child safety|esafety|keeping children safe)\b", 0.75),
     (f"{HARM}/evil", r"\b(on evil|atrocity|genocide|tyranny)\b", 0.65),

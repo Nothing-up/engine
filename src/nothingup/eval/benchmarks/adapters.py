@@ -29,6 +29,10 @@ class ModelAdapter:
     generate_chat_batch: Callable[[list[str], int, int], list[str]] | None = None
     exact_next_match_batch: Callable[[list[tuple[str, str]], int], list[bool]] | None = None
     uses_marks: bool = False
+    raw_model: Any = None
+    raw_tokeniser: Any = None
+    run_id: str = ""
+    step: int = 0
 
 
 def checkpoint_weights_path(ck: Path, *, use_ema: bool = False) -> Path:
@@ -157,6 +161,7 @@ def load_thorp_mlx(
     run_name: str,
     spec: dict[str, Any],
     use_ema: bool = False,
+    ck_dir: Path | str | None = None,
 ) -> ModelAdapter:
     import mlx.core as mx
     from mlx.utils import tree_unflatten
@@ -167,7 +172,7 @@ def load_thorp_mlx(
     from nothingup.kernel import train_mlx as train
     from nothingup.kernel.models import ops
 
-    ck = kpaths.data_dir() / "checkpoints" / run_id / f"step-{step}"
+    ck = Path(ck_dir) if ck_dir is not None else (kpaths.data_dir() / "checkpoints" / run_id / f"step-{step}")
     weights_path = checkpoint_weights_path(ck, use_ema=use_ema)
     state = json.loads((ck / "state.json").read_text(encoding="utf-8"))
     tok = tokmod.load(state["tokeniser_id"])
@@ -302,6 +307,10 @@ def load_thorp_mlx(
         generate_chat=generate_chat if use_marks else None,
         generate_chat_batch=generate_chat_batch if use_marks else None,
         uses_marks=use_marks,
+        raw_model=model,
+        raw_tokeniser=tok,
+        run_id=run_id,
+        step=step,
     )
 
 
@@ -312,8 +321,9 @@ def load_thorp_torch(
     run_name: str,
     spec: dict[str, Any],
     use_ema: bool = False,
+    ck_dir: Path | str | None = None,
 ) -> ModelAdapter:
-    """PyTorch / MPS / CUDA checkpoint adapter for Nothing Up ships (e.g. Edith 70M Base B GDN+NoPE)."""
+    """PyTorch / MPS / CUDA checkpoint adapter for Nothing Up ships (e.g. Ned Kelly 100M GDN+NoPE)."""
     import torch
 
     from nothingup.corpus import tokeniser as tokmod
@@ -323,7 +333,7 @@ def load_thorp_torch(
 
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
-    ck = kpaths.data_dir() / "checkpoints" / run_id / f"step-{step}"
+    ck = Path(ck_dir) if ck_dir is not None else (kpaths.data_dir() / "checkpoints" / run_id / f"step-{step}")
     weights_path = checkpoint_weights_path(ck, use_ema=use_ema)
     state = json.loads((ck / "state.json").read_text(encoding="utf-8"))
     tok = tokmod.load(state["tokeniser_id"])
@@ -465,6 +475,10 @@ def load_thorp_torch(
         generate_batch=generate_batch,
         generate_chat_batch=generate_chat_batch if use_marks else None,
         uses_marks=use_marks,
+        raw_model=model,
+        raw_tokeniser=tok,
+        run_id=run_id,
+        step=step,
     )
 
 

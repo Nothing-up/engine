@@ -433,18 +433,18 @@ def _build_screen_arm_spec(screen_id: str, arm: dict[str, Any]) -> dict[str, Any
 
     if spec is None:
         spec = {
-            "name": f"70m@c29-{arm_key}-{screen_id[-6:]}",
-            "ship": "Edith Cowan (70M)",
-            "experiment": f"Edith Cowan 70M 3-arm fixed-cost hull screen ({screen_id})",
+            "name": f"100m@c6-{arm_key}-{screen_id[-6:]}",
+            "ship": "Ned Kelly (100M)",
+            "experiment": f"Ned Kelly 100M 3-arm fixed-cost hull screen ({screen_id})",
             "chartered": {
-                "size": "70m",
-                "version": 29,
+                "size": "100m",
+                "version": 6,
                 "arm": arm_key,
                 "seed": 1,
-                "model": "edith-cowan",
+                "model": "ned-kelly",
                 "base": "base-b",
                 "kind": "hull_experiment",
-                "note": f"Edith Cowan (70M) 3-arm fixed-cost hull screen ({screen_id})",
+                "note": f"Ned Kelly (100M) 3-arm fixed-cost hull screen ({screen_id})",
             },
             "seed": 1,
             "data": {
@@ -821,7 +821,7 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
 
     quote_usd = float(body.get("quote_usd") or 4.20)
     hard_cap_usd = float(body.get("hard_cap_usd") or 5.00)
-    ship = str(body.get("ship") or "edith-70m")
+    ship = str(body.get("ship") or "ned-100m")
     target_tokens = _parse_tokens_label(body.get("tokens_per_arm"), default=_SCREEN_TARGET_TOKENS)
     seed = int(body.get("seed") or 42)
     screen_id = f"screen-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
@@ -1407,7 +1407,7 @@ def api_factory_hull_screen_status(screen_id: str = "") -> dict[str, Any]:
     return {
         "has_screen": True,
         "screen_id": manifest.get("screen_id"),
-        "ship": manifest.get("ship") or "edith-70m",
+        "ship": manifest.get("ship") or "ned-100m",
         "launched_at": manifest.get("launched_at"),
         "quote_usd": float(manifest.get("quote_usd") or 4.20),
         "hard_cap_usd": float(manifest.get("hard_cap_usd") or 5.00),

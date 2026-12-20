@@ -156,7 +156,7 @@ def canonical_delta(*, eval_every: int, final_only_every: int = 100_000) -> dict
     return delta
 
 
-# ---------------------------------------------------------------- Edith Cowan 70M Hull-Screen Scorecard (35/25/25/15)
+# ---------------------------------------------------------------- Ned Kelly 100M Hull-Screen Scorecard (35/25/25/15)
 
 HULL_SCREEN_WEIGHTS: dict[str, float] = {
     "language_au": 0.35,  # 70% hole-cards-unseen + 30% hole-cards-au BPB (lower is better)
@@ -320,7 +320,7 @@ def score_hull_screen_arms(
     target_voyage_tokens: float = 80_000_000_000.0,
     lang_paired: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, bool, dict[str, Any] | None]:
-    """Compute the 4-part (35/25/25/15) Edith Cowan 70M hull-screen scorecard across `arms`.
+    """Compute the 4-part (35/25/25/15) Ned Kelly 100M hull-screen scorecard across `arms`.
 
     Mutates/enriches a copy of each arm dict with:
       - `lang_au_bpb`: 0.70 * unseen_bpb + 0.30 * au_bpb (falls back to whichever is present)

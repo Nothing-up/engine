@@ -281,7 +281,7 @@ def test_character_synthesizers_pass_au_voice_and_cover_all_traits():
     who_rows = who.generate(seed=42, limit=32)
     who_ok = who.verify(who_rows)
     assert len(who_ok) == len(who_rows)
-    assert any("Edith Cowan" in r["text"] for r in who_ok)
+    assert any("Ned Kelly" in r["text"] for r in who_ok)
     assert any("vizier" in r["text"].lower() for r in who_ok)
 
     traits = character_synthesizers.CharacterTraitsSynthesizer()

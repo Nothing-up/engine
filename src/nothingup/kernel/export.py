@@ -627,7 +627,7 @@ print(tok.decode(out[0], skip_special_tokens=False))
 ## What It Does — and What It Does Not
 
 - **Built for:** Fast, local/browser tool calling across Nothing Up’s Tool Ontology v2 (`browser.js`, `browser.renvois`, `browser.lookup`, `browser.read_page`, `internet.news`), delegating calculation and encyclopaedic lookup to tools rather than memorising facts in 7M weights, plus Australian classification rating & declining.
-- **Not built for:** General encyclopaedic trivia from memory (at 7M parameters, zero-shot ARC is near chance), long-form creative writing, or native internal chain-of-thought reasoning (for native reasoning and child-safety education, see **Edith Cowan 70M** on [nothingup.org/leaderboard](https://nothingup.org/leaderboard)).
+- **Not built for:** General encyclopaedic trivia from memory (at 7M parameters, zero-shot ARC is near chance), long-form creative writing, or native internal chain-of-thought reasoning (see **Ned Kelly 100M** on [nothingup.org/leaderboard](https://nothingup.org/leaderboard)).
 
 ## Licensing
 
@@ -649,7 +649,7 @@ def export_hf_ned_kelly(
     run_name: str = "",
     run_id: str = "",
 ) -> Path:
-    """Export a Ned Kelly / Edith Cowan hybrid parallel Attention + Mamba-2 checkpoint to Hugging Face Transformers.
+    """Export a Ned Kelly hybrid parallel Attention + Mamba-2 checkpoint to Hugging Face Transformers.
 
     Writes `config.json` (with `auto_map`), standalone `configuration_ned_kelly.py` and `modeling_ned_kelly.py`,
     `model.safetensors`, `generation_config.json`, `chat_template.jinja`, tokenizer files, `LICENSE`, `NOTICE.md`,

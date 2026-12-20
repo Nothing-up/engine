@@ -1,7 +1,7 @@
 """Ship classes and their bases, read from `fleet.models` / `fleet.ship_bases` (classes folded into models).
 
 Nothing Up's canonical fleet spine:
-  - `fleet.models` rows of kind 'ship': `ned-kelly-400k`, `ned-kelly-7m`, `edith-cowan`, `fred-emery`.
+  - `fleet.models` rows of kind 'ship': `ned-kelly-100m`, `ned-kelly-7m`, `ned-kelly-400k`, `fred-emery`.
   - `fleet.ship_bases`: frozen pretrained bases per `(class_id, licence_track)` (`'research'` vs `'commercial'`),
     carrying validated FKs to `library.tokenisers`, `fleet.run_specs`, and `fleet.runs`.
 """
@@ -42,7 +42,8 @@ LEGACY_CLASS_ALIASES: dict[str, str] = {
     "ned-kelly": "ned-kelly-7m",
     "ned-7m": "ned-kelly-7m",
     "ned-400k": "ned-kelly-400k",
-    "edith-70m": "edith-cowan",
+    "ned-100m": "ned-kelly-100m",
+    "100m": "ned-kelly-100m",
     "emery-300m": "fred-emery",  # retired 10 December (decision 605): old links still resolve
     "emery-500m": "fred-emery",
 }

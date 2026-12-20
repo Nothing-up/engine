@@ -47,7 +47,7 @@ def _is_pg_configured() -> bool:
 def build_experiment_plan(
     *,
     axis: str = "hull",
-    ship: str = "edith-70m",
+    ship: str = "ned-100m",
     tokens: str = "2B",
     cap_usd: float = 5.0,
     seed: int = 42,
@@ -251,7 +251,7 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
         body = await request.json() if await request.body() else {}
         plan = build_experiment_plan(
             axis=str(body.get("axis") or "hull"),
-            ship=str(body.get("ship") or "edith-70m"),
+            ship=str(body.get("ship") or "ned-100m"),
             tokens=str(body.get("tokens") or "2B"),
             cap_usd=float(body.get("cap_usd", 5.0)),
             seed=int(body.get("seed", 42)),
@@ -270,7 +270,7 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
     @app.post("/api/factory/openshell-policy")
     async def api_factory_openshell_policy(request: Request) -> dict[str, Any]:
         body = await request.json() if await request.body() else {}
-        model = str(body.get("model") or "edith-70m").strip() or "edith-70m"
+        model = str(body.get("model") or "ned-100m").strip() or "ned-100m"
         posture = str(body.get("posture") or "airgapped").strip() or "airgapped"
         return {
             "ok": True,

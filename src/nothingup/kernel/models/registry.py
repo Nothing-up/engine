@@ -73,7 +73,7 @@ PRESETS: dict[str, dict] = {
     # "70m" sits before "50m", as "7m" does before "9m": the two are one size (thorp/models/sizes.py). It is the hull
     # the size sails from charter version 22: 66,640,960 with its Mamba branch and a tied 16,384-piece table (26 November)
     "70m": dict(layers=8, width=640, heads=8),
-    "50m": dict(layers=32, width=320, heads=8),  # 39,978,880 against the class's 40,462,592 (99%); the teacher, Edith Cowan (25 November)
+    "50m": dict(layers=32, width=320, heads=8),  # 39,978,880 against the class's 40,462,592 (99%)
     # 125m is retired (21 November, the ladder is 400k/7m/50m/0.5B; Ned Kelly finishes at 7m). It was the Ned Kelly
     # flagship (19 November): 16 x 768, twelve heads of 64 sharing four K/V heads, a SwiGLU of 2,048 and a tied
     # 32,768-piece vocabulary is 125,856,512. It stays here so its specs and bases still render their own shapes.

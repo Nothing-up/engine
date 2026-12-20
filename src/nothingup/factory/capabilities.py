@@ -115,7 +115,7 @@ EXPERIMENT_AXES: dict[str, dict[str, Any]] = {
 
 SHIP_CLASSES: list[dict[str, Any]] = [
     {"id": "ned-7m", "label": "Ned Kelly 7M", "params_m": 7, "tier": "local"},
-    {"id": "edith-70m", "label": "Edith Cowan 70M", "params_m": 70, "tier": "edge"},
+    {"id": "ned-100m", "label": "Ned Kelly 100M", "params_m": 100, "tier": "edge"},
     {"id": "emery-500m", "label": "Fred Emery 500M", "params_m": 500, "tier": "mobile", "aliases": ["emery-300m"]},
     {"id": "onprem-1b", "label": "On-Premise 1B", "params_m": 1000, "tier": "on-premise"},
 ]
@@ -139,7 +139,7 @@ OPENSHELL_POSTURES: dict[str, dict[str, Any]] = {
 }
 
 
-def render_openshell_policy_yaml(model: str = "edith-70m", posture: str = "airgapped") -> str:
+def render_openshell_policy_yaml(model: str = "ned-100m", posture: str = "airgapped") -> str:
     """Render canonical NVIDIA OpenShell `SandboxPolicy` YAML (shared by Web, Desktop, and TUI)."""
     meta = OPENSHELL_POSTURES.get(posture, OPENSHELL_POSTURES["airgapped"])
     egress = meta["egress"]

@@ -15,7 +15,7 @@ from nothingup.factory import public_pg_queries as q
 from nothingup.viable import canary
 from nothingup.viable.s4_intelligence import record_book
 
-RETIRED_NAMES = ("7m", "400k", "Edith", "Fred Emery")
+RETIRED_NAMES = ("7m", "400k", "Fred Emery")
 
 
 def test_the_book_holds_one_record_and_it_is_mcp_tool_calling() -> None:
@@ -89,9 +89,9 @@ BENCHES = [{"key": k, "name": k, "publisher": p, "category": "tool_calling", "pr
             "version": "", "description": ""} for k, p in
            (("bfcl-v4", "UC Berkeley (Gorilla)"), ("tools-legacy", "Nothing Up"))]  # fmt: skip
 MODELS = [{"model_key": k, "kind": kind, "name": k, "org": "", "params_m": 90.0} for k, kind in (
-    ("nothing-up/edith-cowan", "ship"), ("nothing-up/fred-emery", "ship"), ("nothing-up/ned-kelly-7m", "ship"),
+    ("nothing-up/legacy-ship", "ship"), ("nothing-up/fred-emery", "ship"), ("nothing-up/ned-kelly-7m", "ship"),
     ("outside:a", "outside"), ("outside:b", "outside"), ("outside:c", "outside"))]  # fmt: skip
-SCORES = [_row("bfcl-v4", "nothing-up/edith-cowan", 0.9, "ship"), _row("bfcl-v4", "outside:a", 0.3),
+SCORES = [_row("bfcl-v4", "nothing-up/legacy-ship", 0.9, "ship"), _row("bfcl-v4", "outside:a", 0.3),
           _row("bfcl-v4", "outside:b", 0.3), _row("bfcl-v4", "outside:c", 0.1), _row("tools-legacy", "outside:a", 0.5)]  # fmt: skip
 
 
@@ -101,7 +101,7 @@ class _Session:
         if "fleet.scores" in s:
             live = params["m"] == "live_simple"
             self.rows = [{"model_key": k, "variant_key": f"{k}@base", "value": 0.4, "se": None, "n": 15, "read_at": None}
-                         for k in ("outside:a", "nothing-up/edith-cowan")] if live else []  # fmt: skip
+                         for k in ("outside:a", "nothing-up/legacy-ship")] if live else []  # fmt: skip
         else:
             self.rows = next(v for k, v in {"fleet.benchmarks": BENCHES, "fleet.model_variants": [], "fleet.models": MODELS,
                                             "fleet.leaderboard": SCORES}.items() if k in s)  # fmt: skip

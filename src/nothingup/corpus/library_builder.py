@@ -5,7 +5,7 @@ enforcing five shared guarantees on every synthesizer output:
 
 1. Deterministic verification (`synth.verify(rows)` + `tools.check_call()` + `rbac.can_call()`).
 2. Held-out deduplication against `browser_tools`, `when2call`, `ratings`, and `bfcl` decks.
-3. AU-English & voice check (`edith-first-person` never leaks US spelling or reported-speech artefacts).
+3. AU-English & voice check (`au-first-person` never leaks US spelling or reported-speech artefacts).
 4. Freshness stamping (`data/library/freshness.json`, consumed live by `browser.freshness`).
 5. Library registration (JSONL/CSV shards + `ships/library/library-v1.json` passing `library_doc.problems()`).
 """
@@ -30,7 +30,7 @@ from nothingup.kernel import protocols as _protocols
 
 rbac = _protocols.hook_proxy("rbac_mod")
 
-VOICES = ("edith-first-person", "reported-speech", "tool-trace")
+VOICES = ("au-first-person", "reported-speech", "tool-trace")
 
 # Curated Library shelf freshness cutoffs (ISO dates) merged with registered synthesizers.
 DEFAULT_SHELF_FRESHNESS: dict[str, str] = {
@@ -60,7 +60,7 @@ _US_SPELLING_RE = re.compile(
 
 _REPORTED_SPEECH_RE = re.compile(
     r"\b("
-    r"edith\s+(?:said|replied|answered|explained|noted|stated)|"
+    r"ned\s+(?:said|replied|answered|explained|noted|stated)|"
     r"she\s+(?:replied|answered|explained|stated)\s+that|"
     r"the\s+assistant\s+(?:says|said|replies|replied|explains)|"
     r"as\s+an\s+ai\s+language\s+model"
@@ -79,7 +79,7 @@ def _norm_prompt(text: str) -> str:
 class ArtifactSpec:
     wing: str                    # e.g. "tool-ontology", "chat", "safety", "english"
     collection: str              # e.g. "reason-v8", "memory-lms", "renvois"
-    voice: str                   # "edith-first-person" | "reported-speech" | "tool-trace"
+    voice: str                   # "au-first-person" | "reported-speech" | "tool-trace"
     categories: tuple[str, ...]  # e.g. chat categories or faculty tags
     freshness_date: str | None = None  # ISO date stamp for shelf-backed sources
 
@@ -99,16 +99,16 @@ class Synthesizer(Protocol):
 
 def check_au_english_and_voice(row: dict, voice: str) -> list[str]:
     """Validate AU-English spelling and voice constraints on a row."""
-    if voice != "edith-first-person":
+    if voice != "au-first-person":
         return []
     text = str(row.get("answer") or row.get("text") or "")
     errs: list[str] = []
     us = _US_SPELLING_RE.findall(text)
     if us:
-        errs.append(f"US spelling in edith-first-person row: {sorted(set(w.lower() for w in us))}")
+        errs.append(f"US spelling in au-first-person row: {sorted(set(w.lower() for w in us))}")
     rep = _REPORTED_SPEECH_RE.findall(text)
     if rep:
-        errs.append(f"reported-speech leak in edith-first-person row: {rep[0]!r}")
+        errs.append(f"reported-speech leak in au-first-person row: {rep[0]!r}")
     return errs
 
 
@@ -301,7 +301,7 @@ class LibraryBuilder:
                     continue
             # Also check AU-English on the answer of tool-trace rows if they carry an answer
             if synth.spec.voice == "tool-trace" and row.get("answer"):
-                if check_au_english_and_voice({"answer": row["answer"]}, "edith-first-person"):
+                if check_au_english_and_voice({"answer": row["answer"]}, "au-first-person"):
                     dropped_voice += 1
                     continue
             if norm and norm in seen_prompts:

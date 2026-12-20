@@ -428,11 +428,7 @@ def _bind_ship_base(s, row: dict) -> None:
             cand_base_id = tail
     if not cand_base_id and ch:
         sz, ver = ch.get("size"), ch.get("version")
-        if sz == "50m" and ver == 30:
-            cand_base_id = "edith-cowan-base-b"
-        elif sz == "50m" and ver == 29:
-            cand_base_id = "edith-cowan-base-a"
-        elif sz == "9m" and ver == 9:
+        if sz == "9m" and ver == 9:
             cand_base_id = "ned-kelly-7m-base-a"
         elif sz == "9m" and ver == 7:
             cand_base_id = "ned-kelly-7m-c7"

@@ -71,7 +71,7 @@ MARKS_1M = [
     {"key":"sanity","name":"The sanity","kicker":"prose and industry","target":"No collapse on prose, IFEval or ARC; guards, not the reason to choose the recipe.", "note":"Terminal is a 9m goal."},
     SEARCH,
 ]
-# The 9m reads Edith Cowan's five marks for the first time, plus the search goal it inherits from the 1m.
+# The 9m reads the five marks for the first time, plus the search goal it inherits from the 1m.
 MARKS_9M = [*MARKS, SEARCH]
 OPPONENTS_1M = [
     {"stage":"Base","name":"the chosen 300k","params":"3 × 64", "reported":"language base", "note":"Grown into the 1m; the transfer is the test."},
@@ -81,7 +81,7 @@ OPPONENTS_1M = [
 
 def _five_body(size: str) -> dict:
     if size == "300k":
-        return {"title": "The 300k decision", "subtitle": "content foundation, not Edith Cowan’s 50m marks",
+        return {"title": "The 300k decision", "subtitle": "content foundation, not the five marks",
                 "intro": "This page decides what the 300k learns from, not whether it can already call tools. The decision is language, grammar, sample efficiency, seed variance, prose and sanity — in that order.",
                 "marks": MARKS_300, "opponents": OPPONENTS_300}
     if size == "1m":

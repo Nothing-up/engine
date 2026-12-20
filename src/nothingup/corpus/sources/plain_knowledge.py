@@ -1,5 +1,5 @@
 """Plain-level knowledge as books: open textbooks, wikis, question-and-answer sites and science sentences (3 December
-2026; Justin's Edith Base B plan, workstream A: the 70m's Knowledge wing reads school and first-year text, the
+2026; workstream A: the Knowledge wing reads school and first-year text, the
 level the industry knowledge tests ask at).
 
 The raw copies are on the drive in data/sources/knowledge, fetched by backend/scripts/knowledge_sources_fetch.py,

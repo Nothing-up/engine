@@ -1,7 +1,7 @@
 """A voyage's shards by way of a bucket, organised by tokeniser and content scope (upgraded December 2026).
 
 Shards are determined strictly by `(tokeniser_id, document_id)` — not by model parameter size — so models sharing a
-tokeniser (for example Edith Cowan 70M Base B and Fred Emery 300M on Unified 32k `byte-bpe-32k-6f872e7d723c`) share
+tokeniser (for example Ned Kelly 100M and Fred Emery 500M on Unified 32k `byte-bpe-32k-6f872e7d723c`) share
 100% of their bucket chunks with zero duplicate uploads or storage.
 
 Bucket directory hierarchy under `<store>` (e.g. `hf://buckets/nothing-up/thorp-shards`):

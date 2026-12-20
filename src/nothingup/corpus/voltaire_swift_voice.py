@@ -326,7 +326,7 @@ def validate_voice_record(
             errs.append(f"answer[{i}] exceeds concision ceiling ({wc} > {max_answer_words} words)")
 
     # Australian English check (using existing repo contract).
-    au_errs = check_au_english_and_voice({"answer": combined_ans}, "edith-first-person")
+    au_errs = check_au_english_and_voice({"answer": combined_ans}, "au-first-person")
     errs.extend(au_errs)
 
     # Zero-wit control for safety_serious turns.
@@ -1400,7 +1400,7 @@ class VoltaireSwiftVoiceSynthesizer:
     spec = ArtifactSpec(
         wing="character",
         collection="voltaire-swift-voice",
-        voice="edith-first-person",
+        voice="au-first-person",
         categories=CATEGORIES,
         freshness_date="2026-12-20",
     )

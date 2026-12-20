@@ -43,8 +43,8 @@ def test_factory_core_endpoints_in_local_mode():
 
 
 def test_experiment_plan_builder_and_catalog_integrity():
-    plan = build_experiment_plan(axis="hull", ship="edith-70m", tokens="2B", cap_usd=10.0, seed=7)
-    assert plan["ship"] == "edith-70m"
+    plan = build_experiment_plan(axis="hull", ship="ned-100m", tokens="2B", cap_usd=10.0, seed=7)
+    assert plan["ship"] == "ned-100m"
     assert "--seed 7" in plan["command"]
     assert "--cap-usd 10" in plan["command"]
     assert len(plan["arms"]) > 0

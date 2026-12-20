@@ -33,10 +33,8 @@ SOURCES: list[dict] = list(BASE_SOURCES)
 
 TOOL_RULE = ("the modern shelf: a licence, not a death year, admits it; read for Tool calling (Justin, 28 November "
              "2026: \"for the tool calling, turn the raw data into text\")")
-DEVICES_RULE = ("the modern shelf: a licence, not a death year, admits it; read for The web's workings, the devices "
-                "Edith is to run on (Justin, 28 November 2026: \"Also for the web, would be have things like V8 and then "
-                "also Android Dev, ios dev, linux and edge devices. Particularly devices Edith would be able to be "
-                "deployed on\")")
+DEVICES_RULE = ("the modern shelf: a licence, not a death year, admits it; read for The web's workings, the edge "
+                "devices Nothing Up models run on (web runtimes, V8, Android Dev, iOS Dev, Linux and edge boards)")
 
 
 def _tool_source(key: str, name: str, holds: str, licence: str, url: str, tokens: float, books: int,
@@ -154,7 +152,7 @@ SOURCES += [
                  "https://github.com/withastro/docs", 6.1e5, 1),
 ]
 
-# The devices Edith is to run on (28 November 2026): the browser (WebGPU and WebAssembly, whose specifications tool-w3c
+# Target edge devices (28 November 2026): the browser (WebGPU and WebAssembly, whose specifications tool-w3c
 # already reads), Android (LiteRT), Apple's devices (Swift and Apple's open Core ML Tools and MLX; Apple's developer
 # documentation is all rights reserved and refused) and Linux and edge boards. Fetched by
 # backend/scripts/tool_corpus_fetch.py devices, read by thorp/sources/tool_corpus.py; one list,
@@ -213,7 +211,7 @@ SOURCES += [
 
 # Set aside (28 November 2026): the fast-moving frameworks, runtimes and build tools, whose docs are out of date
 # within a year of a model's training. Their raw downloads stay on the drive (data/sources/tool-corpus); a register
-# row already gathered (tool-svelte) stays, harmless while no list names it. Edith is to look them up live instead,
+# row already gathered (tool-svelte) stays, harmless while no list names it. The model looks them up live instead,
 # with an Exa search among her tools (not built). The standards and evergreen references stay admitted.
 FAST_MOVING = ("tool-nodejs", "tool-react", "tool-typescript", "tool-vue", "tool-svelte", "tool-shadcn", "tool-deno",
                "tool-bun", "tool-vite", "tool-astro")  # fmt: skip
@@ -327,8 +325,8 @@ SOURCES += [
 # key whose raw-manifest row is "held" yields no books. Tokens are unknown until counted
 # (`python -m nothingup.corpus.sources.plain_knowledge count`).
 _KNOWLEDGE_RULE = ("the modern shelf: a licence, not a death year, admits it; read for the Knowledge wing at the "
-                   "level the industry knowledge tests ask (the Edith Base B plan Justin handed over on 3 December "
-                   "2026, workstream A), every unit checked against those tests' questions before it is packed")
+                   "level the industry knowledge tests ask (workstream A, 3 December 2026), "
+                   "every unit checked against those tests' questions before it is packed")
 
 
 def _knowledge_source(key: str) -> dict:
@@ -1087,7 +1085,7 @@ for _parent in [s for s in SOURCES if s["key"] in DOLMA3_C37_PARENTS]:
         "name": _parent["name"] + ", 37 tests out",
         "holds": "The parent's volumes, each row that shares an 8-word run with any of the 37 industry tests' items "
                  "taken out (thorp/eval/industry_runs.py). " + _parent["holds"],
-        "after_rule": _parent["after_rule"] + "; Justin, 11 December 2026, on Edith's cool-down: \"Yes, include them\"",
+        "after_rule": _parent["after_rule"] + "; Justin, 11 December 2026, on cool-down sets: \"Yes, include them\"",
         "access": f"the Library's own copy of {_parent['key']}, re-read and filtered",
         "adapter": _key,
         "how": f"uv run thorp gather {_key} --set modern --allow-unsigned --limit N",
