@@ -232,6 +232,28 @@ class _Ceilings:
 
 
 BID_MIN_HOURS = 2.0
+# Empirical Stage 1 audit (Dec 2026): 8 bid preemptions on 4x RTX 5090 added a 16.1% dollar tax
+# (setup + rolled-back steps + hedges) plus ~3h of wall-clock drag. Only pick a bid over on-demand
+# on multi-GPU or long (>=4h) voyages when its expected cost saves at least 20%.
+BID_MIN_SAVINGS_FRAC = 0.20
+BID_SAVINGS_LONG_HOURS = 4.0
+
+
+def bid_beats_ondemand(bid_q: dict, od_q: dict | None, *, cards: int = 1, terms: dict | None = None) -> bool:
+    """Whether a `bid` quote should replace an `ondemand` quote for the same GPU class."""
+    if od_q is None:
+        return True
+    b_cost = float(bid_q.get("expected_cost", bid_q["cost"]))
+    o_cost = float(od_q.get("expected_cost", od_q["cost"]))
+    hours = float(od_q.get("hours") or bid_q.get("hours") or 0.0)
+    raw_frac = (terms or {}).get("bid_min_savings_frac")
+    if raw_frac not in (None, ""):
+        min_savings = max(0.0, min(0.9, float(raw_frac)))
+    elif cards > 1 or hours >= BID_SAVINGS_LONG_HOURS:
+        min_savings = BID_MIN_SAVINGS_FRAC
+    else:
+        min_savings = 0.0
+    return b_cost < o_cost * (1.0 - min_savings)
 
 
 def resolve_offer_type(terms: dict | None, quote_hours: float, *, spec: dict | None = None) -> str:
@@ -380,9 +402,8 @@ def _priced_from(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoi
             by_gpu: dict[str, dict] = {q["gpu"]: q for q in probe_qs}
             for bq in bid_qs:
                 cur = by_gpu.get(bq["gpu"])
-                # a bid wins only where its expected cost (failures and what a preemption loses counted) beats on-demand's:
-                # until 16 December it won on the sticker price alone, with no allowance for being taken back
-                if cur is None or float(bq.get("expected_cost", bq["cost"])) < float(cur.get("expected_cost", cur["cost"])):
+                # a bid wins only where its expected cost beats on-demand by the required preemption margin
+                if bid_beats_ondemand(bq, cur, cards=cards, terms=t_eff):
                     by_gpu[bq["gpu"]] = bq
             qs = list(by_gpu.values())
         else:
@@ -403,7 +424,8 @@ def _priced_from(vast, spec: dict, prep, p: dict, t: dict, gpu: str | None, avoi
     for i, q in enumerate(qs):
         q.update(week_spent=spent, credit=credit, instances_out=out_, tokens=p["tokens_left"], run_id=p["run_id"], cards=cards)
         if home is not None:  # the voyage's own shape and cards, where they have sailed (sea_trial.rate, 26 November)
-            qs[i] = q = retimed(q, spec, home, float(disk), history, bid=str(t_eff.get("offer_type") or "").strip().lower() == "bid")
+            q_is_bid = str(q.get("offer_type") or t_eff.get("offer_type") or "").strip().lower() == "bid"
+            qs[i] = q = retimed(q, spec, home, float(disk), history, bid=q_is_bid)
         q["breaks"] = s3.violations(q, t_eff)
     qs.sort(key=lambda q: float(q.get("expected_cost", q["cost"])))
     max_usd_hr = t_eff.get("max_usd_per_hr")

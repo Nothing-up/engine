@@ -180,3 +180,20 @@ def test_rl_spec_prepare_and_plan_do_not_require_torch(tmp_path: Path, monkeypat
     p = charter_quote.plan(spec, prep)
     assert p["total_steps"] == 600
     assert "nothingup.kernel.rl_runner" not in sys.modules
+
+
+def test_bid_beats_ondemand_requires_20pct_savings_for_long_or_multigpu() -> None:
+    """Multi-card or >=4h voyages keep on-demand when bid is within 20% to avoid preemption drag."""
+    od_4x = {"gpu": "RTX 5090", "cost": 28.0, "expected_cost": 28.0, "hours": 12.0, "offer_type": "on-demand"}
+    bid_close = {"gpu": "RTX 5090", "cost": 23.0, "expected_cost": 23.0, "hours": 12.0, "offer_type": "bid"}  # 17.9% cheaper
+    bid_cheap = {"gpu": "RTX 5090", "cost": 21.0, "expected_cost": 21.0, "hours": 12.0, "offer_type": "bid"}  # 25.0% cheaper
+
+    assert charter_quote.bid_beats_ondemand(bid_close, od_4x, cards=4) is False
+    assert charter_quote.bid_beats_ondemand(bid_cheap, od_4x, cards=4) is True
+    assert charter_quote.bid_beats_ondemand(bid_close, od_4x, cards=1) is False  # 12h >= 4h
+    # Short 1-card run (<4h) allows any cheaper bid
+    od_short = {"gpu": "RTX 5090", "cost": 2.0, "expected_cost": 2.0, "hours": 2.5, "offer_type": "on-demand"}
+    bid_short = {"gpu": "RTX 5090", "cost": 1.8, "expected_cost": 1.8, "hours": 2.5, "offer_type": "bid"}
+    assert charter_quote.bid_beats_ondemand(bid_short, od_short, cards=1) is True
+    # No on-demand fallback -> bid wins
+    assert charter_quote.bid_beats_ondemand(bid_close, None, cards=4) is True
