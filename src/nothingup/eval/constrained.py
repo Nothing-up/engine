@@ -73,9 +73,15 @@ class ToolCallGrammarProcessor:
     JSON braces/validity before allowing `</tool_call>`.
     """
 
-    def __init__(self, tok, tool_names: tuple[str, ...] = _DEFAULT_TOOLS):
+    def __init__(
+        self,
+        tok,
+        tool_names: tuple[str, ...] = _DEFAULT_TOOLS,
+        tool_schemas: dict[str, dict] | None = None,
+    ):
         self.tok = tok
         self.tool_names = tuple(tool_names)
+        self.tool_schemas: dict[str, dict] = dict(tool_schemas) if tool_schemas else {}
         self.open_id = _single_id(tok, "<tool_call>")
         self.close_id = _single_id(tok, "</tool_call>")
         self.allowed_prefixes = [f'{{"name": "{n}", "arguments": {{' for n in self.tool_names] + [
@@ -107,12 +113,29 @@ class ToolCallGrammarProcessor:
         return self.tok.decode(seq[last_open + 1 :])
 
     @staticmethod
-    def _is_complete_valid_call(body: str, tool_names: tuple[str, ...]) -> bool:
+    def _is_complete_valid_call(
+        body: str,
+        tool_names: tuple[str, ...],
+        tool_schemas: dict[str, dict] | None = None,
+    ) -> bool:
         try:
             obj = json.loads(body.strip())
         except json.JSONDecodeError:
             return False
-        return isinstance(obj, dict) and obj.get("name") in tool_names and isinstance(obj.get("arguments"), dict)
+        if not (isinstance(obj, dict) and obj.get("name") in tool_names and isinstance(obj.get("arguments"), dict)):
+            return False
+        if tool_schemas:
+            schema = tool_schemas.get(obj["name"])
+            if isinstance(schema, dict):
+                props = schema.get("properties")
+                if isinstance(props, dict) and props:
+                    args = obj["arguments"]
+                    req = schema.get("required") or []
+                    if any(k not in args for k in req if isinstance(k, str)):
+                        return False
+                    if schema.get("additionalProperties") is not True and any(k not in props for k in args):
+                        return False
+        return True
 
     def __call__(self, step_idx: int, outs: list[list[int]], logits: torch.Tensor) -> torch.Tensor:
         out = logits
@@ -126,7 +149,7 @@ class ToolCallGrammarProcessor:
                 cloned = True
             stripped = body.lstrip()
             # If JSON is already complete and valid with an allowed tool name, force </tool_call>
-            if self.close_id is not None and self._is_complete_valid_call(stripped, self.tool_names):
+            if self.close_id is not None and self._is_complete_valid_call(stripped, self.tool_names, self.tool_schemas):
                 row = torch.full_like(out[b], float("-inf"))
                 row[self.close_id] = out[b, self.close_id]
                 out[b] = row

@@ -101,6 +101,41 @@ def version_payload(size: str, version: int, cat: R.Catalogue) -> dict:
     return {"version": version, "groups": groups, "families": families, "tally": tally, "shape": shape, "jobs": jobs}
 
 
+def live_status(size: str = "100m") -> dict[str, Any]:
+    """Read-only live status + claims payload for the current charter version of `size`."""
+    from nothingup.viable import flagship_claims
+
+    try:
+        payload = flagship_claims.claims_for_current_charter(size)
+        return {"available": True, **payload}
+    except store.StoreDown as exc:
+        return {
+            "available": False,
+            "reason": f"store unavailable: {exc}",
+            "charter": size,
+            "version": None,
+            "launch_id": None,
+            "stage": None,
+            "state": "unavailable",
+            "claims": [],
+            "stages": [],
+            "scores": {},
+        }
+    except Exception as exc:  # noqa: BLE001 - never crash the read-only live status endpoint
+        return {
+            "available": False,
+            "reason": str(exc),
+            "charter": size,
+            "version": None,
+            "launch_id": None,
+            "stage": None,
+            "state": "unavailable",
+            "claims": [],
+            "stages": [],
+            "scores": {},
+        }
+
+
 def class_charters(size: str, version: int | None = None) -> dict:
     """The Charters tab's payload for a size: `charters.read` plus the base-as-charter, at `version` (default: the current)."""
     from nothingup.viable import charters

@@ -113,6 +113,110 @@ def claims_for_launch(launch_id: str) -> dict:
     }
 
 
+def _safe_stage_summary(charter_key: str, version: int) -> list[dict]:
+    try:
+        rows = store.rows(
+            "select * from fleet.charter_stage_summary where charter = :c and version = :v order by ordinal",
+            c=charter_key,
+            v=int(version),
+        )
+        return [dict(r) for r in rows]
+    except Exception:  # noqa: BLE001 - optional summary view in older/mock stores
+        try:
+            rows = store.rows(
+                "select ordinal, name, gpu, cards, max_usd_per_hr, spend_cap_usd "
+                "from fleet.charter_stages where charter = :c and version = :v order by ordinal",
+                c=charter_key,
+                v=int(version),
+            )
+            return [dict(r) for r in rows]
+        except Exception:  # noqa: BLE001
+            return []
+
+
+def _safe_latest_scores(run_id: str | None) -> dict[str, float | str | None]:
+    if not run_id:
+        return {}
+    try:
+        rows = store.rows(
+            "select distinct on (metric) metric, value from fleet.scores "
+            "where run_id = :r order by metric, step desc nulls last",
+            r=run_id,
+        )
+        return {str(r["metric"]): r["value"] for r in rows if r.get("metric")}
+    except Exception:  # noqa: BLE001 - optional fleet.scores table in older/mock stores
+        return {}
+
+
+def claims_for_current_charter(size: str = "100m") -> dict:
+    """Unified live claims + stage summary + latest scores payload for the current charter version."""
+    from nothingup.viable import charter_store as S
+
+    charter_key = S.key_of(size)
+    version = S.current_version(size)
+    if version is None:
+        version = S.latest_version(size)
+    generated_at = datetime.now(UTC).isoformat(timespec="seconds")
+    if version is None:
+        return {
+            "generated_at": generated_at,
+            "charter": charter_key,
+            "version": None,
+            "launch_id": None,
+            "stage": None,
+            "state": "planned",
+            "claims": [],
+            "stages": [],
+            "scores": {},
+        }
+
+    latest_run = store.one(
+        "select run_id, launch_id, charter_stage, status from fleet.runs "
+        "where charter_key = :c and charter_version = :v "
+        "order by started desc nulls last, run_id desc limit 1",
+        c=charter_key,
+        v=int(version),
+    )
+    launch_id = latest_run.get("launch_id") if latest_run else None
+    run_id = latest_run.get("run_id") if latest_run else None
+    stage_num = latest_run.get("charter_stage") if latest_run else None
+    receipt = _receipt(run_id) if run_id else None
+
+    spec = None
+    if launch_id:
+        lrow = CS.launch_row(str(launch_id))
+        if lrow:
+            spec = lrow.get("spec")
+            stage_num = stage_num if stage_num is not None else lrow.get("stage")
+    if spec is None:
+        stages = CS.stages(size, int(version))
+        if stages:
+            spec = stages[0]
+            stage_num = stage_num if stage_num is not None else stages[0].get("ordinal")
+
+    claims = claims_of(spec, receipt) if isinstance(spec, dict) else []
+    if run_id:
+        for claim in claims:
+            if claim["state"] == "planned":
+                claim["state"] = "running"
+    states = {c["state"] for c in claims}
+    overall = next((s for s in ("disagrees", "running", "verified", "planned") if s in states), "planned")
+
+    stage_summary = _safe_stage_summary(charter_key, int(version))
+    scores = _safe_latest_scores(run_id)
+    return {
+        "generated_at": generated_at,
+        "charter": f"{charter_key} v{version}" + (f" stage {stage_num}" if stage_num is not None else ""),
+        "version": int(version),
+        "launch_id": launch_id,
+        "stage": int(stage_num) if stage_num is not None else None,
+        "state": overall,
+        "claims": claims,
+        "stages": stage_summary,
+        "scores": scores,
+    }
+
+
 def export_claims(launch_id: str, path: str | Path) -> dict:
     manifest = claims_for_launch(launch_id)
     p = Path(path)

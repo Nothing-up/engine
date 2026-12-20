@@ -122,3 +122,41 @@ class AsyncCheckpointScorer:
 
     def close(self) -> None:
         self._executor.shutdown(wait=True)
+
+
+def score_checkpoint_and_gate(
+    run_id: str,
+    step: int,
+    ckpt_path: str | Path,
+    *,
+    stage_ordinal: int,
+    scores_override: dict[str, Any] | None = None,
+    auto_advance: bool = False,
+    eval_runner=None,
+    items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Score a kept checkpoint (e.g. `ema.safetensors`) with Top-100 MCP eval and evaluate its stage gate."""
+    from nothingup.eval.top100_mcp_eval import evaluate_top100_mcp
+    from nothingup.viable.s2_coordination.stage_gate import evaluate_stage_gate
+
+    p = Path(ckpt_path)
+    mcp_report: dict[str, Any] | None = None
+    scores: dict[str, Any] = dict(scores_override or {})
+
+    if eval_runner is not None:
+        mcp_report = evaluate_top100_mcp(eval_runner, items=items)
+        scores.setdefault("top100_mcp", mcp_report["accuracy"])
+        scores.setdefault("top100_mcp_slices", dict(mcp_report["slices"]))
+        scores.setdefault("extra_key_rejections", mcp_report["extra_key_rejections"])
+
+    gate = evaluate_stage_gate(int(stage_ordinal), scores, auto_advance=auto_advance)
+    return {
+        "run_id": str(run_id),
+        "step": int(step),
+        "checkpoint_path": str(p),
+        "stage": int(stage_ordinal),
+        "evaluated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "scores": scores,
+        "top100_mcp": mcp_report,
+        "gate": gate,
+    }

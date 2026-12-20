@@ -79,6 +79,17 @@ def _model_columns(model: dict) -> dict:
     }
 
 
+DEFAULT_100M_HARDWARE_PROFILES: dict[int, dict[str, object]] = {
+    1: {"gpu": "RTX 5090", "cards": 4, "max_usd_per_hr": 3.20, "spend_cap_usd": 240.0},
+    2: {"gpu": "RTX 5090", "cards": 4, "max_usd_per_hr": 3.20, "spend_cap_usd": 80.0},
+    3: {"gpu": "RTX 5090", "cards": 2, "max_usd_per_hr": 1.80, "spend_cap_usd": 40.0},
+    4: {"gpu": "RTX 5090", "cards": 2, "max_usd_per_hr": 1.80, "spend_cap_usd": 40.0},
+    5: {"gpu": "RTX 5090", "cards": 1, "max_usd_per_hr": 0.90, "spend_cap_usd": 20.0},
+    6: {"gpu": "RTX 5090", "cards": 1, "max_usd_per_hr": 0.90, "spend_cap_usd": 15.0},
+    7: {"gpu": "RTX 5090", "cards": 2, "max_usd_per_hr": 1.80, "spend_cap_usd": 40.0},
+}
+
+
 def hardware_profile(stage_row: dict | None) -> dict[str, object]:
     """Extract normalized per-stage hardware and spend defaults from a `fleet.charter_stages` row."""
     row = stage_row if isinstance(stage_row, dict) else {}
@@ -101,6 +112,89 @@ def hardware_profile(stage_row: dict | None) -> dict[str, object]:
         "cards": cards,
         "max_usd_per_hr": max_usd_per_hr,
         "spend_cap_usd": spend_cap_usd,
+    }
+
+
+def stage_cost_summary(charter: str, version: int) -> dict[str, object]:
+    """Compute per-stage and total USD spent and USD per billion tokens for a charter version."""
+    key = S.key_of(charter)
+    stage_rows = store.rows(
+        "select ordinal, name, gpu, cards, max_usd_per_hr, spend_cap_usd "
+        "from fleet.charter_stages where charter = :c and version = :v order by ordinal",
+        c=key,
+        v=int(version),
+    )
+    run_rows = store.rows(
+        "select charter_stage, cost_usd, tokens from fleet.runs "
+        "where charter_key = :c and charter_version = :v",
+        c=key,
+        v=int(version),
+    )
+    agg: dict[int, dict[str, float]] = {}
+    for r in run_rows:
+        st_raw = r.get("charter_stage")
+        if st_raw is None:
+            continue
+        ordinal = int(st_raw)
+        bucket = agg.setdefault(ordinal, {"runs": 0.0, "usd_spent": 0.0, "tokens": 0.0})
+        bucket["runs"] += 1.0
+        cost = r.get("cost_usd")
+        if cost is not None:
+            bucket["usd_spent"] += float(cost)
+        toks = r.get("tokens")
+        if toks is not None:
+            bucket["tokens"] += float(toks)
+
+    out_stages: list[dict[str, object]] = []
+    total_usd = 0.0
+    total_tokens = 0.0
+    total_cap = 0.0
+    seen_ordinals: set[int] = set()
+    for sr in stage_rows:
+        ordinal = int(sr["ordinal"])
+        seen_ordinals.add(ordinal)
+        hw = hardware_profile(sr)
+        b = agg.get(ordinal, {"runs": 0.0, "usd_spent": 0.0, "tokens": 0.0})
+        usd = b["usd_spent"]
+        toks = b["tokens"]
+        cap = hw["spend_cap_usd"]
+        if isinstance(cap, float):
+            total_cap += cap
+        total_usd += usd
+        total_tokens += toks
+        out_stages.append({
+            "ordinal": ordinal,
+            "name": sr.get("name"),
+            **hw,
+            "runs": int(b["runs"]),
+            "tokens": int(toks),
+            "usd_spent": round(usd, 4),
+            "usd_per_billion_tokens": round((usd / (toks / 1e9)), 4) if toks > 0 else None,
+        })
+    for ordinal in sorted(set(agg) - seen_ordinals):
+        b = agg[ordinal]
+        total_usd += b["usd_spent"]
+        total_tokens += b["tokens"]
+        out_stages.append({
+            "ordinal": ordinal,
+            "name": f"stage-{ordinal}",
+            "gpu": None,
+            "cards": None,
+            "max_usd_per_hr": None,
+            "spend_cap_usd": None,
+            "runs": int(b["runs"]),
+            "tokens": int(b["tokens"]),
+            "usd_spent": round(b["usd_spent"], 4),
+            "usd_per_billion_tokens": round((b["usd_spent"] / (b["tokens"] / 1e9)), 4) if b["tokens"] > 0 else None,
+        })
+    return {
+        "charter": key,
+        "version": int(version),
+        "stages": out_stages,
+        "total_usd_spent": round(total_usd, 4),
+        "total_tokens": int(total_tokens),
+        "total_spend_cap_usd": round(total_cap, 4),
+        "usd_per_billion_tokens": round((total_usd / (total_tokens / 1e9)), 4) if total_tokens > 0 else None,
     }
 
 
@@ -547,6 +641,10 @@ def launch(
     row = dict(row)
     row["spec_path"] = str(path) if path else None
     row["queued"] = queued
+    if eff_gpu is not None:
+        row["gpu"] = eff_gpu
+    if eff_cards is not None:
+        row["cards"] = eff_cards
     return row
 
 

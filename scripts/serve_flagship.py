@@ -172,14 +172,39 @@ class Flagship:
 
     # ------------------------------------------------------------------ the drawing
 
+    def _tool_grammar(self, tools: list[dict] | None, constrained_tools: bool):
+        if not constrained_tools or not tools:
+            return None
+        from nothingup.eval.constrained import ToolCallGrammarProcessor
+
+        names: list[str] = []
+        schemas: dict[str, dict] = {}
+        for t in tools:
+            if t.get("type", "function") != "function":
+                continue
+            fn = t.get("function")
+            if not isinstance(fn, dict) or not fn.get("name"):
+                continue
+            norm = str(fn["name"]).replace("__", ".")
+            names.append(norm)
+            params = fn.get("parameters")
+            if isinstance(params, dict):
+                schemas[norm] = params
+        if not names:
+            return None
+        return ToolCallGrammarProcessor(self.tok, tuple(names), tool_schemas=schemas)
+
     def generate(self, prompt: str, *, max_tokens: int, temperature: float, top_p: float, min_p: float,
-                 repeat_penalty: float, stop_flag: threading.Event):
+                 repeat_penalty: float, stop_flag: threading.Event, tools: list[dict] | None = None,
+                 constrained_tools: bool = True):
         """Yields token ids, one at a time, until a reply-ending mark, the budget or the caller's stop."""
         torch = self.torch
         ids = self.tok.encode(prompt)
+        prompt_len = len(ids)
+        grammar = self._tool_grammar(tools, constrained_tools)
         with self.lock:
             model = self.model
-        for _ in range(max_tokens):
+        for step_idx in range(max_tokens):
             if stop_flag.is_set():
                 return
             ctx = ids[-self.window:]
@@ -189,6 +214,8 @@ class Flagship:
                 seen = torch.tensor(sorted(set(ids[-64:])), device=logits.device)
                 vals = logits[seen]
                 logits[seen] = torch.where(vals > 0, vals / repeat_penalty, vals * repeat_penalty)
+            if grammar is not None:
+                logits = grammar(step_idx, [ids[prompt_len:]], logits.unsqueeze(0))[0]
             if temperature <= 0:
                 nxt = int(logits.argmax())
             else:
@@ -350,10 +377,15 @@ def build_app(ship: Flagship, args):
 
         def run():
             reader, n = Reader(ship, wire), 0
-            for t in ship.generate(prompt, stop_flag=stop, **knobs):
+            for t in ship.generate(
+                prompt,
+                stop_flag=stop,
+                tools=tools,
+                constrained_tools=bool(body.get("constrained_tools", True)),
+                **knobs,
+            ):
                 n += 1
-                for kind, val in reader.feed(t):
-                    yield kind, val
+                yield from reader.feed(t)
             if reader.mode == "call":
                 # a call she opened and never closed (out of tokens, or she stopped): pass it on, so the test bench
                 # shows it and marks it, rather than an empty answer. Unparseable, it comes as invalid_tool_call.

@@ -502,7 +502,7 @@ def _cmd_charter(args: argparse.Namespace) -> int:
             gpu=args.gpu,
             cards=args.cards,
         )
-        print(json.dumps({k: res.get(k) for k in ("run_id", "launch_id", "stage", "variant", "seed", "spec_path", "queued")},
+        print(json.dumps({k: res.get(k) for k in ("run_id", "launch_id", "stage", "variant", "seed", "gpu", "cards", "spec_path", "queued")},
                          indent=2, default=str))
         return 0
     if action == "claims":
@@ -887,8 +887,8 @@ def build_parser() -> argparse.ArgumentParser:
     s_cl.add_argument("stage", type=int)
     s_cl.add_argument("--variant", default="base")
     s_cl.add_argument("--seed", type=int, default=None)
-    s_cl.add_argument("--gpu", default=None, help='the card class to hire, e.g. "RTX 5090" (default: the cheapest)')
-    s_cl.add_argument("--cards", type=int, default=None, help="how many cards (default: 1)")
+    s_cl.add_argument("--gpu", default=None, help='the card class to hire, e.g. "RTX 5090" (default: stage hardware profile)')
+    s_cl.add_argument("--cards", type=int, default=None, help="how many cards (default: stage hardware profile)")
     s_cl.add_argument("--queue", action="store_true", help="Queue the generated spec")
     s_cl.add_argument("--said", default=None, help="Justin's words authorising the queue edit")
     s_cl.set_defaults(fn=_cmd_charter)

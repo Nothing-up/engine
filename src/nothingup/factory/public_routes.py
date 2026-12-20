@@ -319,6 +319,34 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
             lambda: _charter_screen_from_pg(screen_id),
         )
 
+    @router.get("/api/charter/{size}/live-status")
+    async def api_charter_live_status(size: str):
+        from fastapi.responses import JSONResponse
+
+        from nothingup.viable import charter_api
+
+        if local_mode:
+            return {
+                "available": False,
+                "reason": "local_mode",
+                "charter": size,
+                "version": None,
+                "launch_id": None,
+                "stage": None,
+                "state": "unavailable",
+                "claims": [],
+                "stages": [],
+                "scores": {},
+            }
+        payload = await asyncio.to_thread(charter_api.live_status, size)
+        if not payload.get("available"):
+            return JSONResponse(payload, status_code=503)
+        return payload
+
+    @router.get("/api/flagship/claims")
+    async def api_flagship_claims(size: str = Query(default="100m")):
+        return await api_charter_live_status(size)
+
     @router.get("/api/model-market")
     async def api_model_market() -> dict[str, Any]:
         if local_mode:
