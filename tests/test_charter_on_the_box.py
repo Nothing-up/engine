@@ -610,7 +610,8 @@ def test_seeded_from_use_ema_reads_the_averaged_checkpoint(box) -> None:
     assert R.compare_receipt(receipt, child) == []
     # the receipt must say the averaged copy was read when the spec asks for it
     assert "use_ema" in "; ".join(R.compare_receipt({**receipt, "parent_use_ema": False}, child))
-    assert R.compare_receipt({**receipt, "parent_use_ema": None}, child) == []
+    # ... and a receipt that is silent about it does not pass for a spec that demands use_ema
+    assert "use_ema" in "; ".join(R.compare_receipt({**receipt, "parent_use_ema": None}, child))
 
 
 def test_seeded_from_use_ema_never_falls_back_to_the_live_weights(box) -> None:

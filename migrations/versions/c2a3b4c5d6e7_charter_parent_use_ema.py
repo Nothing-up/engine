@@ -247,6 +247,12 @@ AS $function$
                 spec := spec || jsonb_build_object('rl', st.rl);
             END IF;
 
+            IF st.parent_checkpoint IS NOT NULL THEN
+                spec := jsonb_set(spec, '{seeded_from}', fleet.charter_parent_ref(p_charter, p_version, st.parent_checkpoint), true);
+                IF st.parent_use_ema THEN
+                    spec := jsonb_set(spec, '{seeded_from,use_ema}', to_jsonb(true), true);
+                END IF;
+            END IF;
             IF variant_key <> 'base' THEN
                 SELECT * INTO v_row FROM fleet.charter_experiments
                     WHERE charter = p_charter AND key = variant_key;
@@ -289,12 +295,6 @@ AS $function$
                 p_charter, p_version, p_stage,
                 CASE WHEN variant_key = 'base' THEN '' ELSE ', variant ' || variant_key END
             )), true);
-            IF st.parent_checkpoint IS NOT NULL THEN
-                spec := jsonb_set(spec, '{seeded_from}', fleet.charter_parent_ref(p_charter, p_version, st.parent_checkpoint), true);
-                IF st.parent_use_ema THEN
-                    spec := jsonb_set(spec, '{seeded_from,use_ema}', to_jsonb(true), true);
-                END IF;
-            END IF;
             spec := jsonb_set(spec, '{chartered}', jsonb_build_object(
                 'size', p_charter,
                 'version', p_version,
