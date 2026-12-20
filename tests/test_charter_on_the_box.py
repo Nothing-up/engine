@@ -791,3 +791,64 @@ def test_a_simpo_pair_is_never_filled_in_or_cut(box) -> None:
     (box.path / "pairs.jsonl").write_text(json.dumps({"prompt": "p" * 40, "chosen": "yes", "rejected": "no"}))
     with pytest.raises(ValueError, match="none is cut"):
         train_torch.train(spec, box.prep, rec=box.rec)
+
+
+def test_related_rows_includes_sailing_parent_when_step_is_in_cloud_store(tmp_path, monkeypatch) -> None:
+    from nothingup.kernel import object_store
+    from nothingup.viable.s2_coordination import charter as s2
+
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
+    bucket = tmp_path / "bucket"
+    parent_rid = "2" * 40
+    ck = bucket / "checkpoints" / parent_rid / "step-38000"
+    ck.mkdir(parents=True)
+    (ck / "state.json").write_text(json.dumps({"step": 38000}))
+    (ck / "model.safetensors").write_bytes(b"m")
+    (ck / "ema.safetensors").write_bytes(b"e")
+    (ck / object_store.COMPLETE_MARKER).write_text(json.dumps({"step": 38000, "files": {}}))
+    monkeypatch.setenv("NOTHINGUP_OBJECT_STORE", f"file://{bucket}")
+
+    class _Rec:
+        def get_run(self, rid):
+            return {"run_id": parent_rid, "name": "100m@c5-s1-base-s44", "status": "sailing"} if rid == parent_rid else None
+
+        def get_run_by_name(self, *_a, **_k):
+            return None
+
+        def query(self, *_a, **_k):
+            return []
+
+    spec = {"seeded_from": {"run": parent_rid, "step": 38000, "use_ema": True}}
+    rows = s2.related_rows(spec, rec=_Rec())
+    assert [r["run_id"] for r in rows] == [parent_rid]
+
+
+def test_maybe_pull_seed_cloud_checkpoint_fetches_ema_from_bucket(tmp_path, monkeypatch) -> None:
+    from nothingup.kernel import object_store, seed_parent
+    from nothingup.kernel.step_torch import _maybe_pull_seed_cloud_checkpoint
+
+    monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
+    bucket = tmp_path / "bucket"
+    parent_rid = "3" * 40
+    src = tmp_path / "src_ckpt" / "step-38000"
+    src.mkdir(parents=True)
+    (src / "state.json").write_text(json.dumps({"step": 38000, "tokens_seen": 1000, "wall_seconds": 1.0}))
+    (src / "model.safetensors").write_bytes(b"model-bytes" * 4)
+    (src / "optimizer.safetensors").write_bytes(b"opt-bytes" * 4)
+    (src / "ema.safetensors").write_bytes(b"ema-bytes" * 4)
+    store = object_store.LocalObjectStore(f"file://{bucket}")
+    up = object_store.AsyncCheckpointUploader(store, parent_rid, log=lambda *_: None, sleep=lambda _s: None)
+    up.enqueue(src)
+    assert up.flush(timeout=20)
+    up.close()
+
+    class _Rec:
+        def get_run(self, rid):
+            return {"run_id": parent_rid, "name": "100m@c5-s1-base-s44", "status": "sailing"} if rid == parent_rid else None
+
+    monkeypatch.setattr(train_common, "reader", lambda: _Rec())
+    seed = {"run": parent_rid, "step": 38000, "use_ema": True}
+    got = _maybe_pull_seed_cloud_checkpoint(seed, store, lambda *_a: None)
+    assert got is not None
+    assert (got / "ema.safetensors").read_bytes() == b"ema-bytes" * 4
+    assert seed_parent.seed_rows(seed, "seeded_from", rec=_Rec())["run_id"] == parent_rid

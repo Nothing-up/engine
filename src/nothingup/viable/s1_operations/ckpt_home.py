@@ -141,3 +141,15 @@ def home_step(rid: str, store=None) -> int:
     except Exception:  # noqa: BLE001
         return n_local
     return max(n_local, steps[-1] if steps else 0)
+
+
+def has_step(rid: str, step: int, store=None) -> bool:
+    """Whether the bucket holds a committed checkpoint of `rid` at `step` (so a restarted coordinator without a local
+    cache still includes a non-finished parent run in the child's papers)."""
+    store = store if store is not None else _store()
+    if store is None:
+        return False
+    try:
+        return int(step) in object_store.committed_steps(store, rid)
+    except Exception:  # noqa: BLE001
+        return False

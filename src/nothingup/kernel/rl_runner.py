@@ -501,6 +501,7 @@ def run_chartered_rl_voyage(
     from nothingup.kernel import train_mlx as T
     from nothingup.kernel.step_torch import (
         _maybe_pull_cloud_checkpoint,
+        _maybe_pull_seed_cloud_checkpoint,
         build_model,
         compute_dtype,
         hardware,
@@ -538,6 +539,7 @@ def run_chartered_rl_voyage(
     cloud_store = object_store.open_store() if dist_ctx.is_main else None
     if T.latest_checkpoint(rid) is None and cloud_store is not None:
         _maybe_pull_cloud_checkpoint(rid, cloud_store, log)
+        _maybe_pull_seed_cloud_checkpoint(spec.get("seeded_from"), cloud_store, log)
     if dist_ctx.is_distributed:
         distributed.barrier(dist_ctx)  # every card reads what the main card has just pulled
 

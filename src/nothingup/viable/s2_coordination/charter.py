@@ -94,9 +94,13 @@ def related_rows(spec: dict, rec=None) -> list[dict]:
         # 50m's aims decay leg branches from the base's plateau while the base decays)
         if ref == seed.get("run") and seed.get("step") is not None:
             from nothingup.kernel import seed_parent
+            from nothingup.viable.s1_operations import ckpt_home
 
             row = seed_parent._row(ref, rec)
-            if row and seed_parent.carried_checkpoint(spec, row["run_id"]) is not None:
+            if row and (
+                seed_parent.carried_checkpoint(spec, row["run_id"]) is not None
+                or ckpt_home.has_step(row["run_id"], int(seed["step"]))
+            ):
                 out.append(row)
                 continue
         if versioning.is_run_id(ref):

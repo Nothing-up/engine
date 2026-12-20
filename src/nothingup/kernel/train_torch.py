@@ -54,6 +54,7 @@ from nothingup.kernel.step_torch import (  # noqa: F401
     Muon,
     _flat_np,
     _maybe_pull_cloud_checkpoint,
+    _maybe_pull_seed_cloud_checkpoint,
     _pull_newer_cloud_checkpoint,
     _strip_none,
     _tril,
@@ -245,6 +246,10 @@ def _train_body(
     seed = spec.get("seeded_from")
     inherit = None
     if seed:
+        if cloud_store is not None:
+            _maybe_pull_seed_cloud_checkpoint(seed, cloud_store, log)
+        if dist_ctx.is_distributed:
+            distributed.barrier(dist_ctx)
         grown, inherit = seeded_master(spec, seed, master, tok.vocab_size, log, tokeniser_id=tok.id)
         if ckpt is None:
             master = grown

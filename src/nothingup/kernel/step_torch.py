@@ -496,6 +496,38 @@ def _maybe_pull_cloud_checkpoint(rid: str, cloud_store, log):
     return object_store.pull_checkpoint(cloud_store, rid, T.checkpoint_root(rid), log)
 
 
+def _maybe_pull_seed_cloud_checkpoint(seed: dict | None, cloud_store, log):
+    """If `seeded_from`'s checkpoint is not on this disk, pull it from the bucket (`object_store.pull_checkpoint`).
+
+    A restarted coordinator has no local checkpoint cache, so a seeded leg arrives on the box with only the parent's
+    ledger row in its papers; the box pulls the parent's weights directly from the bucket before `seeded_master`."""
+    if not isinstance(seed, dict) or not seed.get("run") or cloud_store is None:
+        return None
+    from nothingup.kernel import seed_parent
+
+    step = seed.get("step")
+    if step is not None:
+        row = seed_parent._row(str(seed["run"]), T.reader())
+    else:
+        try:
+            row = T.parent_run(str(seed["run"]), "seeded_from")
+        except LookupError:
+            return None
+    if not row:
+        return None
+    src_rid = row["run_id"]
+    want_file = "ema.safetensors" if seed.get("use_ema") else "model.safetensors"
+    if step is not None:
+        ck = seed_parent.step_checkpoint(src_rid, int(step))
+        if (ck / "state.json").exists() and (ck / want_file).exists():
+            return ck
+        return object_store.pull_checkpoint(cloud_store, src_rid, T.checkpoint_root(src_rid), log, step=int(step))
+    ck = T.latest_checkpoint(src_rid)
+    if ck is not None and (ck / "state.json").exists() and (ck / want_file).exists():
+        return ck
+    return object_store.pull_checkpoint(cloud_store, src_rid, T.checkpoint_root(src_rid), log)
+
+
 # ---------------------------------------------------------------- the optimiser (MLX's, exactly)
 
 
