@@ -597,6 +597,7 @@ def sail(spec_path: str, gpu: str | None = None, vast=None, resolver=None, box_f
                     others = _priced(vast, spec, q0["prep"], p, t, gpu or q.get("gpu"),
                                      avoid | avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q)))  # fmt: skip
                     rival = hedge_rival(others, q, rate, t, len(s3.out_now()))
+            require_cap(rid)
             try:
                 hire, status, ended, counts, failure = _sail_one(spec, q0["prep"], q, p, t, rid, commit, rec, client_for(q),
                                                                   box_factory, log, sleep, poll_s, rival=rival, warm=warm,
@@ -731,6 +732,27 @@ def bid_words(q: dict) -> dict:
     """`Vast.hire`'s `price` for a quote read from the interruptible market (the term `offer_type: bid`, 27 November);
     nothing for an on-demand quote, so every hire before this date, and every fake market, is called as it was."""
     return {"price": float(q["bid_price"])} if q.get("bid_price") is not None else {}
+
+
+class SpendCapReached(RuntimeError):
+    """The voyage has spent the cap on its launch row (`fleet.runs.spend_cap`): it hires nothing more."""
+
+
+def cap_left(rid: str) -> float | None:
+    """Dollars left under the launch row's spend cap, by the spend log; None for a voyage with no cap. A store that cannot
+    be read raises: a cap that cannot be checked is not a cap that was kept."""
+    row = store.one("select spend_cap from fleet.runs where run_id = :r", r=rid)
+    cap = (row or {}).get("spend_cap")
+    if cap is None:
+        return None
+    return float(cap) - sum(float(r.get("cost") or 0.0) for r in s3.log() if r.get("run_id") == rid and r.get("event") == "released")
+
+
+def require_cap(rid: str) -> None:
+    """Refuse a hire once the cap is spent (until 20 December the cap was stored, and nothing read it)."""
+    left = cap_left(rid)
+    if left is not None and left <= 0:
+        raise SpendCapReached(f"{rid[:12]} has spent its cap (${-left:.2f} over): nothing more is hired for it")
 
 
 def _record_refused(e: HireRefused, q: dict, rid: str, spec: dict, p: dict, commit: str, log) -> None:
@@ -1108,9 +1130,17 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
             )
             log(f"charter: {spec.get('name')} is at sea on instance {instance}")
             deadline = time.time() + q["hours"] * float(t["overrun"]) * 3600
+            left = None
+            with contextlib.suppress(Exception):  # read strictly before the hire; a ship at sea is not lost to a store that blinks
+                left = cap_left(rid)
+            latest = None if left is None else float(hire["started"]) + max(0.0, left) / max(float(hire["dph"]), 1e-6) * 3600
+            if latest is not None:
+                deadline = min(deadline, latest)
             with contextlib.suppress(Exception):  # the deadline on record, for an `attach`; never worth the voyage
                 s3.record("at sea", instance=instance, run_id=rid, deadline=deadline)
             trial = sea_trial.Trial(spec, q, p, t, rec, hire, refuse_slow=refuse_slow, log=log)
+            trial.latest = latest
+
             def home_check(folded: dict) -> list[str]:
                 return box_watch.receipt_at_home(rec, spec, rid, folded, log)
 

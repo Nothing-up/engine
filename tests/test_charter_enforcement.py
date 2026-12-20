@@ -234,7 +234,10 @@ def test_gate_refuses_phase_settings_the_chosen_path_would_discard() -> None:
     rolling["phases"] = [{"name": "p", "atomic_pack": True}]
     assert any("atomic_pack" in why and "rolling" in why for why in phase_stream_problems(rolling))
 
-    # A rolling megashard path does honour a span limit and short replay; do not reject those.
+    # One remote pack has no `reconfigure` (the 100m's charter version 4 died on this, 19 December); a mix of packs has.
+    rolling["phases"] = [{"name": "p", "max_span_tokens": 2048, "short_replay_frac": 0.2}]
+    assert any("max_span_tokens" in why for why in phase_stream_problems(rolling))
+    rolling["data"] = {"mix": [{"name": "english", "megashards": "az://thorp-shards/megashards/test"}]}
     rolling["phases"] = [{"name": "p", "max_span_tokens": 2048, "short_replay_frac": 0.2}]
     assert phase_stream_problems(rolling) == []
 

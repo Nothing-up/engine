@@ -503,6 +503,54 @@ def test_a_receipt_is_written_when_qat_switches_on(box) -> None:
     assert "qat: on" in "; ".join(R.compare_receipt({**first, "qat": second["qat"]}, spec))
 
 
+def test_embedding_qat_switches_on_with_the_layers_at_a_phase_boundary(box) -> None:
+    """Stage 4's BF16 -> QAT phase: the tied table is rounded too, and the receipt knows it."""
+    spec = _qat_spec(box)
+    spec["phases"][1]["qat"]["embeddings"] = True
+    assert train_torch.train(spec, box.prep, rec=box.rec)["status"] == "finished"
+    first, second = _receipts(box)
+    assert first["qat"]["embeddings_rounded"] is False
+    assert second["qat"]["embeddings"] is True and second["qat"]["embeddings_rounded"] is True
+    assert second["qat"]["missing"] == [] and R.compare_receipt(second, spec) == []
+    # a receipt that says the embedding was left out is refused when the spec has it on
+    problems = R.compare_receipt({**second, "qat": {**second["qat"], "embeddings": False}}, spec)
+    assert "qat: embeddings is False, spec says True" in problems
+
+
+def test_embedding_qat_rounds_the_tied_table_for_lookup_and_the_lm_head() -> None:
+    from nothingup.kernel import quant_train
+    from nothingup.kernel.models.gpt_torch import TiedEmbedding
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tok = TiedEmbedding(32, 64)
+            self.layers = torch.nn.ModuleList([torch.nn.Linear(64, 8, bias=False)])
+
+        def forward(self, ids):
+            return self.layers[0](self.tok(ids))
+
+    torch.manual_seed(0)
+    model = Tiny()
+    handles = quant_train.enable_qat(model, bits=4, group_size=64, embeddings=True)
+    assert model.tok.squeeze is not None
+    rounded = quant_train.fake_quantize_group(model.tok.weight.detach(), bits=4, group_size=64)
+    assert not torch.allclose(rounded, model.tok.weight)
+    assert torch.equal(model.tok.table(), rounded)  # the LM head's table
+    assert torch.equal(model.tok.as_linear(torch.ones(2, 64)), torch.nn.functional.linear(torch.ones(2, 64), rounded))
+    ids = torch.tensor([1, 2, 3])
+    assert torch.equal(model.tok(ids), torch.nn.functional.embedding(ids, rounded))  # the lookup
+    state = quant_train.qat_state(model)
+    assert (state["embeddings"], state["embeddings_rounded"], state["missing"]) == (True, True, [])
+    # the state reads the live model: dropping the table's rounder is named in `missing`
+    rounder, model.tok.squeeze = model.tok.squeeze, None
+    assert quant_train.qat_state(model)["missing"] == ["tok.weight"]
+    assert quant_train.qat_state(model)["embeddings_rounded"] is False
+    model.tok.squeeze = rounder
+    quant_train.disable_qat(handles)
+    assert model.tok.squeeze is None and torch.equal(model.tok.table(), model.tok.weight)
+
+
 def test_qat_removed_in_code_stops_the_run_at_the_phase(box, monkeypatch) -> None:
     monkeypatch.setattr(train_torch, "start_qat", lambda *_a, **_k: None)
     with pytest.raises(R.ReceiptMismatch, match="qat: off"):
@@ -512,26 +560,72 @@ def test_qat_removed_in_code_stops_the_run_at_the_phase(box, monkeypatch) -> Non
 def test_hooks_added_after_compile_need_the_cache_reset() -> None:
     """Why `_switch_qat` resets torch.compile: without it QAT is attached and rounds nothing."""
     from nothingup.kernel import quant_train
+    from nothingup.kernel.models.gpt_torch import TiedEmbedding
 
     class Tiny(torch.nn.Module):
         def __init__(self):
             super().__init__()
+            self.tok = TiedEmbedding(16, 64)
             self.layers = torch.nn.ModuleList([torch.nn.Linear(64, 8, bias=False)])
 
         def forward(self, x):
-            return self.layers[0](x)
+            return self.layers[0](self.tok(x))
 
     torch.manual_seed(0)
     torch._dynamo.reset()
-    model, x = Tiny(), torch.randn(4, 64)
+    model, x = Tiny(), torch.tensor([1, 2, 3, 4])
     torch.compile(model, backend="aot_eager")(x)
-    quant_train.enable_qat(model, bits=4, group_size=64)
+    quant_train.enable_qat(model, bits=4, group_size=64, embeddings=True)
     rounded = model(x)
     torch._dynamo.reset()
     assert torch.allclose(torch.compile(model, backend="aot_eager")(x), rounded)
     assert quant_train.qat_state(model) == {
-        "enabled": True, "bits": 4, "group_size": 64, "scheme": None, "embeddings": False, "layers": 1, "missing": [],
+        "enabled": True, "bits": 4, "group_size": 64, "scheme": None, "embeddings": True,
+        "embeddings_rounded": True, "layers": 1, "missing": [],
     }  # fmt: skip
+
+
+def _seeded_spec(box, parent_id: str, *, use_ema: bool) -> dict:
+    spec = _spec(box)
+    spec["name"] = "tiny-box-seeded"
+    spec["seed"] = 43
+    spec["tokeniser"] = {"vocab": 256}
+    spec["seeded_from"] = {"run": parent_id, "use_ema": use_ema}
+    return spec
+
+
+def test_seeded_from_use_ema_reads_the_averaged_checkpoint(box) -> None:
+    parent = _spec(box)
+    parent["tokeniser"] = {"vocab": 256}
+    parent["optim"]["ema"] = {"decay": 0.99, "start_frac": 0.0, "every_steps": 1}
+    assert train_torch.train(parent, box.prep, rec=box.rec)["status"] == "finished"
+    parent_id = run_id(parent)
+    ckpt = train_common.latest_checkpoint(parent_id)
+    assert ckpt is not None and (ckpt / "ema.safetensors").exists()
+
+    child = _seeded_spec(box, parent_id, use_ema=True)
+    assert train_torch.train(child, box.prep, rec=box.rec)["status"] == "finished"
+    receipt = _receipts(box)[-1]
+    assert receipt["parent_use_ema"] is True
+    assert R.compare_receipt(receipt, child) == []
+    # the receipt must say the averaged copy was read when the spec asks for it
+    assert "use_ema" in "; ".join(R.compare_receipt({**receipt, "parent_use_ema": False}, child))
+    # ... and a receipt that is silent about it does not pass for a spec that demands use_ema
+    assert "use_ema" in "; ".join(R.compare_receipt({**receipt, "parent_use_ema": None}, child))
+
+
+def test_seeded_from_use_ema_never_falls_back_to_the_live_weights(box) -> None:
+    parent = _spec(box)
+    parent["tokeniser"] = {"vocab": 256}
+    parent["optim"]["ema"] = {"decay": 0.99, "start_frac": 0.0, "every_steps": 1}
+    assert train_torch.train(parent, box.prep, rec=box.rec)["status"] == "finished"
+    parent_id = run_id(parent)
+    ckpt = train_common.latest_checkpoint(parent_id)
+    assert ckpt is not None
+    (ckpt / "ema.safetensors").unlink()
+    child = _seeded_spec(box, parent_id, use_ema=True)
+    with pytest.raises(FileNotFoundError, match="ema.safetensors"):
+        train_torch.train(child, box.prep, rec=box.rec)
 
 
 class _Chars:

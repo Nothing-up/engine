@@ -351,12 +351,28 @@ def seeded_master(spec: dict, seed: dict, master, vocab: int, log, tokeniser_id:
                 f"seeded_from: {seed['run']} has no checkpoint at step {seed['step']}"
             )
     assert ck is not None
-    src = {k: np.array(v) for k, v in tree_flatten(load_master(ck))}
+    use_ema = bool(seed.get("use_ema"))
+    weights_file = ck / ("ema.safetensors" if use_ema else "model.safetensors")
+    if use_ema and not weights_file.exists():
+        raise FileNotFoundError(
+            f"seeded_from.use_ema: {seed['run']} at {ck.name} has no ema.safetensors: the stage asks for the "
+            "averaged weights and will not fall back to model.safetensors"
+        )
+    if use_ema:
+        loaded = mx.load(str(weights_file))
+        assert isinstance(loaded, dict)
+        src = {
+            k: np.array(v)
+            for k, v in tree_flatten(tree_unflatten([(k, v) for k, v in loaded.items() if not k.startswith("mtp_heads.")]))
+        }
+    else:
+        src = {k: np.array(v) for k, v in tree_flatten(load_master(ck))}
     dst = {k: np.array(v) for k, v in tree_flatten(master)}
     new, mask = growth.inherit(src, src_cfg, dst, dst_cfg)  # whole for a same-shape seed, refused when grow cannot carry it
     share = sum(m.sum() for m in mask.values()) / sum(m.size for m in mask.values())
     log(
-        f"seeded from {seed['run']} ({src_rid[:12]}, {src_cfg.layers}x{src_cfg.width}), mode {seed.get('mode', 'free')}: {share:.1%} of the weights inherited"
+        f"seeded from {seed['run']} ({src_rid[:12]}, {src_cfg.layers}x{src_cfg.width}), "
+        f"mode {seed.get('mode', 'free')}{' from EMA' if use_ema else ''}: {share:.1%} of the weights inherited"
     )
     # rebuilt on the master's own structure, so empty branches (a rotary layer's "rope": {}) survive
     from mlx.utils import tree_map_with_path
@@ -365,6 +381,7 @@ def seeded_master(spec: dict, seed: dict, master, vocab: int, log, tokeniser_id:
         lambda path, v: mx.array(new[path], dtype=mx.float32) if path in new else v, master
     )
     inherit = {
+        "_use_ema": use_ema,
         "mask": {k: mx.array(v, dtype=mx.float32) for k, v in mask.items() if v.any()},
         "values": {k: mx.array(new[k], dtype=mx.float32) for k, v in mask.items() if v.any()},
     }

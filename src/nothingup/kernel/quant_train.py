@@ -48,7 +48,8 @@ def enable_qat(model: nn.Module, *, bits: int = 4, group_size: int = 32, scheme:
     `scheme` (job 5 of the phone-chips plan, 26 November) names a device format in `thorp.device.schemes`
     ("litert-wo8", "coreai-w4b32"): each weight is rounded on the very grid the device build will put it on, in
     place of the symmetric `bits` / `group_size` groups. `embeddings` rounds the tied embedding table too, in both
-    its uses (it needs a scheme): with 8k to 16k pieces it is a fifth of a small model's weights.
+    its uses (the lookup and the LM head): with a scheme on that scheme's grid, else with the same group-wise
+    STE fake quantisation as the linears. With 8k to 16k pieces it is a fifth of a small model's weights.
 
     Returns the list of hook handles (pass to `disable_qat(handles)` to remove cleanly).
     """
@@ -59,8 +60,6 @@ def enable_qat(model: nn.Module, *, bits: int = 4, group_size: int = 32, scheme:
         schemes = _schemes
         if scheme not in schemes.SCHEMES:
             raise ValueError(f"optim.qat.scheme {scheme!r}: one of {sorted(schemes.SCHEMES)}")
-    elif embeddings:
-        raise ValueError("optim.qat.embeddings needs a scheme: the table's format is the device's")
     handles = []
     for name, mod in model.named_modules():
         if not name.startswith("layers.") or not isinstance(mod, nn.Linear):
@@ -89,7 +88,17 @@ def enable_qat(model: nn.Module, *, bits: int = 4, group_size: int = 32, scheme:
         handles.append(mod.register_forward_hook(_post_hook))
     tok = getattr(model, "tok", None)
     if embeddings and tok is not None and hasattr(tok, "table"):
-        tok.squeeze = scheme
+        if scheme is None and tok.weight.shape[-1] % group_size != 0:
+            pass  # the table is left alone and `qat_state` names it in `missing`, as it does a skipped linear
+        elif scheme is not None:
+            tok.squeeze = scheme
+        else:
+            def _embedding_rounder(w, _bits=bits, _gs=group_size):
+                return fake_quantize_group(w, bits=_bits, group_size=_gs)
+
+            # the tied table's own rounder (TiedEmbedding.table applies it to the lookup and the LM head)
+            _embedding_rounder.qat = {"bits": bits, "group_size": group_size, "scheme": None, "embeddings": True}  # type: ignore[attr-defined]
+            tok.squeeze = _embedding_rounder
         handles.append(_Unsqueeze(tok))
     return handles
 
@@ -107,12 +116,19 @@ def qat_state(model: nn.Module) -> dict:
         found += 1
         settings += [t for t in tags if t not in settings]
     one = settings[0] if len(settings) == 1 else {}
+    embeddings = bool(one.get("embeddings"))
+    tok = getattr(model, "tok", None)
+    table_rounder = getattr(tok, "squeeze", None) if tok is not None else None
+    embeddings_rounded = bool(embeddings and table_rounder is not None)
+    if embeddings and not embeddings_rounded:
+        missing.append("tok.weight")
     return {
         "enabled": found > 0,
         "bits": one.get("bits"),
         "group_size": one.get("group_size"),
         "scheme": one.get("scheme"),
         "embeddings": one.get("embeddings"),
+        "embeddings_rounded": embeddings_rounded,
         "layers": found,
         "missing": missing[:8] if found else [],
     }

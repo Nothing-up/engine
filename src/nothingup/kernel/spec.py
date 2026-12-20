@@ -529,12 +529,6 @@ class QATSpec(SpecModel):
     scheme: str | None = spec_field(None)
     embeddings: StrictBool | None = spec_field(None)
 
-    @model_validator(mode="after")
-    def _validate_qat(self) -> QATSpec:
-        if self.embeddings and self.scheme is None:
-            raise ValueError("optim.qat.embeddings=True requires optim.qat.scheme to be set")
-        return self
-
 
 class EMASpec(SpecModel):
     decay: Number | None = spec_field(None)
@@ -776,6 +770,7 @@ class SeededFromSpec(SpecModel):
     step: StrictInt | None = spec_field(None)
     mode: str | None = spec_field(None)
     lr_scale: Number | None = spec_field(None)
+    use_ema: StrictBool | None = spec_field(None)
 
 
 class TransplantSpec(SpecModel):

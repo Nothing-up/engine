@@ -898,7 +898,8 @@ def export_hf_nothingup_gdn(
 
     Writes `config.json` (with `auto_map`), standalone `configuration_nothingup_gdn.py` and
     `modeling_nothingup_gdn.py`, `model.safetensors`, `generation_config.json`, `chat_template.jinja`,
-    optional tokenizer files, and `README.md`. Drops MTP auxiliary heads (`mtp.*`) cleanly for inference.
+    optional tokenizer files, and `README.md`. Drops MTP auxiliary heads (`mtp.*` and `mtp_heads.*`) cleanly
+    for inference.
     """
     from safetensors.torch import save_file
 
@@ -908,7 +909,7 @@ def export_hf_nothingup_gdn(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Exclude training-only MTP auxiliary heads from inference export
-    infer_weights = {k: v for k, v in weights.items() if not k.startswith("mtp.")}
+    infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
     info = _infer_gdn_architecture(spec, infer_weights)
 
     t_dtype = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
@@ -1083,7 +1084,7 @@ def export_webgpu_q4(
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    infer_weights = {k: v for k, v in weights.items() if not k.startswith("mtp.")}
+    infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
     info = _infer_gdn_architecture(spec, infer_weights)
 
     buf = bytearray()

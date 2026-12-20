@@ -45,6 +45,7 @@ import subprocess
 from nothingup.viable.s1_operations.box import SlowHost
 
 SLOW_AT = 0.80  # a box below 80% of the best rate this shape has made on its class is a slow host (NOTHINGUP_SLOW_HOST)
+SWAP_H = 1.0  # hours a slow box must cost the voyage before another is worth hiring: a fit-out is about 25 minutes, and near half fail
 BOX_TRIAL_FLOOR = 0.55  # when a shape is unmeasured at sea, steps below 55% of its own box_trial catch silent kernel fallbacks
 SLOWED_AT = 0.75  # after the trial: a fall below 75% of the trial's own rate is said
 TRIAL_SKIP = 150  # steps past the voyage's start before a reading counts (the compile and the allocator's warm-up)
@@ -455,6 +456,7 @@ class Trial:
         self.tps: float | None = None
         self.verdict: str | None = None
         self.deadline: float | None = None
+        self.latest: float | None = None  # when the voyage's spend cap runs out: no deadline is set past it
         self._said_slowed = 0.0
 
     def feed(self, log_text: str, now: float) -> str | None:
@@ -479,12 +481,20 @@ class Trial:
         line = f"charter: sea trial on {gpu}: {tps:,.0f} tokens/s at step {step}"
         if self.best:
             line += f", {tps / self.best[0]:.0%} of this shape's best ({self.best[0]:,.0f}, {self.best[1]})"
+        batch = int((self.spec.get("optim") or {}).get("batch_tokens") or 0)
+        left = max(0.0, float(self.p.get("tokens_left") or 0) - (step - self.start) * batch)
+        hours_left = left / tps / 3600
         if self.best and tps < self.best[0] * slow_at():
-            if self.refuse_slow:
+            lost_h = hours_left - left / float(self.best[0]) / 3600
+            if self.refuse_slow and left and lost_h < SWAP_H:
+                line += (f": slow (under {slow_at():.0%}), kept: it costs {lost_h:.1f} h on what is left, less than "
+                         f"another hire would")  # fmt: skip
+            elif self.refuse_slow:
                 self.verdict = "slow"
                 self.log(line + f": a slow host (under {slow_at():.0%}); releasing it to hire another")
                 return "slow"
-            line += f": slow (under {slow_at():.0%}), kept: it is the last hire the charter may make"
+            else:
+                line += f": slow (under {slow_at():.0%}), kept: it is the last hire the charter may make"
         elif self.best is None and self.box_best and tps < self.box_best[0] * BOX_TRIAL_FLOOR:
             line += f", {tps / self.box_best[0]:.0%} of its box trial ({self.box_best[0]:,.0f}, {self.box_best[1]})"
             if self.refuse_slow:
@@ -492,9 +502,6 @@ class Trial:
                 self.log(line + f": silent step regression (under {BOX_TRIAL_FLOOR:.0%} of box trial); releasing it")
                 return "slow"
             line += f": slow against box trial (under {BOX_TRIAL_FLOOR:.0%}), kept: it is the last hire the charter may make"
-        batch = int((self.spec.get("optim") or {}).get("batch_tokens") or 0)
-        left = max(0.0, float(self.p.get("tokens_left") or 0) - (step - self.start) * batch)
-        hours_left = left / tps / 3600
         spent_h = (now - float(self.hire["started"])) / 3600
         cost = (spent_h + hours_left) * float(self.q["dph"])
         q2 = {**self.q, "hours": spent_h + hours_left, "cost": cost, "gpu_cost": cost}
@@ -509,6 +516,8 @@ class Trial:
         self.verdict = "ok"
         deadline_s = max(hours_left * float(self.t["overrun"]) * 3600 + 600.0, 900.0)  # +10m buffer (15m floor) for final eval + checkpoint save
         self.deadline = now + deadline_s
+        if self.latest is not None:
+            self.deadline = min(self.deadline, self.latest)
         self.log(line + f"; {hours_left:.1f} h to go, ${cost:.2f} in all (quoted {float(self.q['hours']):.1f} h, "
                  f"${float(self.q['cost']):.2f}); the deadline moves to {deadline_s / 3600:.2f} h from now")  # fmt: skip
         with contextlib.suppress(Exception):

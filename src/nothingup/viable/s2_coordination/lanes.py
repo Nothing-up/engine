@@ -1449,11 +1449,10 @@ def how_it_ended(ln: Line, since_ts: float, log: list[dict] | None = None) -> st
 
     mine = [r for r in (s3.log() if log is None else log) if r.get("run_id") == ln.run_id and at(r) >= since_ts - 5]
     gone = [r for r in mine if r["event"] == "released"]
-    if gone and all(
-        str(r.get("status") or "").startswith(("recalled (", "reconciled:"))
-        or str(r.get("status") or "") == "recalled (SIGTERM)"
-        for r in gone
-    ):
+    # a voyage someone stopped is stopped, whatever became of its earlier boxes: the last release says so, a hedge's
+    # second box aside (20 December: one lost hedge among the releases made a pause a failure, and it was hired again)
+    own = [r for r in gone if not str(r.get("status") or "").startswith("hedged")]
+    if own and str(max(own, key=at).get("status") or "").startswith(("recalled (", "reconciled:")):
         return "recalled"
     if gone and box_lost(max(gone, key=at).get("status")):
         return "box-lost"

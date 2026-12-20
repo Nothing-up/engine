@@ -1017,6 +1017,7 @@ def _train_body(
                 mtp_weight=mtp_weight,
                 z_loss=z_weight,
                 parent_checkpoint=inherit.get("_checkpoint") if isinstance(inherit, dict) else None,
+                parent_use_ema=inherit.get("_use_ema") if isinstance(inherit, dict) else None,
                 resumed_from=ckpt,
                 phase_index=curriculum_ctrl.phase_for_step(at).index if curriculum_ctrl is not None else None,
                 boundaries=boundary_steps,

@@ -158,3 +158,22 @@ def test_export_webgpu_q4_packing_and_size(tmp_path: Path) -> None:
     # Q4 bundle must be < 35% of raw f32 parameter bytes (at 100M scale it's ~16%, mini has higher 1D overhead)
     f32_bytes = sum(arr.size * 4 for arr in weights.values())
     assert len(weights_bin) < 0.35 * f32_bytes, f"Expected strong compression: {len(weights_bin)} vs {f32_bytes}"
+
+
+def test_both_exports_drop_training_only_mtp_heads(tmp_path: Path) -> None:
+    """`gpt_torch_ext` names its MTP auxiliary heads `mtp_heads.*`; neither export may carry them."""
+    torch.manual_seed(12)
+    spec = _mini_option_c_spec()
+    native = _build_native_torch(spec)
+    weights = {k: v.detach().cpu().float().numpy() for k, v in native.state_dict().items()}
+    weights["mtp_heads.0.w1.weight"] = np.zeros((8, 8), dtype=np.float32)
+    weights["mtp.loss.weight"] = np.zeros((8, 8), dtype=np.float32)
+
+    webgpu = export.export_webgpu_q4(spec, weights, tmp_path / "webgpu_q4", group_size=32)
+    manifest = json.loads((webgpu / "manifest.json").read_text())
+    assert not [k for k in manifest["tensors"] if k.startswith(("mtp.", "mtp_heads."))]
+
+    hf = export.export_hf_nothingup_gdn(spec, weights, tmp_path / "hf_gdn", dtype="float32")
+    from safetensors.numpy import load_file
+
+    assert not [k for k in load_file(str(hf / "model.safetensors")) if k.startswith(("mtp.", "mtp_heads."))]
