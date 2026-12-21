@@ -9,6 +9,7 @@ reading of the market is kept (metasystem.s4_market_reads in Postgres), so the p
 from __future__ import annotations
 
 import contextlib
+import json
 import time
 from datetime import UTC, datetime
 
@@ -24,16 +25,68 @@ _SETUP_CACHE: dict[str, tuple[float, float]] = {}
 # filled 13 of its minutes, so it read 6,165 at sea and quoted every 50m probe at 69 h / $163 on an H100 (37x slow).
 SPEED_TEST_TOKENS = 25_000_000
 
+# Path B RL / preference / smoke run name markers excluded from pretrain throughput quotes.
+_NON_PRETRAIN_NAME_MARKERS = ("rlvr", "simpo", "drgrpo", "grpo", "dpo", "rft", "smoke")
+_UNSET = object()
 
-def _wall_rate(r: dict) -> float | None:
+
+def _name_is_non_pretrain(name: object) -> bool:
+    low = str(name or "").lower()
+    return any(marker in low for marker in _NON_PRETRAIN_NAME_MARKERS)
+
+
+def _load_run(r: dict) -> dict | None:
+    """Read the ledger row for a spend-log entry, or None when offline or missing."""
+    run_id = r.get("run_id")
+    if not run_id:
+        return None
+    with contextlib.suppress(Exception):
+        from nothingup.viable.ledger import reader
+
+        return reader().get_run(run_id)
+    return None
+
+
+def _spec_of_run(run: dict) -> dict:
+    raw = run.get("spec_json")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw:
+        with contextlib.suppress(Exception):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+    return {}
+
+
+def _is_non_pretrain_rate(r: dict, run: dict | None | object = _UNSET) -> bool:
+    """True for released rows whose rate must not be used for pretrain quotes: Path B RL/preference
+    or smoke runs (by name or `spec.rl`), or short runs with fewer than `SPEED_TEST_TOKENS` seen.
+    Falls back to name matching alone when the ledger cannot be read."""
+    if _name_is_non_pretrain(r.get("name")):
+        return True
+    if run is _UNSET:
+        run = _load_run(r)
+    if not isinstance(run, dict) or not run:
+        return False
+    if _name_is_non_pretrain(run.get("name")):
+        return True
+    if _spec_of_run(run).get("rl"):
+        return True
+    return (run.get("tokens_seen") or 0) < SPEED_TEST_TOKENS
+
+
+def _wall_rate(r: dict, run: dict | None | object = _UNSET) -> float | None:
     """A released voyage's rate at sea (tokens a second): the run's tokens over its time hired, less the set-up
     allowance, so the readings between steps count (8 November: P1's steps ran at 648k tokens a second, but its
     readings brought the voyage to about 126k; a quote at the steps' rate gives a deadline it cannot meet)."""
     with contextlib.suppress(Exception):
-        from nothingup.viable.ledger import reader
         from nothingup.viable.s4_intelligence import hires
 
-        run = reader().get_run(r["run_id"]) or {}
+        if run is _UNSET:
+            run = _load_run(r)
+        if not isinstance(run, dict) or not run:
+            return None
         if (run.get("tokens_seen") or 0) < SPEED_TEST_TOKENS:
             return None  # a speed test: its time at sea is its compile and its last readings, not a rate
         # the seconds it really trained, where the hire's steps were timed (12 November: the constant charged a
@@ -71,9 +124,12 @@ def throughput(gpu: str, preset: str) -> float | None:
     rates = []
     for r in s3.log():
         if r["event"] == "released" and r.get("gpu") == gpu and r.get("preset") == preset and r.get("tokens_per_s"):
-            if "rlvr" in str(r.get("name") or "").lower():
-                continue  # RLVR rollout sprints generate multi-turn V8 sandboxes (~230 tok/s), not pretrain batches
-            wall = _wall_rate(r)
+            if _name_is_non_pretrain(r.get("name")):
+                continue  # skip RL/preference/smoke rows without hitting the ledger
+            run = _load_run(r)
+            if _is_non_pretrain_rate(r, run=run):
+                continue
+            wall = _wall_rate(r, run=run)
             rates.append(min(float(r["tokens_per_s"]), wall) if wall else float(r["tokens_per_s"]))
     # the slowest of the last three, not their mean (21 November: one class's hosts ran the same 300k at 13 and at 92
     # ms a step; the mean of 2.16M, 226k and 186k tokens/s quoted a base at 0.5 h, a deadline the slow hosts miss)
