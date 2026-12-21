@@ -84,6 +84,52 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def build_assistant_mask(
+    arr: np.ndarray,
+    *,
+    eos_id: int,
+    answer_id: int | None,
+    end_id: int | None,
+) -> np.ndarray:
+    """Build per-token uint8 loss mask over an `<eos>`-delimited packed shard.
+
+    For each document segment (delimited by `eos_id`):
+      - If the segment contains `answer_id`, mask ONLY `<answer>...<end>` (or `eos_id`) tokens as `1`.
+      - If the segment contains NO `answer_id` (e.g. raw-prefix code completion docs), mask the
+        entire segment (including its trailing `eos_id`) as `1` so it receives full gradient.
+    """
+    mask = np.zeros(arr.size, dtype=np.uint8)
+    if answer_id is None or end_id is None or arr.size == 0:
+        return mask
+    toks = arr.tolist()
+    n = len(toks)
+    seg_start = 0
+    while seg_start < n:
+        seg_end = seg_start
+        while seg_end < n and toks[seg_end] != eos_id:
+            seg_end += 1
+        incl_end = seg_end + 1 if seg_end < n else n
+        if seg_end == seg_start:
+            seg_start = incl_end
+            continue
+        seg_has_answer = any(toks[i] == answer_id for i in range(seg_start, incl_end))
+        if not seg_has_answer:
+            mask[seg_start:incl_end] = 1
+        else:
+            in_ans = False
+            for i in range(seg_start, incl_end):
+                tok = toks[i]
+                if tok == answer_id:
+                    in_ans = True
+                    mask[i] = 1
+                elif in_ans:
+                    mask[i] = 1
+                    if tok == end_id or tok == eos_id:
+                        in_ans = False
+        seg_start = incl_end
+    return mask
+
+
 def pack_arrays(
     items: list[tuple[str, np.ndarray, dict]],
     out_dir: Path,
@@ -128,19 +174,7 @@ def pack_arrays(
     tier_totals: dict[str, int] = {}
 
     def _build_assistant_mask(arr: np.ndarray) -> np.ndarray:
-        mask = np.zeros(arr.size, dtype=np.uint8)
-        if answer_id is None or end_id is None:
-            return mask
-        in_ans = False
-        for i, tok in enumerate(arr.tolist()):
-            if tok == answer_id:
-                in_ans = True
-                mask[i] = 1
-            elif in_ans:
-                mask[i] = 1
-                if tok == end_id or tok == eos_id:
-                    in_ans = False
-        return mask
+        return build_assistant_mask(arr, eos_id=eos_id, answer_id=answer_id, end_id=end_id)
 
     def flush_shard() -> None:
         nonlocal shard_idx, buf, buf_len

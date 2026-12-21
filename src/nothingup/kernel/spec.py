@@ -868,6 +868,7 @@ class RLSpec(SpecModel):
     kl_beta: Number = spec_field(0.01, ge=0.0)
     simpo_beta: Number | None = spec_field(None, gt=0.0)
     simpo_gamma: Number | None = spec_field(None, ge=0.0)
+    sft_alpha: Number | None = spec_field(None, ge=0.0)
     dr_grpo: StrictBool = spec_field(True)
     staleness_max: StrictInt = spec_field(4, ge=0)
     sync_weights_every: StrictInt = spec_field(2, ge=1)

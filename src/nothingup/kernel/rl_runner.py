@@ -579,6 +579,105 @@ def parent_checkpoint(spec: dict[str, Any], rid: str, log=None) -> Path | None:
     return ckpt
 
 
+def _resolve_rl_lr_schedule(
+    spec: dict[str, Any],
+    optim_cfg: dict[str, Any],
+    rl_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve live LR warmup and decay schedule parameters for chartered RL voyages.
+
+    Reads `optim.warmup_steps`, `optim.schedule` / `phases[0].schedule` (`"cosine"`, `"linear"`,
+    `"constant"`), `phases[0].lr_scale` (default `[1.0, 1.0]` when unset so legacy specs stay
+    constant), and `rl.steps`.
+    """
+    phases = spec.get("phases")
+    phase0 = phases[0] if isinstance(phases, list) and phases and isinstance(phases[0], dict) else {}
+    warmup_steps = max(0, int(optim_cfg.get("warmup_steps") or 0))
+    total_steps = max(1, int(rl_cfg.get("steps", 600)))
+    raw_sched = optim_cfg.get("schedule") or phase0.get("schedule")
+    schedule = str(raw_sched or "constant").strip().lower()
+    if schedule not in ("cosine", "linear", "constant"):
+        schedule = "constant"
+
+    raw_scale = phase0.get("lr_scale")
+    if isinstance(raw_scale, (list, tuple)) and len(raw_scale) == 2:
+        start_scale, end_scale = float(raw_scale[0]), float(raw_scale[1])
+    elif isinstance(raw_scale, (int, float)):
+        start_scale = end_scale = float(raw_scale)
+    elif optim_cfg.get("min_lr_ratio") is not None and raw_sched is not None and schedule in ("cosine", "linear"):
+        start_scale, end_scale = 1.0, float(optim_cfg["min_lr_ratio"])
+    else:
+        start_scale, end_scale = 1.0, 1.0
+
+    return {
+        "warmup_steps": warmup_steps,
+        "total_steps": total_steps,
+        "schedule": schedule,
+        "start_scale": start_scale,
+        "end_scale": end_scale,
+    }
+
+
+def rl_lr_at(
+    step_idx: int,
+    *,
+    base_lr: float,
+    total_steps: int,
+    warmup_steps: int = 0,
+    schedule: str = "constant",
+    start_scale: float = 1.0,
+    end_scale: float = 1.0,
+) -> float:
+    """Compute per-step RL learning rate with optional linear warmup and cosine/linear decay."""
+    import math
+
+    base = float(base_lr)
+    warm = max(0, int(warmup_steps))
+    total = max(1, int(total_steps))
+    s0, s1 = float(start_scale), float(end_scale)
+    if warm > 0 and step_idx < warm:
+        return base * s0 * ((step_idx + 1) / float(max(1, warm)))
+    sched = str(schedule or "constant").strip().lower()
+    if sched == "constant" or s0 == s1:
+        return base * s0
+    denom = max(1, (total - 1) - warm)
+    progress = min(1.0, max(0.0, (step_idx - warm) / float(denom)))
+    if sched == "cosine":
+        scale = s1 + (s0 - s1) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    elif sched == "linear":
+        scale = s0 + (s1 - s0) * progress
+    else:
+        scale = s0
+    return base * scale
+
+
+def _set_optimizer_lr(opt: Any, lr: float) -> None:
+    """Update learning rate on every param group of `opt` and any wrapped inner optimizer."""
+    val = float(lr)
+    seen_groups: set[int] = set()
+    for target in (opt, getattr(opt, "inner", None), getattr(opt, "optimizer", None)):
+        if target is None:
+            continue
+        groups = getattr(target, "param_groups", None)
+        if groups:
+            for g in groups:
+                if id(g) not in seen_groups:
+                    seen_groups.add(id(g))
+                    g["lr"] = val
+
+
+def _wants_multi_turn(batch_items: list[dict[str, Any]], max_turns: int) -> bool:
+    """True when any item in the batch requires interactive multi-turn tool rollouts."""
+    return max_turns > 1 and any(
+        it.get("expected_tool")
+        or it.get("expected_calls")
+        or it.get("tool_mocks")
+        or str(it.get("task") or it.get("task_type") or "").lower()
+        in ("tools", "multi_turn_tools", "js", "policy_stateful_tools")
+        for it in batch_items
+    )
+
+
 def run_chartered_rl_voyage(
     spec: dict[str, Any],
     prep,
@@ -859,10 +958,13 @@ def run_chartered_rl_voyage(
             log(f"chartered RFT warm-start: {len(accepted)} trajectories accepted, loss={float(rft_loss.item()):.4f}")
 
     ckpt_every = int((spec.get("checkpoint") or {}).get("every_steps") or 25)
+    lr_sched = _resolve_rl_lr_schedule(spec, o, rl)
 
     def _step_fn(step_idx: int, prompt_cursor: int, policy_version: int) -> dict[str, Any]:
         nonlocal tokens_seen, sampler_policy_ver
         t0 = time.time()
+        cur_lr = rl_lr_at(step_idx, base_lr=lr, **lr_sched)
+        _set_optimizer_lr(post_opt, cur_lr)
         if mode == "simpo":
             per_step = int(rl.get("prompts_per_step") or batch_groups)
             pairs = _simpo_pairs(items, prompt_cursor, per_step)
@@ -871,9 +973,14 @@ def run_chartered_rl_voyage(
             if spec.get("chartered") and (long := max((len(p) + max(len(c), len(r)) for p, c, r in whole), default=0)) > limit:
                 raise ValueError(f"a SimPO pair is {long} tokens; rl.max_sequence_tokens allows {limit} and none is cut")
             enc_pairs = simpo_torch.encode_pairs(pairs, tok, max_length=limit)
+            raw_sft_alpha = rl.get("sft_alpha")
+            sft_alpha = (
+                float(raw_sft_alpha) if raw_sft_alpha is not None else simpo_torch.SimPOConfig.sft_alpha
+            )
             s_cfg = simpo_torch.SimPOConfig(
-                lr=lr, max_length=limit, batch_size=len(pairs),
+                lr=cur_lr, max_length=limit, batch_size=len(pairs),
                 beta=float(rl.get("simpo_beta") or 2.0), gamma=float(rl.get("simpo_gamma", 0.5) or 0.0),
+                sft_alpha=sft_alpha,
             )  # fmt: skip
             raw_model.train()
             post_opt.zero_grad()
@@ -899,7 +1006,7 @@ def run_chartered_rl_voyage(
                 post_opt.step()
             tok_used = max(1, tok_used)
             metrics = {
-                "loss": loss_sum, "lr": lr, "grad_norm": gn, "rl/reward_mean": acc_sum, "rl/kl": 0.0,
+                "loss": loss_sum, "lr": cur_lr, "grad_norm": gn, "rl/reward_mean": acc_sum, "rl/kl": 0.0,
                 "rl/zero_advantage_frac": 0.0, "rl/sampler_learner_kl": 0.0, "rl/sampler_learner_max_abs_diff": 0.0,
                 "rl/mean_completion_tokens": float(tok_used / max(1, 2 * len(enc_pairs))),
             }  # fmt: skip
@@ -921,13 +1028,7 @@ def run_chartered_rl_voyage(
                 return r_val
 
             batch_items = [items[i] for i in b_indices]
-            wants_multi_turn = max_turns > 1 and any(
-                it.get("expected_tool")
-                or it.get("expected_calls")
-                or it.get("tool_mocks")
-                or str(it.get("task") or "").lower() in ("tools", "multi_turn_tools", "js")
-                for it in batch_items
-            )
+            wants_multi_turn = _wants_multi_turn(batch_items, max_turns)
             batch_tool_exec = (
                 grpo_torch.PerItemToolExecutor(batch_items, sandbox=sandbox, fallback=tool_exec)
                 if wants_multi_turn
@@ -956,7 +1057,7 @@ def run_chartered_rl_voyage(
             tok_used = max(1, int(st.get("tokens") or (len(b_prompts) * group_size)))
             metrics = {
                 "loss": float(st["loss"]),
-                "lr": lr,
+                "lr": cur_lr,
                 "rl/kl": float(st["kl"]),
                 "rl/clip_frac": float(st["clip_frac"]),
                 "rl/reward_mean": float(st["reward_mean"]),
@@ -975,7 +1076,7 @@ def run_chartered_rl_voyage(
         tokens_seen += tok_used
         dt = max(1e-6, time.time() - t0)
         step_row = {
-            **train_common.step_vals(metrics["loss"], lr, dt, tok_used, tokens_seen),
+            **train_common.step_vals(metrics["loss"], cur_lr, dt, tok_used, tokens_seen),
             **metrics,
         }
         if dist_ctx.is_main:
