@@ -32,6 +32,7 @@ SUITE_PRESETS: dict[str, tuple[str, ...]] = {
     "bucket2": industry_suite.BUCKET2,
     "coding": industry_suite.CODING_TASKS,
     "safety": industry_suite.SAFETY_TASKS,
+    "external-new": industry_suite.EXTENDED_EXTERNAL_TASKS,
     "liquid-350m": industry_suite.LIQUID_350M_TASKS,
     "liquid-350m-speed": industry_suite.LIQUID_350M_SPEED_TASKS,
     "liquid-350m-retrieval": industry_suite.LIQUID_350M_RETRIEVAL_TASKS,

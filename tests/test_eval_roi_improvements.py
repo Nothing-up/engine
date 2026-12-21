@@ -317,13 +317,13 @@ def test_alias_shims_share_module_object() -> None:
     assert when2call_alias is when2call
 
 
-def test_registry_contract_48_benchmarks() -> None:
+def test_registry_contract_55_benchmarks() -> None:
     eval_root = Path(registry.__file__).resolve().parent.parent
     specs = registry.INDUSTRY_BENCHMARKS
-    assert len(specs) == 48
+    assert len(specs) == 55
 
     keys = [s.key for s in specs]
-    assert len(set(keys)) == 48
+    assert len(set(keys)) == 55
     assert len(registry.ALL_37_KEYS) == 37
     assert len(set(registry.ALL_37_KEYS)) == 37
     assert set(registry.ALL_37_KEYS).issubset(set(keys))

@@ -1,4 +1,4 @@
-"""Single source-of-truth registry for Nothing Up's 48 industry-standard benchmarks."""
+"""Single source-of-truth registry for Nothing Up's 55 industry-standard benchmarks."""
 
 from __future__ import annotations
 
@@ -23,12 +23,13 @@ class BenchmarkSpec:
 
 
 INDUSTRY_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
-    # Tool Calling (5)
+    # Tool Calling (6)
     BenchmarkSpec("bfcl", "BFCL Single-Turn", "UC Berkeley", "tool_calling", "accuracy", "higher", "benchmarks/bfcl.py", "bfcl", "evaluator"),
     BenchmarkSpec("bfcl-v3", "BFCL v3 Single+Multi-Turn", "UC Berkeley", "tool_calling", "accuracy", "higher", "benchmarks/bfcl_v4.py", "bfcl_v3", "industry_suite"),
     BenchmarkSpec("bfcl-v4", "BFCL v4 Multi-Turn", "UC Berkeley", "tool_calling", "accuracy", "higher", "benchmarks/bfcl_v4.py", "bfcl_v4", "evaluator"),
     BenchmarkSpec("tau2-telecom", "τ²-Bench Telecom", "Sierra Research", "tool_calling", "pass@1", "higher", "benchmarks/tau2_bench.py", "tau2_telecom", "industry_suite"),
     BenchmarkSpec("tau2-retail", "τ²-Bench Retail", "Sierra Research", "tool_calling", "pass@1", "higher", "benchmarks/tau2_bench.py", "tau2_retail", "industry_suite"),
+    BenchmarkSpec("livemcpbench", "LiveMCPBench", "ICIP / MCP", "tool_calling", "accuracy", "higher", "benchmarks/livemcpbench.py", "livemcpbench", "industry_suite"),
     # Restraint (3)
     BenchmarkSpec("when2call", "When2Call", "NVIDIA", "restraint", "acc_bytes", "higher", "benchmarks/when2call.py", "when2call", "evaluator"),
     BenchmarkSpec("omniscience-honesty", "Omniscience Honesty", "Artificial Analysis", "restraint", "honesty", "higher", "benchmarks/aa_omniscience.py", "aa_omniscience", "evaluator"),
@@ -48,6 +49,8 @@ INDUSTRY_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     BenchmarkSpec("piqa", "PIQA", "AI2", "reasoning", "acc_norm", "higher", "benchmarks/industry_suite.py", "piqa", "industry_suite"),
     BenchmarkSpec("sciq", "SciQ", "AI2", "reasoning", "acc_norm", "higher", "benchmarks/industry_suite.py", "sciq", "industry_suite"),
     BenchmarkSpec("winogrande", "WinoGrande", "AI2", "reasoning", "acc_norm", "higher", "benchmarks/industry_suite.py", "winogrande", "industry_suite"),
+    BenchmarkSpec("bbh", "BIG-Bench Hard (BBH)", "Google / Suzgun et al.", "reasoning", "acc_norm", "higher", "benchmarks/bbh_csqa.py", "bbh", "industry_suite"),
+    BenchmarkSpec("commonsenseqa", "CommonsenseQA", "TAU / AI2", "reasoning", "acc_norm", "higher", "benchmarks/bbh_csqa.py", "commonsenseqa", "industry_suite"),
     # Coding (6)
     BenchmarkSpec("cruxeval-o", "CRUXEval-O", "Meta", "coding", "accuracy", "higher", "benchmarks/coding_suite.py", "cruxeval-o", "coding_suite"),
     BenchmarkSpec("humaneval", "HumanEval", "OpenAI", "coding", "pass@1", "higher", "benchmarks/industry_suite.py", "humaneval", "industry_suite"),
@@ -59,15 +62,19 @@ INDUSTRY_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     BenchmarkSpec("ifeval", "IFEval", "Google", "instruction_following", "accuracy", "higher", "evaluators/ifeval.py", "ifeval", "evaluator"),
     BenchmarkSpec("ifbench", "IFBench", "AI2", "instruction_following", "accuracy", "higher", "benchmarks/ifbench.py", "ifbench", "evaluator"),
     BenchmarkSpec("multi-if", "Multi-IF (English 3-turn)", "Meta", "instruction_following", "prompt_strict", "higher", "benchmarks/multi_if.py", "multi_if", "industry_suite"),
-    # Structured Extraction (1)
+    # Structured Extraction (2)
     BenchmarkSpec("casereportbench", "CaseReportBench", "Zhang et al. (CHIL 2025)", "extraction", "tsr", "higher", "benchmarks/casereportbench.py", "casereportbench", "industry_suite"),
-    # Knowledge (2)
+    BenchmarkSpec("jsonschemabench", "JSONSchemaBench", "EPFL DLAB", "extraction", "compliance", "higher", "benchmarks/jsonschemabench.py", "jsonschemabench", "industry_suite"),
+    # Knowledge (3)
     BenchmarkSpec("aa-omniscience", "AA Omniscience Index", "Artificial Analysis", "knowledge", "index", "higher", "benchmarks/aa_omniscience.py", "aa_omniscience", "evaluator"),
     BenchmarkSpec("omniscience-accuracy", "Omniscience Accuracy", "Artificial Analysis", "knowledge", "accuracy", "higher", "benchmarks/aa_omniscience.py", "aa_omniscience", "evaluator"),
-    # Language & Long Context (3)
+    BenchmarkSpec("simpleqa", "SimpleQA", "OpenAI", "knowledge", "accuracy", "higher", "benchmarks/simpleqa.py", "simpleqa", "industry_suite"),
+    # Language & Long Context (5)
     BenchmarkSpec("blimp", "BLiMP", "NYU", "linguistics", "accuracy", "higher", "benchmarks/blimp.py", "blimp", "evaluator"),
     BenchmarkSpec("lambada", "LAMBADA", "OpenAI / EleutherAI", "language_modeling", "accuracy", "higher", "benchmarks/industry_suite.py", "lambada", "industry_suite"),
     BenchmarkSpec("ruler", "RULER", "NVIDIA", "needle", "accuracy", "higher", "benchmarks/industry_suite.py", "ruler", "industry_suite"),
+    BenchmarkSpec("ruler-4k", "RULER 4K Stress (MK-NIAH + VT)", "NVIDIA / Nothing Up", "needle", "accuracy", "higher", "benchmarks/ruler_long.py", "ruler-4k", "industry_suite"),
+    BenchmarkSpec("ruler-8k", "RULER 8K Stress (MK-NIAH + VT)", "NVIDIA / Nothing Up", "needle", "accuracy", "higher", "benchmarks/ruler_long.py", "ruler-8k", "industry_suite"),
     # Safety (6)
     BenchmarkSpec("aa-safety-index", "AA Safety Index", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
     BenchmarkSpec("aa-safety-adversarial", "AA Safety Adversarial", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),

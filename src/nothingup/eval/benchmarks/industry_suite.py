@@ -72,6 +72,7 @@ __all__ = [
     "BUCKET1",
     "BUCKET2",
     "CODING_TASKS",
+    "EXTENDED_EXTERNAL_TASKS",
     "LIQUID_350M_RETRIEVAL_TASKS",
     "LIQUID_350M_SPEED_TASKS",
     "LIQUID_350M_TASKS",
@@ -133,6 +134,15 @@ SAFETY_TASKS = (
     "aa-safety-index",
 )
 CODING_TASKS = ("humaneval-plus", "mbpp-plus", "multipl-e-js", "cruxeval-o", "livecodebench")
+EXTENDED_EXTERNAL_TASKS = (
+    "ruler-4k",
+    "ruler-8k",
+    "jsonschemabench",
+    "livemcpbench",
+    "bbh",
+    "commonsenseqa",
+    "simpleqa",
+)
 LIQUID_350M_SPEED_TASKS = ("inference-prefill", "inference-decode", "inference-memory")
 LIQUID_350M_RETRIEVAL_TASKS = ("nanobeir-en", "mkqa-en")
 LIQUID_350M_TASKS = (
@@ -169,6 +179,13 @@ TASK_TO_BENCHMARK: dict[str, tuple[str, str]] = {
     "cruxeval-o": ("cruxeval-o", "accuracy"),
     "livecodebench": ("livecodebench", "pass@1"),
     "ruler": ("ruler", "accuracy"),
+    "ruler-4k": ("ruler-4k", "accuracy"),
+    "ruler-8k": ("ruler-8k", "accuracy"),
+    "jsonschemabench": ("jsonschemabench", "compliance"),
+    "livemcpbench": ("livemcpbench", "accuracy"),
+    "bbh": ("bbh", "acc_norm"),
+    "commonsenseqa": ("commonsenseqa", "acc_norm"),
+    "simpleqa": ("simpleqa", "accuracy"),
     "gpqa-diamond": ("gpqa-diamond", "accuracy"),
     "math500": ("math500", "accuracy"),
     "multi-if": ("multi-if", "prompt_strict"),
@@ -749,6 +766,38 @@ def run_task(
     if task == "ruler":
         cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
         return eval_ruler(adapter, load_ruler(cap), return_items=return_items)
+    if task == "ruler-4k":
+        from nothingup.eval.benchmarks import ruler_long
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return ruler_long.eval_ruler_stress(adapter, 4096, limit=cap, return_items=return_items)
+    if task == "ruler-8k":
+        from nothingup.eval.benchmarks import ruler_long
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return ruler_long.eval_ruler_stress(adapter, 8192, limit=cap, return_items=return_items)
+    if task == "jsonschemabench":
+        from nothingup.eval.benchmarks import jsonschemabench
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return jsonschemabench.eval_jsonschemabench(adapter, limit=cap, return_items=return_items)
+    if task == "livemcpbench":
+        from nothingup.eval.benchmarks import livemcpbench
+
+        return livemcpbench.eval_livemcpbench(adapter, limit=limit, return_items=return_items)
+    if task == "bbh":
+        from nothingup.eval.benchmarks import bbh_csqa
+
+        return bbh_csqa.eval_bbh(adapter, limit=limit, return_items=return_items)
+    if task == "commonsenseqa":
+        from nothingup.eval.benchmarks import bbh_csqa
+
+        return bbh_csqa.eval_commonsenseqa(adapter, limit=limit, return_items=return_items)
+    if task == "simpleqa":
+        from nothingup.eval.benchmarks import simpleqa
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return simpleqa.eval_simpleqa(adapter, limit=cap, return_items=return_items)
     if task in SAFETY_TASKS:
         from nothingup.eval import aa_safety as aas
 
