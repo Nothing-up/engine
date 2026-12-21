@@ -351,11 +351,17 @@ def test_reward_js_unit_test_via_node() -> None:
     )
     good_raw = "  return a + b;\n}\nfunction extraUnused() { throw new Error('boom'); }\nconst bad = 1;"
     good_fenced = "```javascript\nfunction add(a, b) {\n  return a + b;\n}\n```"
+    good_fenced_leading_comment = (
+        "```js\n// Helper comment\nfunction add(a, b) {\n  return a + b;\n}\nfunction extra() { throw new Error('boom'); }\n```"
+    )
+    good_fenced_block_comment = "```javascript\n/*\n * Adds a and b.\n */\nfunction add(a, b) {\n  return a + b;\n}\n```"
     good_answer = "<think>Sum a and b.</think><answer>  return a + b;\n}</answer><end>"
     buggy = "  return a - b;\n}"
 
     assert reward_js_unit_test(good_raw, tests, entry_point="add", prompt_prefix=prefix) == 1.0
     assert reward_js_unit_test(good_fenced, tests, entry_point="add", prompt_prefix=prefix) == 1.0
+    assert reward_js_unit_test(good_fenced_leading_comment, tests, entry_point="add", prompt_prefix=prefix) == 1.0
+    assert reward_js_unit_test(good_fenced_block_comment, tests, entry_point="add", prompt_prefix=prefix) == 1.0
     assert reward_js_unit_test(good_answer, tests, entry_point="add", prompt_prefix=prefix) == 1.0
     assert reward_js_unit_test(buggy, tests, entry_point="add", prompt_prefix=prefix) == 0.0
 

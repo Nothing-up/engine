@@ -908,15 +908,50 @@ def _count_js_braces(src: str) -> int:
 
 
 def _truncate_js_stop_markers(code: str, *, initial_depth: int = 0) -> str:
-    """Truncate trailing MultiPL-E top-level redeclarations/comments once braces close."""
+    """Truncate trailing MultiPL-E top-level redeclarations/comments once braces close.
+
+    Only begins truncating after real non-comment code has been seen and either at least
+    one `{...}` block has opened and closed (or `initial_depth > 0` and braces returned
+    to `<= 0`), so leading `//` or `/* ... */` comments before the first declaration are
+    never discarded.
+    """
     lines = code.splitlines()
     depth = initial_depth
+    seen_code = False
+    entered_block = False
+    in_block_comment = False
     kept: list[str] = []
-    for idx, ln in enumerate(lines):
-        if idx > 0 and depth <= 0 and any(ln.startswith(pfx) for pfx in _JS_STOP_PREFIXES):
+    for ln in lines:
+        stripped = ln.strip()
+        if in_block_comment:
+            if "*/" in stripped:
+                in_block_comment = False
+                tail = stripped.split("*/", 1)[1].strip()
+                is_comment_or_blank = not tail or tail.startswith("//")
+            else:
+                is_comment_or_blank = True
+        elif not stripped or stripped.startswith("//"):
+            is_comment_or_blank = True
+        elif stripped.startswith("/*"):
+            if "*/" in stripped:
+                rest = re.sub(r"/\*.*?\*/", "", stripped).strip()
+                is_comment_or_blank = not rest or rest.startswith("//")
+            else:
+                in_block_comment = True
+                is_comment_or_blank = True
+        else:
+            is_comment_or_blank = False
+
+        can_stop = seen_code and depth <= 0 and (entered_block or initial_depth > 0)
+        if can_stop and any(ln.startswith(pfx) for pfx in _JS_STOP_PREFIXES):
             break
         kept.append(ln)
-        depth += _count_js_braces(ln)
+        if not is_comment_or_blank:
+            seen_code = True
+        delta = _count_js_braces(ln)
+        if depth + delta > 0 or (not is_comment_or_blank and "{" in ln):
+            entered_block = True
+        depth += delta
     return "\n".join(kept).rstrip()
 
 
