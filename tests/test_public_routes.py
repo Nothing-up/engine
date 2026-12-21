@@ -11,6 +11,10 @@ from nothingup.factory.server import create_app
 
 
 def test_public_routes_smoke_local_mode():
+    from nothingup.app.dash import auth
+
+    assert "/api/flagship/claims" in auth.PUBLIC_GET
+    assert "/api/flagship/checkpoints" in auth.PUBLIC_GET
     public_routes.clear_cache()
     app = create_app(local_mode=True, api_token="")
     client = TestClient(app)

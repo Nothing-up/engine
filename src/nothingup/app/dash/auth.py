@@ -71,6 +71,7 @@ PUBLIC_GET: frozenset[str] = frozenset(
         "/api/factory/capabilities",
         "/api/factory/schema",
         "/api/flagship/claims",
+        "/api/flagship/checkpoints",
         # the ship registry: what the Factory shows before anybody logs in (2 December)
         "/api/factory/ship-classes",
         "/api/factory/modes",

@@ -125,7 +125,11 @@ def test_checkpoints_payload_lists_charter_v10_series():
     assert payload["hf_repo"] == CP.HF_FLAGSHIP_REPO
     assert payload["embargo_until"] == CP.DEFAULT_EMBARGO_UNTIL
     revs = [c["revision"] for c in payload["checkpoints"]]
-    assert "bakeoff-arm1-2b" in revs
+    assert "stage1-10b-ema" in revs
+    assert "stage1-27b-ema" in revs
+    assert "stage1-35b-ema" in revs
     assert "stage1-40b-ema" in revs
     assert "stage3-51b-s22048-ema" in revs
     assert "main" in revs
+    assert "bakeoff-arm1-2b" not in revs
+    assert "stage1-unmasked-28b-ema" not in revs
