@@ -229,6 +229,14 @@ def make_adapter_chat_fn(adapter: adapters.ModelAdapter, max_new: int = DEFAULT_
     def _chat(messages: list[dict[str, str]]) -> str:
         if len(messages) == 1 and (adapter.generate_chat is not None or adapter.generate_chat_batch is not None):
             return adapters.batch_generate_chat(adapter, [messages[0]["content"]], max_new, batch_size=1)[0]
+        if not adapter.uses_marks:
+            rendered = adapters.format_chat_messages(
+                getattr(adapter, "raw_tokeniser", None),
+                messages,
+                add_generation_prompt=True,
+            )
+            if rendered is not None:
+                return adapter.generate(rendered, max_new).strip()
         prompt = _render_conversation_prompt(messages, uses_marks=adapter.uses_marks)
         gen = adapter.generate(prompt, max_new)
         if adapter.uses_marks:

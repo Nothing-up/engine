@@ -337,18 +337,24 @@ def delta_rule_torch(
     *,
     doc_ids: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    return_final_state: bool = False,
     _force_torch: bool = False,
 ):
     """Chunked Gated DeltaNet in PyTorch (with `<eos>` reset when `doc_ids`/`cu_seqlens` is set).
 
     Note: `DeltaNet.forward` already pre-scales `q` by `D ** -0.5`, so `fla`'s
     `chunk_gated_delta_rule` MUST receive `scale=1.0` (matching `ssd_gla` and `forward_step`).
+
+    When `initial_state` (`(B, H, Dk, Dv)`) is provided, the recurrence starts from that state
+    instead of zeros. When `return_final_state=True`, returns `(out, S_final)` where `S_final`
+    is float32 `(B, H, Dk, Dv)`; otherwise returns `out`.
     """
     if not _force_torch and q.is_cuda and "delta" in kernels():
         kernel = fla_delta_rule()
         if kernel is not None:
             cdtype = v.dtype if v.dtype in (torch.bfloat16, torch.float16) else torch.float32
-            if cu_seqlens is not None:
+            if cu_seqlens is not None and initial_state is None and not return_final_state:
                 B, T, H, Dk = q.shape
                 Dv = v.shape[-1]
                 out, _ = kernel(
@@ -361,12 +367,33 @@ def delta_rule_torch(
                     cu_seqlens=cu_seqlens,
                 )
                 return out.reshape(B, T, H, Dv)
-            g_in = g.float()
-            starts = _doc_starts(doc_ids)
-            if starts is not None:
-                g_in = torch.where(starts.unsqueeze(-1), torch.full_like(g_in, -40.0), g_in)
-            out, _ = kernel(q.to(cdtype), k.to(cdtype), v.to(cdtype), g_in, beta.float(), scale=1.0)
-            return out
+            if cu_seqlens is None:
+                g_in = g.float()
+                starts = _doc_starts(doc_ids)
+                if starts is not None:
+                    g_in = torch.where(starts.unsqueeze(-1), torch.full_like(g_in, -40.0), g_in)
+                init_s = initial_state.float().contiguous() if initial_state is not None else None
+                out, final_s = kernel(
+                    q.to(cdtype),
+                    k.to(cdtype),
+                    v.to(cdtype),
+                    g_in,
+                    beta.float(),
+                    scale=1.0,
+                    initial_state=init_s,
+                    output_final_state=return_final_state,
+                )
+                if return_final_state:
+                    return out, (
+                        final_s.float()
+                        if final_s is not None
+                        else torch.zeros(
+                            (q.shape[0], q.shape[2], q.shape[3], v.shape[-1]),
+                            device=q.device,
+                            dtype=torch.float32,
+                        )
+                    )
+                return out
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
     C = min(chunk, T)
@@ -398,14 +425,21 @@ def delta_rule_torch(
     qk = (q @ k.transpose(-1, -2)) * decay
     qg = q * torch.exp(G)[..., None]
     kd = k * torch.exp(G[..., -1:] - G)[..., None]
-    S = torch.zeros((B, H, Dk, Dv), device=q.device, dtype=torch.float32)
+    S = (
+        initial_state.float().clone()
+        if initial_state is not None
+        else torch.zeros((B, H, Dk, Dv), device=q.device, dtype=torch.float32)
+    )
     outs = []
     for i in range(n):
         d = value[:, :, i] - k_cum[:, :, i] @ S
         outs.append(qg[:, :, i] @ S + qk[:, :, i] @ d)
         S = S * torch.exp(G[:, :, i, -1])[..., None, None] + kd[:, :, i].transpose(-1, -2) @ d
     o = torch.stack(outs, dim=2)
-    return o.permute(0, 2, 3, 1, 4).reshape(B, n * C, H, Dv)[:, :T]
+    out = o.permute(0, 2, 3, 1, 4).reshape(B, n * C, H, Dv)[:, :T]
+    if return_final_state:
+        return out, S
+    return out
 
 
 def delta_rule_channel_torch(q, k, v, g, beta, chunk: int = 16, *, doc_ids: torch.Tensor | None = None):
@@ -553,25 +587,39 @@ class DeltaNet(nn.Module):
         if self.channel:
             g = torch.clamp(g, min=-0.5).reshape(B, T, H, D)
         S = cache.delta_state
-        if S is None:
-            S = torch.zeros((B, H, D, D), dtype=torch.float32, device=x.device)
-        outs = []
-        for t in range(T):
-            if self.channel:
-                S_dec = S * torch.exp(g[:, t])[..., None]
-            else:
-                S_dec = S * torch.exp(g[:, t])[..., None, None]
-            kv = (S_dec * k[:, t][..., None]).sum(2)
-            delta = (v[:, t] - kv) * beta[:, t][..., None]
-            S_new = S_dec + k[:, t][..., None] * delta[:, :, None, :]
-            if has_pad:
-                assert valid_mask is not None
-                S = torch.where(valid_mask[:, t].view(B, 1, 1, 1), S_new, S)
-            else:
-                S = S_new
-            outs.append((S * q[:, t][..., None]).sum(2))
-        cache.delta_state = S
-        o = torch.stack(outs, dim=1).to(x.dtype)
+        if T > 1 and not has_pad and not self.channel:
+            o_f, S_final = delta_rule_torch(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                self.chunk,
+                initial_state=S,
+                return_final_state=True,
+            )
+            cache.delta_state = S_final
+            o = o_f.to(x.dtype)
+        else:
+            if S is None:
+                S = torch.zeros((B, H, D, D), dtype=torch.float32, device=x.device)
+            outs = []
+            for t in range(T):
+                if self.channel:
+                    S_dec = S * torch.exp(g[:, t])[..., None]
+                else:
+                    S_dec = S * torch.exp(g[:, t])[..., None, None]
+                kv = (S_dec * k[:, t][..., None]).sum(2)
+                delta = (v[:, t] - kv) * beta[:, t][..., None]
+                S_new = S_dec + k[:, t][..., None] * delta[:, :, None, :]
+                if has_pad:
+                    assert valid_mask is not None
+                    S = torch.where(valid_mask[:, t].view(B, 1, 1, 1), S_new, S)
+                else:
+                    S = S_new
+                outs.append((S * q[:, t][..., None]).sum(2))
+            cache.delta_state = S
+            o = torch.stack(outs, dim=1).to(x.dtype)
         z = self.z_proj(x).reshape(B, T, H, D)
         return self.out_proj((self.norm(o) * F.silu(z)).reshape(B, T, H * D))
 

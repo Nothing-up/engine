@@ -767,13 +767,19 @@ def run_chartered_rl_voyage(
         if item.get("task") == "format" and not (item.get("answer") or item.get("gold") or item.get("expected_tool")):
             # Deterministic varied verifiable reward on completion diversity & clean stop
             return (0.6 if stopped else 0.1) + 0.4 * min(1.0, len(set(clean_ids)) / 4.0)
+        item_think_cap = item.get("max_think_tokens")
+        eff_think_cap = (
+            int(item_think_cap)
+            if (item_think_cap is not None and int(item_think_cap) > 0)
+            else (cfg.max_think_tokens if rl.get("max_think_tokens") is not None else None)
+        )
         return grpo_torch.composite_reward(
             item,
             text,
             stopped,
-            task=str(item.get("task") or "auto"),
+            task=str(item.get("task") or item.get("task_type") or "auto"),
             sandbox=sandbox,
-            max_think_tokens=cfg.max_think_tokens if (item.get("max_think_tokens") is not None or rl.get("max_think_tokens") is not None) else None,
+            max_think_tokens=eff_think_cap,
             think_overflow_penalty=cfg.think_overflow_penalty,
             think_loop_penalty=cfg.think_loop_penalty,
         )

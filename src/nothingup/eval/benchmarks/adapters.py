@@ -482,6 +482,105 @@ def load_thorp_torch(
     )
 
 
+def has_chat_template(tokenizer: Any) -> bool:
+    """True when an outside HuggingFace tokenizer defines a non-empty `chat_template`."""
+    return bool(tokenizer is not None and getattr(tokenizer, "chat_template", None))
+
+
+def _fold_system_into_user(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sys_parts: list[str] = []
+    merged: list[dict[str, Any]] = []
+    for m in messages:
+        if m.get("role") == "system":
+            txt = str(m.get("content") or "").strip()
+            if txt:
+                sys_parts.append(txt)
+        else:
+            if sys_parts and m.get("role") == "user":
+                prefix = "\n\n".join(sys_parts)
+                merged.append({**m, "content": f"{prefix}\n\n{str(m.get('content') or '')}".strip()})
+                sys_parts = []
+            else:
+                merged.append(dict(m))
+    if sys_parts:
+        merged.insert(0, {"role": "user", "content": "\n\n".join(sys_parts)})
+    return merged
+
+
+def _fold_tool_into_user(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if m.get("role") == "tool":
+            out.append({"role": "user", "content": f"Tool response: {str(m.get('content') or '').strip()}"})
+        else:
+            out.append(dict(m))
+    return out
+
+
+def format_chat_messages(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    add_generation_prompt: bool = True,
+) -> str | None:
+    """Render messages via `tokenizer.apply_chat_template` when the tokenizer defines a `chat_template`.
+
+    Falls back gracefully when a template rejects `tools=` or separate `system`/`tool` roles,
+    and returns `None` for base models without a `chat_template`.
+    """
+    if not has_chat_template(tokenizer):
+        return None
+    norm_msgs = [dict(m) for m in messages]
+    if tools:
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    norm_msgs,
+                    tools=tools,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            tools_json = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+            sys_note = f"List of tools: {tools_json}"
+            if norm_msgs and norm_msgs[0].get("role") == "system":
+                norm_msgs[0]["content"] = f"{str(norm_msgs[0].get('content') or '')}\n\n{sys_note}".strip()
+            else:
+                norm_msgs.insert(0, {"role": "system", "content": sys_note})
+
+    candidates = [norm_msgs]
+    has_sys = any(m.get("role") == "system" for m in norm_msgs)
+    has_tool = any(m.get("role") == "tool" for m in norm_msgs)
+    if has_sys:
+        candidates.append(_fold_system_into_user(norm_msgs))
+    if has_tool:
+        candidates.append(_fold_tool_into_user(norm_msgs))
+    if has_sys and has_tool:
+        candidates.append(_fold_system_into_user(_fold_tool_into_user(norm_msgs)))
+
+    for cand in candidates:
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    cand,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _encode_respecting_bos(tok: Any, text: str) -> list[int]:
+    """Encode `text` without duplicating a leading BOS token already emitted by `apply_chat_template`."""
+    bos = getattr(tok, "bos_token", None)
+    add_special = not (isinstance(bos, str) and bos and text.startswith(bos))
+    return tok.encode(text, add_special_tokens=add_special)
+
+
 def load_hf_model(repo_id: str) -> ModelAdapter:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -590,7 +689,7 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         if not prompts:
             return []
         cap = max(1, ctx_len - max_new - 2)
-        encoded = [tok.encode(p, add_special_tokens=True)[-cap:] for p in prompts]
+        encoded = [_encode_respecting_bos(tok, p)[-cap:] for p in prompts]
         orig_side = getattr(tok, "padding_side", "right")
         out: list[str] = []
         bs = max(1, int(batch_size))
@@ -627,6 +726,20 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
     def generate(prompt: str, max_new: int = 96) -> str:
         return generate_batch([prompt], max_new, batch_size=1)[0]
 
+    use_chat = has_chat_template(tok)
+
+    def generate_chat_batch(questions: list[str], max_new: int = 256, batch_size: int = 16) -> list[str]:
+        if not questions:
+            return []
+        rendered = [
+            format_chat_messages(tok, [{"role": "user", "content": q}], add_generation_prompt=True) or q
+            for q in questions
+        ]
+        return generate_batch(rendered, max_new, batch_size=batch_size)
+
+    def generate_chat(question: str, max_new: int = 256) -> str:
+        return generate_chat_batch([question], max_new, batch_size=1)[0]
+
     return ModelAdapter(
         name=repo_id,
         context=ctx_len,
@@ -634,7 +747,9 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         exact_next_match=exact_next_match,
         exact_next_match_batch=exact_next_match_batch,
         generate=generate,
+        generate_chat=generate_chat if use_chat else None,
         generate_batch=generate_batch,
+        generate_chat_batch=generate_chat_batch if use_chat else None,
         raw_model=model,
         raw_tokeniser=tok,
     )

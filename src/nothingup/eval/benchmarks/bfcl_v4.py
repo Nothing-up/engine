@@ -731,6 +731,16 @@ def make_adapter_chat_fn(adapter: Any, max_new: int = 224) -> ChatGenFn:
             gen = adapter.generate(prompt, max_new)
             return _ad.strip_ship_thought(gen)
 
+        rendered = _ad.format_chat_messages(
+            getattr(adapter, "raw_tokeniser", None),
+            messages,
+            tools=functions or None,
+            add_generation_prompt=True,
+        )
+        if rendered is not None:
+            gen = adapter.generate(rendered, max_new)
+            return gen.strip()
+
         lines: list[str] = []
         if functions:
             lines.append(f"List of tools: {tools_json}")
