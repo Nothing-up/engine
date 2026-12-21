@@ -179,7 +179,7 @@ def test_library_tree_and_rooms_local_mode():
     r = client.get("/api/library/tree")
     assert r.status_code == 200
     body = r.json()
-    assert len(body["wings"]) == 5
+    assert len(body["wings"]) == 6
     assert all(len(w["rooms"]) == 5 for w in body["wings"])
     assert set(body["licence_labels"]) == {"free", "credit", "noncommercial", "unrecorded"}
 

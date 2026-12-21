@@ -1431,6 +1431,57 @@ SOURCES += [
         "how": "uv run thorp gather abs-cpi-en --set modern --allow-unsigned --limit 1",
     },
 ]
+
+
+# Irish (Gaeilge) & Hiberno-English commercial-clean wing sources (21 December 2026)
+_IRISH_RULE = (
+    "the modern shelf: commercial-clean, EU AI Act-auditable Gaeilge and Hiberno-English corpora "
+    "(HPLT 2.0 gle_Latn, FineWeb-2 gle_Latn, Vicipéid, Oireachtas Irish debates, Irish Statute Book, "
+    "EU/OPUS CC-BY EN-GA parallel text, pre-1955 EU 70-yr pma public-domain literature, and first-party "
+    "Apache-2.0 bilingual SFT); NC/ND/GPL/research-only sets and post-1955 authors are strictly excluded"
+)
+
+
+def _irish_catalog_entry(key: str) -> dict:
+    from nothingup.corpus.sources import irish_sources as ir_mod
+
+    s = ir_mod.SOURCES[key]
+    return {
+        "key": key,
+        "name": s["name"],
+        "holds": s["holds"],
+        "after_rule": _IRISH_RULE,
+        "licence": s["licence"],
+        "access": (
+            "on the drive: data/oireachtas (inverting oireachtas.irish()) + data/sources/irish/oireachtas-ga"
+            if key == "irish-oireachtas-ga"
+            else f"on the drive: data/sources/irish/{s['group']}"
+        ),
+        "status": "admitted",
+        "kind": "bulk",
+        "adapter": key,
+        "unsigned": True,
+        "tokens": None,
+        "books": None,
+        "url": s["url"],
+        "wall": s["wall"],
+        "how": f"uv run thorp gather {key} --set modern --allow-unsigned",
+    }
+
+
+SOURCES += [
+    _irish_catalog_entry(k)
+    for k in (
+        "irish-hplt-ga",
+        "irish-fineweb2-ga",
+        "irish-wikipedia-ga",
+        "irish-oireachtas-ga",
+        "irish-statute-book",
+        "irish-opus-parallel-ga-en",
+        "irish-pd-literature",
+        "irish-sft-bilingual-v1",
+    )
+]
 ENGLISH_EXPANSION_KEYS = (
     "fineweb-full",
     "fineweb-edu-full",

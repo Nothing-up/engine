@@ -62,6 +62,11 @@ WINGS = [
      "line": "What a bilingual English-isiXhosa ship would read: the first written isiXhosa, the literature, the"
      " press, the public record, the dictionaries, and the English that sits beside them. The first task of the"
      " Tsotsi class, drawn up before any hull so the size can follow the shelf."},
+    {"key": "irish", "name": "The Irish wing",
+     "language": "ga",
+     "line": "Commercial-clean, EU AI Act-auditable Gaeilge and Hiberno-English: HPLT, FineWeb-2, Vicipéid, the"
+     " Oireachtas, the Irish Statute Book, EU EN-GA parallel text, pre-1955 public-domain literature, and"
+     " first-party bilingual instruction packs."},
 ]
 
 
@@ -299,6 +304,12 @@ def _xhosa() -> dict:
     return xhosa_wing.wing()
 
 
+def _irish() -> dict:
+    from nothingup.corpus import irish_wing
+
+    return irish_wing.wing()
+
+
 def wing(key: str) -> dict:
     """One wing as its page reads it, cached for five minutes (the shelves' counts read the whole register)."""
     meta = next((w for w in WINGS if w["key"] == key), None)
@@ -310,7 +321,7 @@ def wing(key: str) -> dict:
     if hit and time.monotonic() - hit[0] < TTL_S:
         return hit[1]
     body = {"evil": _evil, "character": _character, "australian": _australian_wing, "records": _records_wing,
-            "xhosa": _xhosa}[key]()
+            "xhosa": _xhosa, "irish": _irish}[key]()
     entries = [e for r in body["rooms"] for e in r["works"]]
     counts: dict[str, int] = {}
     for e in entries:

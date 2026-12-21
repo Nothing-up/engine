@@ -25,6 +25,7 @@ from nothingup.corpus.sources import (
     catalog,
     common_pile_open,
     cybernetics,
+    irish_sources,
     land_open,
     open_knowledge_expansion,
     open_maths,
@@ -204,6 +205,8 @@ PUBLISHERS: dict[str, tuple[str, str]] = {
     **{s.key: (s.publisher, "") for s in common_pile_open.EXPANSION_SOURCES},
     # Open knowledge, formal proof, standards & ANZ sovereign expansion (15 December, sources/open_knowledge_expansion.py)
     **{k: (s["publisher"], "") for k, s in open_knowledge_expansion.SOURCES.items()},
+    # Irish (Gaeilge) & Hiberno-English commercial-clean wing (21 December, sources/irish_sources.py)
+    **{k: (s["publisher"], "") for k, s in irish_sources.SOURCES.items()},
     # Character wing expansion — Levers 2-5 + South African TRC (15 December)
     "char-au-inquiries": ("Commonwealth & State Inquiries (Australia)", ""),
     "char-us-tribunals-oversight": ("Library of Congress / US Federal Government", ""),

@@ -331,6 +331,55 @@ TREE: dict[str, tuple[str, str, list[tuple[str, str, str, list[tuple[str, str]]]
             ),
         ],
     ),
+    "irish": (
+        "Irish",
+        "Read and write Gaeilge and Hiberno-English: the Irish web, Vicipéid, the Oireachtas and statute book, bilingual parallel corpora, literature and instruction.",
+        [
+            (
+                "gaeilge-web",
+                "Gaeilge on the web",
+                "Cleaned, commercial-clean web prose in Irish (HPLT 2.0 and FineWeb-2 gle_Latn).",
+                [
+                    ("hplt-ga", "HPLT 2.0 Irish"),
+                    ("fineweb2-ga", "FineWeb-2 Irish"),
+                ],
+            ),
+            (
+                "reference-and-encyclopaedias",
+                "Reference and Vicipéid",
+                "Encyclopaedic and reference prose in Gaeilge.",
+                [
+                    ("wikipedia-ga", "Vicipéid (Irish Wikipedia)"),
+                ],
+            ),
+            (
+                "parliament-and-law",
+                "Parliament and law",
+                "Official Irish parliamentary debates (Oireachtas) and statutory text (Irish Statute Book and Bunreacht na hÉireann).",
+                [
+                    ("oireachtas-ga", "Oireachtas (Gaeilge)"),
+                    ("irish-statute-book", "Irish Statute Book & Bunreacht"),
+                ],
+            ),
+            (
+                "parallel-and-literature",
+                "Parallel texts and literature",
+                "English-Irish parallel translations (EU / OPUS) and pre-1955 public-domain Irish literature.",
+                [
+                    ("opus-parallel-ga-en", "EU & OPUS Parallel (EN-GA)"),
+                    ("irish-literature", "Irish public-domain literature"),
+                ],
+            ),
+            (
+                "bilingual-instruction",
+                "Bilingual instruction and tools",
+                "First-party Apache-2.0 bilingual Gaeilge and Hiberno-English SFT, tool-calling, structured extraction and restraint.",
+                [
+                    ("irish-sft-tools", "Gaeilge & Hiberno-English SFT & tools"),
+                ],
+            ),
+        ],
+    ),
 }
 
 
@@ -345,10 +394,10 @@ def bookcase_keys() -> set[str]:
 
 
 def tree_problems() -> list[str]:
-    """What is wrong with the shape: five wings, five rooms a wing, at least one bookcase a room, no repeated key."""
+    """What is wrong with the shape: six wings, five rooms a wing, at least one bookcase a room, no repeated key."""
     out: list[str] = []
-    if len(TREE) != 5:
-        out.append(f"{len(TREE)} wings, not 5")
+    if len(TREE) != 6:
+        out.append(f"{len(TREE)} wings, not 6")
     seen: set[str] = set()
     for w, (_, _, rooms) in TREE.items():
         if len(rooms) != 5:
@@ -866,6 +915,19 @@ SOURCE_RULES: dict[str, list[Put]] = {
         P(f"{EXPLAIN}/explanations"),
         S(f"{CHAR}/compass", 0.8),
         S("skills/logic-and-reasoning/reasoning-lessons", 0.7),
+    ],
+    # Irish (Gaeilge) & Hiberno-English commercial-clean wing (21 December, sources/irish_sources.py)
+    "irish-hplt-ga": [P("irish/gaeilge-web/hplt-ga")],
+    "irish-fineweb2-ga": [P("irish/gaeilge-web/fineweb2-ga")],
+    "irish-wikipedia-ga": [P("irish/reference-and-encyclopaedias/wikipedia-ga")],
+    "irish-oireachtas-ga": [P("irish/parliament-and-law/oireachtas-ga"), S(f"{SPEECH}/parliaments", 0.8)],
+    "irish-statute-book": [P("irish/parliament-and-law/irish-statute-book"), S(f"{SOC}/law", 0.8)],
+    "irish-opus-parallel-ga-en": [P("irish/parallel-and-literature/opus-parallel-ga-en")],
+    "irish-pd-literature": [P("irish/parallel-and-literature/irish-literature"), S(f"{LIT}/general-shelf", 0.8)],
+    "irish-sft-bilingual-v1": [
+        P("irish/bilingual-instruction/irish-sft-tools"),
+        S(f"{TALK}/chat-lessons", 0.8),
+        S(f"{TOOLS}/function-calling", 0.8),
     ],
 }
 

@@ -57,6 +57,7 @@ BY_LABELS = {
 # come from many lands reads "mixed" until its books are split by author.
 LAND_LABELS = {
     "australia": "Australia",
+    "ireland": "Ireland",
     "britain-ireland": "Britain and Ireland",
     "north-america": "United States and Canada",
     "commonwealth-other": "Elsewhere in the Commonwealth",
@@ -100,6 +101,19 @@ SOURCE_LAND: dict[str, str] = {
             "char-ratings-synth",
             "char-authors-explained",
             "char-moral-reasoning",
+        )
+    },  # fmt: skip
+    **{
+        k: "ireland"
+        for k in (
+            "irish-hplt-ga",
+            "irish-fineweb2-ga",
+            "irish-wikipedia-ga",
+            "irish-oireachtas-ga",
+            "irish-statute-book",
+            "irish-opus-parallel-ga-en",
+            "irish-pd-literature",
+            "irish-sft-bilingual-v1",
         )
     },  # fmt: skip
     **{
@@ -215,7 +229,7 @@ SOURCE_LAND: dict[str, str] = {
 LANGUAGE_LABELS = {
     "en": "English", "grc": "Ancient Greek", "la": "Latin", "sux": "Sumerian", "de": "German", "it": "Italian",
     "el": "Greek", "he": "Hebrew", "pt": "Portuguese", "zh": "Chinese", "fr": "French", "es": "Spanish",
-    "xh": "isiXhosa",
+    "xh": "isiXhosa", "ga": "Irish",
 }  # fmt: skip
 
 

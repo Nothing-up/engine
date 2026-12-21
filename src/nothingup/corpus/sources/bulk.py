@@ -238,6 +238,7 @@ def bulk_sources() -> dict[str, BulkSource]:
         forums,
         govinfo_chrg,
         hansard,
+        irish_sources,
         land_open,
         legislation,
         mcp_corpus,
@@ -405,6 +406,11 @@ _LANG = {
     "por": "pt",
     "zh": "zh",
     "chi": "zh",
+    "ga": "ga",
+    "gle": "ga",
+    "iri": "ga",
+    "irish": "ga",
+    "gaeilge": "ga",
 }
 
 

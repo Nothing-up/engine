@@ -258,6 +258,15 @@ RIGHTS_BY_SOURCE = {
     "gov-au-pc-reports": "cc-by-4.0",
     "kno-wiktionary": "cc-by-sa-4.0",
     "kno-mit-ocw": "cc-by-nc-sa-4.0",  # lab use only
+    # Irish (Gaeilge) & Hiberno-English commercial-clean wing (21 December, sources/irish_sources.py)
+    "irish-hplt-ga": "cc0-1.0",
+    "irish-fineweb2-ga": "odc-by-1.0",
+    "irish-wikipedia-ga": "cc-by-sa-3.0",
+    "irish-oireachtas-ga": "cc-by-4.0",
+    "irish-statute-book": "cc-by-4.0",
+    "irish-opus-parallel-ga-en": "cc-by-4.0",
+    "irish-pd-literature": "public-domain",
+    "irish-sft-bilingual-v1": "apache-2.0",
     # Ai2's Dolma 3 (9 December): each dataset card's own licence
     "dolma3-mix-150b": "odc-by-1.0",
     "dolma3-cranemath": "odc-by-1.0",
