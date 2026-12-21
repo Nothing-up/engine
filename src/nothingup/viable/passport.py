@@ -254,6 +254,404 @@ def _count(rows: list[dict], key: str) -> dict:
     return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
+BUILDS_VERSION_PREFIX = "builds:"
+
+
+def _is_builds_version(version_id: str | None) -> bool:
+    """Whether `version_id` names a deterministic digest over `library.corpus_builds` provenance rows."""
+    return bool(version_id and str(version_id).startswith(BUILDS_VERSION_PREFIX))
+
+
+def _spec_uris(spec: dict | None) -> list[tuple[str, float]]:
+    """Extract ordered (asset_uri_or_prefix, mix_weight) pairs from a run spec."""
+    if not isinstance(spec, dict):
+        return []
+    out: list[tuple[str, float]] = []
+    seen: dict[str, int] = {}
+
+    def _add(raw: object, weight: float) -> None:
+        if not isinstance(raw, str):
+            return
+        uri = raw.strip().rstrip("/")
+        if not uri:
+            return
+        norm = uri.split("://", 1)[1].split("/", 1)[1].rstrip("/") if uri.startswith("az://") and "/" in uri[5:] else uri
+        if norm in seen:
+            # Prefer a full az:// URI over a bare prefix for the same object; otherwise sum weights.
+            idx = seen[norm]
+            prev_uri, prev_w = out[idx]
+            if uri.startswith("az://") and not prev_uri.startswith("az://"):
+                out[idx] = (uri, prev_w)
+            elif raw_source == "mix":
+                out[idx] = (prev_uri, prev_w + float(weight))
+            return
+        seen[norm] = len(out)
+        out.append((uri, float(weight)))
+
+    data = spec.get("data") or {}
+    raw_source = "mix"
+    mix = data.get("mix")
+    if isinstance(mix, dict):
+        for uri, w in mix.items():
+            try:
+                weight = float(w)
+            except (TypeError, ValueError):
+                continue
+            if weight <= 0:
+                continue
+            _add(uri, weight)
+    raw_source = "megashards"
+    if data.get("megashards"):
+        _add(data.get("megashards"), 1.0)
+    if data.get("megashards_prefix"):
+        _add(data.get("megashards_prefix"), 1.0)
+    raw_source = "rl"
+    rl = spec.get("rl") or {}
+    if rl.get("prompts_path"):
+        _add(rl.get("prompts_path"), 1.0)
+    return out
+
+
+def _strip_az_prefix(uri: str) -> str:
+    norm = uri.strip().rstrip("/")
+    if norm.startswith("az://"):
+        rest = norm[5:]
+        if "/" in rest:
+            return rest.split("/", 1)[1].rstrip("/")
+    return norm
+
+
+def _load_corpus_build_sources(build_rows: list[dict], weights_by_id: dict[str, float]) -> tuple[list[dict], list[dict]]:
+    """Expand matched `library.corpus_builds` rows into `(builds_list, sources_list)`."""
+    from nothingup.corpus import corpus_digest
+    from nothingup.viable import store
+
+    if not build_rows:
+        return [], []
+    builds_out: list[dict] = []
+    sources_out: list[dict] = []
+    ids = [str(b["id"]) for b in build_rows]
+    src_by_build: dict[str, list[dict]] = {bid: [] for bid in ids}
+    try:
+        src_rows = store.rows(
+            "select cbs.corpus_build_id, cbs.source_key, cbs.label, cbs.share, cbs.wing_key, "
+            "coalesce(nullif(cbs.licence_id, ''), nullif(ls.licence_id, '')) as licence_id, "
+            "ls.wing as ls_wing, cbs.tokens, cbs.documents, "
+            "coalesce(nullif(cbs.source_url, ''), nullif(ls.url, '')) as source_url, cbs.notes "
+            "from library.corpus_build_sources cbs "
+            "left join library.sources ls on ls.id = cbs.source_key "
+            "where cbs.corpus_build_id = any(:ids) "
+            "order by cbs.corpus_build_id, cbs.share desc, cbs.source_key",
+            ids=ids,
+        )
+    except Exception:  # noqa: BLE001  degrade gracefully if store unavailable
+        src_rows = []
+    for r in src_rows:
+        src_by_build.setdefault(str(r["corpus_build_id"]), []).append(dict(r))
+
+    for b in build_rows:
+        bid = str(b["id"])
+        mix_w = round(float(weights_by_id.get(bid, 1.0)), 6)
+        builds_out.append({
+            "id": bid,
+            "name": b.get("name") or bid,
+            "kind": b.get("kind") or "pretrain",
+            "asset_uri": b.get("asset_uri"),
+            "manifest_uri": b.get("manifest_uri"),
+            "sha256": b.get("sha256"),
+            "tokens": _int(b.get("tokens")),
+            "documents": _int(b.get("documents")),
+            "mix_weight": mix_w,
+        })
+        for r in src_by_build.get(bid, []):
+            src_key = str(r["source_key"])
+            share = float(r.get("share") or 0.0)
+            lic = (
+                r.get("licence_id")
+                or corpus_digest.RIGHTS_BY_SOURCE.get(src_key)
+                or "unprovenanced"
+            )
+            sources_out.append({
+                "build_id": bid,
+                "build_name": b.get("name") or bid,
+                "mix_weight": mix_w,
+                "source_key": src_key,
+                "label": r.get("label") or src_key,
+                "share": share,
+                "effective_share": round(share * mix_w, 6),
+                "wing": r.get("wing_key") or r.get("ls_wing") or None,
+                "licence": lic,
+                "tokens": _int(r.get("tokens")),
+                "documents": _int(r.get("documents")),
+                "source_url": r.get("source_url") or None,
+                "notes": r.get("notes") or None,
+            })
+    return builds_out, sources_out
+
+
+def _corpus_builds_by_ids(build_ids: list[str]) -> tuple[list[dict], list[dict]]:
+    """Load `library.corpus_builds` and `library.corpus_build_sources` directly by build id."""
+    ids = [str(bid).strip() for bid in build_ids if str(bid).strip()]
+    if not ids:
+        return [], []
+    try:
+        from nothingup.viable import store
+
+        rows = store.rows(
+            "select id, name, kind, asset_uri, asset_prefix, manifest_uri, sha256, tokens, documents "
+            "from library.corpus_builds where id = any(:ids)",
+            ids=ids,
+        )
+    except Exception:  # noqa: BLE001
+        return [], []
+    by_id = {str(r["id"]): dict(r) for r in rows}
+    ordered = [by_id[bid] for bid in ids if bid in by_id]
+    return _load_corpus_build_sources(ordered, {bid: 1.0 for bid in ids})
+
+
+def _corpus_builds_for_spec(spec: dict | None) -> tuple[list[dict], list[dict]]:
+    """Resolve `library.corpus_builds` and granular `library.corpus_build_sources` referenced by a run spec."""
+    uris = _spec_uris(spec)
+    if not uris:
+        return [], []
+    try:
+        from nothingup.viable import store
+
+        all_norms = sorted({u.rstrip("/") for u, _ in uris})
+        all_prefixes = sorted({_strip_az_prefix(u) for u, _ in uris if _strip_az_prefix(u)})
+        all_slugs = sorted({u.rstrip("/").rsplit("/", 1)[-1] for u, _ in uris if u.rstrip("/")})
+        candidates = store.rows(
+            "select id, name, kind, asset_uri, asset_prefix, manifest_uri, sha256, tokens, documents "
+            "from library.corpus_builds "
+            "where rtrim(asset_uri, '/') = any(:norms) "
+            "or (asset_prefix <> '' and rtrim(asset_prefix, '/') = any(:prefixes)) "
+            "or id = any(:slugs)",
+            norms=all_norms,
+            prefixes=all_prefixes,
+            slugs=all_slugs,
+        )
+    except Exception:  # noqa: BLE001  a store that cannot answer leaves corpus builds unresolved
+        return [], []
+    if not candidates:
+        return [], []
+
+    by_uri: dict[str, dict] = {}
+    by_prefix: dict[str, dict] = {}
+    by_id: dict[str, dict] = {}
+    for c in candidates:
+        cd = dict(c)
+        cid = str(cd["id"])
+        by_id[cid] = cd
+        if cd.get("asset_uri"):
+            by_uri[str(cd["asset_uri"]).strip().rstrip("/")] = cd
+        if cd.get("asset_prefix"):
+            by_prefix[str(cd["asset_prefix"]).strip().rstrip("/")] = cd
+
+    matched: dict[str, dict] = {}
+    weights: dict[str, float] = {}
+    for uri, weight in uris:
+        norm = uri.strip().rstrip("/")
+        prefix = _strip_az_prefix(norm)
+        slug = norm.rsplit("/", 1)[-1]
+        hit = by_uri.get(norm) or by_prefix.get(prefix) or by_prefix.get(norm) or by_id.get(slug)
+        if not hit:
+            continue
+        bid = str(hit["id"])
+        if bid not in matched:
+            matched[bid] = hit
+            weights[bid] = float(weight)
+        else:
+            weights[bid] += float(weight)
+
+    return _load_corpus_build_sources(list(matched.values()), weights)
+
+
+def _infer_stage_kind(name: str, spec: dict | None, builds: list[dict]) -> str:
+    rl = (spec or {}).get("rl") or {}
+    mode = str(rl.get("mode") or "").lower()
+    if mode == "simpo":
+        return "simpo"
+    if mode in ("grpo", "dr_grpo", "rlvr"):
+        return "rlvr"
+    low = (name or "").lower()
+    if any(k in low for k in ("drgrpo", "grpo", "rlvr")):
+        return "rlvr"
+    if any(k in low for k in ("simpo", "dpo")):
+        return "simpo"
+    if "sft" in low:
+        return "sft"
+    if any(k in low for k in ("cooldown", "anneal", "qat")):
+        return "cooldown"
+    if "midtrain" in low:
+        return "midtrain"
+    if builds:
+        kinds = {str(b.get("kind") or "").lower() for b in builds}
+        for k in ("rlvr", "simpo", "sft", "pretrain"):
+            if k in kinds:
+                return k
+    return "pretrain"
+
+
+def _infer_stage_purpose(sources: list[dict], kind: str) -> str:
+    wings = {str(s["wing"]) for s in sources if s.get("wing")}
+    if len(wings) == 1:
+        return next(iter(wings))
+    if kind in ("sft", "simpo", "rlvr"):
+        return "skills"
+    if len(wings) > 1:
+        return "mixed"
+    return "english"
+
+
+def _stages_from_corpus_builds(run_id: str, spec: dict | None, tokens_seen: int | None) -> list[dict]:
+    """Build chronological root-first schema-3 stage entries from Postgres `library.corpus_builds` across lineage."""
+    anc = _ancestors(run_id) if run_id else []
+    cur_facts = _run_facts(run_id) if run_id else {}
+    cur_spec = spec if spec is not None else (cur_facts.get("spec") or {})
+    cur_tokens = tokens_seen if tokens_seen is not None else cur_facts.get("tokens_seen")
+    cur_name = cur_facts.get("name") or (run_id[:12] if run_id else "current")
+
+    lineage_runs: list[dict] = []
+    for a in reversed(anc):
+        arun = a.get("run_id") or ""
+        af = _run_facts(arun) if arun else {}
+        lineage_runs.append({
+            "run_id": arun,
+            "name": a.get("name") or af.get("name") or arun[:12],
+            "spec": af.get("spec") or {},
+            "tokens_seen": a.get("tokens") if a.get("tokens") is not None else af.get("tokens_seen"),
+        })
+    lineage_runs.append({
+        "run_id": run_id or "",
+        "name": cur_name,
+        "spec": cur_spec,
+        "tokens_seen": cur_tokens,
+    })
+
+    stages: list[dict] = []
+    used_names: set[str] = set()
+    any_matched = False
+    for entry in lineage_runs:
+        st_spec = entry["spec"] or {}
+        st_run_id = entry["run_id"]
+        st_name = str(entry["name"] or st_run_id[:12] or "stage")
+        builds, sources = _corpus_builds_for_spec(st_spec)
+        raw_uris = _spec_uris(st_spec)
+        if not builds and not raw_uris:
+            continue
+        if builds:
+            any_matched = True
+        idx = len(stages) + 1
+        kind = _infer_stage_kind(st_name, st_spec, builds)
+        base_name = f"Stage {idx} · {st_name}"
+        stage_name = base_name
+        if stage_name in used_names:
+            suffix = st_run_id[:8] if st_run_id else str(idx)
+            stage_name = f"{base_name} ({suffix})"
+        dedup_n = 2
+        while stage_name in used_names:
+            stage_name = f"{base_name} ({dedup_n})"
+            dedup_n += 1
+        used_names.add(stage_name)
+
+        recipe = ("corpus_build:" + "+".join(b["id"] for b in builds)) if builds else raw_uris[0][0]
+        passes = float((st_spec.get("data") or {}).get("passes") or 1)
+        build_docs = sum(int(b.get("documents") or 0) for b in builds)
+        src_docs = sum(int(s.get("documents") or 0) for s in sources)
+        total_docs = int(build_docs if build_docs > 0 else src_docs)
+        build_tokens = sum(int(b.get("tokens") or 0) for b in builds)
+        stage_tokens = (
+            int(entry["tokens_seen"])
+            if entry["tokens_seen"] is not None
+            else (int(build_tokens) if build_tokens > 0 else None)
+        )
+        sources_map: dict[str, int] = {}
+        rights_map: dict[str, int] = {}
+        for s in sources:
+            sk = str(s["source_key"])
+            sources_map[sk] = sources_map.get(sk, 0) + int(round(float(s.get("effective_share") or 0.0) * 10000))
+            lic = str(s.get("licence") or "unprovenanced")
+            rights_map[lic] = rights_map.get(lic, 0) + 1
+        sources_map = dict(sorted(sources_map.items(), key=lambda kv: (-kv[1], kv[0])))
+        rights_map = dict(sorted(rights_map.items(), key=lambda kv: (-kv[1], kv[0])))
+        purpose = _infer_stage_purpose(sources, kind)
+        cap = purposes.cap_of(purpose)
+        stages.append({
+            "name": stage_name,
+            "recipe": recipe,
+            "recipe_sha1": None,
+            "passes": passes,
+            "books": total_docs,
+            "chars": None,
+            "tokens": stage_tokens,
+            "kind": kind,
+            "stage_run_id": st_run_id,
+            "stage_run_name": st_name,
+            "sources": sources_map,
+            "nations": {},
+            "rights": rights_map,
+            "purpose": purpose,
+            "cap": cap,
+            "over_max_passes": bool(passes > cap),
+            "corpus_builds": builds,
+            "corpus_sources": sources,
+        })
+    return stages if any_matched else []
+
+
+def corpus_builds_digest(stages: list[dict], run_id: str = "") -> dict | None:
+    """Compute a deterministic SHA-256 digest over all Postgres corpus builds and sources in `stages`."""
+    lines: list[str] = []
+    holes_count = 0
+    total_docs = 0
+    has_builds = False
+    for st in stages or []:
+        builds = st.get("corpus_builds") or []
+        sources = st.get("corpus_sources") or []
+        if not builds and not sources:
+            continue
+        has_builds = True
+        total_docs += int(st.get("books") or 0)
+        st_run_id = str(st.get("stage_run_id") or "")
+        build_meta = {str(b.get("id")): b for b in builds if b.get("id")}
+        seen_builds: set[str] = set()
+        for s in sources:
+            bid = str(s.get("build_id") or "")
+            seen_builds.add(bid)
+            bm = build_meta.get(bid) or {}
+            asset_uri = str(bm.get("asset_uri") or "")
+            build_sha = str(bm.get("sha256") or "")
+            src_key = str(s.get("source_key") or "")
+            share_s = f"{float(s.get('share') or 0.0):.6f}"
+            lic = str(s.get("licence") or "")
+            tok = "" if s.get("tokens") is None else str(int(s["tokens"]))
+            doc = "" if s.get("documents") is None else str(int(s["documents"]))
+            if not lic or lic == "unprovenanced" or not build_sha:
+                holes_count += 1
+            fields = (st_run_id, bid, asset_uri, build_sha, src_key, share_s, lic, tok, doc)
+            lines.append("\t".join(v if v != "" else "-" for v in fields))
+        for bid, bm in build_meta.items():
+            if bid in seen_builds:
+                continue
+            asset_uri = str(bm.get("asset_uri") or "")
+            build_sha = str(bm.get("sha256") or "")
+            if not build_sha:
+                holes_count += 1
+            fields = (st_run_id, bid, asset_uri, build_sha, "", "1.000000", "unprovenanced", "", "")
+            lines.append("\t".join(v if v != "" else "-" for v in fields))
+    if not has_builds or not lines:
+        return None
+    digest = hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
+    version = f"{BUILDS_VERSION_PREFIX}{run_id[:12]}" if run_id else f"{BUILDS_VERSION_PREFIX}{digest[:12]}"
+    return {
+        "version": version,
+        "digest": digest,
+        "rows": total_docs if total_docs > 0 else len(lines),
+        "holes": holes_count,
+        "recorded_at": _now(),
+    }
+
+
 def training_block(run_id: str, spec: dict | None, tokens_seen: int | None) -> dict:
     """What the weights were trained on and how much (schema 2). Every figure is read from the record: the ledger's
     step-0 metrics for the parameters and the plan, `fleet.runs` for the tokens seen, `fleet.run_documents` / the spec
@@ -335,7 +733,19 @@ def training_block(run_id: str, spec: dict | None, tokens_seen: int | None) -> d
                     "over_max_passes": st_passes > purposes.cap_of(wing_purpose),
                 })  # fmt: skip
     if not stages:
+        cb_stages = _stages_from_corpus_builds(run_id, spec, tokens_seen)
+        if cb_stages:
+            stages = cb_stages
+    if not stages:
         why["stages"] = "the spec names no stage or tagged documents the record can read"
+    rights_totals: dict[str, int] = {}
+    if every:
+        rights_totals = _count(every, "rights")
+    elif stages:
+        for st in stages:
+            for k, v in (st.get("rights") or {}).items():
+                rights_totals[k] = rights_totals.get(k, 0) + int(v or 0)
+        rights_totals = dict(sorted(rights_totals.items(), key=lambda kv: (-kv[1], kv[0])))
     out = {
         "params": params,
         "tokens_seen": tokens_seen,
@@ -346,7 +756,7 @@ def training_block(run_id: str, spec: dict | None, tokens_seen: int | None) -> d
         "seeded_from": spec.get("seeded_from"),
         "stages": stages,
         "nations": _count(every, "nation"),
-        "rights": _count(every, "rights"),
+        "rights": rights_totals,
         "australian": australian_share(read) if read else None,
         "purposes": purposes.summary(stages) if stages else [],  # what each share was read for (policy `passes`)
         "policy": _policy(),
@@ -470,10 +880,11 @@ def encounters(run_id: str, training: dict, circuit: dict | None, lineage: dict 
     read: dict[tuple[str, str, str], int] = {}
     total = 0
     for st in (training or {}).get("stages") or []:
-        if not st.get("recipe"):
+        rec = st.get("recipe") or ""
+        if not rec or rec.startswith("corpus_build:"):
             continue
         passes = int(st.get("passes") or 1)
-        for row in _recipe_rows(st["recipe"]):
+        for row in _recipe_rows(rec):
             c = int(row.get("chars") or 0) * passes
             total += c
             w = _writer_of(row)
@@ -721,16 +1132,31 @@ def _ancestors(run_id: str, depth: int = 0) -> list[dict]:
     seed = (_run_facts(run_id).get("spec") or {}).get("seeded_from") or {}
     if not seed.get("run"):
         return []
+    up = None
     try:
         from nothingup.kernel import train_mlx as train
 
-        up = train.parent_run(seed["run"], "seeded_from", lambda *a, **k: None) or {}
-    except Exception:  # noqa: BLE001
-        return []
-    if not up.get("run_id"):
+        up = train.parent_run(seed["run"], "seeded_from", lambda *a, **k: None) or None
+    except Exception:  # noqa: BLE001  fall back to direct fleet.runs lookup (e.g. still-sailing base run)
+        up = None
+    if not (up or {}).get("run_id"):
+        try:
+            from nothingup.viable import store
+
+            got = store.rows(
+                "select run_id, name, tokens_seen from fleet.runs "
+                "where run_id = :r or name = :r "
+                "order by finished desc nulls last, started desc nulls last limit 1",
+                r=str(seed["run"]),
+            )
+            if got:
+                up = dict(got[0])
+        except Exception:  # noqa: BLE001
+            return []
+    if not (up or {}).get("run_id"):
         return []
     f = _run_facts(up["run_id"])
-    return [{"run_id": up["run_id"], "name": f.get("name") or seed["run"], "tokens": f.get("tokens_seen")},
+    return [{"run_id": up["run_id"], "name": f.get("name") or up.get("name") or seed["run"], "tokens": f.get("tokens_seen")},
             *_ancestors(up["run_id"], depth + 1)]
 
 
@@ -843,10 +1269,13 @@ def public(row: dict) -> dict:
     doc = row["doc"]
     run, corpus, weights = doc.get("run") or {}, doc.get("corpus") or {}, doc.get("weights") or {}
     persona, training = doc.get("persona") or {}, doc.get("training") or {}
-    stages = [
-        {k: st.get(k) for k in ("name", "recipe", "books", "chars", "passes", "sources", "nations", "rights")}
-        for st in training.get("stages") or []
-    ]
+    stages = []
+    for st in training.get("stages") or []:
+        item = {k: st.get(k) for k in ("name", "recipe", "books", "chars", "passes", "sources", "nations", "rights")}
+        for opt_k in ("tokens", "kind", "stage_run_id", "stage_run_name", "corpus_builds", "corpus_sources"):
+            if opt_k in st:
+                item[opt_k] = st.get(opt_k)
+        stages.append(item)
     for st in stages:  # a passport written before policy `passes` (26 November) is read against today's register
         st["purpose"] = next((x.get("purpose") for x in training.get("stages") or [] if x.get("name") == st["name"]
                               and x.get("purpose")), None) or purposes.purpose_of(st.get("recipe") or "")
@@ -876,7 +1305,8 @@ def public(row: dict) -> dict:
                      "purposes": training.get("purposes") or purposes.summary(stages),
                      "australian": training.get("australian") or _australian_of(tuple(
                          (st.get("name") or st.get("recipe") or "", st.get("recipe") or "", int(st.get("passes") or 1))
-                         for st in training.get("stages") or [] if st.get("recipe")))},
+                         for st in training.get("stages") or []
+                         if st.get("recipe") and not str(st.get("recipe")).startswith("corpus_build:")))},
         "circuit": circuit,
         "hull": hull_block(row["run_id"], (training.get("params") or {}).get("total")),
         "log": captains_log(run, training, circuit, doc.get("lineage")),
@@ -901,9 +1331,30 @@ def books_of(run_id: str) -> dict:
     doc = row["doc"]
     stages = []
     for st in (doc.get("training") or {}).get("stages") or []:
-        ids = _book_ids(st.get("recipe") or "") if st.get("recipe") else []
-        stages.append({"name": st.get("name"), "recipe": st.get("recipe"), "passes": st.get("passes"),
-                       "declared_books": st.get("books"), "ids": ids})
+        recipe = st.get("recipe") or ""
+        is_cb = str(recipe).startswith("corpus_build:")
+        ids = _book_ids(recipe) if recipe and not is_cb else []
+        cb_builds = list(st.get("corpus_builds") or [])
+        cb_sources = list(st.get("corpus_sources") or [])
+        if is_cb and not cb_sources:
+            build_ids = [b.strip() for b in str(recipe).removeprefix("corpus_build:").split("+") if b.strip()]
+            live_builds, live_sources = _corpus_builds_by_ids(build_ids)
+            if not cb_builds:
+                cb_builds = live_builds
+            cb_sources = live_sources
+        stages.append({
+            "name": st.get("name"),
+            "recipe": recipe or None,
+            "passes": st.get("passes"),
+            "declared_books": st.get("books"),
+            "ids": ids,
+            "tokens": st.get("tokens"),
+            "kind": st.get("kind"),
+            "stage_run_id": st.get("stage_run_id"),
+            "stage_run_name": st.get("stage_run_name"),
+            "corpus_builds": cb_builds,
+            "corpus_sources": cb_sources,
+        })
     run = doc.get("run") or {}
     return {"run_id": run_id, "name": run.get("name"), "ship": run.get("ship"),
             "corpus_version": (doc.get("corpus") or {}).get("version"), "stages": stages}
@@ -993,9 +1444,15 @@ def build(run: str, vector: str = "", out: str = "", log=print) -> dict:
     from nothingup.kernel import paths
 
     row = _run(run)
+    try:
+        spec = json.loads(row["spec_json"]) if row.get("spec_json") else None
+    except (TypeError, ValueError):
+        spec = None
+    training = training_block(row["run_id"], spec, row.get("tokens_seen"))
     corpus_block: dict | None = None
     is_per_run = corpus_digest.is_run_version(row.get("corpus_version"))
-    if row["corpus_sha"] and not is_per_run:
+    is_builds = _is_builds_version(row.get("corpus_version"))
+    if row["corpus_sha"] and not is_per_run and not is_builds:
         # Legacy global `library.corpus_versions` binding (pre-December voyages, kept read-only for history).
         version = corpus_digest.get(row["corpus_version"]) if row["corpus_version"] else None
         if version is None:
@@ -1013,7 +1470,7 @@ def build(run: str, vector: str = "", out: str = "", log=print) -> dict:
             "recorded_at": version["recorded_at"],
         }
     else:
-        # Per-run `fleet.run_documents JOIN library.documents` binding (canonical for all new voyages).
+        # Per-run `fleet.run_documents JOIN library.documents` binding (canonical for book-list voyages).
         run_shape = corpus_digest.run_shape(row["run_id"])
         if run_shape is not None:
             ver_id = row["corpus_version"] or run_shape["version"]
@@ -1041,26 +1498,44 @@ def build(run: str, vector: str = "", out: str = "", log=print) -> dict:
                 "recorded_at": _now(),
             }
         else:
-            raise SystemExit(
-                f"passport: {row['run_id']} has no corpus digest. It sailed before the chain existed, or it has "
-                "no rows in fleet.run_documents (`thorp corpus stamp`); a passport would have to name a corpus the run did not read."
-            )
+            cb_digest = corpus_builds_digest(training.get("stages") or [], row["run_id"])
+            if cb_digest is not None:
+                if row["corpus_sha"] and row["corpus_sha"] != cb_digest["digest"]:
+                    raise SystemExit(
+                        f"passport: {row['run_id']} carries {row['corpus_sha'][:12]} but its corpus_builds digest "
+                        f"is now {cb_digest['digest'][:12]}: the corpus build metadata changed after sailing"
+                    )
+                if not row["corpus_sha"]:
+                    corpus_digest.stamp_run(row["run_id"], cb_digest["digest"], cb_digest["version"])
+                corpus_block = cb_digest
+            elif row["corpus_sha"] and is_builds:
+                corpus_block = {
+                    "version": row["corpus_version"],
+                    "digest": row["corpus_sha"],
+                    "rows": None,
+                    "holes": None,
+                    "recorded_at": _now(),
+                }
+            else:
+                raise SystemExit(
+                    f"passport: {row['run_id']} has no corpus digest. It sailed before the chain existed, or it has "
+                    "no rows in fleet.run_documents (`thorp corpus stamp`); a passport would have to name a corpus the run did not read."
+                )
 
     ck = sorted((p for p in (paths.data_dir() / "checkpoints" / row["run_id"]).glob("step-*") if p.name.removeprefix("step-").isdigit()), key=lambda p: int(p.name.split("-")[1]))
     if not ck:
         raise SystemExit(f"passport: {row['run_id']} has no checkpoint")
-    weights = ck[-1] / "model.safetensors"
+    weights = next(
+        (ck[-1] / cand for cand in ("model.safetensors", "model.pt", "weights.pt", "ema.safetensors") if (ck[-1] / cand).exists()),
+        ck[-1] / "model.safetensors",
+    )
 
-    try:
-        spec = json.loads(row["spec_json"]) if row.get("spec_json") else None
-    except (TypeError, ValueError):
-        spec = None
     doc = {
         "schema": SCHEMA,
         "created": _now(),
         "run": {k: row[k] for k in ("run_id", "name", "ship", "status", "finished", "spec_sha", "commit")},
         "lineage": lineage_block(spec),
-        "training": training_block(row["run_id"], spec, row.get("tokens_seen")),
+        "training": training,
         "circuit": circuit_block(spec),
         "teaching": _teaching_block(spec),
         "corpus": corpus_block,
@@ -1315,10 +1790,36 @@ def verify(path: str) -> dict:
     else:
         check("weights", False, f"{wp} is not on this machine (the hash cannot be recomputed here)")
 
-    # the corpus: per-run `fleet.run_documents` digest (new runs) or legacy `library.corpus_versions` snapshot
+    # the corpus: per-run `fleet.run_documents` digest, `library.corpus_builds` digest, or legacy `library.corpus_versions`
     c = doc.get("corpus") or {}
     run_id = (doc.get("run") or {}).get("run_id") or ""
-    if corpus_digest.is_run_version(c.get("version")):
+    live_builds_digest: dict | None = None
+    if _is_builds_version(c.get("version")):
+        try:
+            rf = _run_facts(run_id) if run_id else {}
+            if rf.get("spec"):
+                live_stages = _stages_from_corpus_builds(run_id, rf.get("spec"), rf.get("tokens_seen"))
+                live_builds_digest = corpus_builds_digest(live_stages, run_id)
+        except Exception:  # noqa: BLE001  no store on a stranger's machine
+            live_builds_digest = None
+        if live_builds_digest is not None:
+            check(
+                "corpus version",
+                live_builds_digest["digest"] == c.get("digest"),
+                f"{c['version']}: {live_builds_digest['digest'][:12]} ({live_builds_digest['rows']:,} rows, "
+                f"{live_builds_digest['holes']} holes)",
+            )
+        else:
+            embedded_digest = corpus_builds_digest((doc.get("training") or {}).get("stages") or [], run_id)
+            if embedded_digest is not None:
+                check(
+                    "corpus version",
+                    embedded_digest["digest"] == c.get("digest"),
+                    f"{c['version']}: {embedded_digest['digest'][:12]} (verified against embedded stages; no live store)",
+                )
+            else:
+                check("corpus version", True, "no live store or embedded corpus_builds to recompute digest here")
+    elif corpus_digest.is_run_version(c.get("version")):
         run_shape = corpus_digest.run_shape(run_id) if run_id else None
         if run_shape is None:
             check("corpus version", False, f"{c.get('version')!r} has no rows in fleet.run_documents")
@@ -1345,9 +1846,19 @@ def verify(path: str) -> dict:
     else:
         check("stored row", row["sha256"] == sha256_of(doc), f"row {row['sha256'][:12]} vs file {sha256_of(doc)[:12]}")
 
-    # the register now: per-run passports check drift strictly against this run's own documents; legacy global
-    # passports keep reporting drift against the whole register
-    if corpus_digest.is_run_version(c.get("version")):
+    # the register now: per-run passports check drift strictly against this run's own documents; corpus-build
+    # passports report drift against Postgres corpus_builds; legacy global passports keep reporting register drift
+    if _is_builds_version(c.get("version")):
+        if live_builds_digest is not None:
+            check(
+                "corpus drift since the version",
+                True,
+                f"{live_builds_digest['digest'][:12]} now vs {(c.get('digest') or 'none')[:12]} recorded; "
+                f"rows {live_builds_digest['rows']:,}, holes {live_builds_digest['holes']:,}",
+            )
+        else:
+            check("corpus drift since the version", True, "no live store reachable to check corpus_builds drift")
+    elif corpus_digest.is_run_version(c.get("version")):
         run_now = corpus_digest.run_shape(run_id) if run_id else None
         if run_now is not None:
             check(
@@ -1435,6 +1946,20 @@ def voyage(run_id: str) -> dict:
     stages = [{"name": st.get("name") or st.get("recipe"), "recipe": st.get("recipe"),
                "passes": st.get("passes") or d.get("passes") or 1} for st in d.get("stages") or []]  # fmt: skip
     pp = for_run(run_id)
+    if not stages:
+        pp_stages = ((pp.get("passport") or {}).get("training") or {}).get("stages") or []
+        cb_stages = pp_stages if pp_stages else _stages_from_corpus_builds(run_id, spec, r.get("tokens_seen"))
+        stages = [
+            {
+                "name": st.get("name") or st.get("recipe"),
+                "recipe": st.get("recipe"),
+                "passes": st.get("passes") or 1,
+                **({"tokens": st.get("tokens")} if st.get("tokens") is not None else {}),
+                **({"kind": st.get("kind")} if st.get("kind") else {}),
+                **({"books": st.get("books")} if st.get("books") is not None else {}),
+            }
+            for st in cb_stages
+        ]
     return {
         "run_id": run_id, "run": r, "params": first("model/params_total"), "tokens_planned": first("plan/tokens_total"),
         "stages": stages, "readings": {k: series[k] for k in VOYAGE_READINGS if series.get(k)},

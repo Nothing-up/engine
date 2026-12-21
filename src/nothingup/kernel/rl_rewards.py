@@ -289,7 +289,10 @@ def _num_equal(a: str, b: str, *, rtol: float = 1e-4, atol: float = 1e-6) -> boo
 def reward_exact_answer(text: str, gold_answer: str) -> float:
     """Verifiable exact-match reward for math/reasoning/JS-delegation answers."""
     body = text.split("<answer>", 1)[-1] if "<answer>" in text else text
-    body = body.split("<end>", 1)[0].strip()
+    for stop_tag in ("</answer>", "<end>", "<eos>"):
+        if stop_tag in body:
+            body = body.split(stop_tag, 1)[0]
+    body = body.strip()
     norm = lambda s: re.sub(r"\s+", " ", s.strip().lower()).rstrip(".")  # noqa: E731
     if norm(body) == norm(gold_answer) or _num_equal(body, gold_answer):
         return 1.0

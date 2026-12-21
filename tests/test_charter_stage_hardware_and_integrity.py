@@ -13,12 +13,15 @@ from nothingup.viable import charter_stages
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_alembic_single_linear_head_is_d3b4c5e6f7a8():
+def test_alembic_single_linear_head_includes_d3b4c5e6f7a8():
     cfg = Config(str(REPO_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["d3b4c5e6f7a8"], f"expected single head d3b4c5e6f7a8, got {heads}"
+    assert heads == ["e4d5c6b7a8f9"], f"expected single head e4d5c6b7a8f9, got {heads}"
+    head = script.get_revision("e4d5c6b7a8f9")
+    assert head is not None
+    assert head.down_revision == "d3b4c5e6f7a8"
     rev = script.get_revision("d3b4c5e6f7a8")
     assert rev is not None
     assert rev.down_revision == "c2a3b4c5d6e7"
