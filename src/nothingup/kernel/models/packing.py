@@ -298,12 +298,15 @@ def _single_id(tok, piece: str) -> int | None:
 def assistant_span_ids(tok) -> dict[str, set[int]]:
     """Resolve control-token IDs for assistant-only loss masking from any Thorp tokeniser."""
     eos = getattr(tok, "eos_id", None)
+    eos_ids: set[int] = set()
+    if eos is not None:
+        eos_ids.add(int(eos))
+    if (eos_tok := _single_id(tok, "<eos>")) is not None:
+        eos_ids.add(int(eos_tok))
     starts = {i for p in _ASSISTANT_STARTS if (i := _single_id(tok, p)) is not None}
     prompts = {i for p in _PROMPT_STARTS if (i := _single_id(tok, p)) is not None}
     tr_start = {i for p in (_TOOL_RESP_START,) if (i := _single_id(tok, p)) is not None}
-    ends = {i for p in _ASSISTANT_ENDS if (i := _single_id(tok, p)) is not None}
-    if eos is not None:
-        ends.add(int(eos))
+    ends = {i for p in _ASSISTANT_ENDS if (i := _single_id(tok, p)) is not None} | eos_ids
     tr_end = {i for p in (_TOOL_RESP_END,) if (i := _single_id(tok, p)) is not None}
     return {
         "assistant_starts": starts,
@@ -311,6 +314,7 @@ def assistant_span_ids(tok) -> dict[str, set[int]]:
         "tool_resp_starts": tr_start,
         "assistant_ends": ends,
         "tool_resp_ends": tr_end,
+        "eos_ids": eos_ids,
     }
 
 
@@ -323,10 +327,12 @@ def assistant_loss_mask_np(
 ) -> np.ndarray:
     """Compute `(B, T)` float32 loss mask (1.0 on model-emitted targets `y`, 0.0 on prompt/tool_response).
 
-    For packed sequences containing a mix of plain prose and marked turns:
-    - Any window with NO `<question>` / assistant-start control tokens keeps all targets (`1.0`) when
-      `fallback_all=True`, so mixed pretraining + marked stages preserve full prose supervision while
-      masking prompt/tool-response tokens inside marked turns!
+    For packed sequences containing a mix of raw-completion docs and marked chat/tool turns:
+    - When `fallback_all=True` and `eos_ids` is present in `span_ids`, evaluates each `<eos>`-delimited
+      document segment independently: any unmarked segment (no `<question>` / `<tools>` / assistant-start
+      / `<tool_response>` tokens in `x[s:e]` or `y[s:e]`) keeps all targets (`1.0`, including its
+      terminating `y == <eos>`), while positions where `x == <eos>` (cross-document boundaries) stay `0.0`.
+    - When `eos_ids` is empty, preserves legacy window-level `fallback_all` behavior.
     - Inside a marked turn, prediction of the first assistant-start token (`<think>`, `<tool_call>`,
       `<answer>`, `<rate>`) IS supervised (so the model learns WHEN to act/answer), every subsequent
       assistant token up through `<end>`/`<eos>` is supervised, and `<question> ...` /
@@ -335,17 +341,68 @@ def assistant_loss_mask_np(
     x_arr = np.asarray(x)
     y_arr = np.asarray(y)
     B, T = y_arr.shape
+    if B == 0 or T == 0:
+        return np.zeros((B, T), dtype=np.float32)
     a_starts = span_ids["assistant_starts"]
     p_starts = span_ids["prompt_starts"]
     tr_starts = span_ids.get("tool_resp_starts", set())
     a_ends = span_ids["assistant_ends"]
     tr_ends = span_ids["tool_resp_ends"]
+    eos_ids = set(span_ids.get("eos_ids", ()))
     all_non_assistant_starts = p_starts | tr_starts
     if not a_starts and not all_non_assistant_starts:
         return np.ones((B, T), dtype=np.float32)
 
     mask = np.zeros((B, T), dtype=np.float32)
     specials = a_starts | all_non_assistant_starts
+    if fallback_all and eos_ids:
+        eff_a_ends = a_ends | eos_ids
+        for b in range(B):
+            xb = x_arr[b].tolist()
+            yb = y_arr[b].tolist()
+            s = 0
+            while s < T:
+                if xb[s] in eos_ids:
+                    mask[b, s] = 0.0
+                    s += 1
+                    continue
+                e = s
+                while e < T and xb[e] not in eos_ids:
+                    e += 1
+                seg_has_marked = any((xb[t] in specials or yb[t] in specials) for t in range(s, e))
+                if not seg_has_marked:
+                    mask[b, s:e] = 1.0
+                else:
+                    active = False
+                    in_tool_resp = False
+                    for t in range(s, e):
+                        xt = xb[t]
+                        yt = yb[t]
+                        if xt in tr_starts:
+                            active = False
+                            in_tool_resp = True
+                        elif xt in p_starts:
+                            active = False
+                            in_tool_resp = False
+                        elif xt in a_starts:
+                            active = True
+                            in_tool_resp = False
+                        elif xt in eff_a_ends:
+                            active = False
+                            in_tool_resp = False
+                        elif xt in tr_ends:
+                            in_tool_resp = False
+                            active = True
+
+                        if yt in a_starts:
+                            mask[b, t] = 1.0
+                        elif yt in all_non_assistant_starts:
+                            mask[b, t] = 0.0
+                        elif active and not in_tool_resp:
+                            mask[b, t] = 1.0
+                s = e
+        return mask
+
     for b in range(B):
         xb = x_arr[b].tolist()
         yb = y_arr[b].tolist()
@@ -403,32 +460,39 @@ def assistant_loss_mask_vec(
     x_arr = np.asarray(x, dtype=np.int64)
     y_arr = np.asarray(y, dtype=np.int64)
     B, T = x_arr.shape
+    if B == 0 or T == 0:
+        return np.zeros((B, T), dtype=np.float32)
     a_starts = set(span_ids.get("assistant_starts", ()))
     a_ends = set(span_ids.get("assistant_ends", ()))
     p_starts = set(span_ids.get("prompt_starts", ()))
     tr_starts = set(span_ids.get("tool_resp_starts", span_ids.get("tool_response_starts", ())))
     tr_ends = set(span_ids.get("tool_resp_ends", span_ids.get("tool_response_ends", ())))
+    eos_ids = set(span_ids.get("eos_ids", ()))
 
     all_non_assistant_starts = p_starts | tr_starts
     if not a_starts and not all_non_assistant_starts:
         return np.ones((B, T), dtype=np.float32)
 
     specials = list(a_starts | all_non_assistant_starts)
-    has_marked = np.isin(x_arr, specials).any(axis=1) | np.isin(y_arr, specials).any(axis=1)
+    use_per_doc_fallback = bool(fallback_all and eos_ids)
+    eff_a_ends = (a_ends | eos_ids) if use_per_doc_fallback else a_ends
 
     # Encode state transitions in reverse priority order matching `if/elif`:
     # tr_starts (-1) > p_starts (-1) > a_starts (+1) > a_ends (-1) > tr_ends (+1)
     ev = np.zeros((B, T), dtype=np.int8)
     if tr_ends:
         ev[np.isin(x_arr, list(tr_ends))] = 1
-    if a_ends:
-        ev[np.isin(x_arr, list(a_ends))] = -1
+    if eff_a_ends:
+        ev[np.isin(x_arr, list(eff_a_ends))] = -1
     if a_starts:
         ev[np.isin(x_arr, list(a_starts))] = 1
     if p_starts:
         ev[np.isin(x_arr, list(p_starts))] = -1
     if tr_starts:
         ev[np.isin(x_arr, list(tr_starts))] = -1
+    x_eos = np.isin(x_arr, list(eos_ids)) if use_per_doc_fallback else None
+    if x_eos is not None:
+        ev[x_eos] = -1
 
     # Forward-fill last non-zero event along sequence axis
     pos = np.where(ev != 0, np.arange(1, T + 1, dtype=np.int32)[None, :], 0)
@@ -441,6 +505,19 @@ def assistant_loss_mask_vec(
     y_non = np.isin(y_arr, list(all_non_assistant_starts)) if all_non_assistant_starts else np.zeros((B, T), dtype=bool)
 
     mask = np.where(y_a, 1.0, np.where(y_non, 0.0, np.where(active, 1.0, 0.0))).astype(np.float32)
+
+    if use_per_doc_fallback and x_eos is not None:
+        seg_id = np.cumsum(x_eos, axis=1, dtype=np.int64)
+        g_seg = seg_id + np.arange(B, dtype=np.int64)[:, None] * (T + 1)
+        is_special = (np.isin(x_arr, specials) | np.isin(y_arr, specials)) & (~x_eos)
+        n_segs = B * (T + 1)
+        seg_has_special = np.bincount(g_seg[is_special], minlength=n_segs) > 0
+        unmarked_pos = (~x_eos) & (~seg_has_special[g_seg])
+        mask[x_eos] = 0.0
+        mask[unmarked_pos] = 1.0
+        return mask
+
+    has_marked = np.isin(x_arr, specials).any(axis=1) | np.isin(y_arr, specials).any(axis=1)
     if not has_marked.all():
         unmarked = ~has_marked
         mask[unmarked, :] = 1.0 if fallback_all else 0.0
