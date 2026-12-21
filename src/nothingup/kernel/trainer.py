@@ -14,9 +14,42 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from nothingup.kernel import train_common
+
+if TYPE_CHECKING:
+    from nothingup.kernel.voyage_state import VoyageContext
+
+
+@dataclass
+class TrainerRuntime:
+    """Bundled orchestration hooks and cadence settings for `TrainerEngine`."""
+
+    metrics_sink: Any = None
+    metrics_every: int = train_common.METRICS_EVERY
+    ckpt_every: int = 0
+    eval_every: int = 0
+    should_stop: Callable[[], bool] | None = None
+    is_recalled: Callable[[], bool] | None = None
+    on_checkpoint: Callable[[Path, int], None] | None = None
+    on_milestone: Callable[[int, dict[str, float]], bool] | None = None
+    loader: Any = None
+    rec: Any = None
+    log: Callable[[str], None] | None = None
+    stop_watcher: Any = None
+    stop_after: int | None = None
+    plateau_step: int | None = None
+    boundary_steps: frozenset[int] | set[int] = frozenset()
+    milestones: Any = None
+    judged_milestones: set | None = None
+    is_main: bool = True
+    sync_stop_recall: Callable[[bool, str | None], tuple[bool, str | None]] | None = None
+    barrier_fn: Callable[[], None] | None = None
+    ckpt_uploader: Any = None
+    retain_fn: Callable[[], None] | None = None
+    sync_scalar: Callable[[float], float] | None = None
+    alert_fn: Callable[[str, str], None] | None = None
 
 
 @dataclass
@@ -65,6 +98,7 @@ class TrainerEngine:
         start_step: int = 0,
         tokens_seen: int = 0,
         wall_before: float = 0.0,
+        runtime: TrainerRuntime | None = None,
         metrics_sink: Any = None,
         metrics_every: int = train_common.METRICS_EVERY,
         ckpt_every: int = 0,
@@ -91,6 +125,32 @@ class TrainerEngine:
         sync_scalar: Callable[[float], float] | None = None,
         alert_fn: Callable[[str, str], None] | None = None,
     ):
+        rt = runtime or TrainerRuntime(
+            metrics_sink=metrics_sink,
+            metrics_every=metrics_every,
+            ckpt_every=ckpt_every,
+            eval_every=eval_every,
+            should_stop=should_stop,
+            is_recalled=is_recalled,
+            on_checkpoint=on_checkpoint,
+            on_milestone=on_milestone,
+            loader=loader,
+            rec=rec,
+            log=log,
+            stop_watcher=stop_watcher,
+            stop_after=stop_after,
+            plateau_step=plateau_step,
+            boundary_steps=boundary_steps,
+            milestones=milestones,
+            judged_milestones=judged_milestones,
+            is_main=is_main,
+            sync_stop_recall=sync_stop_recall,
+            barrier_fn=barrier_fn,
+            ckpt_uploader=ckpt_uploader,
+            retain_fn=retain_fn,
+            sync_scalar=sync_scalar,
+            alert_fn=alert_fn,
+        )
         self.run_id = run_id
         self.spec = spec
         self.engine = engine
@@ -98,32 +158,53 @@ class TrainerEngine:
         self.start_step = start_step
         self.tokens_seen = tokens_seen
         self.wall_before = wall_before
-        self.metrics_sink = metrics_sink
-        self.metrics_every = max(1, int(metrics_every))
-        self.ckpt_every = max(0, int(ckpt_every))
-        self.eval_every = max(0, int(eval_every))
-        self.should_stop = should_stop or (lambda: False)
-        self.is_recalled = is_recalled or (lambda: False)
-        self.on_checkpoint = on_checkpoint
-        self.on_milestone = on_milestone
-        self.loader = loader
-        self.rec = rec
-        self.log = log or (lambda _s: None)
-        self.stop_watcher = stop_watcher
-        self.stop_after = stop_after
-        self.plateau_step = plateau_step
-        self.boundary_steps = frozenset(boundary_steps)
-        self.milestones = milestones
-        self.judged_milestones = judged_milestones if judged_milestones is not None else set()
-        self.is_main = bool(is_main)
-        self.sync_stop_recall = sync_stop_recall
-        self.barrier_fn = barrier_fn
-        self.ckpt_uploader = ckpt_uploader
-        self.retain_fn = retain_fn
-        self.sync_scalar = sync_scalar  # the main card's number on every card (a collective)
-        self.alert_fn = alert_fn
+        self.metrics_sink = rt.metrics_sink
+        self.metrics_every = max(1, int(rt.metrics_every))
+        self.ckpt_every = max(0, int(rt.ckpt_every))
+        self.eval_every = max(0, int(rt.eval_every))
+        self.should_stop = rt.should_stop or (lambda: False)
+        self.is_recalled = rt.is_recalled or (lambda: False)
+        self.on_checkpoint = rt.on_checkpoint
+        self.on_milestone = rt.on_milestone
+        self.loader = rt.loader
+        self.rec = rt.rec
+        self.log = rt.log or (lambda _s: None)
+        self.stop_watcher = rt.stop_watcher
+        self.stop_after = rt.stop_after
+        self.plateau_step = rt.plateau_step
+        self.boundary_steps = frozenset(rt.boundary_steps)
+        self.milestones = rt.milestones
+        self.judged_milestones = rt.judged_milestones if rt.judged_milestones is not None else set()
+        self.is_main = bool(rt.is_main)
+        self.sync_stop_recall = rt.sync_stop_recall
+        self.barrier_fn = rt.barrier_fn
+        self.ckpt_uploader = rt.ckpt_uploader
+        self.retain_fn = rt.retain_fn
+        self.sync_scalar = rt.sync_scalar  # the main card's number on every card (a collective)
+        self.alert_fn = rt.alert_fn
         self.ckpt_minutes = train_common.checkpoint_minutes(spec)
         self._pace_mark: tuple[float, int] | None = None
+
+    @classmethod
+    def from_context(
+        cls,
+        ctx: VoyageContext,
+        engine: StepEngine,
+        *,
+        runtime: TrainerRuntime,
+        wall_before: float = 0.0,
+    ) -> TrainerEngine:
+        """Construct a `TrainerEngine` directly from a `VoyageContext` and `TrainerRuntime`."""
+        return cls(
+            run_id=ctx.spec.run_id,
+            spec=ctx.spec.spec,
+            engine=engine,
+            total_steps=ctx.spec.total_steps,
+            start_step=ctx.spec.start_step,
+            tokens_seen=ctx.cursor.tokens_seen,
+            wall_before=wall_before,
+            runtime=runtime,
+        )
 
     def _alert(self, kind: str, message: str) -> None:
         if self.alert_fn is not None:

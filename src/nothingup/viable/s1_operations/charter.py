@@ -55,7 +55,10 @@ import shlex
 import shutil
 import threading
 import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -874,15 +877,168 @@ def _carry_compile_cache(box, spec: dict, q: dict, log) -> None:
         log(f"charter: no compile cache carried ({e.__class__.__name__}: {e})")
 
 
-def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str, rec: Ledger, vast, box_factory, log, sleep,
-              poll_s: float, rival: dict | None = None, warm: dict | None = None,
-              refuse_slow: bool = True) -> tuple[dict, str, float, dict, NeverBoarded | None]:  # fmt: skip
-    """One hire, from the hire to its release: (the hire, how it ended, when it was released, the rows home,
-    and the NeverBoarded when its box never let us aboard, so `sail` may hire another). Any other failure is
-    logged with its reason, recorded on the release, and raised after the ship is released. With `rival` (a
-    second offer, `hedge_rival`), both are hired and the first running is kept; the other is released at once.
-    With `warm` (a box kept warm, `take_warm`), nothing is hired: the voyage boards that box. A voyage that comes
-    home well leaves its box warm for the next voyage abroad when `keep_for` says so, rather than releasing it."""
+@dataclass
+class CharterQuote:
+    """Typed domain view of a priced GPU offer quote."""
+
+    offer_id: Any
+    gpu: str
+    dph: float
+    hours: float
+    cost: float
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, q: dict[str, Any]) -> CharterQuote:
+        return cls(
+            offer_id=q.get("offer_id"),
+            gpu=str(q.get("gpu") or ""),
+            dph=float(q.get("dph") or 0.0),
+            hours=float(q.get("hours") or 0.0),
+            cost=float(q.get("cost") or 0.0),
+            raw=q,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.raw
+
+
+@dataclass
+class VoyagePosition:
+    """Typed domain context for the voyage currently being sailed."""
+
+    run_id: str
+    spec: dict[str, Any]
+    prep: Any
+    plan: dict[str, Any]
+    commit: str
+    rec: Ledger | None
+
+    @property
+    def start_step(self) -> int:
+        return int(self.plan.get("start") or 0)
+
+
+@dataclass
+class CharterTerms:
+    """Typed domain view of S5 charter terms governing a hire."""
+
+    image: str
+    overrun: float
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, t: dict[str, Any]) -> CharterTerms:
+        return cls(
+            image=str(t.get("image") or ""),
+            overrun=float(t.get("overrun") or 1.0),
+            raw=t,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.raw
+
+
+@dataclass
+class SailOutcome:
+    """Result of one hired voyage attempt; unpacks cleanly as `(hire, status, ended, counts, failure)`."""
+
+    hire: dict[str, Any]
+    status: str
+    ended: float
+    counts: dict[str, Any]
+    failure: NeverBoarded | None = None
+
+    def as_tuple(self) -> tuple[dict[str, Any], str, float, dict[str, Any], NeverBoarded | None]:
+        return (self.hire, self.status, self.ended, self.counts, self.failure)
+
+    def __iter__(self) -> Iterator[Any]:
+        yield from self.as_tuple()
+
+    def __len__(self) -> int:
+        return 5
+
+    def __getitem__(self, idx: int) -> Any:
+        return self.as_tuple()[idx]
+
+
+def attach_and_race_rival(
+    vast: Any,
+    primary_instance: int,
+    hire: dict[str, Any],
+    quote: CharterQuote,
+    position: VoyagePosition,
+    terms: CharterTerms,
+    *,
+    image: str,
+    provision_s: float,
+    key: Any,
+    rival: dict[str, Any] | None,
+    warm: dict[str, Any] | None,
+    sleep: Any,
+    log: Any,
+) -> tuple[int, dict[str, Any], CharterQuote, dict[str, Any], dict[str, Any] | None]:
+    """Attach SSH, optionally hire a hedge rival, and race for the first running instance."""
+    q = quote.to_dict()
+    t = terms.to_dict()
+    rid = position.run_id
+    spec = position.spec
+    p = position.plan
+    commit = position.commit
+    rec = position.rec
+
+    if key and not warm:
+        vast.attach_ssh(primary_instance, key)
+    rival_hire = None
+    if rival and not warm:
+        rival_hire = _hire_rival(vast, rival, image, t, rid, spec, p, commit, key, log)
+    try:
+        if warm:
+            inst = warm["inst"]
+            return primary_instance, hire, quote, inst, rival_hire
+        if rival_hire:
+            up, inst = first_running(vast, [primary_instance, rival_hire["instance"]], timeout=provision_s, sleep=sleep)
+            loser = rival_hire if up == primary_instance else hire
+            if up != primary_instance:
+                q = rival_hire.pop("_quote")
+                quote = CharterQuote.from_dict(q)
+                hire = {k: v for k, v in rival_hire.items() if k != "_quote"}
+                primary_instance = up
+            log(f"charter: hedge: instance {primary_instance} came up first; releasing {loser['instance']}")
+            _release(vast, {k: v for k, v in loser.items() if k != "_quote"}, "hedged: the other box came up first", rec, log)
+            return primary_instance, hire, quote, inst, None
+        inst = vast.wait_running(primary_instance, timeout=provision_s, sleep=sleep)
+        return primary_instance, hire, quote, inst, None
+    except VastError as e:
+        if isinstance(e, VastUnreachable):
+            nb = NeverBoarded(str(e) if API_FAULT in str(e) else f"{API_FAULT}: {e}")
+            nb.api_fault = True
+        else:
+            nb = NeverBoarded(f"the host cannot pull its image: {e}" if isinstance(e, HostCannotRun) else str(e))
+            nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q))
+        raise nb from e
+
+
+def provision_or_board_box(
+    position: VoyagePosition,
+    quote: CharterQuote,
+    terms: CharterTerms,
+    *,
+    vast: Any,
+    box_factory: Any,
+    log: Any,
+    sleep: Any,
+    rival: dict[str, Any] | None = None,
+    warm: dict[str, Any] | None = None,
+    refuse_slow: bool = True,
+    state: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any], CharterQuote, Any, dict[str, Any] | None]:
+    """Stage 1: hire (or take warm) instance, record hire, race rival, board SSH, fit out cargo, and launch."""
+    spec, prep, p, rid, commit, rec = (
+        position.spec, position.prep, position.plan, position.run_id, position.commit, position.rec,
+    )
+    q, t = quote.to_dict(), terms.to_dict()
+    ctx = state if state is not None else {}
     image, why_image = box_image(t)
     provision_s = PROVISION_PREBUILT_S if image != t["image"] else PROVISION_S
     if warm:
@@ -901,16 +1057,14 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
                 _record_refused(e, q, rid, spec, p, commit, log)
                 raise RefusedHire(str(e)) from e
             raise
-    # the instance is on record against its run from here: in the voyage's own log (a file) and then in
-    # S3's spend log, with all `attach` needs to take the ship up again (the step it set out from, the
-    # quote's hours, the commit). The hire is inside the `try` now: a spend log that could not be
-    # written used to raise with the ship already out and nothing to release it (11 November).
+
     s2.note(rid, event="hired", instance=instance, gpu=q["gpu"], dph=q["dph"], **({"warm": True} if warm else {}))
-    hire = {"instance": instance, "run_id": rid, "name": spec.get("name"), "gpu": q["gpu"], "dph": q["dph"],
-            "started": float(warm["started"]) if warm else time.time(), "preset": spec["model"]["preset"],
-            "start_step": p["start"], "provider": prov(q)}  # fmt: skip
-    status, counts, error, failure, error_tail = "lost", {}, None, None, None
-    rival_hire = None
+    hire: dict[str, Any] = {
+        "instance": instance, "run_id": rid, "name": spec.get("name"), "gpu": q["gpu"], "dph": q["dph"],
+        "started": float(warm["started"]) if warm else time.time(), "preset": spec["model"]["preset"],
+        "start_step": p["start"], "provider": prov(q),
+    }
+    ctx.update(instance=instance, hire=hire, quote=quote, box=None, rival_hire=None)
     update_at_sea_phase(
         rid,
         "hiring",
@@ -919,309 +1073,336 @@ def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str
         gpu=q["gpu"],
         dph=q["dph"],
     )
+    src = warm or q
+    hire = s3.record("hired", **{k: v for k, v in hire.items() if k != "started"},
+                     offer=src.get("offer") if warm else q["offer_id"], machine_id=src.get("machine_id"),
+                     storage_dph=src.get("storage_dph"), started=hire["started"], quote=q["cost"],
+                     quote_hours=q["hours"], commit=commit, setup_assumed_h=q.get("setup_hours"),
+                     offer_type=q.get("offer_type") or "on-demand", expected_cost=q.get("expected_cost"),
+                     **({"from_warm": warm.get("from_run")} if warm else {}))  # fmt: skip
+    ctx["hire"] = hire
+    _PHASES[int(instance)] = Phases(hire["started"])
+    key = _public_key(t)
+    instance, hire, quote, inst, rival_hire = attach_and_race_rival(
+        vast, instance, hire, quote, position, terms,
+        image=image, provision_s=provision_s, key=key, rival=rival, warm=warm, sleep=sleep, log=log,
+    )
+    ctx.update(instance=instance, hire=hire, quote=quote, rival_hire=rival_hire)
+    q = quote.to_dict()
+    actual = float(inst.get("dph_total") or 0.0)
+    if actual > 0 and abs(actual - float(hire.get("dph") or 0.0)) > 1e-9:
+        s3.reprice(instance, actual)
+        hire["dph"] = actual
+    box = (box_factory or (lambda i: Box(i["ssh_host"], i["ssh_port"])))(inst)
+    ctx["box"] = box
+    if t.get("ssh_multiplex") and hasattr(box, "enable_multiplex"):
+        box.enable_multiplex()
+        log("charter: one shared ssh connection per box (S5 `ssh_multiplex`)")
+    try:
+        box.log = log
+        limit = fitout_limit()
+        box.deadline = time.time() + limit if limit else None
+    except Exception:
+        pass
+    log(f"charter: instance {instance} is up ({inst.get('ssh_host')}:{inst.get('ssh_port')}); waiting for its ssh")
+    _phase(instance, "ssh")
+    update_at_sea_phase(
+        rid, "ssh", f"Waiting for SSH on {q['gpu']} (instance {instance})",
+        instance_id=instance, gpu=q["gpu"], dph=hire["dph"],
+    )
+    tries = box.wait_ssh(timeout_s=BOARD_SSH_S, sleep=sleep, refresh=lambda: vast.show(instance),
+                         on_denied=(lambda: vast.attach_ssh(instance, key)) if key else None)  # fmt: skip
+    log(f"charter: ssh answered (try {tries}); fitting out")
+    _phase(instance, "code")
+    update_at_sea_phase(
+        rid, "sync_code", "Bootstrapping box & syncing code",
+        instance_id=instance, gpu=q["gpu"], dph=hire["dph"],
+    )
+    if warm and warm.get("from_run") and hasattr(box, "sh"):
+        prev = shlex.quote(str(warm["from_run"]))
+        box.sh(f"cd {REMOTE} && rm -rf data/checkpoints/{prev} data/charter/{prev}.*", check=False, timeout=300, quiet=True)
+    with contextlib.suppress(Exception):
+        box.groups = groups_for(spec)
+    box.bootstrap()
+    _phase(instance, "check")
+    sea_trial.card_check(box, spec, log)
+    st = stage(rid, spec=spec)
+    with _uplink_lock(log):
+        with contextlib.suppress(Exception):
+            limit = fitout_limit()
+            box.deadline = time.time() + limit if limit else None
+        line_mb_s = box.line_check()
+        code = code_carried(spec)
+        _allow_for_cargo(box, _size(paths.ROOT, code) / 1e6, line_mb_s, log)
+        _phase(instance, "code", _size(paths.ROOT, code) / 1e6)
+        box.put_tar(paths.ROOT, code)
+        (st / f"{rid}.yaml").write_text(yaml.safe_dump(spec, sort_keys=False, allow_unicode=True))
+        (st / f"{rid}.json").write_text(json.dumps(spec, sort_keys=False, ensure_ascii=False, indent=2) + "\n")
+        (st / f"{rid}.papers.json").write_text(json.dumps(store.papers_for_box(), ensure_ascii=False, indent=1))
+        receipt.write_file_fingerprint(st / f"{rid}.yaml")
+        box.put(st, [f"{rid}.yaml", f"{rid}.yaml.sha256", f"{rid}.json", f"{rid}.papers.json"], "data/charter")
+        _carry_compile_cache(box, spec, q, log)
+        _carry_box_env(box, t, log)
+        if q.get("offer_type") == "bid" and isinstance(getattr(box, "env", None), dict):
+            box.env.setdefault("NOTHINGUP_CHECKPOINT_EVERY_MIN", str(BID_CHECKPOINT_MIN))
+
+    def put_cargo(max_mb: float | None = None) -> bool:
+        with _uplink_lock(log):
+            with contextlib.suppress(Exception):
+                limit = fitout_limit()
+                box.deadline = time.time() + limit if limit else None
+            aboard = data_cargo(spec, prep, rid, rec)
+            wire = _wire_mb(paths.data_dir(), aboard)
+            if max_mb is not None and wire > max_mb:
+                log(f"charter: the cargo is {wire:,.0f} MB on the wire, over the {max_mb:,.0f} MB sent beside the checks: it goes after the pass trial")
+                return False
+            _allow_for_cargo(box, wire, line_mb_s, log)
+            _phase(instance, "data", _size(paths.data_dir(), aboard) / 1e6)
+            box.put_tar(paths.data_dir(), aboard, "data", codec="zstd")
+            _phase(instance, "board")
+            s2.papers(st / "ledger.sqlite", spec, rid, rec)
+            box.put(st, sorted(f.name for f in st.glob("*.sqlite") if f.name != "ledger.sqlite"), "data")
+            box.put(st, ["ledger.sqlite"])
+            with contextlib.suppress(OSError):
+                shutil.rmtree(st)
+        return True
+
+    _phase(instance, "env")
+    update_at_sea_phase(
+        rid, "sync_env", "Checking baked CUDA venv / syncing dependencies",
+        instance_id=instance, gpu=q["gpu"], dph=hire["dph"],
+    )
+    try:
+        box.sync_env(
+            on_progress=lambda d: update_at_sea_phase(
+                rid, "sync_env", d, instance_id=instance, gpu=q["gpu"], dph=hire["dph"]
+            )
+        )
+    except TypeError:
+        box.sync_env()
+    cards = sea_trial.cards_of(spec)
+    if cards > 1:
+        mg = sea_trial.multi_gpu_check(box, cards, log)
+        if mg.get("env") and hasattr(box, "env") and isinstance(box.env, dict):
+            box.env.update(mg["env"])
+    cargo = None
+    if t.get("overlap_cargo"):
+        cargo = start_background(lambda: put_cargo(float(t.get("overlap_cargo_max_mb") or 400)), "thorp-cargo")
+    sea_trial.node_check(box, rid, spec, log)
+    _phase(instance, "trial")
+    update_at_sea_phase(
+        rid, "kernel_check", "Verifying CUDA / Triton / fla-core kernels",
+        instance_id=instance, gpu=q["gpu"], dph=hire["dph"],
+    )
+    sea_trial.kernel_check(box, rid, spec, log)
+    cargo_sent = cargo.result() if cargo is not None else False
+    update_at_sea_phase(
+        rid, "pass_trial", "Running eager VRAM sizing pass trial",
+        instance_id=instance, gpu=q["gpu"], dph=hire["dph"],
+    )
+    micro = sea_trial.box_trial(box, rid, spec, q, rec, hire=hire, refuse_slow=refuse_slow, log=log)
+    if not cargo_sent:
+        put_cargo()
+    ms_cfg = str((spec.get("data") or {}).get("megashards") or "")
+    uses_rolling = uses_cloud_megashards_only(spec) or bool(
+        ms_cfg
+        and (
+            ms_cfg.startswith(("hf://", "az://", "s3://", "file://"))
+            or os.environ.get("NOTHINGUP_SHARD_STORE")
+        )
+    )
+    if shard_bucket.used_for(rid) and not uses_rolling:
+        _phase(instance, "shards")
+        box.pull_shards(rid, shard_bucket.voyage_uri(rid), shard_bucket.box_token(shard_bucket.voyage_uri(rid)))
+    try:
+        written_env = box_mod.write_box_store_env(box, rid)
+        if written_env:
+            log(f"charter: wrote scoped store credentials to {written_env}")
+    except Exception as e:  # noqa: BLE001
+        log(f"charter: WARNING write_box_store_env failed: {e!r}")
+    if os.environ.get("NOTHINGUP_OBJECT_STORE"):
+        sea_trial.store_check(box, rid, log)
+    box.launch(rid, **({"num_gpus": cards} if cards > 1 else {}), **({"micro_batch": micro} if micro else {}))
+    with contextlib.suppress(Exception):
+        box.deadline = None
+    _phase(instance, "train")
+    update_at_sea_phase(
+        rid, "training",
+        f"Launched on {q['gpu']} (micro_batch={micro or (spec.get('optim') or {}).get('micro_batch') or 'auto'})",
+        instance_id=instance, gpu=q["gpu"], dph=hire["dph"],
+    )
+    log(f"charter: {spec.get('name')} is at sea on instance {instance}")
+    return instance, hire, quote, box, rival_hire
+
+
+def monitor_voyage(
+    box: Any,
+    instance: int,
+    hire: dict[str, Any],
+    position: VoyagePosition,
+    quote: CharterQuote,
+    terms: CharterTerms,
+    *,
+    vast: Any,
+    log: Any,
+    sleep: Any,
+    poll_s: float,
+    refuse_slow: bool = True,
+) -> tuple[str, dict[str, Any], str | None]:
+    """Stage 3: watch the running voyage until finish/failure/preemption and pull checkpoints & ledger home."""
+    spec, p, rid, commit, rec = position.spec, position.plan, position.run_id, position.commit, position.rec
+    q, t = quote.to_dict(), terms.to_dict()
+    deadline = time.time() + max(q["hours"] * float(t["overrun"]) * 3600, 3600.0)
+    left = None
+    with contextlib.suppress(Exception):
+        left = cap_left(rid)
+    latest = None if left is None else float(hire["started"]) + max(0.0, left) / max(float(hire["dph"]), 1e-6) * 3600
+    if latest is not None:
+        deadline = min(deadline, latest)
+    with contextlib.suppress(Exception):
+        s3.record("at sea", instance=instance, run_id=rid, deadline=deadline)
+    trial = sea_trial.Trial(spec, q, p, t, rec, hire, refuse_slow=refuse_slow, log=log)
+    trial.latest = latest
+
+    def home_check(folded: dict) -> list[str]:
+        return box_watch.receipt_at_home(rec, spec, rid, folded, log)
+
+    status, counts = _watch(
+        box, rid, p["start"], rec, hire, commit, deadline, log, sleep, poll_s, home_check=home_check,
+        trial=trial, vast=vast, offer_type=str(q.get("offer_type") or "on-demand"),
+        batch_tokens=int((spec.get("optim") or {}).get("batch_tokens") or 0) or None,
+    )
+    if status.startswith(("preempted", "host lost")):
+        cls = preemption.HostLost if status.startswith("host lost") else Preempted
+        raise cls(status, offer_id=q.get("offer_id"), machine_id=q.get("machine_id"))
+    if status == "slow host":
+        raise SlowHost(f"its sea trial read {trial.tps:,.0f} tokens/s, under {sea_trial.slow_at():.0%} of "
+                       f"{trial.best[0]:,.0f} ({trial.best[1]})")  # fmt: skip
+    refused = box_watch.forward_box_alerts(box, rid, log)
+    if refused and status.startswith("failed"):
+        status = f"failed (refused: {refused})"[:240]
+    error_tail = None
+    if status.startswith("failed"):
+        error_tail = capture_remote_error_tail(box, rid, fallback=status)
+        update_at_sea_phase(rid, "failed", error_tail or status, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
+    _phase(instance, "home")
+    if not status.startswith("failed"):
+        update_at_sea_phase(rid, "pulling_home", "Pulling checkpoints and ledger home", instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
+    counts = _last_pull(box, rid, p["start"], rec, hire, commit, log, sleep)
+    _register_home(rec, rid, log)
+    if status == "home" and home_check(counts):
+        status = "failed (receipt mismatch)"
+        rec.run({"run_id": rid, "status": "failed: receipt mismatch"})
+    if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
+        log(f"charter: the run is not `finished` at home: {unfinished_why(rec, rid, counts)}")
+        status = "came in unfinished"
+    if status == "home":
+        _drop_queued_home(hire, log)
+    return status, counts, error_tail
+
+
+def settle_and_release_box(
+    vast: Any,
+    box: Any,
+    rid: str,
+    hire: dict[str, Any],
+    rival_hire: dict[str, Any] | None,
+    terms: CharterTerms,
+    rec: Ledger | None,
+    *,
+    status: str,
+    error: str | None,
+    error_tail: str | None,
+    failure: NeverBoarded | None,
+    log: Any,
+) -> float:
+    """Stage 4: clean box credentials, release any hedge rival, and keep warm or release the primary box."""
+    if box is not None:
+        with contextlib.suppress(Exception):
+            box_mod.cleanup_box_store_env(box, rid)
+    if rival_hire:
+        with contextlib.suppress(Exception):
+            _release(vast, {k: v for k, v in rival_hire.items() if k != "_quote"}, "hedged: released with its pair", rec, log)
+    until = None
+    if error is None and failure is None:
+        with contextlib.suppress(Exception):
+            until = keep_for(hire, status, terms.to_dict())
+    if until:
+        try:
+            return _keep_warm(hire, status, until, rec, log)
+        except Exception as e:  # noqa: BLE001
+            log(f"charter: instance {hire['instance']} could not be kept warm ({e!r}); releasing it")
+            hire.pop("release", None)
+            ended, _ = _release(vast, hire, status, rec, log, error_tail=error_tail)
+            return ended
+    ended, _ = _release(vast, hire, status, rec, log, error=error, error_tail=error_tail)
+    return ended
+
+
+def _sail_one(spec: dict, prep, q: dict, p: dict, t: dict, rid: str, commit: str, rec: Ledger, vast, box_factory, log, sleep,
+              poll_s: float, rival: dict | None = None, warm: dict | None = None,
+              refuse_slow: bool = True) -> SailOutcome:  # fmt: skip
+    """One hire, from hire to release; returns a `SailOutcome` (unpacks as a 5-tuple)."""
+    position = VoyagePosition(run_id=rid, spec=spec, prep=prep, plan=p, commit=commit, rec=rec)
+    quote_obj = CharterQuote.from_dict(q)
+    terms_obj = CharterTerms.from_dict(t)
+    ctx: dict[str, Any] = {"instance": None, "hire": None, "quote": quote_obj, "box": None, "rival_hire": None}
+    status, counts, error, failure, error_tail = "lost", {}, None, None, None
+    ended = time.time()
+
     with _recallable(log) as guard:
         try:
-            src = warm or q  # a warm box keeps the offer, host and disk rate it was hired on
-            hire = s3.record("hired", **{k: v for k, v in hire.items() if k != "started"},
-                             offer=src.get("offer") if warm else q["offer_id"], machine_id=src.get("machine_id"),
-                             storage_dph=src.get("storage_dph"), started=hire["started"], quote=q["cost"],
-                             quote_hours=q["hours"], commit=commit, setup_assumed_h=q.get("setup_hours"),
-                             offer_type=q.get("offer_type") or "on-demand", expected_cost=q.get("expected_cost"),
-                             **({"from_warm": warm.get("from_run")} if warm else {}))  # fmt: skip
-            _PHASES[int(instance)] = Phases(hire["started"])  # provision runs from the hire
-            key = _public_key(t)
-            if key and not warm:
-                vast.attach_ssh(instance, key)
-            if rival and not warm:
-                rival_hire = _hire_rival(vast, rival, image, t, rid, spec, p, commit, key, log)
-            try:
-                if warm:
-                    inst = warm["inst"]
-                elif rival_hire:
-                    up, inst = first_running(vast, [instance, rival_hire["instance"]], timeout=provision_s, sleep=sleep)
-                    loser = rival_hire if up == instance else hire
-                    if up != instance:  # the second box came up first: it is the voyage's now
-                        q = rival_hire.pop("_quote")
-                        hire = {k: v for k, v in rival_hire.items() if k != "_quote"}
-                        instance = up
-                    log(f"charter: hedge: instance {instance} came up first; releasing {loser['instance']}")
-                    _release(vast, {k: v for k, v in loser.items() if k != "_quote"}, "hedged: the other box came up first", rec, log)
-                    rival_hire = None
-                else:
-                    inst = vast.wait_running(instance, timeout=provision_s, sleep=sleep)
-            except VastError as e:  # it never came up: the host's failure, as a refused ssh is
-                if isinstance(e, VastUnreachable):
-                    # Vast.ai's API never answered: no host was seen to fail, so none is set aside (16 December)
-                    nb = NeverBoarded(str(e) if API_FAULT in str(e) else f"{API_FAULT}: {e}")
-                    nb.api_fault = True
-                else:
-                    nb = NeverBoarded(f"the host cannot pull its image: {e}" if isinstance(e, HostCannotRun) else str(e))
-                    nb.avoid = avoid_keys(q.get("offer_id"), q.get("machine_id"), prov(q))
-                raise nb from e
-            actual = float(inst.get("dph_total") or 0.0)
-            if actual > 0 and abs(actual - float(hire.get("dph") or 0.0)) > 1e-9:
-                s3.reprice(instance, actual)
-                hire["dph"] = actual
-            box = (box_factory or (lambda i: Box(i["ssh_host"], i["ssh_port"])))(inst)
-            if t.get("ssh_multiplex") and hasattr(box, "enable_multiplex"):
-                box.enable_multiplex()
-                log("charter: one shared ssh connection per box (S5 `ssh_multiplex`)")
-            try:
-                box.log = log
-                limit = fitout_limit()
-                box.deadline = time.time() + limit if limit else None  # fitting out ends here, whatever step it is in
-            except Exception:
-                pass
-            log(f"charter: instance {instance} is up ({inst.get('ssh_host')}:{inst.get('ssh_port')}); waiting for its ssh")
-            _phase(instance, "ssh")
-            update_at_sea_phase(
-                rid,
-                "ssh",
-                f"Waiting for SSH on {q['gpu']} (instance {instance})",
-                instance_id=instance,
-                gpu=q["gpu"],
-                dph=hire["dph"],
+            instance, hire, quote_obj, box, rival_hire = provision_or_board_box(
+                position, quote_obj, terms_obj,
+                vast=vast, box_factory=box_factory, log=log, sleep=sleep,
+                rival=rival, warm=warm, refuse_slow=refuse_slow, state=ctx,
             )
-            tries = box.wait_ssh(timeout_s=BOARD_SSH_S, sleep=sleep, refresh=lambda: vast.show(instance),
-                                 on_denied=(lambda: vast.attach_ssh(instance, key)) if key else None)  # fmt: skip
-            log(f"charter: ssh answered (try {tries}); fitting out")
-            _phase(instance, "code")
-            update_at_sea_phase(
-                rid,
-                "sync_code",
-                "Bootstrapping box & syncing code",
-                instance_id=instance,
-                gpu=q["gpu"],
-                dph=hire["dph"],
+            status, counts, error_tail = monitor_voyage(
+                box, instance, hire, position, quote_obj, terms_obj,
+                vast=vast, log=log, sleep=sleep, poll_s=poll_s, refuse_slow=refuse_slow,
             )
-            if warm and warm.get("from_run") and hasattr(box, "sh"):  # the last voyage is home: its weights free the disk
-                prev = shlex.quote(str(warm["from_run"]))
-                box.sh(f"cd {REMOTE} && rm -rf data/checkpoints/{prev} data/charter/{prev}.*", check=False, timeout=300, quiet=True)
-            with contextlib.suppress(Exception):  # a box that keeps no groups (a test's) syncs as it always has
-                box.groups = groups_for(spec)
-            box.bootstrap()
-            # (26 November) the box is checked before its cargo, not after it: the card first (seconds), then the code,
-            # the environment and the pass trial's speed gate, and only then the data (the 50m's is hours on our uplink)
-            _phase(instance, "check")
-            sea_trial.card_check(box, spec, log)  # a card in use or missing: CardBusy, the host's failure
-            st = stage(rid, spec=spec)
-            with _uplink_lock(log):
-                with contextlib.suppress(Exception):
-                    limit = fitout_limit()
-                    box.deadline = time.time() + limit if limit else None  # fit-out window starts once the uplink is ours
-                line_mb_s = box.line_check()  # a slow line fails here, in seconds, not at the fit-out's deadline (21 November)
-                code = code_carried(spec)
-                _allow_for_cargo(box, _size(paths.ROOT, code) / 1e6, line_mb_s, log)
-                _phase(instance, "code", _size(paths.ROOT, code) / 1e6)
-                box.put_tar(paths.ROOT, code)  # one stream: rsync'ing 20k small files took most of an hour on 9 November
-                (st / f"{rid}.yaml").write_text(yaml.safe_dump(spec, sort_keys=False, allow_unicode=True))
-                (st / f"{rid}.json").write_text(json.dumps(spec, sort_keys=False, ensure_ascii=False, indent=2) + "\n")
-                (st / f"{rid}.papers.json").write_text(json.dumps(store.papers_for_box(), ensure_ascii=False, indent=1))
-                receipt.write_file_fingerprint(st / f"{rid}.yaml")  # the box checks its copy against this
-                box.put(st, [f"{rid}.yaml", f"{rid}.yaml.sha256", f"{rid}.json", f"{rid}.papers.json"], "data/charter")  # the pass trial reads the spec
-                _carry_compile_cache(box, spec, q, log)  # the last box's compiled graphs, before the trial compiles
-                _carry_box_env(box, t, log)  # S5's box settings (NOTHINGUP_GRAD_OVERLAP), before the trial runs
-                if q.get("offer_type") == "bid" and isinstance(getattr(box, "env", None), dict):  # a bid can be taken back at any minute
-                    box.env.setdefault("NOTHINGUP_CHECKPOINT_EVERY_MIN", str(BID_CHECKPOINT_MIN))  # lose at most about this long (audit finding 8)
-            def put_cargo(max_mb: float | None = None) -> bool:
-                """The voyage's data, the ship's papers and the ledger, aboard. With `max_mb`, a cargo bigger than that on
-                the wire is not sent and False is returned (the caller sends it after the pass trial, as before)."""
-                with _uplink_lock(log):
-                    with contextlib.suppress(Exception):
-                        limit = fitout_limit()
-                        box.deadline = time.time() + limit if limit else None  # the cargo's window, as the code's had
-                    aboard = data_cargo(spec, prep, rid, rec)
-                    wire = _wire_mb(paths.data_dir(), aboard)
-                    if max_mb is not None and wire > max_mb:
-                        log(f"charter: the cargo is {wire:,.0f} MB on the wire, over the {max_mb:,.0f} MB sent beside the checks: it goes after the pass trial")
-                        return False
-                    _allow_for_cargo(box, wire, line_mb_s, log)
-                    _phase(instance, "data", _size(paths.data_dir(), aboard) / 1e6)
-                    box.put_tar(paths.data_dir(), aboard, "data", codec="zstd")  # the data too, as one zstd stream (16 November)
-                    _phase(instance, "board")
-                    s2.papers(st / "ledger.sqlite", spec, rid, rec)
-                    box.put(st, sorted(f.name for f in st.glob("*.sqlite") if f.name != "ledger.sqlite"), "data")
-                    box.put(st, ["ledger.sqlite"])
-                    with contextlib.suppress(OSError):  # the box has them; no 200 MB SQLite copy stays at home
-                        shutil.rmtree(st)
-                return True
-
-            _phase(instance, "env")
-            update_at_sea_phase(
-                rid,
-                "sync_env",
-                "Checking baked CUDA venv / syncing dependencies",
-                instance_id=instance,
-                gpu=q["gpu"],
-                dph=hire["dph"],
-            )
-            try:
-                box.sync_env(
-                    on_progress=lambda d: update_at_sea_phase(
-                        rid, "sync_env", d, instance_id=instance, gpu=q["gpu"], dph=hire["dph"]
-                    )
-                )
-            except TypeError:  # test FakeBox with zero-arg sync_env()
-                box.sync_env()
-            cards = sea_trial.cards_of(spec)
-            if cards > 1:
-                mg = sea_trial.multi_gpu_check(box, cards, log)
-                if mg.get("env") and hasattr(box, "env") and isinstance(box.env, dict):
-                    box.env.update(mg["env"])
-            cargo = None
-            if t.get("overlap_cargo"):
-                # a small cargo goes up while the box's own checks run (network and card do not compete); a big one waits
-                # for the pass trial as it always did, because a bad host is found out before hours of upload (26 November)
-                cargo = start_background(lambda: put_cargo(float(t.get("overlap_cargo_max_mb") or 400)), "thorp-cargo")
-            sea_trial.node_check(box, rid, spec, log)  # the js sandbox's Node, for a voyage that reads browser_tools aboard
-            _phase(instance, "trial")
-            update_at_sea_phase(
-                rid,
-                "kernel_check",
-                "Verifying CUDA / Triton / fla-core kernels",
-                instance_id=instance,
-                gpu=q["gpu"],
-                dph=hire["dph"],
-            )
-            sea_trial.kernel_check(box, rid, spec, log)  # a Triton kernel only where it is held to the PyTorch path here
-            cargo_sent = cargo.result() if cargo is not None else False  # raises the cargo's own failure, here
-            update_at_sea_phase(
-                rid,
-                "pass_trial",
-                "Running eager VRAM sizing pass trial",
-                instance_id=instance,
-                gpu=q["gpu"],
-                dph=hire["dph"],
-            )
-            micro = sea_trial.box_trial(box, rid, spec, q, rec, hire=hire, refuse_slow=refuse_slow, log=log)
-            if not cargo_sent:
-                put_cargo()
-            ms_cfg = str((spec.get("data") or {}).get("megashards") or "")
-            uses_rolling = uses_cloud_megashards_only(spec) or bool(
-                ms_cfg
-                and (
-                    ms_cfg.startswith(("hf://", "az://", "s3://", "file://"))
-                    or os.environ.get("NOTHINGUP_SHARD_STORE")
-                )
-            )
-            if shard_bucket.used_for(rid) and not uses_rolling:
-                _phase(instance, "shards")
-                box.pull_shards(rid, shard_bucket.voyage_uri(rid), shard_bucket.box_token(shard_bucket.voyage_uri(rid)))
-            try:
-                written_env = box_mod.write_box_store_env(box, rid)
-                if written_env:
-                    log(f"charter: wrote scoped store credentials to {written_env}")
-            except Exception as e:  # noqa: BLE001
-                log(f"charter: WARNING write_box_store_env failed: {e!r}")
-            if os.environ.get("NOTHINGUP_OBJECT_STORE"):
-                sea_trial.store_check(box, rid, log)
-            box.launch(rid, **({"num_gpus": cards} if cards > 1 else {}), **({"micro_batch": micro} if micro else {}))
-            # the fit-out is over: its deadline bounds fitting out only. Left set, it refused every poll, pull
-            # and the bringing home 30 minutes after fitting out began (12 November: the bridge trained on a
-            # 4090 while its charter was told "fitting out ran past its deadline" for 23 minutes on end)
-            with contextlib.suppress(Exception):
-                box.deadline = None
-            _phase(instance, "train")
-            update_at_sea_phase(
-                rid,
-                "training",
-                f"Launched on {q['gpu']} (micro_batch={micro or (spec.get('optim') or {}).get('micro_batch') or 'auto'})",
-                instance_id=instance,
-                gpu=q["gpu"],
-                dph=hire["dph"],
-            )
-            log(f"charter: {spec.get('name')} is at sea on instance {instance}")
-            # Floor voyage deadline at 60 min so short smoke/SFT/RL voyages aren't killed during cold torch.compile;
-            # spend_cap still strictly caps `deadline` via `latest` immediately below.
-            deadline = time.time() + max(q["hours"] * float(t["overrun"]) * 3600, 3600.0)
-            left = None
-            with contextlib.suppress(Exception):  # read strictly before the hire; a ship at sea is not lost to a store that blinks
-                left = cap_left(rid)
-            latest = None if left is None else float(hire["started"]) + max(0.0, left) / max(float(hire["dph"]), 1e-6) * 3600
-            if latest is not None:
-                deadline = min(deadline, latest)
-            with contextlib.suppress(Exception):  # the deadline on record, for an `attach`; never worth the voyage
-                s3.record("at sea", instance=instance, run_id=rid, deadline=deadline)
-            trial = sea_trial.Trial(spec, q, p, t, rec, hire, refuse_slow=refuse_slow, log=log)
-            trial.latest = latest
-
-            def home_check(folded: dict) -> list[str]:
-                return box_watch.receipt_at_home(rec, spec, rid, folded, log)
-
-            status, counts = _watch(
-                box, rid, p["start"], rec, hire, commit, deadline, log, sleep, poll_s, home_check=home_check,
-                trial=trial, vast=vast, offer_type=str(q.get("offer_type") or "on-demand"),  # the hire's own kind (`auto` is only the term)
-                batch_tokens=int((spec.get("optim") or {}).get("batch_tokens") or 0) or None,
-            )
-            if status.startswith(("preempted", "host lost")):
-                cls = preemption.HostLost if status.startswith("host lost") else Preempted
-                raise cls(status, offer_id=q.get("offer_id"), machine_id=q.get("machine_id"))
-            if status == "slow host":
-                raise SlowHost(f"its sea trial read {trial.tps:,.0f} tokens/s, under {sea_trial.slow_at():.0%} of "
-                               f"{trial.best[0]:,.0f} ({trial.best[1]})")  # fmt: skip
-            refused = box_watch.forward_box_alerts(box, rid, log)
-            if refused and status.startswith("failed"):
-                status = f"failed (refused: {refused})"[:240]
-            if status.startswith("failed"):
-                error_tail = capture_remote_error_tail(box, rid, fallback=status)
-                update_at_sea_phase(rid, "failed", error_tail or status, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
-            _phase(instance, "home")
-            if not status.startswith("failed"):
-                update_at_sea_phase(rid, "pulling_home", "Pulling checkpoints and ledger home", instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
-            counts = _last_pull(box, rid, p["start"], rec, hire, commit, log, sleep)
-            _register_home(rec, rid, log)
-            if status == "home" and home_check(counts):
-                status = "failed (receipt mismatch)"
-                rec.run({"run_id": rid, "status": "failed: receipt mismatch"})
-            if status == "home" and (rec.get_run(rid) or {}).get("status") != "finished":
-                log(f"charter: the run is not `finished` at home: {unfinished_why(rec, rid, counts)}")
-                status = "came in unfinished"  # the box's voyage stopped short (its checkpoint is home: sail again)
-            if status == "home":
-                _drop_queued_home(hire, log)
+        except (OfferGone, RefusedHire):
+            raise
         except Preempted as e:
+            cur_q = ctx["quote"].to_dict()
+            cur_h = ctx["hire"]
             error, failure = f"preempted: {e}", e
-            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
-            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
-            log(f"charter: instance {instance} was preempted by the market, releasing for re-hire: {e}")
+            error_tail = capture_remote_error_tail(ctx["box"], rid, fallback=error)
+            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=ctx["instance"], gpu=cur_q["gpu"], dph=cur_h["dph"])
+            log(f"charter: instance {ctx['instance']} was preempted by the market, releasing for re-hire: {e}")
         except SlowHost as e:
+            cur_q = ctx["quote"].to_dict()
+            cur_h = ctx["hire"]
             error, failure = f"slow host: {e}", e
-            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
-            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
-            log(f"charter: instance {instance} is a slow host, released: {e}")
+            error_tail = capture_remote_error_tail(ctx["box"], rid, fallback=error)
+            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=ctx["instance"], gpu=cur_q["gpu"], dph=cur_h["dph"])
+            log(f"charter: instance {ctx['instance']} is a slow host, released: {e}")
         except NeverBoarded as e:
+            cur_q = ctx["quote"].to_dict()
+            cur_h = ctx["hire"]
             error, failure = f"never boarded: {e}", e
-            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
-            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
-            log(f"charter: instance {instance} never boarded, released: {e}")
+            error_tail = capture_remote_error_tail(ctx["box"], rid, fallback=error)
+            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=ctx["instance"], gpu=cur_q["gpu"], dph=cur_h["dph"])
+            log(f"charter: instance {ctx['instance']} never boarded, released: {e}")
         except Recalled as e:
             status, error = f"recalled ({e})", f"recalled ({e})"
-            log(f"charter: {e} while instance {instance} is hired: releasing it (what it had pulled home is kept)")
+            if ctx["instance"] is not None:
+                log(f"charter: {e} while instance {ctx['instance']} is hired: releasing it (what it had pulled home is kept)")
             raise
         except Exception as e:
-            error = f"{type(e).__name__}: {e}"
-            error_tail = capture_remote_error_tail(locals().get("box"), rid, fallback=error)
-            update_at_sea_phase(rid, "failed", error_tail or error, instance_id=instance, gpu=q["gpu"], dph=hire["dph"])
-            log(f"charter: {spec.get('name')} failed on instance {instance}, releasing it: {error[-600:]}")
+            if ctx["hire"] is not None:
+                cur_q = ctx["quote"].to_dict()
+                cur_h = ctx["hire"]
+                error = f"{type(e).__name__}: {e}"
+                error_tail = capture_remote_error_tail(ctx["box"], rid, fallback=error)
+                update_at_sea_phase(rid, "failed", error_tail or error, instance_id=ctx["instance"], gpu=cur_q["gpu"], dph=cur_h["dph"])
+                log(f"charter: {spec.get('name')} failed on instance {ctx['instance']}, releasing it: {error[-600:]}")
             raise
         finally:
             guard.closing()
-            if "box" in locals() and box is not None:
-                with contextlib.suppress(Exception):
-                    box_mod.cleanup_box_store_env(box, rid)
-            if rival_hire:  # the race never ended (both failed, or a recall): its second box goes too
-                with contextlib.suppress(Exception):
-                    _release(vast, {k: v for k, v in rival_hire.items() if k != "_quote"}, "hedged: released with its pair", rec, log)
-            until = None
-            if error is None and failure is None:
-                with contextlib.suppress(Exception):  # whether to keep it is never worth a box left unreleased
-                    until = keep_for(hire, status, t)
-            if until:
-                try:
-                    ended = _keep_warm(hire, status, until, rec, log)
-                except Exception as e:  # noqa: BLE001 - a warm spell that cannot be recorded is released instead
-                    log(f"charter: instance {instance} could not be kept warm ({e!r}); releasing it")
-                    hire.pop("release", None)
-                    ended, _ = _release(vast, hire, status, rec, log, error_tail=error_tail)
-            else:
-                ended, _ = _release(vast, hire, status, rec, log, error=error, error_tail=error_tail)
-    return hire, status, ended, counts, failure
+            if ctx["hire"] is not None:
+                ended = settle_and_release_box(
+                    vast, ctx["box"], rid, ctx["hire"], ctx["rival_hire"], terms_obj, rec,
+                    status=status, error=error, error_tail=error_tail, failure=failure, log=log,
+                )
+    return SailOutcome(hire=ctx["hire"], status=status, ended=ended, counts=counts, failure=failure)

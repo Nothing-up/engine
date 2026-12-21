@@ -569,6 +569,17 @@ def _cmd_charter(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_db(args: argparse.Namespace) -> int:
+    from nothingup.viable import policy_seed
+
+    if args.db_cmd == "seed":
+        res = policy_seed.seed_policies(args.file or None, dry_run=bool(args.dry_run))
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"unknown db action: {args.db_cmd}", file=sys.stderr)
+    return 2
+
+
 def _cmd_coordinator(args: argparse.Namespace) -> int:
     """Run the S2 lane coordinator loop against Postgres (container or local daemon)."""
     import signal
@@ -939,6 +950,13 @@ def build_parser() -> argparse.ArgumentParser:
     s_cr.add_argument("--metrics", default=None, help="Optional JSON file of evaluated gate metrics")
     s_cr.add_argument("--publish", action="store_true", help="Disable dry-run and hard-gate publishing on all 10 lanterns")
     s_cr.set_defaults(fn=_cmd_charter)
+
+    s_db = sub.add_parser("db", help="Declarative database seed operations")
+    s_db_sub = s_db.add_subparsers(dest="db_cmd", required=True)
+    s_db_seed = s_db_sub.add_parser("seed", help="Idempotently upsert policy statements from YAML/JSON")
+    s_db_seed.add_argument("--file", default="", help="Path to YAML/JSON policy seed file (defaults to policies.yaml)")
+    s_db_seed.add_argument("--dry-run", action="store_true", help="Validate and report planned upserts without writing")
+    s_db_seed.set_defaults(fn=_cmd_db)
 
     s_coord = sub.add_parser("coordinator", help="Run the S2 queue coordinator daemon against Postgres")
     s_coord.add_argument("--keep", action="store_true", help="Stay running when the queue drains (daemon mode)")

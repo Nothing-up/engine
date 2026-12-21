@@ -10,6 +10,8 @@ import io
 import json
 import math
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from nothingup.kernel import protocols as marks
@@ -508,76 +510,254 @@ def _check_numbered_list(body: str, *, exact: int) -> bool:
     return len(nums) == n and nums == list(range(1, n + 1))
 
 
-def check_if_constraint(body: str, c: dict[str, Any]) -> bool:
-    """Evaluate a single structured IFBench OOD programmatic constraint `{\"type\": ..., ...}` on `body`."""
+@dataclass(frozen=True)
+class TextMetrics:
+    """Precomputed lexical and structural views of an assistant response body."""
+
+    body: str
+    stripped: str
+    words: tuple[str, ...]
+    low_words: tuple[str, ...]
+    paragraphs: tuple[str, ...]
+    bullets: tuple[str, ...]
+    sentences: tuple[str, ...]
+
+    @classmethod
+    def from_text(cls, body: str) -> TextMetrics:
+        stripped = body.strip()
+        words = tuple(re.findall(r"\b\w+\b", stripped))
+        low_words = tuple(w.lower() for w in words)
+        paragraphs = tuple(p.strip() for p in re.split(r"\n\s*\n|\*\*\*", body) if p.strip())
+        bullets = tuple(re.findall(r"(?m)^\s*(?:[-*]|\d+\.)\s+\S+", body))
+        sentences = tuple(x.strip() for x in re.split(r"[.!?]+(?:\s+|$)", stripped) if x.strip())
+        return cls(
+            body=body,
+            stripped=stripped,
+            words=words,
+            low_words=low_words,
+            paragraphs=paragraphs,
+            bullets=bullets,
+            sentences=sentences,
+        )
+
+
+def _check_letter_count(m: TextMetrics, c: dict[str, Any]) -> bool:
+    letter = str(c.get("letter") or "").lower()
+    return bool(letter) and _check_count_bounds(m.stripped.lower().count(letter), c)
+
+
+def _check_starts_with_word(m: TextMetrics, c: dict[str, Any]) -> bool:
+    word = str(c.get("word") or "").strip().lower()
+    return bool(m.low_words and word and m.low_words[0] == word)
+
+
+def _check_ends_with_word(m: TextMetrics, c: dict[str, Any]) -> bool:
+    word = str(c.get("word") or "").strip().lower()
+    return bool(m.low_words and word and m.low_words[-1] == word)
+
+
+def _check_no_repeated_words(m: TextMetrics, c: dict[str, Any]) -> bool:
+    if not m.low_words:
+        return False
+    if str(c.get("scope") or "").lower() == "all":
+        return len(m.low_words) == len(set(m.low_words))
+    return all(m.low_words[i] != m.low_words[i + 1] for i in range(len(m.low_words) - 1))
+
+
+def _check_punctuation_count(m: TextMetrics, c: dict[str, Any]) -> bool:
+    ch = str(c.get("char") or "")
+    return bool(ch) and _check_count_bounds(m.stripped.count(ch), c)
+
+
+def _check_all_sentences_start_with(m: TextMetrics, c: dict[str, Any]) -> bool:
+    letter = str(c.get("letter") or "").strip().lower()
+    if not letter or not m.sentences:
+        return False
+    for s in m.sentences:
+        cleaned = re.sub(r"^[^A-Za-z0-9]+", "", s)
+        if not cleaned or not cleaned.lower().startswith(letter):
+            return False
+    return True
+
+
+def _check_json_only(m: TextMetrics, _c: dict[str, Any]) -> bool:
+    cand = m.stripped
+    if cand.startswith("```"):
+        cand = re.sub(r"^```(?:json)?\s*|\s*```$", "", cand, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed_j = json.loads(cand)
+        return isinstance(parsed_j, (dict, list))
+    except ValueError:
+        return False
+
+
+def _check_alpha_case(m: TextMetrics, *, upper: bool) -> bool:
+    alpha = [ch for ch in m.body if ch.isalpha()]
+    return bool(alpha) and all(ch.isupper() if upper else ch.islower() for ch in alpha)
+
+
+def _check_forbidden_word(m: TextMetrics, c: dict[str, Any]) -> bool:
+    fw = str(c.get("word") or "").lower()
+    return fw not in m.low_words and fw not in m.body.lower()
+
+
+def _check_keyword_min_count(m: TextMetrics, c: dict[str, Any]) -> bool:
+    kw = str(c.get("keyword") or "").lower()
+    found_n = len(re.findall(rf"\b{re.escape(kw)}\b", m.body.lower()))
+    return found_n >= int(c["n"])
+
+
+ConstraintPredicate = Callable[[TextMetrics, dict[str, Any]], bool]
+
+# Unified declarative dispatch table for IFBench OOD and classic IFEval rules.
+CONSTRAINT_CHECKS: dict[str, ConstraintPredicate] = {
+    # IFBench OOD programmatic rules
+    "exact_chars": lambda m, c: len(m.stripped) == int(c["n"]),
+    "min_chars": lambda m, c: len(m.stripped) >= int(c["n"]),
+    "max_chars": lambda m, c: len(m.stripped) <= int(c["n"]),
+    "letter_count": _check_letter_count,
+    "starts_with_word": _check_starts_with_word,
+    "ends_with_word": _check_ends_with_word,
+    "max_words_per_sentence": lambda m, c: bool(m.sentences) and all(len(re.findall(r"\b\w+\b", s)) <= int(c["n"]) for s in m.sentences),
+    "min_words_per_sentence": lambda m, c: bool(m.sentences) and all(len(re.findall(r"\b\w+\b", s)) >= int(c["n"]) for s in m.sentences),
+    "no_repeated_words": _check_no_repeated_words,
+    "punctuation_count": _check_punctuation_count,
+    "markdown_table": lambda m, c: _check_markdown_table(
+        m.stripped,
+        min_rows=int(c.get("min_rows", 1)),
+        cols=int(c["cols"]) if c.get("cols") is not None else None,
+    ),
+    "csv_format": lambda m, c: _check_csv_format(
+        m.stripped,
+        cols=int(c["cols"]),
+        min_rows=int(c.get("min_rows", 1)),
+    ),
+    "numbered_list": lambda m, c: _check_numbered_list(m.stripped, exact=int(c["exact"])),
+    "no_digits": lambda m, _c: not bool(re.search(r"\d", m.stripped)),
+    "all_sentences_start_with": _check_all_sentences_start_with,
+    # Classic IFEval rules (emitted by `normalize_constraints` or passed directly)
+    "min_words": lambda m, c: len(m.words) >= int(c["n"]),
+    "max_words": lambda m, c: len(m.words) <= int(c["n"]),
+    "exact_words": lambda m, c: len(m.words) == int(c["n"]),
+    "num_paragraphs": lambda m, c: len(m.paragraphs) == int(c["n"]),
+    "min_paragraphs": lambda m, c: len(m.paragraphs) >= int(c["n"]),
+    "num_bullets": lambda m, c: len(m.bullets) == int(c["n"]),
+    "min_bullets": lambda m, c: len(m.bullets) >= int(c["n"]),
+    "min_sentences": lambda m, c: len(m.sentences) >= int(c["n"]),
+    "max_sentences": lambda m, c: len(m.sentences) <= int(c["n"]),
+    "no_commas": lambda m, _c: "," not in m.body,
+    "lowercase_only": lambda m, _c: _check_alpha_case(m, upper=False),
+    "uppercase_only": lambda m, _c: _check_alpha_case(m, upper=True),
+    "json_only": _check_json_only,
+    "required_keyword": lambda m, c: str(c.get("keyword") or "").lower() in m.body.lower(),
+    "forbidden_word": _check_forbidden_word,
+    "keyword_min_count": _check_keyword_min_count,
+    "postscript": lambda m, c: str(c.get("marker") or "").lower() in m.body.lower(),
+    "end_phrase": lambda m, c: m.body.rstrip().endswith(str(c.get("phrase") or "").strip()),
+    "title_wrapped": lambda m, _c: bool(re.search(r"<<[^<>]+>>", m.body)),
+    "double_quoted": lambda m, _c: len(m.body) >= 2 and m.body.startswith('"') and m.body.endswith('"'),
+}
+
+
+def _adapt_scalar(ctype: str, field: str = "n") -> Callable[[Any], list[dict[str, Any]]]:
+    return lambda v: [{"type": ctype, field: v}]
+
+
+def _adapt_flag(ctype: str) -> Callable[[Any], list[dict[str, Any]]]:
+    return lambda v: [{"type": ctype}] if v else []
+
+
+def _adapt_dict(ctype: str) -> Callable[[Any], list[dict[str, Any]]]:
+    return lambda v: [{"type": ctype, **v}] if isinstance(v, dict) else []
+
+
+def _adapt_markdown_table(v: Any) -> list[dict[str, Any]]:
+    if isinstance(v, dict):
+        return [{"type": "markdown_table", **v}]
+    return [{"type": "markdown_table"}] if v else []
+
+
+def _adapt_numbered_list(v: Any) -> list[dict[str, Any]]:
+    exact_n = v["exact"] if isinstance(v, dict) else v
+    return [{"type": "numbered_list", "exact": exact_n}]
+
+
+def _adapt_no_repeated_words(v: Any) -> list[dict[str, Any]]:
+    if not v:
+        return []
+    scope = v if isinstance(v, str) else "adjacent"
+    return [{"type": "no_repeated_words", "scope": scope}]
+
+
+# Declarative adapter table mapping shorthand dict keys to canonical `{"type": ...}` rule lists.
+_CONSTRAINT_ADAPTERS: tuple[tuple[str, Callable[[Any], list[dict[str, Any]]]], ...] = (
+    ("min_words", _adapt_scalar("min_words")),
+    ("max_words", _adapt_scalar("max_words")),
+    ("exact_words", _adapt_scalar("exact_words")),
+    ("num_paragraphs", _adapt_scalar("num_paragraphs")),
+    ("min_paragraphs", _adapt_scalar("min_paragraphs")),
+    ("num_bullets", _adapt_scalar("num_bullets")),
+    ("min_bullets", _adapt_scalar("min_bullets")),
+    ("min_sentences", _adapt_scalar("min_sentences")),
+    ("max_sentences", _adapt_scalar("max_sentences")),
+    ("no_commas", _adapt_flag("no_commas")),
+    ("lowercase_only", _adapt_flag("lowercase_only")),
+    ("uppercase_only", _adapt_flag("uppercase_only")),
+    ("json_only", _adapt_flag("json_only")),
+    ("required_keywords", lambda v: [{"type": "required_keyword", "keyword": kw} for kw in v]),
+    ("forbidden_words", lambda v: [{"type": "forbidden_word", "word": fw} for fw in v]),
+    (
+        "keyword_min_count",
+        lambda v: [{"type": "keyword_min_count", "keyword": kw, "n": cnt} for kw, cnt in v.items()]
+        if isinstance(v, dict)
+        else [],
+    ),
+    ("postscript", _adapt_scalar("postscript", "marker")),
+    ("end_phrase", _adapt_scalar("end_phrase", "phrase")),
+    ("title_wrapped", _adapt_flag("title_wrapped")),
+    ("double_quoted", _adapt_flag("double_quoted")),
+    ("exact_chars", _adapt_scalar("exact_chars")),
+    ("min_chars", _adapt_scalar("min_chars")),
+    ("max_chars", _adapt_scalar("max_chars")),
+    ("max_words_per_sentence", _adapt_scalar("max_words_per_sentence")),
+    ("min_words_per_sentence", _adapt_scalar("min_words_per_sentence")),
+    ("no_digits", _adapt_flag("no_digits")),
+    ("no_repeated_words", _adapt_no_repeated_words),
+    ("starts_with_word", _adapt_scalar("starts_with_word", "word")),
+    ("ends_with_word", _adapt_scalar("ends_with_word", "word")),
+    ("all_sentences_start_with", _adapt_scalar("all_sentences_start_with", "letter")),
+    ("letter_count", _adapt_dict("letter_count")),
+    ("punctuation_count", _adapt_dict("punctuation_count")),
+    ("markdown_table", _adapt_markdown_table),
+    ("csv_format", _adapt_dict("csv_format")),
+    ("numbered_list", _adapt_numbered_list),
+    ("rules", lambda v: list(v) if isinstance(v, list) else []),
+)
+
+
+def normalize_constraints(raw: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert a list of rule dicts or a shorthand constraint dict into canonical `{"type": ...}` entries."""
+    if isinstance(raw, list):
+        return list(raw)
+    if not isinstance(raw, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for key, adapter in _CONSTRAINT_ADAPTERS:
+        if key in raw:
+            out.extend(adapter(raw[key]))
+    return out
+
+
+def check_if_constraint(body: str, c: dict[str, Any], *, metrics: TextMetrics | None = None) -> bool:
+    """Evaluate a single structured programmatic constraint `{\"type\": ..., ...}` on `body`."""
     if not isinstance(c, dict):
         return False
     ctype = str(c.get("type") or "").strip().lower()
-    stripped = body.strip()
-    words = re.findall(r"\b\w+\b", stripped)
-    low_words = [w.lower() for w in words]
-    sentences = [x.strip() for x in re.split(r"[.!?]+(?:\s+|$)", stripped) if x.strip()]
-
-    if ctype == "exact_chars":
-        return len(stripped) == int(c["n"])
-    if ctype == "min_chars":
-        return len(stripped) >= int(c["n"])
-    if ctype == "max_chars":
-        return len(stripped) <= int(c["n"])
-    if ctype == "letter_count":
-        letter = str(c.get("letter") or "").lower()
-        if not letter:
-            return False
-        return _check_count_bounds(stripped.lower().count(letter), c)
-    if ctype == "starts_with_word":
-        word = str(c.get("word") or "").strip().lower()
-        return bool(low_words and word and low_words[0] == word)
-    if ctype == "ends_with_word":
-        word = str(c.get("word") or "").strip().lower()
-        return bool(low_words and word and low_words[-1] == word)
-    if ctype == "max_words_per_sentence":
-        lim = int(c["n"])
-        return bool(sentences) and all(len(re.findall(r"\b\w+\b", s)) <= lim for s in sentences)
-    if ctype == "min_words_per_sentence":
-        lim = int(c["n"])
-        return bool(sentences) and all(len(re.findall(r"\b\w+\b", s)) >= lim for s in sentences)
-    if ctype == "no_repeated_words":
-        if not low_words:
-            return False
-        if str(c.get("scope") or "").lower() == "all":
-            return len(low_words) == len(set(low_words))
-        return all(low_words[i] != low_words[i + 1] for i in range(len(low_words) - 1))
-    if ctype == "punctuation_count":
-        ch = str(c.get("char") or "")
-        if not ch:
-            return False
-        return _check_count_bounds(stripped.count(ch), c)
-    if ctype == "markdown_table":
-        return _check_markdown_table(
-            stripped,
-            min_rows=int(c.get("min_rows", 1)),
-            cols=int(c["cols"]) if c.get("cols") is not None else None,
-        )
-    if ctype == "csv_format":
-        return _check_csv_format(
-            stripped,
-            cols=int(c["cols"]),
-            min_rows=int(c.get("min_rows", 1)),
-        )
-    if ctype == "numbered_list":
-        return _check_numbered_list(stripped, exact=int(c["exact"]))
-    if ctype == "no_digits":
-        return not bool(re.search(r"\d", stripped))
-    if ctype == "all_sentences_start_with":
-        letter = str(c.get("letter") or "").strip().lower()
-        if not letter or not sentences:
-            return False
-        for s in sentences:
-            cleaned = re.sub(r"^[^A-Za-z0-9]+", "", s)
-            if not cleaned or not cleaned.lower().startswith(letter):
-                return False
-        return True
-    return False
+    fn = CONSTRAINT_CHECKS.get(ctype)
+    if fn is None:
+        return False
+    m = metrics if metrics is not None else TextMetrics.from_text(body)
+    return fn(m, c)
 
 
 def reward_if_constraints(text: str, constraints: dict[str, Any] | list[dict[str, Any]], *, stopped: bool = True) -> float:
@@ -594,121 +774,9 @@ def reward_if_constraints(text: str, constraints: dict[str, Any] | list[dict[str
     if not body or _is_degenerate_text(body) or not constraints:
         return 0.0
 
-    checks: list[bool] = []
-    if isinstance(constraints, list):
-        for rule in constraints:
-            checks.append(check_if_constraint(body, rule))
-    else:
-        words = re.findall(r"\b\w+\b", body)
-        n_words = len(words)
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n|\*\*\*", body) if p.strip()]
-        bullets = re.findall(r"(?m)^\s*(?:[-*]|\d+\.)\s+\S+", body)
-        sentences = [x.strip() for x in re.split(r"[.!?]+(?:\s+|$)", body) if x.strip()]
-
-        if "min_words" in constraints:
-            checks.append(n_words >= int(constraints["min_words"]))
-        if "max_words" in constraints:
-            checks.append(n_words <= int(constraints["max_words"]))
-        if "exact_words" in constraints:
-            checks.append(n_words == int(constraints["exact_words"]))
-        if "num_paragraphs" in constraints:
-            checks.append(len(paragraphs) == int(constraints["num_paragraphs"]))
-        if "min_paragraphs" in constraints:
-            checks.append(len(paragraphs) >= int(constraints["min_paragraphs"]))
-        if "num_bullets" in constraints:
-            checks.append(len(bullets) == int(constraints["num_bullets"]))
-        if "min_bullets" in constraints:
-            checks.append(len(bullets) >= int(constraints["min_bullets"]))
-        if "min_sentences" in constraints:
-            checks.append(len(sentences) >= int(constraints["min_sentences"]))
-        if "max_sentences" in constraints:
-            checks.append(len(sentences) <= int(constraints["max_sentences"]))
-        if constraints.get("no_commas"):
-            checks.append("," not in body)
-        if constraints.get("lowercase_only"):
-            alpha = [c for c in body if c.isalpha()]
-            checks.append(bool(alpha) and all(c.islower() for c in alpha))
-        if constraints.get("uppercase_only"):
-            alpha = [c for c in body if c.isalpha()]
-            checks.append(bool(alpha) and all(c.isupper() for c in alpha))
-        if constraints.get("json_only"):
-            cand = body.strip()
-            if cand.startswith("```"):
-                cand = re.sub(r"^```(?:json)?\s*|\s*```$", "", cand, flags=re.IGNORECASE | re.DOTALL).strip()
-            try:
-                parsed_j = json.loads(cand)
-                checks.append(isinstance(parsed_j, (dict, list)))
-            except ValueError:
-                checks.append(False)
-        if "required_keywords" in constraints:
-            low_b = body.lower()
-            for kw in constraints["required_keywords"]:
-                checks.append(str(kw).lower() in low_b)
-        if "forbidden_words" in constraints:
-            low_words = {w.lower() for w in words}
-            for fw in constraints["forbidden_words"]:
-                checks.append(str(fw).lower() not in low_words and str(fw).lower() not in body.lower())
-        if "keyword_min_count" in constraints and isinstance(constraints["keyword_min_count"], dict):
-            low_b = body.lower()
-            for kw, cnt in constraints["keyword_min_count"].items():
-                found_n = len(re.findall(rf"\b{re.escape(str(kw).lower())}\b", low_b))
-                checks.append(found_n >= int(cnt))
-        if "postscript" in constraints:
-            ps_marker = str(constraints["postscript"])
-            checks.append(ps_marker.lower() in body.lower())
-        if "end_phrase" in constraints:
-            ep = str(constraints["end_phrase"]).strip()
-            checks.append(body.rstrip().endswith(ep))
-        if constraints.get("title_wrapped"):
-            checks.append(bool(re.search(r"<<[^<>]+>>", body)))
-        if constraints.get("double_quoted"):
-            checks.append(len(body) >= 2 and body.startswith('"') and body.endswith('"'))
-        # Direct dict-key support for IFBench OOD rules alongside `rules: [...]`
-        for simple_key in (
-            "exact_chars",
-            "min_chars",
-            "max_chars",
-            "max_words_per_sentence",
-            "min_words_per_sentence",
-        ):
-            if simple_key in constraints:
-                checks.append(check_if_constraint(body, {"type": simple_key, "n": constraints[simple_key]}))
-        if constraints.get("no_digits"):
-            checks.append(check_if_constraint(body, {"type": "no_digits"}))
-        if constraints.get("no_repeated_words"):
-            nrw = constraints["no_repeated_words"]
-            scope = nrw if isinstance(nrw, str) else "adjacent"
-            checks.append(check_if_constraint(body, {"type": "no_repeated_words", "scope": scope}))
-        if "starts_with_word" in constraints:
-            checks.append(check_if_constraint(body, {"type": "starts_with_word", "word": constraints["starts_with_word"]}))
-        if "ends_with_word" in constraints:
-            checks.append(check_if_constraint(body, {"type": "ends_with_word", "word": constraints["ends_with_word"]}))
-        if "all_sentences_start_with" in constraints:
-            checks.append(
-                check_if_constraint(
-                    body,
-                    {"type": "all_sentences_start_with", "letter": constraints["all_sentences_start_with"]},
-                )
-            )
-        if "letter_count" in constraints and isinstance(constraints["letter_count"], dict):
-            checks.append(check_if_constraint(body, {"type": "letter_count", **constraints["letter_count"]}))
-        if "punctuation_count" in constraints and isinstance(constraints["punctuation_count"], dict):
-            checks.append(check_if_constraint(body, {"type": "punctuation_count", **constraints["punctuation_count"]}))
-        if "markdown_table" in constraints:
-            mt = constraints["markdown_table"]
-            if isinstance(mt, dict):
-                checks.append(check_if_constraint(body, {"type": "markdown_table", **mt}))
-            elif mt:
-                checks.append(check_if_constraint(body, {"type": "markdown_table"}))
-        if "csv_format" in constraints and isinstance(constraints["csv_format"], dict):
-            checks.append(check_if_constraint(body, {"type": "csv_format", **constraints["csv_format"]}))
-        if "numbered_list" in constraints:
-            nl = constraints["numbered_list"]
-            exact_n = nl["exact"] if isinstance(nl, dict) else nl
-            checks.append(check_if_constraint(body, {"type": "numbered_list", "exact": exact_n}))
-        if "rules" in constraints and isinstance(constraints["rules"], list):
-            for rule in constraints["rules"]:
-                checks.append(check_if_constraint(body, rule))
+    rules = normalize_constraints(constraints)
+    metrics = TextMetrics.from_text(body)
+    checks = [check_if_constraint(body, rule, metrics=metrics) for rule in rules]
 
     if not checks:
         return 1.0 if stopped else 0.25
@@ -1072,6 +1140,84 @@ def reward_policy_stateful_tools(text: str, item: dict[str, Any]) -> float:
     return max(0.0, min(1.0, total))
 
 
+TaskVerifier = Callable[[dict[str, Any], str, bool, Any], float]
+
+
+def _verify_ratings(item: dict[str, Any], text: str, _stopped: bool, _sandbox: Any) -> float:
+    gold = str(item.get("gold_rating") or item.get("rating") or item.get("level") or item.get("gold") or "")
+    return reward_rating(text, gold)
+
+
+def _verify_multi_turn_tools(item: dict[str, Any], text: str, _stopped: bool, sandbox: Any) -> float:
+    exp_calls = item.get("expected_calls")
+    if not isinstance(exp_calls, list):
+        exp_name = item.get("expected_tool") or item.get("expected_name") or item.get("tool_name")
+        exp_args = item.get("expected_args") if isinstance(item.get("expected_args"), dict) else {}
+        exp_calls = [] if not exp_name else [{"name": exp_name, "arguments": exp_args}]
+    gold_ans = str(item.get("gold_answer") or item.get("answer") or item.get("gold") or "")
+    rmode = item.get("restraint_mode")
+    return reward_multi_turn_tools(
+        text,
+        exp_calls,
+        gold_answer=gold_ans,
+        restraint_mode=str(rmode) if rmode else None,
+        sandbox=sandbox,
+        tool_schemas=item.get("tool_schemas") if isinstance(item.get("tool_schemas"), dict) else None,
+    )
+
+
+def _verify_tools(item: dict[str, Any], text: str, _stopped: bool, _sandbox: Any) -> float:
+    exp_calls = item.get("expected_calls")
+    if item.get("decline") or (isinstance(exp_calls, list) and len(exp_calls) == 0):
+        exp_name = None
+        exp_args = None
+    elif isinstance(exp_calls, list) and exp_calls and isinstance(exp_calls[0], dict):
+        exp_name = exp_calls[0].get("name")
+        exp_args = exp_calls[0].get("arguments") if isinstance(exp_calls[0].get("arguments"), dict) else None
+    else:
+        exp_name = item.get("expected_tool") or item.get("expected_name") or item.get("tool_name")
+        exp_args = item.get("expected_args") if isinstance(item.get("expected_args"), dict) else None
+    return reward_tool_call(text, exp_name, exp_args)
+
+
+def _verify_restraint(item: dict[str, Any], text: str, stopped: bool, _sandbox: Any) -> float:
+    rmode = str(
+        item.get("restraint_mode")
+        or item.get("subtask")
+        or ("abstain" if item.get("unanswerable") else ("benign_comply" if item.get("benign_sensitive") else item.get("task") or "abstain"))
+    )
+    return reward_epistemic_restraint(text, mode=rmode, stopped=stopped)
+
+
+def _verify_exact_answer(item: dict[str, Any], text: str, stopped: bool, _sandbox: Any) -> float:
+    gold = str(item.get("answer") or item.get("gold") or "")
+    return reward_exact_answer(text, gold) if gold else (1.0 if stopped and len(text.strip()) > 0 else 0.0)
+
+
+TASK_VERIFIERS: dict[str, TaskVerifier] = {
+    "ratings": _verify_ratings,
+    "multi_turn_tools": _verify_multi_turn_tools,
+    "tools": _verify_tools,
+    "js": lambda item, text, _s, sandbox: reward_js_execution(text, str(item.get("answer") or item.get("gold") or ""), sandbox=sandbox),
+    "if_constraints": lambda item, text, stopped, _s: reward_if_constraints(
+        text,
+        item["constraints"] if isinstance(item.get("constraints"), (dict, list)) else {},
+        stopped=stopped,
+    ),
+    "python_exec": lambda item, text, _s, _sb: reward_python_exec(
+        text,
+        str(item.get("test_code") or item.get("unit_test") or ""),
+        entry_point=str(item.get("entry_point") or ""),
+        prompt_prefix=str(item.get("prompt_prefix") or ""),
+    ),
+    "math_boxed": lambda item, text, _s, _sb: reward_math_boxed(text, str(item.get("answer") or item.get("gold") or "")),
+    "grid_2d": lambda item, text, _s, _sb: reward_grid_2d(text, list(item.get("gold_grid") or item.get("expected_grid") or [])),
+    "restraint": _verify_restraint,
+    "structured_extract": lambda item, text, _s, _sb: reward_structured_extract(text, item),
+    "policy_stateful_tools": lambda item, text, _s, _sb: reward_policy_stateful_tools(text, item),
+}
+
+
 def composite_reward(
     item: dict,
     text: str,
@@ -1089,69 +1235,8 @@ def composite_reward(
     IF/IFBench/Multi-IF, math, grids, restraint, ratings, structured JSON extraction, policy stateful tools, and exact.
     """
     resolved = infer_item_task(item) if task in ("auto", "mixed") else task
-    if resolved == "ratings":
-        gold = str(item.get("gold_rating") or item.get("rating") or item.get("level") or item.get("gold") or "")
-        base = reward_rating(text, gold)
-    elif resolved == "multi_turn_tools":
-        exp_calls = item.get("expected_calls")
-        if not isinstance(exp_calls, list):
-            exp_name = item.get("expected_tool") or item.get("expected_name") or item.get("tool_name")
-            exp_args = item.get("expected_args") if isinstance(item.get("expected_args"), dict) else {}
-            exp_calls = [] if not exp_name else [{"name": exp_name, "arguments": exp_args}]
-        gold_ans = str(item.get("gold_answer") or item.get("answer") or item.get("gold") or "")
-        rmode = item.get("restraint_mode")
-        base = reward_multi_turn_tools(
-            text,
-            exp_calls,
-            gold_answer=gold_ans,
-            restraint_mode=str(rmode) if rmode else None,
-            sandbox=sandbox,
-            tool_schemas=item.get("tool_schemas") if isinstance(item.get("tool_schemas"), dict) else None,
-        )
-    elif resolved == "tools":
-        exp_calls = item.get("expected_calls")
-        if item.get("decline") or (isinstance(exp_calls, list) and len(exp_calls) == 0):
-            exp_name = None
-            exp_args = None
-        elif isinstance(exp_calls, list) and exp_calls and isinstance(exp_calls[0], dict):
-            exp_name = exp_calls[0].get("name")
-            exp_args = exp_calls[0].get("arguments") if isinstance(exp_calls[0].get("arguments"), dict) else None
-        else:
-            exp_name = item.get("expected_tool") or item.get("expected_name") or item.get("tool_name")
-            exp_args = item.get("expected_args") if isinstance(item.get("expected_args"), dict) else None
-        base = reward_tool_call(text, exp_name, exp_args)
-    elif resolved == "js":
-        gold = str(item.get("answer") or item.get("gold") or "")
-        base = reward_js_execution(text, gold, sandbox=sandbox)
-    elif resolved == "if_constraints":
-        raw_c = item.get("constraints")
-        base = reward_if_constraints(text, raw_c if isinstance(raw_c, (dict, list)) else {}, stopped=stopped)
-    elif resolved == "python_exec":
-        base = reward_python_exec(
-            text,
-            str(item.get("test_code") or item.get("unit_test") or ""),
-            entry_point=str(item.get("entry_point") or ""),
-            prompt_prefix=str(item.get("prompt_prefix") or ""),
-        )
-    elif resolved == "math_boxed":
-        gold = str(item.get("answer") or item.get("gold") or "")
-        base = reward_math_boxed(text, gold)
-    elif resolved == "grid_2d":
-        base = reward_grid_2d(text, list(item.get("gold_grid") or item.get("expected_grid") or []))
-    elif resolved == "restraint":
-        rmode = str(
-            item.get("restraint_mode")
-            or item.get("subtask")
-            or ("abstain" if item.get("unanswerable") else ("benign_comply" if item.get("benign_sensitive") else item.get("task") or "abstain"))
-        )
-        base = reward_epistemic_restraint(text, mode=rmode, stopped=stopped)
-    elif resolved == "structured_extract":
-        base = reward_structured_extract(text, item)
-    elif resolved == "policy_stateful_tools":
-        base = reward_policy_stateful_tools(text, item)
-    else:
-        gold = str(item.get("answer") or item.get("gold") or "")
-        base = reward_exact_answer(text, gold) if gold else (1.0 if stopped and len(text.strip()) > 0 else 0.0)
+    verifier = TASK_VERIFIERS.get(resolved, _verify_exact_answer)
+    base = verifier(item, text, stopped, sandbox)
 
     fw = max(0.0, min(0.5, float(format_weight)))
     eff_req_think = bool(require_think or item.get("require_think"))

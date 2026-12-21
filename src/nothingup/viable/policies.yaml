@@ -1,0 +1,87 @@
+# Declarative S5 policy seed document (`nothingup db seed --file ... [--dry-run]`).
+# Future policy prose updates belong here instead of Alembic DDL migrations.
+
+policies:
+  - key: charter
+    category: spend
+    where_at: gate
+    statement: >-
+      A voyage sails on a hired GPU only within the charter's terms: a class the terms hire at or under its ceiling an hour,
+      a datacenter-verified and reliable host, the quote within what is left of the week's budget (one voyage has no ceiling
+      of its own from 20 November), the account's credit covering it, and no more ships out than the terms allow
+      (thorp/viable/s5_policy/charter.py; S5 sets the numbers in metasystem.s5_charter_terms, `thorp s5 term`).
+    adopted: "2026-11-08"
+    enforced: true
+    opt_in: false
+    ordinal: 10
+
+  - key: expedition
+    category: voyage
+    where_at: gate
+    statement: >-
+      Every voyage belongs to an expedition, written up (goal, levers, rule) in the decision book
+      (metasystem.s5_decisions) before it sails.
+    adopted: "2026-11-08"
+    enforced: true
+    opt_in: false
+    ordinal: 20
+
+  - key: fitout
+    category: ship
+    where_at: gate
+    statement: >-
+      Every voyage names the base version it was rendered from — its `chartered` block, a size and a version in
+      fleet.bases — or, for a legacy spec written before the lifecycle, the fitout it is a variation of, and that fitout
+      exists. From 18 November a voyage is a base version or an arm of one: the fitout is a legacy label, not a requirement.
+    adopted: "2026-11-08"
+    enforced: true
+    opt_in: false
+    ordinal: 30
+
+  - key: passes
+    category: text
+    where_at: gate
+    statement: >-
+      Every shelf a voyage reads names its wing, what it is read for (English, Knowledge, Skills, Conversation, Character;
+      mixed; the five since 28 November, each with rooms), and no shelf is read more than four times unless that shelf
+      (a collection, never a whole wing) is named above 4x, with its own ceiling and the words behind it: only Identity,
+      in Character's Who she is (her name and maker, said word for word, up to 16). Evil is read for safety, a room of
+      Character. A list with no wing is held to 4x. The passport shows each stage's wing and each wing's share. A voyage
+      that has already sailed keeps the passes it sailed with.
+    adopted: "2026-11-28"
+    enforced: true
+    opt_in: false
+    ordinal: 40
+
+  - key: passport
+    category: record
+    where_at: gate
+    statement: >-
+      Every voyage that ends emits a passport: the corpus version and its digest, the weights' hash, the persona vector
+      and its verdict, and the reading, written to fleet.passports and to data/passports/. A voyage that ends without one
+      is not finished, and the record book will not hold it.
+    adopted: "2026-11-08"
+    enforced: true
+    opt_in: false
+    ordinal: 50
+
+company_policies:
+  - key: accelerator
+    company_category: purpose
+    title: The Nothing Up accelerator
+    says: >-
+      Create the Nothing Up accelerator so Australia competes on the world stage: advance our education aims, connect AI
+      startups closely with Australian GPU data centres, and ensure all participating startups use Passport full provenance
+      in their future models.
+    status: decided
+    basis: "2 December, Justin"
+    ordinal: -1
+
+  - key: startup_licence
+    company_category: licence
+    title: Ends of Invention startup licence
+    says: >-
+      Every startup using Ends of Invention will need a licence; what that licence entails is still to be decided.
+    status: owed
+    basis: "2 December, Justin"
+    ordinal: 12
