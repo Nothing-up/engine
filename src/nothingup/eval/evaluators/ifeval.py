@@ -36,6 +36,10 @@ MAX_NEW = 256  # tokens; the prompts ask for paragraphs, a small model will not 
 
 def _cases(limit: int) -> list[dict]:
     path = resolve("lists/ifeval-input-v1.jsonl")
+    if not path.exists():
+        from nothingup.eval.benchmarks import common
+
+        path = common.fetch_hf_file("google/IFEval", "ifeval_input_data.jsonl", "ifeval/ifeval_input_data.jsonl")
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     rows.sort(key=lambda r: r["key"])
     if limit >= len(rows):
@@ -47,9 +51,12 @@ def _cases(limit: int) -> list[dict]:
 def _steady() -> None:
     """The language checks use langdetect, which draws at random unless seeded: seeded, a response reads the
     same every time it is checked (11 November: the builder kept 482 turns on one run and 479 on the next)."""
-    from langdetect import DetectorFactory
+    try:
+        from langdetect import DetectorFactory
 
-    DetectorFactory.seed = 0
+        DetectorFactory.seed = 0
+    except ImportError:
+        pass
 
 
 def _check(row: dict, response: str) -> list[dict]:

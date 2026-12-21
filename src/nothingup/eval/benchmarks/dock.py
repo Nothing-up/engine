@@ -118,8 +118,10 @@ def _run_evaluator_task(
             elif ev_name == "bfcl_v4":
                 opts[ev_name] = {"per_split": max(5, min(20, effective_limit // 10))}
             elif ev_name == "blimp":
-                opts[ev_name] = {"limit": max(1, min(100, effective_limit))}
-            elif ev_name in ("arc_ai2", "when2call", "ifeval", "ifbench", "aa_omniscience", "arc"):
+                opts[ev_name] = {"per_paradigm": max(5, min(50, effective_limit // 5))}
+            elif ev_name == "arc_ai2":
+                opts[ev_name] = {"per_split": max(50, effective_limit)}
+            elif ev_name in ("when2call", "ifeval", "ifbench", "aa_omniscience", "arc"):
                 opts[ev_name] = {"limit": effective_limit, "clean": "unwrap-v2"}
         else:
             if ev_name in ("bfcl", "when2call"):

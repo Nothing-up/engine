@@ -582,7 +582,11 @@ def eval_math500(
     from nothingup.eval import math_heads as mh
 
     n_ask = limit if (limit is not None and limit > 0) else 50
-    qs = mh.questions(min(500, n_ask), mh.SEED)
+    try:
+        qs = mh.questions(min(500, n_ask), mh.SEED)
+    except FileNotFoundError:
+        rows = read_jsonl(_common.fetch_hf_file("HuggingFaceH4/MATH-500", "test.jsonl", "math500/test.jsonl", cache_root=_cache_dir()))
+        qs = sample_rows(rows, min(500, n_ask), seed=mh.SEED)
     if adapter.generate_chat is not None or adapter.generate_chat_batch is not None:
         asks = [f"{q['problem'].strip()}\nSolve it step by step, and put the final answer in \\boxed{{}}." for q in qs]
         gens = batch_generate_chat(adapter, asks, 512)
