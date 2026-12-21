@@ -136,6 +136,13 @@ def live_status(size: str = "100m") -> dict[str, Any]:
         }
 
 
+def flagship_checkpoints(size: str = "100m") -> dict[str, Any]:
+    """Read-only checkpoint journey & HF revision status payload for `size`."""
+    from nothingup.viable import checkpoint_publish
+
+    return checkpoint_publish.checkpoints_payload(size)
+
+
 def class_charters(size: str, version: int | None = None) -> dict:
     """The Charters tab's payload for a size: `charters.read` plus the base-as-charter, at `version` (default: the current)."""
     from nothingup.viable import charters

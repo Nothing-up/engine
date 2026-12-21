@@ -347,6 +347,18 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
     async def api_flagship_claims(size: str = Query(default="100m")):
         return await api_charter_live_status(size)
 
+    @router.get("/api/flagship/checkpoints")
+    async def api_flagship_checkpoints(size: str = Query(default="100m")) -> dict[str, Any]:
+        from nothingup.viable import charter_api
+
+        if local_mode:
+            return await asyncio.to_thread(charter_api.flagship_checkpoints, size)
+        return await asyncio.to_thread(
+            _cached,
+            f"public:flagship_checkpoints:{size}",
+            lambda: charter_api.flagship_checkpoints(size),
+        )
+
     @router.post("/api/mcp/public-proxy")
     async def api_mcp_public_proxy(request: Request, url: str = Query(..., min_length=1)):
         from nothingup.factory.deps import client_ip as _resolve_client_ip

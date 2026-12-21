@@ -43,6 +43,7 @@ def test_public_routes_smoke_local_mode():
         "/api/docs",
         "/api/icons",
         "/api/decisions",
+        "/api/flagship/checkpoints",
     ]
     for url in expected_ok:
         r = client.get(url)

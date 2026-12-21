@@ -529,6 +529,55 @@ def _cmd_charter(args: argparse.Namespace) -> int:
             return 1
         print(json.dumps({"blocked": False, "passed": res["gate"]["passed"], "out_dir": str(out_dir)}, indent=2))
         return 0 if res["gate"]["passed"] else 1
+    if action == "publish-checkpoint":
+        from nothingup.viable.checkpoint_publish import EmbargoActiveError, publish_checkpoint_branch
+
+        metrics = json.loads(Path(args.metrics).read_text(encoding="utf-8")) if args.metrics else None
+        out_dir = Path(args.out) if args.out else Path("releases/checkpoints") / args.revision
+        try:
+            res = publish_checkpoint_branch(
+                revision=args.revision,
+                out_dir=out_dir,
+                ckpt_path=args.ckpt,
+                run_id=args.run_id,
+                step=args.step,
+                repo_id=args.repo_id,
+                use_ema=not args.no_ema,
+                include_optimizer=bool(args.include_optimizer),
+                stage_label=args.stage_label,
+                charter_version=args.charter_version,
+                metrics=metrics,
+                tokenizer_path=args.tokenizer,
+                push=bool(args.push),
+                embargo_until=args.embargo_until,
+                override_embargo=bool(args.override_embargo),
+            )
+        except EmbargoActiveError as exc:
+            print(json.dumps({"blocked": True, "embargo": True, "error": str(exc)}, indent=2))
+            return 2
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+    if action == "publish-checkpoints":
+        from nothingup.viable.checkpoint_publish import EmbargoActiveError, publish_checkpoint_series
+
+        entries = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+        if isinstance(entries, dict) and "checkpoints" in entries:
+            entries = entries["checkpoints"]
+        out_root = Path(args.out) if args.out else Path("releases/checkpoints")
+        try:
+            res = publish_checkpoint_series(
+                entries,
+                out_root,
+                repo_id=args.repo_id,
+                push=bool(args.push),
+                embargo_until=args.embargo_until,
+                override_embargo=bool(args.override_embargo),
+            )
+        except EmbargoActiveError as exc:
+            print(json.dumps({"blocked": True, "embargo": True, "error": str(exc)}, indent=2))
+            return 2
+        print(json.dumps(res, indent=2, default=str))
+        return 0
     if action == "import-locked":
         from nothingup.viable.charter_stages import import_locked_design
 
@@ -950,6 +999,39 @@ def build_parser() -> argparse.ArgumentParser:
     s_cr.add_argument("--metrics", default=None, help="Optional JSON file of evaluated gate metrics")
     s_cr.add_argument("--publish", action="store_true", help="Disable dry-run and hard-gate publishing on all 10 lanterns")
     s_cr.set_defaults(fn=_cmd_charter)
+
+    s_cpc = s_charter_sub.add_parser(
+        "publish-checkpoint",
+        help="Export (and post-embargo push) one intermediate checkpoint as a Hugging Face Git revision",
+    )
+    s_cpc.add_argument("--revision", required=True, help="Target Hugging Face Git branch/revision (e.g. stage1-40b-ema)")
+    s_cpc.add_argument("--ckpt", default=None, help="Local checkpoint directory or safetensors path")
+    s_cpc.add_argument("--run-id", default=None, help="Object-store run_id when pulling instead of using --ckpt")
+    s_cpc.add_argument("--step", type=int, default=None, help="Checkpoint step number when pulling by --run-id")
+    s_cpc.add_argument("--repo-id", default="nothing-up/ned-kelly-100m", help="Target Hugging Face model repo ID")
+    s_cpc.add_argument("--out", default=None, help="Output export directory (default: releases/checkpoints/<revision>)")
+    s_cpc.add_argument("--tokenizer", default=None, help="Optional tokenizer directory containing tokenizer.json")
+    s_cpc.add_argument("--metrics", default=None, help="Optional JSON file of verified metrics to embed in README.md")
+    s_cpc.add_argument("--stage-label", default=None, help="Human-readable stage label for the revision card")
+    s_cpc.add_argument("--charter-version", type=int, default=10, help="Charter version (default: 10)")
+    s_cpc.add_argument("--no-ema", action="store_true", help="Export raw model.safetensors instead of ema.safetensors")
+    s_cpc.add_argument("--include-optimizer", action="store_true", help="Also copy optimizer.safetensors into nothingup/")
+    s_cpc.add_argument("--push", action="store_true", help="Push branch to Hugging Face (default: local dry-run export)")
+    s_cpc.add_argument("--embargo-until", default="2027-01-06", help="Press embargo cutoff ISO date (default: 2027-01-06)")
+    s_cpc.add_argument("--override-embargo", action="store_true", help="Override active press embargo check")
+    s_cpc.set_defaults(fn=_cmd_charter)
+
+    s_cpcs = s_charter_sub.add_parser(
+        "publish-checkpoints",
+        help="Batch-export (and post-embargo push) a manifest of intermediate checkpoints to HF revisions",
+    )
+    s_cpcs.add_argument("manifest", help="JSON manifest file listing checkpoints with revision + ckpt_path or run_id/step")
+    s_cpcs.add_argument("--repo-id", default="nothing-up/ned-kelly-100m", help="Target Hugging Face model repo ID")
+    s_cpcs.add_argument("--out", default=None, help="Output root directory (default: releases/checkpoints)")
+    s_cpcs.add_argument("--push", action="store_true", help="Push all branches to Hugging Face (default: local dry-run)")
+    s_cpcs.add_argument("--embargo-until", default="2027-01-06", help="Press embargo cutoff ISO date (default: 2027-01-06)")
+    s_cpcs.add_argument("--override-embargo", action="store_true", help="Override active press embargo check")
+    s_cpcs.set_defaults(fn=_cmd_charter)
 
     s_db = sub.add_parser("db", help="Declarative database seed operations")
     s_db_sub = s_db.add_subparsers(dest="db_cmd", required=True)

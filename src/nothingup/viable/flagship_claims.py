@@ -227,12 +227,27 @@ def claims_for_current_charter(size: str = "100m") -> dict:
         }
 
     latest_run = store.one(
-        "select run_id, launch_id, charter_stage, status from fleet.runs "
+        "select run_id, launch_id, charter_stage, charter_version, status from fleet.runs "
         "where charter_key = :c and charter_version = :v "
         "order by started desc nulls last, run_id desc limit 1",
         c=charter_key,
         v=int(version),
     )
+    inherited_from_version: int | None = None
+    if latest_run is None:
+        # When a new charter version (e.g. v10) rolls forward while upstream pretraining/mid-train
+        # stages ran under an earlier version (v6/v9), resolve the most recent verified run on this
+        # charter so live claims and receipts stay grounded instead of reverting to `planned`.
+        latest_run = store.one(
+            "select run_id, launch_id, charter_stage, charter_version, status from fleet.runs "
+            "where charter_key = :c and charter_version is not null and charter_version <= :v "
+            "and launch_id is not null "
+            "order by charter_version desc, started desc nulls last, run_id desc limit 1",
+            c=charter_key,
+            v=int(version),
+        )
+        if latest_run and latest_run.get("charter_version") is not None:
+            inherited_from_version = int(latest_run["charter_version"])
     launch_id = latest_run.get("launch_id") if latest_run else None
     run_id = latest_run.get("run_id") if latest_run else None
     stage_num = latest_run.get("charter_stage") if latest_run else None
@@ -266,6 +281,7 @@ def claims_for_current_charter(size: str = "100m") -> dict:
         "generated_at": generated_at,
         "charter": f"{charter_key} v{version}" + (f" stage {stage_num}" if stage_num is not None else ""),
         "version": int(version),
+        "inherited_from_version": inherited_from_version,
         "launch_id": launch_id,
         "stage": int(stage_num) if stage_num is not None else None,
         "state": overall,
