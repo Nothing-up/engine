@@ -13,18 +13,64 @@ Mounted by `nothingup.factory.server.create_app`:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import threading
+import time
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
-from nothingup.factory.deps import require_operator, resolve_caller
+from nothingup.app.dash.schemas import (
+    MarketplaceOfferListResponse,
+    MarketplaceOfferRequest,
+    MarketplaceOfferResponse,
+    MarketplaceOfferStatusRequest,
+    MarketplaceOfferStatusResponse,
+)
+from nothingup.factory.deps import (
+    client_ip,
+    openapi_request_body,
+    require_operator,
+    require_operator_dep,
+    resolve_caller,
+)
 from nothingup.viable import local_desktop, mail
 from nothingup.viable.s5_policy import compute_supply
 
 log = logging.getLogger("nothingup.factory.marketplace_routes")
+
+MAX_OFFER_BODY_BYTES = 16_384
+OFFER_RATE_LIMIT = 5
+OFFER_RATE_WINDOW_S = 900.0
+_OFFER_RATE_LOCK = threading.Lock()
+_OFFER_RATE_BUCKETS: dict[str, list[float]] = {}
+
+
+def reset_rate_limiter() -> None:
+    """Clear in-memory marketplace offer rate-limit buckets (for tests)."""
+    with _OFFER_RATE_LOCK:
+        _OFFER_RATE_BUCKETS.clear()
+
+
+def _check_offer_rate_limit(ip: str, *, now: float | None = None) -> bool:
+    key = ip or "unknown"
+    ts = time.monotonic() if now is None else now
+    with _OFFER_RATE_LOCK:
+        recent = [t for t in _OFFER_RATE_BUCKETS.get(key, []) if ts - t < OFFER_RATE_WINDOW_S]
+        if len(recent) >= OFFER_RATE_LIMIT:
+            _OFFER_RATE_BUCKETS[key] = recent
+            return False
+        recent.append(ts)
+        _OFFER_RATE_BUCKETS[key] = recent
+        if len(_OFFER_RATE_BUCKETS) > 4096:
+            stale = [k for k, v in _OFFER_RATE_BUCKETS.items() if not v or ts - v[-1] >= OFFER_RATE_WINDOW_S]
+            for k in stale[:1024]:
+                _OFFER_RATE_BUCKETS.pop(k, None)
+        return True
 
 
 def _caller(request: Request, *, local_mode: bool) -> str | None:
@@ -197,24 +243,44 @@ def _persist_and_notify(body: dict[str, Any], *, local_mode: bool) -> dict[str, 
 
 def build_marketplace_router(*, local_mode: bool) -> APIRouter:
     router = APIRouter(prefix="/api/marketplace", tags=["marketplace"])
+    operator_dep = require_operator_dep(local_mode=local_mode)
 
-    @router.post("/offer")
+    @router.post(
+        "/offer",
+        response_model=MarketplaceOfferResponse,
+        openapi_extra=openapi_request_body(MarketplaceOfferRequest),
+    )
     async def api_marketplace_offer(request: Request) -> JSONResponse:
+        ip = client_ip(request)
+        if not _check_offer_rate_limit(ip):
+            return JSONResponse(status_code=429, content={"ok": False, "error": "Too many offers; please wait before trying again."})
+        raw = await request.body()
+        if len(raw) > MAX_OFFER_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"ok": False, "error": f"Request body exceeds {MAX_OFFER_BODY_BYTES} bytes limit."},
+            )
         try:
-            body = await request.json() if await request.body() else {}
+            body = json.loads(raw) if raw else {}
         except ValueError:
             return JSONResponse(status_code=400, content={"ok": False, "error": "Invalid JSON body."})
         if not isinstance(body, dict):
             return JSONResponse(status_code=400, content={"ok": False, "error": "JSON object expected."})
         try:
-            res = await asyncio.to_thread(_persist_and_notify, body, local_mode=local_mode)
+            parsed = MarketplaceOfferRequest.model_validate(body)
+        except ValidationError as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+        try:
+            res = await asyncio.to_thread(_persist_and_notify, parsed.model_dump(), local_mode=local_mode)
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
         return JSONResponse(status_code=200, content=res)
 
-    @router.get("/offers")
-    async def api_marketplace_offers(request: Request, status: str | None = None) -> JSONResponse:
-        _require_operator(request, local_mode=local_mode)
+    @router.get("/offers", response_model=MarketplaceOfferListResponse)
+    async def api_marketplace_offers(
+        status: str | None = None,
+        _who: str = Depends(operator_dep),
+    ) -> JSONResponse:
         clean_status = status.strip() if status else None
         try:
             items = await asyncio.to_thread(
@@ -225,9 +291,15 @@ def build_marketplace_router(*, local_mode: bool) -> APIRouter:
             return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
         return JSONResponse(status_code=200, content={"ok": True, "offers": items})
 
-    @router.post("/offers/status")
-    async def api_marketplace_offers_status(request: Request) -> JSONResponse:
-        _require_operator(request, local_mode=local_mode)
+    @router.post(
+        "/offers/status",
+        response_model=MarketplaceOfferStatusResponse,
+        openapi_extra=openapi_request_body(MarketplaceOfferStatusRequest),
+    )
+    async def api_marketplace_offers_status(
+        request: Request,
+        _who: str = Depends(operator_dep),
+    ) -> JSONResponse:
         try:
             body = await request.json() if await request.body() else {}
         except ValueError:
@@ -237,10 +309,14 @@ def build_marketplace_router(*, local_mode: bool) -> APIRouter:
         if offer_id is None or not status:
             return JSONResponse(status_code=400, content={"ok": False, "error": "id and status are required."})
         try:
+            parsed = MarketplaceOfferStatusRequest.model_validate({"id": offer_id, "status": status})
+        except ValidationError as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+        try:
             updated = await asyncio.to_thread(
                 _local_set_status if local_mode else compute_supply.set_status,
-                int(offer_id),
-                status,
+                int(parsed.id),
+                parsed.status.strip(),
             )
         except (TypeError, ValueError) as exc:
             return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})

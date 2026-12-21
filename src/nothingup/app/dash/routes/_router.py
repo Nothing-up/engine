@@ -49,6 +49,11 @@ def caller() -> str | None:
     return _CALLER.get()
 
 
+def is_local_mode() -> bool:
+    """True when the router was configured for standalone local desktop mode."""
+    return bool(_RUNTIME.get("local_mode", False))
+
+
 def configure(
     *,
     answered,
@@ -56,12 +61,14 @@ def configure(
     q_fn,
     body_limit: int,
     caller_fn: Callable[[Any], str | None] | None = None,
+    local_mode: bool = False,
 ) -> None:
     _RUNTIME["answered"] = answered
     _RUNTIME["read_body"] = read_body
     _RUNTIME["q_fn"] = q_fn
     _RUNTIME["body_limit"] = body_limit
     _RUNTIME["caller_fn"] = caller_fn or (lambda _request: None)
+    _RUNTIME["local_mode"] = bool(local_mode)
 
 
 def _json(status: int, payload: Any) -> FiniteJSONResponse:
@@ -77,7 +84,11 @@ def add_get(
 ) -> None:
     async def endpoint(request: Request):
         q = _RUNTIME["q_fn"](request)
-        return await _RUNTIME["answered"](lambda: handler(q), post=False, rid=request.state.rid)
+        token = _CALLER.set(_RUNTIME["caller_fn"](request))
+        try:
+            return await _RUNTIME["answered"](lambda: handler(q), post=False, rid=request.state.rid)
+        finally:
+            _CALLER.reset(token)
 
     router.get(
         path,

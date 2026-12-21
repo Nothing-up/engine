@@ -31,9 +31,9 @@ def _sample_cluster(mode: str = "mode_a_rest") -> dict[str, Any]:
         "login_host": "slurm-login.resetdata.internal",
         "ssh_port": 22,
         "ssh_user": "nothingup",
-        "rest_url": "https://slurm-api.resetdata.internal:6820",
+        "rest_url": "https://slurm-api.resetdata.example:6820",
         "rest_api_version": "v0.0.41",
-        "rest_token_env": "TEST_SLURM_JWT",
+        "rest_token_env": "NOTHINGUP_SLURM_TOKEN_TEST_JWT",
         "slurm_user": "nothingup",
         "partition": "nothingup-idle",
         "account": "nothingup",
@@ -227,7 +227,7 @@ def test_mode_a_ssh_client_probe_submit_poll_and_cancel() -> None:
 
 
 def test_mode_a_rest_client_probe_submit_preemption_and_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TEST_SLURM_JWT", "jwt_secret_123")
+    monkeypatch.setenv("NOTHINGUP_SLURM_TOKEN_TEST_JWT", "jwt_secret_123")
     calls: list[tuple[str, str, str | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

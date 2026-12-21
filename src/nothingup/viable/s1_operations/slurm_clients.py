@@ -5,12 +5,15 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shlex
 from collections.abc import Callable
 from typing import Any
 
 import httpx
 
+from nothingup.viable.content_pipelines import validate_public_https_url
+from nothingup.viable.s1_operations.box import validate_ssh_host, validate_ssh_user
 from nothingup.viable.s1_operations.slurm_scripts import (
     DEFAULT_REST_API_VERSION,
     TERMINAL_LEASE_STATUSES,
@@ -22,6 +25,20 @@ from nothingup.viable.s1_operations.slurm_scripts import (
     parse_tres_gpu_count,
     render_sbatch_script,
 )
+
+REST_TOKEN_ENV_RE = re.compile(r"^NOTHINGUP_SLURM_TOKEN_[A-Z0-9_]+$")
+
+
+def validate_rest_token_env(env_name: str | None) -> str | None:
+    """Only allow env var names matching `^NOTHINGUP_SLURM_TOKEN_[A-Z0-9_]+$`."""
+    name = str(env_name or "").strip()
+    if not name:
+        return None
+    if not REST_TOKEN_ENV_RE.fullmatch(name):
+        raise ValueError(
+            f"invalid rest_token_env {env_name!r}: must match NOTHINGUP_SLURM_TOKEN_[A-Z0-9_]+"
+        )
+    return name
 
 # ---------------------------------------------------------------------------
 # Mode A Transports: SSH Login Node & `slurmrestd` REST API
@@ -41,14 +58,13 @@ class SlurmSSHClient:
         if self._box is None:
             from nothingup.viable.s1_operations.box import Box
 
-            host = str(self.cluster.get("login_host") or "").strip()
-            if not host:
-                raise ValueError(f"cluster {self.cluster['cluster_id']!r} has no login_host configured")
+            host = validate_ssh_host(str(self.cluster.get("login_host") or ""))
+            user = validate_ssh_user(str(self.cluster.get("ssh_user") or "nothingup"))
             self._box = Box(
                 host,
                 int(self.cluster.get("ssh_port") or 22),
                 key_file=self.cluster.get("ssh_key_path"),
-                user=str(self.cluster.get("ssh_user") or "nothingup"),
+                user=user,
                 log=self.log,
             )
         return self._box
@@ -157,17 +173,18 @@ class SlurmRestClient:
         self.base_url = str(cluster.get("rest_url") or "").strip().rstrip("/")
         if not self.base_url:
             raise ValueError(f"cluster {cluster['cluster_id']!r} has no rest_url configured")
+        self._http = http_client
+        self._owns_http = http_client is None
+        validate_public_https_url(self.base_url, resolve_dns=self._owns_http)
         self.api_version = str(cluster.get("rest_api_version") or DEFAULT_REST_API_VERSION).strip()
         self.slurm_user = str(cluster.get("slurm_user") or "nothingup").strip()
         self._token = token
-        self._http = http_client
-        self._owns_http = http_client is None
         self.timeout_s = timeout_s
 
     def _resolved_token(self) -> str:
         if self._token:
             return self._token
-        env_name = str(self.cluster.get("rest_token_env") or "").strip()
+        env_name = validate_rest_token_env(self.cluster.get("rest_token_env"))
         if env_name:
             val = os.environ.get(env_name, "").strip()
             if val:
@@ -187,7 +204,7 @@ class SlurmRestClient:
 
     def _client(self) -> httpx.Client:
         if self._http is None:
-            self._http = httpx.Client(timeout=self.timeout_s)
+            self._http = httpx.Client(timeout=self.timeout_s, follow_redirects=False)
         return self._http
 
     def close(self) -> None:

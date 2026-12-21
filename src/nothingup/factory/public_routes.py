@@ -349,6 +349,7 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
 
     @router.post("/api/mcp/public-proxy")
     async def api_mcp_public_proxy(request: Request, url: str = Query(..., min_length=1)):
+        from nothingup.factory.deps import client_ip as _resolve_client_ip
         from nothingup.factory.public_mcp_proxy import (
             MAX_REQUEST_BYTES,
             ProxyError,
@@ -358,8 +359,7 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
         raw_body = await request.body()
         if len(raw_body) > MAX_REQUEST_BYTES:
             return JSONResponse({"detail": f"request body exceeds {MAX_REQUEST_BYTES} bytes limit"}, status_code=413)
-        fwd_for = request.headers.get("x-forwarded-for", "")
-        client_ip = fwd_for.split(",", 1)[0].strip() if fwd_for else (request.client.host if request.client else "unknown")
+        client_ip = _resolve_client_ip(request) or "unknown"
         try:
             res = await asyncio.to_thread(
                 relay_public_mcp,

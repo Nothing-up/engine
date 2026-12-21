@@ -42,7 +42,9 @@ from sqlalchemy import text
 
 from nothingup.kernel import spec as spec_mod
 from nothingup.viable import pricing, store
+from nothingup.viable.content_pipelines import validate_public_https_url
 from nothingup.viable.s1_operations import preemption
+from nothingup.viable.s1_operations.box import validate_ssh_host, validate_ssh_user
 from nothingup.viable.s1_operations.slurm_bridge import (  # noqa: F401
     SlurmBridgeAgent,
     _TrackedLocalJob,
@@ -52,6 +54,7 @@ from nothingup.viable.s1_operations.slurm_clients import (  # noqa: F401
     SlurmSSHClient,
     make_mode_a_client,
     probe_cluster,
+    validate_rest_token_env,
 )
 from nothingup.viable.s1_operations.slurm_scripts import (  # noqa: F401
     _SAFE_TOKEN_RE,
@@ -274,6 +277,15 @@ def register_cluster(
     if mode == "mode_a_rest" and not str(rest_url or "").strip():
         raise ValueError("mode_a_rest requires rest_url")
 
+    clean_login_host = validate_ssh_host(login_host) if login_host and str(login_host).strip() else None
+    clean_ssh_user = validate_ssh_user(str(ssh_user or "nothingup").strip() or "nothingup")
+    clean_rest_url = (
+        validate_public_https_url(str(rest_url).strip().rstrip("/"), resolve_dns=False)
+        if rest_url and str(rest_url).strip()
+        else None
+    )
+    clean_rest_token_env = validate_rest_token_env(rest_token_env)
+
     _clean_slurm_ident(partition, "partition")
     _clean_slurm_ident(account, "account")
     if qos:
@@ -353,13 +365,13 @@ def register_cluster(
                     "state": state.strip() or "VIC",
                     "country": (country.strip() or "AU").upper(),
                     "mode": mode,
-                    "login_host": login_host.strip() if login_host else None,
+                    "login_host": clean_login_host,
                     "ssh_port": int(ssh_port or 22),
-                    "ssh_user": ssh_user.strip() or "nothingup",
+                    "ssh_user": clean_ssh_user,
                     "ssh_key_path": ssh_key_path.strip() if ssh_key_path else None,
-                    "rest_url": rest_url.strip().rstrip("/") if rest_url else None,
+                    "rest_url": clean_rest_url,
                     "rest_api_version": rest_api_version.strip() or DEFAULT_REST_API_VERSION,
-                    "rest_token_env": rest_token_env.strip() if rest_token_env else None,
+                    "rest_token_env": clean_rest_token_env,
                     "slurm_user": slurm_user.strip() or "nothingup",
                     "partition": partition.strip(),
                     "account": account.strip(),

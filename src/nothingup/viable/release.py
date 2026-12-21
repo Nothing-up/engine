@@ -73,15 +73,36 @@ def _hull_cards(size: str, flagship: str | None) -> list[dict]:
     if not flagship:
         return []
     root = Path(__file__).resolve().parents[3]
+    names = [flagship, f"{flagship}-s2"]
+    mark_metrics = (
+        ("books", "eval/hole-cards-unseen/bpb_mean"),
+        ("tools", "eval/task-bpb/tools"),
+        ("reasoning", "eval/task-bpb/reasoning"),
+        ("mean", "eval/task-bpb/mean"),
+    )
+    run_rows = store.rows(
+        "select distinct on (name) name, run_id from fleet.runs "
+        "where name = any(:names) and status = 'finished' "
+        "order by name, finished desc nulls last",
+        names=names,
+    )
+    rid_by_name = {r["name"]: r["run_id"] for r in run_rows}
+    rids = [rid_by_name[n] for n in names if n in rid_by_name]
+    marks_by_rid: dict[str, dict[str, float]] = {}
+    if rids:
+        metric_names = [m for _, m in mark_metrics]
+        for row in store.rows(
+            "select run_id, name, value from fleet.metric_latest "
+            "where run_id = any(:rids) and name = any(:mnames)",
+            rids=rids,
+            mnames=metric_names,
+        ):
+            marks_by_rid.setdefault(row["run_id"], {})[row["name"]] = row["value"]
     cards: list[dict] = []
-    for name in (flagship, f"{flagship}-s2"):
-        rows = store.rows(
-            "select run_id from fleet.runs where name = :n and status = 'finished' "
-            "order by finished desc nulls last limit 1", n=name,
-        )
-        if not rows:
+    for name in names:
+        rid = rid_by_name.get(name)
+        if not rid:
             continue
-        rid = rows[0]["run_id"]
         spec = _spec_file(name)
         if not spec:
             continue
@@ -96,12 +117,8 @@ def _hull_cards(size: str, flagship: str | None) -> list[dict]:
         tr = pas.get("training") or {}
         plan = tr.get("plan") or {}
         pstages = tr.get("stages") or []
-        marks = {}
-        for label, metric in (("books", "eval/hole-cards-unseen/bpb_mean"), ("tools", "eval/task-bpb/tools"),
-                              ("reasoning", "eval/task-bpb/reasoning"), ("mean", "eval/task-bpb/mean")):
-            got = store.rows("select value from fleet.metric_latest where run_id = :r and name = :m", r=rid, m=metric)
-            if got:
-                marks[label] = got[0]["value"]
+        raw_marks = marks_by_rid.get(rid) or {}
+        marks = {label: raw_marks[metric] for label, metric in mark_metrics if metric in raw_marks}
         cards.append({
             "name": name,
             "run_id": rid,
@@ -192,20 +209,26 @@ def table(size: str) -> dict:
         bars.setdefault(BLIMP_BENCH["metric"], dict(BLIMP_BENCH))
     except Exception:  # a size without the scorecard still gets its readings
         pass
+    test_metric_names = [t["metric"] for t in PUBLIC]
+    test_sql = (
+        "select m.name as metric, m.value, r.name as run, r.run_id, r.status from fleet.metric_latest m "
+        "join fleet.runs r on r.run_id = m.run_id "
+        "where r.status = 'finished' and r.name not like '%-smoke' and r.name not like 'smoke-%' "
+        "and r.spec_preset is not null "
+        "and (r.spec_preset = :s or r.spec_preset like :s || '-%') and m.name = any(:names)"
+    )
+    test_params: dict = {"s": size, "names": test_metric_names}
+    if flagship:
+        test_sql += " and (r.name = :flag or r.name like :flag || '-s%')"
+        test_params["flag"] = flagship
+    rows_by_metric: dict[str, list[dict]] = {}
+    for row in store.rows(test_sql, **test_params):
+        m_name = row.get("metric")
+        clean_row = {k: v for k, v in row.items() if k != "metric"}
+        rows_by_metric.setdefault(m_name, []).append(clean_row)
     tests = []
     for t in PUBLIC:
-        sql = (
-            "select m.value, r.name as run, r.run_id, r.status from fleet.metric_latest m "
-            "join fleet.runs r on r.run_id = m.run_id "
-            "where r.status = 'finished' and r.name not like '%-smoke' and r.name not like 'smoke-%' "
-            "and r.spec_preset is not null "
-            "and (r.spec_preset = :s or r.spec_preset like :s || '-%') and m.name = :m"
-        )
-        params = {"s": size, "m": t["metric"]}
-        if flagship:
-            sql += " and (r.name = :flag or r.name like :flag || '-s%')"
-            params["flag"] = flagship
-        rows = store.rows(sql, **params)
+        rows = rows_by_metric.get(t["metric"], [])
         honest, rigged = [], []
         for r in rows:
             a = _arm_of(r["run"], arms)
@@ -270,33 +293,49 @@ def table(size: str) -> dict:
 
     # the size's live voyages (25 November): the latest two running or finished runs, with their newest bpb rows, so a
     # scoring page can show how a voyage at sea is doing before its passport exists
-    live = []
-    for r in store.rows(
+    bpb_metrics = (
+        ("books", "eval/hole-cards-unseen/bpb_mean"),
+        ("tools", "eval/task-bpb/tools"),
+        ("reasoning", "eval/task-bpb/reasoning"),
+        ("mean", "eval/task-bpb/mean"),
+    )
+    bpb_metric_names = [m for _, m in bpb_metrics]
+    live_runs = store.rows(
         "select run_id, name, status, started from fleet.runs where spec_preset = :s "
         "and status in ('running', 'finished') order by (status = 'running') desc, started desc limit 2", s=size,
-    ):
+    )
+    batch_rids = list(dict.fromkeys(
+        [r["run_id"] for r in live_runs] + ([fl["run_id"]] if fl and fl.get("run_id") else [])
+    ))
+    latest_bpb: dict[str, dict[str, dict]] = {}
+    if batch_rids:
+        for row in store.rows(
+            "select run_id, name, step, value from fleet.metric_latest "
+            "where run_id = any(:rids) and name = any(:names)",
+            rids=batch_rids,
+            names=bpb_metric_names,
+        ):
+            latest_bpb.setdefault(row["run_id"], {})[row["name"]] = row
+    live = []
+    for r in live_runs:
         marks, step = {}, None
-        for label, metric in (("books", "eval/hole-cards-unseen/bpb_mean"), ("tools", "eval/task-bpb/tools"),
-                              ("reasoning", "eval/task-bpb/reasoning"), ("mean", "eval/task-bpb/mean")):
-            got = store.rows(
-                "select step, value from fleet.metrics where run_id = :r and name = :m order by step desc limit 1",
-                r=r["run_id"], m=metric,
-            )
+        rm = latest_bpb.get(r["run_id"]) or {}
+        for label, metric in bpb_metrics:
+            got = rm.get(metric)
             if got:
-                marks[label] = got[0]["value"]
-                step = max(step or 0, int(got[0]["step"]))
+                marks[label] = got["value"]
+                step = max(step or 0, int(got["step"]))
         live.append({"name": r["name"], "status": r["status"], "step": step, "marks": marks})
 
     # the bpb family (25 November): the only figure this size is scored on is the tools bpb; the books and the
     # reasoning bpb are recorded beside it for context, and the task mean is the sum of the three task groups
     bpb = {}
-    if fl:
-        for label, metric in (("books", "eval/hole-cards-unseen/bpb_mean"), ("tools", "eval/task-bpb/tools"),
-                              ("reasoning", "eval/task-bpb/reasoning"), ("mean", "eval/task-bpb/mean")):
-            got = store.rows("select value from fleet.metric_latest where run_id = :r and name = :m",
-                             r=fl["run_id"], m=metric)
+    if fl and fl.get("run_id"):
+        fm = latest_bpb.get(fl["run_id"]) or {}
+        for label, metric in bpb_metrics:
+            got = fm.get(metric)
             if got:
-                bpb[label] = got[0]["value"]
+                bpb[label] = got["value"]
     return {
         "size": size,
         "flagship": fl,

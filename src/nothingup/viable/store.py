@@ -106,7 +106,13 @@ def _pg_options() -> str:
     opts = ["-c search_path=fleet,library,public"]
     lock_to = os.environ.get("NOTHINGUP_PG_LOCK_TIMEOUT", "10s").strip()
     idle_to = os.environ.get("NOTHINGUP_PG_IDLE_TX_TIMEOUT", "60s").strip()
-    stmt_to = os.environ.get("NOTHINGUP_PG_STATEMENT_TIMEOUT", "").strip()
+    raw_stmt = os.environ.get("NOTHINGUP_PG_STATEMENT_TIMEOUT")
+    if raw_stmt is None:
+        stmt_to = "30s"
+    else:
+        stmt_to = raw_stmt.strip()
+        if stmt_to.lower() in ("0", "off", "false", "none"):
+            stmt_to = "0"
     if lock_to:
         opts.append(f"-c lock_timeout={lock_to}")
     if idle_to:
@@ -222,18 +228,85 @@ def session():
                 s.close()
 
 
+@contextlib.contextmanager
+def _read_conn():
+    """A lightweight autocommit read-only connection (no Session/BEGIN/COMMIT overhead), with bounded WAN retry."""
+    import time
+
+    tries = max(1, int(os.environ.get("NOTHINGUP_PG_RETRIES", "3") or 3))
+    base_wait = float(os.environ.get("NOTHINGUP_PG_RETRY_WAIT_S", "0.1") or 0.1)
+    conn = None
+    for attempt in range(tries):
+        try:
+            conn = engine().connect().execution_options(isolation_level="AUTOCOMMIT")
+            break
+        except (OperationalError, InterfaceError) as e:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            conn = None
+            if attempt + 1 < tries:
+                wait_s = base_wait * (2**attempt)
+                log.warning(
+                    "pg transient error on read checkout (attempt %d/%d), retrying in %.2fs: %r",
+                    attempt + 1,
+                    tries,
+                    wait_s,
+                    getattr(e, "orig", e),
+                    extra={
+                        "event": "pg.retry",
+                        "attempt": attempt + 1,
+                        "tries": tries,
+                        "wait_s": round(wait_s, 3),
+                    },
+                )
+                time.sleep(wait_s)
+                continue
+            safe_url = _safe(url())
+            log.error(
+                "pg store unreachable (%s): %r",
+                safe_url,
+                getattr(e, "orig", e),
+                extra={"event": "pg.down", "pg": safe_url},
+            )
+            raise StoreDown(f"the store (Postgres, {safe_url}) cannot be reached: {getattr(e, 'orig', e)!r}") from e
+    assert conn is not None
+    try:
+        yield conn
+    except (OperationalError, InterfaceError) as exc:
+        safe_url = _safe(url())
+        log.error(
+            "pg store failed during read (%s): %r",
+            safe_url,
+            getattr(exc, "orig", exc),
+            extra={"event": "pg.down", "pg": safe_url},
+        )
+        raise StoreDown(f"the store (Postgres, {safe_url}) cannot be reached: {getattr(exc, 'orig', exc)!r}") from exc
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+
 def rows(sql: str, **params) -> list[dict]:
-    """The rows of one read, as dicts: `rows("select * from fleet.ships where size = :s", s="9m")`. One transaction."""
+    """The rows of one read, as dicts: `rows("select * from fleet.ships where size = :s", s="9m")`."""
     from sqlalchemy import text
 
-    with session() as s:
-        return [dict(r._mapping) for r in s.execute(text(sql), params)]
+    with _read_conn() as conn:
+        return [dict(r._mapping) for r in conn.execute(text(sql), params)]
 
 
 def one(sql: str, **params) -> dict | None:
     """The first row of one read, or None."""
     got = rows(sql, **params)
     return got[0] if got else None
+
+
+def scalar(sql: str, **params):
+    """The scalar value of the first column of the first row of one read, or None."""
+    from sqlalchemy import text
+
+    with _read_conn() as conn:
+        return conn.execute(text(sql), params).scalar()
 
 
 def _safe(u: str) -> str:

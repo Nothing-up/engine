@@ -49,16 +49,6 @@ from nothingup.viable.fleet_catalog import (  # noqa: F401
     performed,
     stages_of,
 )
-from nothingup.viable.fleet_expeditions import (  # noqa: F401
-    EXPEDITIONS,
-    TERMS,
-    VOYAGES,
-    Expedition,
-    Lever,
-    Outcome,
-    StopRule,
-    Voyage,
-)
 
 # ------------------------------------------------------------------------- classes and fitouts
 
@@ -356,49 +346,17 @@ def expedition_of_spec(spec: dict) -> str | None:
 
 
 def unknown_expedition(spec: dict) -> str | None:
-    """Why a spec's `expedition:` is refused (None when it names none, or one exists): it must be a key of EXPEDITIONS."""
+    """Why a spec's `expedition:` is refused (None when unset or valid string; the static catalog is retired)."""
     e = (spec or {}).get("expedition")
     if e is None:
         return None
     if not isinstance(e, str) or not e.strip():
         return f"expedition: {e!r} is not an expedition key"
-    if e.strip() in EXPEDITIONS:
-        return None
-    return f"names expedition {e.strip()!r}, which does not exist (have: {', '.join(sorted(EXPEDITIONS))})"
-
-
-_RUN_EXPEDITIONS: dict = {"at": float("-inf"), "map": {}}
-RUN_EXPEDITIONS_TTL_S = 30.0
-
-
-def recorded_expeditions(fresh: bool = False) -> dict[str, str]:
-    """{run_id: expedition} from fleet.run_expedition (thorp/run_state.py), read at most every 30 s; empty when the
-    store cannot be asked (a box, a test with no store), so every reader falls back to the label chain."""
-    import time
-
-    if fresh or time.monotonic() - _RUN_EXPEDITIONS["at"] > RUN_EXPEDITIONS_TTL_S:
-        m: dict[str, str] = {}
-        try:
-            from sqlalchemy import text
-
-            from nothingup.viable import store
-
-            with store.session() as s:
-                m = dict(s.execute(text("select run_id, expedition from fleet.run_expedition")).fetchall())
-        except Exception:  # noqa: BLE001
-            m = {}
-        _RUN_EXPEDITIONS.update(at=time.monotonic(), map=m)
-    return _RUN_EXPEDITIONS["map"]
+    return None
 
 
 def expedition_of_run(row: dict) -> str | None:
-    """The expedition a ledger run belongs to: its row in fleet.run_expedition (written by the trainer from the spec's
-    `expedition:` or the label, backfilled for older runs), else the label chain on its name and ship label."""
-    rid = (row or {}).get("run_id")
-    if rid:
-        e = recorded_expeditions().get(rid)
-        if e:
-            return e
+    """The expedition a ledger run belongs to, from the label chain on its name and ship label."""
     return expedition_of_label((row or {}).get("name"), (row or {}).get("ship"))
 
 
@@ -474,25 +432,19 @@ def fleet_of(ship: str | None) -> Fleet | None:
         return None
     if ship in SHIPS:
         return SHIPS[ship].fleet
-    if ship.startswith("First Light"):
-        return EXPEDITIONS["first_light"].fleet
-    if ship.startswith("Fitout: Trigram engine"):
-        return EXPEDITIONS["induction"].fleet
-    if ship.startswith("Cards:"):
-        return EXPEDITIONS["card_census"].fleet
-    if ship.startswith("Logic tutor"):
-        return EXPEDITIONS["logic_tutor"].fleet
-    if ship.startswith("Two facts"):
-        return EXPEDITIONS["two_facts"].fleet
-    if ship.startswith("Best keel"):
-        return EXPEDITIONS["best_keel"].fleet
-    if ship.startswith(("Keel", "Seedling")):
-        return EXPEDITIONS["seedling"].fleet
-    if ship.startswith("Apprentice"):  # both apprentice voyages are Star Fleet
-        return EXPEDITIONS["apprentice"].fleet
-    if ship.startswith("Loop "):
-        return EXPEDITIONS["book_value"].fleet
+    if ship.startswith(
+        (
+            "First Light",
+            "Fitout: Trigram engine",
+            "Cards:",
+            "Logic tutor",
+            "Two facts",
+            "Best keel",
+            "Keel",
+            "Seedling",
+            "Apprentice",
+            "Loop ",
+        )
+    ):
+        return "First Fleet"
     return None
-
-
-voyage_of_label = expedition_of_label

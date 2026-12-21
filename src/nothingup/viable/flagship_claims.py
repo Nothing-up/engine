@@ -14,11 +14,14 @@ Only claims that hold for every stage of the design are listed, so one row can s
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
 from nothingup.viable import charter_stages as CS
 from nothingup.viable import store
+
+log = logging.getLogger(__name__)
 
 
 def _text(value) -> str:
@@ -139,12 +142,16 @@ def _safe_latest_scores(run_id: str | None) -> dict[str, float | str | None]:
         return {}
     try:
         rows = store.rows(
-            "select distinct on (metric) metric, value from fleet.scores "
-            "where run_id = :r order by metric, step desc nulls last",
+            "select distinct on (s.metric) s.metric, s.value "
+            "from fleet.scores s "
+            "join fleet.model_variants mv on mv.variant_key = s.variant_key "
+            "where mv.run_id = :r "
+            "order by s.metric, s.step desc nulls last, s.id desc",
             r=run_id,
         )
         return {str(r["metric"]): r["value"] for r in rows if r.get("metric")}
-    except Exception:  # noqa: BLE001 - optional fleet.scores table in older/mock stores
+    except Exception as exc:  # noqa: BLE001 - optional fleet.scores table in older/mock stores
+        log.warning("failed to read latest scores for run %s: %r", run_id, exc)
         return {}
 
 

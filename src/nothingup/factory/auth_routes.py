@@ -7,28 +7,62 @@ Matches `site/src/lib/login.ts` and `site/src/components/islands/ProviderChamber
 from __future__ import annotations
 
 import asyncio
-import json
 import secrets
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from nothingup.app.dash import auth, cost
-from nothingup.app.dash.routes._router import FiniteJSONResponse
 from nothingup.app.dash.schemas import (
+    ApiKeyCreateRequest,
     ApiKeyCreateResponse,
     ApiKeyList,
+    ApiKeyRevokeRequest,
+    ApiKeyRevokeResponse,
     BillingProfile,
+    BillingProfileUpdateRequest,
+    EmailCodeRequest,
     EmailCodeRequestResponse,
+    EmailCodeVerifyRequest,
     InvitePreview,
     LoginResult,
     LoginStatus,
+    OrgInviteCreateRequest,
     OrgInviteResponse,
     OrgMemberList,
+    OrgMemberRemoveRequest,
+    OrgMemberRoleRequest,
     PartnerOverview,
+    PasskeyChallengeResponse,
+    PasskeyDeleteRequest,
+    PasskeyDeleteResponse,
+    PasskeyEnrollOptionsRequest,
+    PasskeyEnrollVerifyRequest,
     PasskeyList,
+    PasskeyOptionsRequest,
+    PasskeyRegisterVerifyRequest,
+    PasskeyRegisterVerifyResponse,
+    PasskeySetupOptionsRequest,
+    PasskeySetupVerifyRequest,
+    PasskeySignupOptionsRequest,
+    PasskeySignupVerifyRequest,
+    PasskeyVerifyRequest,
     TrainingQuotaReport,
+)
+from nothingup.factory.deps import (
+    client_ip as _client_ip,
+)
+from nothingup.factory.deps import (
+    json_response as _json,
+)
+from nothingup.factory.deps import (
+    openapi_request_body,
+    resolve_caller,
+    resolve_caller_dep,
+)
+from nothingup.factory.deps import (
+    parse_json_obj as _parse_json_obj,
 )
 from nothingup.viable import api_keys, identity, memory, orgs
 
@@ -61,34 +95,9 @@ VSM_SYSTEMS = [
 ]
 
 
-def _json(status: int, payload: Any, *, headers: dict[str, str] | None = None) -> JSONResponse:
-    return FiniteJSONResponse(content=payload, status_code=status, headers=headers)
-
-
 def _is_secure_request(request: Request) -> bool:
     forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     return request.url.scheme == "https" or forwarded == "https"
-
-
-def _client_ip(request: Request) -> str:
-    for hdr in ("cf-connecting-ip", "x-forwarded-for"):
-        raw = request.headers.get(hdr, "").split(",")[0].strip()
-        if raw:
-            return raw
-    return request.client.host if request.client else ""
-
-
-async def _parse_json_obj(request: Request, *, max_bytes: int = 65_536) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    raw = await request.body()
-    if len(raw) > max_bytes:
-        return None, _json(413, {"error": f"request body exceeds {max_bytes} bytes"})
-    try:
-        got = json.loads(raw or b"{}")
-    except ValueError as exc:
-        return None, _json(400, {"error": str(exc)})
-    if not isinstance(got, dict):
-        return None, _json(400, {"error": "the body must be a JSON object"})
-    return got, None
 
 
 def _has_passkeys(username: str | None = None) -> bool:
@@ -114,8 +123,6 @@ def _passkey_rp(request: Request) -> tuple[str, str]:
 
 def resolve_session_user(request: Request) -> str | None:
     """Resolve authenticated username from HttpOnly session cookie or scoped `Bearer nu_...` key."""
-    from nothingup.factory.deps import resolve_caller
-
     return resolve_caller(request, local_mode=False)
 
 
@@ -184,6 +191,7 @@ def _v1_principal(request: Request) -> tuple[dict[str, Any] | None, JSONResponse
 
 def build_auth_router() -> APIRouter:
     router = APIRouter(tags=["auth"])
+    session_user_dep = resolve_caller_dep(local_mode=False)
 
     # ---- Unified Session & Email OTP ----
 
@@ -228,7 +236,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(read)
 
-    @router.post("/api/login/email/request", response_model=EmailCodeRequestResponse)
+    @router.post(
+        "/api/login/email/request",
+        response_model=EmailCodeRequestResponse,
+        openapi_extra=openapi_request_body(EmailCodeRequest),
+    )
     async def api_login_email_request(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -256,7 +268,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(run)
 
-    @router.post("/api/login/email/verify", response_model=LoginStatus)
+    @router.post(
+        "/api/login/email/verify",
+        response_model=LoginStatus,
+        openapi_extra=openapi_request_body(EmailCodeVerifyRequest),
+    )
     async def api_login_email_verify(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -290,21 +306,17 @@ def build_auth_router() -> APIRouter:
     # ---- WebAuthn Passkeys ----
 
     @router.get("/api/login/passkeys", response_model=PasskeyList)
-    async def api_passkeys_list(request: Request):
+    async def api_passkeys_list(who: str | None = Depends(session_user_dep)):
         def read():
             from nothingup.app.dash import passkey
 
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             return _json(200, {"passkeys": passkey.list_passkeys(who)})
 
         return await asyncio.to_thread(read)
 
-    @router.post("/api/login/passkey/register/options")
+    @router.post("/api/login/passkey/register/options", response_model=PasskeyChallengeResponse)
     async def api_passkey_register_options(request: Request):
         _, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -324,7 +336,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(start)
 
-    @router.post("/api/login/passkey/register/verify")
+    @router.post(
+        "/api/login/passkey/register/verify",
+        response_model=PasskeyRegisterVerifyResponse,
+        openapi_extra=openapi_request_body(PasskeyRegisterVerifyRequest),
+    )
     async def api_passkey_register_verify(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=65_536)
         if err is not None:
@@ -352,7 +368,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(finish)
 
-    @router.post("/api/login/passkey/delete")
+    @router.post(
+        "/api/login/passkey/delete",
+        response_model=PasskeyDeleteResponse,
+        openapi_extra=openapi_request_body(PasskeyDeleteRequest),
+    )
     async def api_passkey_delete(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -377,7 +397,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(remove)
 
-    @router.post("/api/login/passkey/options")
+    @router.post(
+        "/api/login/passkey/options",
+        response_model=PasskeyChallengeResponse,
+        openapi_extra=openapi_request_body(PasskeyOptionsRequest, required=False),
+    )
     async def api_passkey_login_options(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -396,7 +420,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(start)
 
-    @router.post("/api/login/passkey/verify", response_model=LoginResult)
+    @router.post(
+        "/api/login/passkey/verify",
+        response_model=LoginResult,
+        openapi_extra=openapi_request_body(PasskeyVerifyRequest),
+    )
     async def api_passkey_login_verify(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=65_536)
         if err is not None:
@@ -425,7 +453,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(finish)
 
-    @router.post("/api/login/passkey/setup/options")
+    @router.post(
+        "/api/login/passkey/setup/options",
+        response_model=PasskeyChallengeResponse,
+        openapi_extra=openapi_request_body(PasskeySetupOptionsRequest, required=False),
+    )
     async def api_passkey_setup_options(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -447,7 +479,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(start)
 
-    @router.post("/api/login/passkey/setup/verify", response_model=LoginResult)
+    @router.post(
+        "/api/login/passkey/setup/verify",
+        response_model=LoginResult,
+        openapi_extra=openapi_request_body(PasskeySetupVerifyRequest),
+    )
     async def api_passkey_setup_verify(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=65_536)
         if err is not None:
@@ -480,7 +516,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(finish)
 
-    @router.post("/api/login/passkey/signup/options")
+    @router.post(
+        "/api/login/passkey/signup/options",
+        response_model=PasskeyChallengeResponse,
+        openapi_extra=openapi_request_body(PasskeySignupOptionsRequest),
+    )
     async def api_passkey_signup_options(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -504,7 +544,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(start)
 
-    @router.post("/api/login/passkey/signup/verify", response_model=LoginResult)
+    @router.post(
+        "/api/login/passkey/signup/verify",
+        response_model=LoginResult,
+        openapi_extra=openapi_request_body(PasskeySignupVerifyRequest),
+    )
     async def api_passkey_signup_verify(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=65_536)
         if err is not None:
@@ -537,7 +581,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(finish)
 
-    @router.post("/api/login/passkey/enroll/options")
+    @router.post(
+        "/api/login/passkey/enroll/options",
+        response_model=PasskeyChallengeResponse,
+        openapi_extra=openapi_request_body(PasskeyEnrollOptionsRequest),
+    )
     async def api_passkey_enroll_options(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
@@ -561,7 +609,11 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(start)
 
-    @router.post("/api/login/passkey/enroll/verify", response_model=LoginResult)
+    @router.post(
+        "/api/login/passkey/enroll/verify",
+        response_model=LoginResult,
+        openapi_extra=openapi_request_body(PasskeyEnrollVerifyRequest),
+    )
     async def api_passkey_enroll_verify(request: Request):
         got, err = await _parse_json_obj(request, max_bytes=65_536)
         if err is not None:
@@ -595,12 +647,11 @@ def build_auth_router() -> APIRouter:
     # ---- Scoped API Keys, Training Quota & Deferred Billing Profile ----
 
     @router.get("/api/settings/training_quota", response_model=TrainingQuotaReport)
-    async def api_settings_training_quota(request: Request, month: str = ""):
+    async def api_settings_training_quota(
+        month: str = "",
+        who: str | None = Depends(session_user_dep),
+    ):
         def read():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             return _json(200, cost.training_quota_payload(who, month=month or None))
@@ -608,20 +659,23 @@ def build_auth_router() -> APIRouter:
         return await asyncio.to_thread(read)
 
     @router.get("/api/settings/api-keys", response_model=ApiKeyList)
-    async def api_settings_api_keys_list(request: Request):
+    async def api_settings_api_keys_list(who: str | None = Depends(session_user_dep)):
         def read():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             return _json(200, {"keys": api_keys.list_api_keys(who)})
 
         return await asyncio.to_thread(read)
 
-    @router.post("/api/settings/api-keys", response_model=ApiKeyCreateResponse)
-    async def api_settings_api_keys_create(request: Request):
+    @router.post(
+        "/api/settings/api-keys",
+        response_model=ApiKeyCreateResponse,
+        openapi_extra=openapi_request_body(ApiKeyCreateRequest, required=False),
+    )
+    async def api_settings_api_keys_create(
+        request: Request,
+        who: str | None = Depends(session_user_dep),
+    ):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
             return err
@@ -630,10 +684,6 @@ def build_auth_router() -> APIRouter:
         scope = str(got.get("scope") or "full")
 
         def create():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:
@@ -643,8 +693,15 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(create)
 
-    @router.post("/api/settings/api-keys/revoke")
-    async def api_settings_api_keys_revoke(request: Request):
+    @router.post(
+        "/api/settings/api-keys/revoke",
+        response_model=ApiKeyRevokeResponse,
+        openapi_extra=openapi_request_body(ApiKeyRevokeRequest),
+    )
+    async def api_settings_api_keys_revoke(
+        request: Request,
+        who: str | None = Depends(session_user_dep),
+    ):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
             return err
@@ -654,10 +711,6 @@ def build_auth_router() -> APIRouter:
             return _json(400, {"error": "body must contain an API key id"})
 
         def revoke():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:
@@ -671,20 +724,23 @@ def build_auth_router() -> APIRouter:
         return await asyncio.to_thread(revoke)
 
     @router.get("/api/settings/billing-profile", response_model=BillingProfile)
-    async def api_settings_billing_profile_get(request: Request):
+    async def api_settings_billing_profile_get(who: str | None = Depends(session_user_dep)):
         def read():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             return _json(200, auth.get_billing_profile(who))
 
         return await asyncio.to_thread(read)
 
-    @router.post("/api/settings/billing-profile", response_model=BillingProfile)
-    async def api_settings_billing_profile_set(request: Request):
+    @router.post(
+        "/api/settings/billing-profile",
+        response_model=BillingProfile,
+        openapi_extra=openapi_request_body(BillingProfileUpdateRequest),
+    )
+    async def api_settings_billing_profile_set(
+        request: Request,
+        who: str | None = Depends(session_user_dep),
+    ):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
             return err
@@ -693,10 +749,6 @@ def build_auth_router() -> APIRouter:
         tax_id = str(got.get("tax_id") or "")
 
         def save():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:
@@ -711,12 +763,11 @@ def build_auth_router() -> APIRouter:
     # ---- Compute Partner Portal (/api/partner/*) ----
 
     @router.get("/api/partner/overview", response_model=PartnerOverview)
-    async def api_partner_overview(request: Request, org_id: str = ""):
+    async def api_partner_overview(
+        org_id: str = "",
+        who: str | None = Depends(session_user_dep),
+    ):
         def read():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:
@@ -730,12 +781,11 @@ def build_auth_router() -> APIRouter:
         return await asyncio.to_thread(read)
 
     @router.get("/api/partner/orgs/{org_id}/members", response_model=OrgMemberList)
-    async def api_partner_org_members(request: Request, org_id: str):
+    async def api_partner_org_members(
+        org_id: str,
+        who: str | None = Depends(session_user_dep),
+    ):
         def read():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:
@@ -748,8 +798,16 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(read)
 
-    @router.post("/api/partner/orgs/{org_id}/invites", response_model=OrgInviteResponse)
-    async def api_partner_org_invites(request: Request, org_id: str):
+    @router.post(
+        "/api/partner/orgs/{org_id}/invites",
+        response_model=OrgInviteResponse,
+        openapi_extra=openapi_request_body(OrgInviteCreateRequest),
+    )
+    async def api_partner_org_invites(
+        request: Request,
+        org_id: str,
+        who: str | None = Depends(session_user_dep),
+    ):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
             return err
@@ -758,10 +816,6 @@ def build_auth_router() -> APIRouter:
         role = str(got.get("role") or "ops")
 
         def invite():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:
@@ -779,8 +833,15 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(invite)
 
-    @router.post("/api/partner/orgs/{org_id}/members/role")
-    async def api_partner_org_member_role(request: Request, org_id: str):
+    @router.post(
+        "/api/partner/orgs/{org_id}/members/role",
+        openapi_extra=openapi_request_body(OrgMemberRoleRequest),
+    )
+    async def api_partner_org_member_role(
+        request: Request,
+        org_id: str,
+        who: str | None = Depends(session_user_dep),
+    ):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
             return err
@@ -789,10 +850,6 @@ def build_auth_router() -> APIRouter:
         role = str(got.get("role") or "")
 
         def change():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:
@@ -807,8 +864,15 @@ def build_auth_router() -> APIRouter:
 
         return await asyncio.to_thread(change)
 
-    @router.post("/api/partner/orgs/{org_id}/members/remove")
-    async def api_partner_org_member_remove(request: Request, org_id: str):
+    @router.post(
+        "/api/partner/orgs/{org_id}/members/remove",
+        openapi_extra=openapi_request_body(OrgMemberRemoveRequest),
+    )
+    async def api_partner_org_member_remove(
+        request: Request,
+        org_id: str,
+        who: str | None = Depends(session_user_dep),
+    ):
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
             return err
@@ -816,10 +880,6 @@ def build_auth_router() -> APIRouter:
         member_id = str(got.get("member_id") or "")
 
         def remove():
-            try:
-                who = resolve_session_user(request)
-            except PermissionError as exc:
-                return _json(403, {"error": str(exc)})
             if not who:
                 return _json(401, {"error": "log in first", "login": True})
             try:

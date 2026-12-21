@@ -22,26 +22,23 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-if not os.environ.get("NOTHINGUP_DATA") and Path("/Volumes/Thorp/thorp-data").is_dir():
-    os.environ["NOTHINGUP_DATA"] = "/Volumes/Thorp/thorp-data"
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-
 import nothingup.corpus  # noqa: E402, F401
 import nothingup.viable  # noqa: E402, F401
-from nothingup.corpus import gather, library_rooms, library_sources, library_tree  # noqa: E402
+from nothingup.corpus import batch_gather, gather, library_rooms, library_tree  # noqa: E402
 from nothingup.kernel import paths  # noqa: E402
+from nothingup.viable import cloud_env  # noqa: E402
+
+cloud_env.default_data_dir()
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 SYNTH_SOURCES: tuple[str, ...] = (
     "char-who-she-is-synth",
@@ -83,48 +80,11 @@ ALL_CHARACTER_SOURCES: tuple[str, ...] = (
 
 
 def make_logger(log_path: Path):
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    def log(msg: str) -> None:
-        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-        print(line, flush=True)
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-
-    return log
+    return cloud_env.make_script_logger("", log_path)
 
 
 def ensure_pg_env(log) -> None:
-    if os.environ.get("NOTHINGUP_PG") or os.environ.get("THORP_PG"):
-        return
-    az = shutil.which("az")
-    if not az:
-        return
-    try:
-        raw = subprocess.check_output(
-            [
-                az,
-                "containerapp",
-                "secret",
-                "show",
-                "-n",
-                "thorp-dash",
-                "-g",
-                "rg-nothingup-aue",
-                "--secret-name",
-                "thorp-pg",
-                "-o",
-                "json",
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        )
-        pg = json.loads(raw)["value"]
-        if pg:
-            os.environ["NOTHINGUP_PG"] = pg
-            log("Loaded NOTHINGUP_PG from Azure Container App secret (thorp-dash/thorp-pg).")
-    except Exception as e:  # noqa: BLE001
-        log(f"Note: could not load NOTHINGUP_PG via az CLI ({e}).")
+    cloud_env.ensure_pg_env(log=log, required=False)
 
 
 def snapshot_character_wing(label: str, log) -> dict | None:
@@ -158,40 +118,8 @@ def seed_character_sources(log) -> None:
 
     from nothingup.viable import store
 
-    rows = [r for r in library_sources.seed_rows() if r["id"] in set(ALL_CHARACTER_SOURCES)]
+    seeded = batch_gather.seed_sources(ALL_CHARACTER_SOURCES, log=log)
     with store.session() as s:
-        for r in rows:
-            s.execute(
-                text(
-                    """
-                    INSERT INTO library.sources (
-                        id, name, publisher, publisher_key, licence_id, is_mixed_licence,
-                        licence_notes, rights_raw, wing, nation, status, kind, origin_kind,
-                        adapter, holds, access, after_rule, url, how, unsigned
-                    ) VALUES (
-                        :id, :name, :publisher, :publisher_key, :licence_id, :is_mixed_licence,
-                        :licence_notes, :rights_raw, :wing, :nation, :status, :kind, :origin_kind,
-                        :adapter, :holds, :access, :after_rule, :url, :how, :unsigned
-                    )
-                    ON CONFLICT (id) DO UPDATE SET
-                        name = EXCLUDED.name,
-                        publisher = EXCLUDED.publisher,
-                        licence_id = EXCLUDED.licence_id,
-                        licence_notes = EXCLUDED.licence_notes,
-                        rights_raw = EXCLUDED.rights_raw,
-                        wing = EXCLUDED.wing,
-                        status = EXCLUDED.status,
-                        adapter = EXCLUDED.adapter,
-                        holds = EXCLUDED.holds,
-                        access = EXCLUDED.access,
-                        after_rule = EXCLUDED.after_rule,
-                        url = EXCLUDED.url,
-                        how = EXCLUDED.how,
-                        unsigned = EXCLUDED.unsigned
-                    """
-                ),
-                r,
-            )
         # Align `au-identity` first-party documents to `own` (commercial-clean)
         updated_id = s.execute(
             text(
@@ -201,7 +129,7 @@ def seed_character_sources(log) -> None:
         ).rowcount
         s.execute(text("UPDATE library.sources SET licence_id = 'own' WHERE id = 'au-identity'"))
         s.commit()
-    log(f"Upserted {len(rows)} Character source rows into library.sources (au-identity docs aligned to own: {updated_id}).")
+    log(f"Aligned au-identity docs to own: {updated_id} (seeded={seeded}).")
 
 
 def run_sync(log) -> None:
@@ -272,9 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ncd-limit", type=int, default=2000)
     args = ap.parse_args(argv)
 
-    existing = os.environ.get("NOTHINGUP_GATHER_UNLOCKED", "").strip()
-    unlock = " ".join((*ALL_CHARACTER_SOURCES, "ratings-ncd"))
-    os.environ["NOTHINGUP_GATHER_UNLOCKED"] = f"{existing} {unlock}".strip()
+    batch_gather.unlock_gather_keys((*ALL_CHARACTER_SOURCES, "ratings-ncd"))
 
     log = make_logger(paths.data_dir() / "logs" / "character-gather.log")
     log(f"Starting Character wing expansion (stage={args.stage}, data_dir={paths.data_dir()})")

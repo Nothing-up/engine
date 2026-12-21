@@ -148,7 +148,8 @@ def test_enforces_request_and_response_size_caps():
     assert r2.status_code == 502
 
 
-def test_enforces_upstream_timeout_and_rate_limit():
+def test_enforces_upstream_timeout_and_rate_limit(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("NOTHINGUP_TRUST_PROXY_HOPS", "1")
     def slow_handler(_req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out")
 

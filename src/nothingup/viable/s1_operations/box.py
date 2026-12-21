@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -13,6 +14,25 @@ from pathlib import Path
 
 from nothingup.kernel import paths
 from nothingup.viable.s1_operations.vast import ssh_route
+
+_SSH_USER_RE = re.compile(r"^[a-zA-Z0-9._][a-zA-Z0-9._-]{0,63}$")
+_SSH_HOST_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,252}$")
+
+
+def validate_ssh_user(user: str) -> str:
+    """Validate an SSH username so it cannot start with `-` or inject flags/whitespace."""
+    val = str(user or "").strip()
+    if not _SSH_USER_RE.fullmatch(val):
+        raise ValueError(f"invalid ssh_user {user!r}")
+    return val
+
+
+def validate_ssh_host(host: str) -> str:
+    """Validate an SSH hostname or IP literal so it cannot start with `-` or inject flags/whitespace."""
+    val = str(host or "").strip()
+    if not _SSH_HOST_RE.fullmatch(val):
+        raise ValueError(f"invalid ssh host {host!r}")
+    return val
 
 REMOTE = "/root/thorp"
 
@@ -125,7 +145,7 @@ def write_box_store_env(box, rid: str, payload: str | None = None) -> str | None
     cmd = f"mkdir -p {parent} && umask 077 && cat > {rpath} && chmod 600 {rpath}"
     if hasattr(box, "opts") and hasattr(box, "host") and hasattr(box, "user"):
         r = box.run(
-            ["ssh", *box.opts, f"{box.user}@{box.host}", cmd],
+            ["ssh", *box.opts, "--", f"{box.user}@{box.host}", cmd],
             input=text,
             text=True,
             capture_output=True,
@@ -273,8 +293,9 @@ class Box:
     """The hired machine, reached by ssh and rsync as root (Vast.ai's SSH)."""
 
     def __init__(self, host: str, port: int, key_file: str | None = None, run=subprocess.run, log=None, user: str = "root"):
-        self.host, self.port, self.run = host, int(port), run
-        self.user = (user or "root").strip() or "root"
+        self.host = validate_ssh_host(host)
+        self.port, self.run = int(port), run
+        self.user = validate_ssh_user(user)
         self.log = log  # every step says when it starts and how long it took (9 November: a silent box looked stuck)
         self.deadline: float | None = None  # the end of fitting out, set by sail; no step may run past it
         self.multiplexed = False  # one shared ssh connection per box (enable_multiplex)
@@ -304,7 +325,7 @@ class Box:
     def _reset_master(self) -> None:
         """End this box's shared connection (and with it a socket gone stale), so the next command makes a new one."""
         with contextlib.suppress(Exception):
-            self.run(["ssh", *self.opts, "-O", "exit", f"{self.user}@{self.host}"], check=False, capture_output=True, text=True, timeout=15)
+            self.run(["ssh", *self.opts, "-O", "exit", "--", f"{self.user}@{self.host}"], check=False, capture_output=True, text=True, timeout=15)
 
     def _limit(self, default: float) -> float:
         """How long one step may take: its own bound, never past the fitting-out deadline."""
@@ -336,7 +357,7 @@ class Box:
         limit = self._limit(timeout or 600)
         for attempt in (0, 1):
             try:
-                r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", cmd], check=False, capture_output=True, text=True, timeout=limit)
+                r = self.run(["ssh", *self.opts, "--", f"{self.user}@{self.host}", cmd], check=False, capture_output=True, text=True, timeout=limit)
             except subprocess.TimeoutExpired as e:
                 if self.multiplexed and attempt == 0:  # a shared connection that hangs: end it and try on a fresh one
                     self._say("ssh hung on the shared connection: resetting it and trying once more", t0)
@@ -370,7 +391,7 @@ class Box:
         followed to it (the address is read once, at "running", and nothing read it again before 12 November)."""
         last, tries, denied_fixed = "", max(1, int(timeout_s // every_s)), False
         for i in range(1, tries + 1):
-            r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", "true"], check=False, capture_output=True, text=True, timeout=60)
+            r = self.run(["ssh", *self.opts, "--", f"{self.user}@{self.host}", "true"], check=False, capture_output=True, text=True, timeout=60)
             if r.returncode == 0:
                 return i
             last = (r.stderr or "").strip()
@@ -396,7 +417,7 @@ class Box:
         route = ssh_route(inst)
         if route and route != (self.host, self.port):
             self._say(f"Vast.ai moved the box's ssh from {self.host}:{self.port} to {route[0]}:{route[1]}: following it")
-            self.host, self.port = route
+            self.host, self.port = validate_ssh_host(route[0]), int(route[1])
             self.opts[self.opts.index("-p") + 1] = str(self.port)
 
     def _rsh(self) -> str:
@@ -444,7 +465,7 @@ class Box:
                           f"find {REMOTE}/{dst} -name '._*' -type f -delete; exit $s")
             limit = self._limit(timeout)
             try:
-                r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", remote], stdin=stream, capture_output=True,
+                r = self.run(["ssh", *self.opts, "--", f"{self.user}@{self.host}", remote], stdin=stream, capture_output=True,
                              text=True, timeout=limit)  # fmt: skip
             except subprocess.TimeoutExpired as e:
                 self._say(f"tar did not finish in {limit:.0f}s", t0)
@@ -497,7 +518,7 @@ class Box:
             # aboard raw; on a 0.4 MB/s box it stalled past rsync's 120 s and two 5090 fit-outs were lost)
             # Note: never pass --contimeout with `-e ssh`: GNU rsync 3.x exits 1 (daemon-only option); ssh uses ConnectTimeout=20.
             r = self.run(["rsync", "-a", "--compress", "--partial", "--timeout=120", "-e", self._rsh(),
-                          f"--files-from={lst}", f"{root}/", target], check=False, capture_output=True, text=True,
+                          f"--files-from={lst}", "--", f"{root}/", target], check=False, capture_output=True, text=True,
                          timeout=self._limit(timeout))  # fmt: skip
             if r.returncode != 0:
                 err_tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-500:]
@@ -519,7 +540,7 @@ class Box:
         ex_flags = [f"--exclude={pat}" for pat in exclude]
         try:
             r = self.run(["rsync", "-a", "--compress", "--partial", "--timeout=120", *ex_flags,
-                          "-e", self._rsh(), f"{self.user}@{self.host}:{REMOTE}/{src}", str(dst)],
+                          "-e", self._rsh(), "--", f"{self.user}@{self.host}:{REMOTE}/{src}", str(dst)],
                          check=False, timeout=self._limit(timeout))  # fmt: skip
         except subprocess.TimeoutExpired as e:
             raise BoxError(f"rsync pull of {src} did not finish in {self._limit(timeout):.0f}s") from e
@@ -546,7 +567,7 @@ class Box:
         t0 = time.time()
         limit = mb / floor
         try:
-            r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", "cat > /dev/null"], input=os.urandom(mb << 20),
+            r = self.run(["ssh", *self.opts, "--", f"{self.user}@{self.host}", "cat > /dev/null"], input=os.urandom(mb << 20),
                          capture_output=True, timeout=limit)  # fmt: skip
         except subprocess.TimeoutExpired as e:
             raise SlowLine(f"slow line: {mb} MB took more than {limit:.0f}s (under {floor} MB/s) before any cargo") from e
@@ -738,7 +759,7 @@ class Box:
         t0 = time.time()
         self._say(f"shards: pulling from {uri}")
         try:
-            r = self.run(["ssh", *self.opts, f"{self.user}@{self.host}", cmd], input=f"{token}\n", check=False,
+            r = self.run(["ssh", *self.opts, "--", f"{self.user}@{self.host}", cmd], input=f"{token}\n", check=False,
                          capture_output=True, text=True, timeout=limit)  # fmt: skip
         except subprocess.TimeoutExpired as e:
             self._say(f"shards: the pull did not finish in {limit:.0f}s", t0)

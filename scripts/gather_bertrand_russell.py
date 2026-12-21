@@ -14,10 +14,7 @@ Usage:
 
 from __future__ import annotations
 
-import json
 import os
-import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -26,115 +23,33 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-if not os.environ.get("NOTHINGUP_DATA") and Path("/Volumes/Thorp/thorp-data").is_dir():
-    os.environ["NOTHINGUP_DATA"] = "/Volumes/Thorp/thorp-data"
-os.environ.setdefault("NOTHINGUP_LIBRARY_PRIVATE", "az://library-private")
-os.environ["NOTHINGUP_GATHER_UNLOCKED"] = "uk-hansard-lords-russell,oa-bertrand-russell"
-
 from sqlalchemy import text  # noqa: E402
 
 import nothingup.corpus  # noqa: E402, F401
 import nothingup.viable  # noqa: E402, F401
-from nothingup.corpus import gather, library_cloud, library_sources, library_tree  # noqa: E402
+from nothingup.corpus import batch_gather, gather, library_cloud, library_tree  # noqa: E402
 from nothingup.corpus.sources import bertrand_russell  # noqa: E402
 from nothingup.kernel import paths  # noqa: E402
+from nothingup.viable import cloud_env  # noqa: E402
 from nothingup.viable import store as pg_store  # noqa: E402
 
 KEYS: tuple[str, ...] = ("uk-hansard-lords-russell", "oa-bertrand-russell")
 
+cloud_env.default_data_dir()
+os.environ.setdefault("NOTHINGUP_LIBRARY_PRIVATE", cloud_env.DEFAULT_LIBRARY_PRIVATE_URI)
+os.environ["NOTHINGUP_GATHER_UNLOCKED"] = ",".join(KEYS)
+
 
 def _ensure_pg_env() -> None:
-    if os.environ.get("NOTHINGUP_PG") or os.environ.get("THORP_PG"):
-        return
-    az = shutil.which("az")
-    if not az:
-        raise RuntimeError("NOTHINGUP_PG is unset and `az` CLI is not available.")
-    raw = subprocess.check_output(
-        [
-            az,
-            "containerapp",
-            "secret",
-            "show",
-            "-n",
-            "thorp-dash",
-            "-g",
-            "rg-nothingup-aue",
-            "--secret-name",
-            "thorp-pg",
-            "-o",
-            "json",
-        ],
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-    )
-    os.environ["NOTHINGUP_PG"] = json.loads(raw)["value"]
-    print("Loaded NOTHINGUP_PG from Azure Container App secret (thorp-dash/thorp-pg).", flush=True)
+    cloud_env.ensure_pg_env(log=lambda m: print(m, flush=True), required=True)
 
 
 def _ensure_azure_blob_env() -> None:
-    if os.environ.get("AZURE_STORAGE_CONNECTION_STRING") or os.environ.get("AZURE_STORAGE_ACCOUNT_URL"):
-        return
-    az = shutil.which("az")
-    if not az:
-        raise RuntimeError("AZURE_STORAGE_CONNECTION_STRING is unset and `az` CLI is not available.")
-    raw = subprocess.check_output(
-        [
-            az,
-            "storage",
-            "account",
-            "show-connection-string",
-            "-n",
-            "stnothinguplibrary",
-            "-g",
-            "rg-nothingup-aue",
-            "-o",
-            "json",
-        ],
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-    )
-    os.environ["AZURE_STORAGE_CONNECTION_STRING"] = json.loads(raw)["connectionString"]
-    print("Loaded AZURE_STORAGE_CONNECTION_STRING from stnothinguplibrary.", flush=True)
+    cloud_env.ensure_library_private_env(log=lambda m: print(m, flush=True), required=True)
 
 
 def _upsert_sources() -> None:
-    rows = [r for r in library_sources.seed_rows() if r["id"] in set(KEYS)]
-    with pg_store.session() as s:
-        for r in rows:
-            s.execute(
-                text(
-                    """
-                    INSERT INTO library.sources (
-                        id, name, publisher, publisher_key, licence_id, is_mixed_licence,
-                        licence_notes, rights_raw, wing, nation, status, kind, origin_kind,
-                        adapter, holds, access, after_rule, url, how, unsigned
-                    ) VALUES (
-                        :id, :name, :publisher, :publisher_key, :licence_id, :is_mixed_licence,
-                        :licence_notes, :rights_raw, :wing, :nation, :status, :kind, :origin_kind,
-                        :adapter, :holds, :access, :after_rule, :url, :how, :unsigned
-                    )
-                    ON CONFLICT (id) DO UPDATE SET
-                        name = EXCLUDED.name,
-                        publisher = EXCLUDED.publisher,
-                        licence_id = EXCLUDED.licence_id,
-                        is_mixed_licence = EXCLUDED.is_mixed_licence,
-                        licence_notes = EXCLUDED.licence_notes,
-                        rights_raw = EXCLUDED.rights_raw,
-                        wing = EXCLUDED.wing,
-                        status = EXCLUDED.status,
-                        adapter = EXCLUDED.adapter,
-                        holds = EXCLUDED.holds,
-                        access = EXCLUDED.access,
-                        after_rule = EXCLUDED.after_rule,
-                        url = EXCLUDED.url,
-                        how = EXCLUDED.how,
-                        unsigned = EXCLUDED.unsigned
-                    """
-                ),
-                r,
-            )
-        s.commit()
-    print(f"Upserted {len(rows)} source rows into library.sources: {[r['id'] for r in rows]}", flush=True)
+    batch_gather.seed_sources(KEYS, log=lambda m: print(m, flush=True))
 
 
 def _align_per_doc_licences() -> None:
@@ -182,13 +97,14 @@ def main() -> None:
     store_uri = os.environ.get("NOTHINGUP_LIBRARY_PRIVATE", "az://library-private")
     obj_store = library_cloud.tier_store("private")
     for key in KEYS:
-        ex = library_cloud.export_source(key, out_root=out_root, tier="private")
-        print(f"  [export:{key}] docs={len(ex.index)}, parts={len(ex.parts)}", flush=True)
-        up = library_cloud.upload(ex, obj_store, out_root, workers=2)
-        print(f"  [upload:{key}] bytes={up['bytes']:,}", flush=True)
-        library_cloud.record(ex, store_uri=store_uri, uploaded=True)
-        library_cloud.prune(ex, obj_store)
-        print(f"  [record:{key}] recorded in library.text_index/text_files", flush=True)
+        batch_gather.export_and_upload_source(
+            key,
+            out_root=out_root,
+            store_uri=store_uri,
+            obj_store=obj_store,
+            workers=2,
+            log=lambda m: print(f"  {m}", flush=True),
+        )
 
     print("\nPlacing Bertrand Russell sources into library.document_bookcases and refreshing bookcase_books...", flush=True)
     for attempt in range(24):
@@ -223,20 +139,7 @@ def main() -> None:
             time.sleep(15)
 
     print("\nVerifying cloud reads via library_cloud.site_text...", flush=True)
-    for key in KEYS:
-        with pg_store.session() as s:
-            rows = s.execute(
-                text(
-                    "SELECT d.id, d.title, d.author, d.licence_id, d.chars "
-                    "FROM library.documents d WHERE d.source = :src ORDER BY d.id"
-                ),
-                {"src": key},
-            ).mappings().all()
-        print(f"  [{key}] Postgres documents: {len(rows)}", flush=True)
-        if rows:
-            first_id = rows[0]["id"]
-            body = library_cloud.site_text(first_id)
-            print(f"  [{key}] Cloud site_text({first_id}): {len(body or ''):,} chars OK", flush=True)
+    batch_gather.verify_cloud_sources(KEYS, log=lambda m: print(f"  {m}", flush=True))
 
 
 if __name__ == "__main__":

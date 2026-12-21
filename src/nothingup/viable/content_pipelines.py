@@ -38,6 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 from sqlalchemy import text
 
@@ -451,12 +452,19 @@ def validate_licence_id(raw: Any) -> str:
     return val
 
 
-def validate_custom_hf_uri(raw: Any) -> str | None:
-    """Validate an optional BYO object-store URI (`az://<container>/<prefix>`, `file://`, or `hf://buckets/...`)."""
+def validate_custom_hf_uri(
+    raw: Any,
+    *,
+    allow_local_files: bool = False,
+    allow_managed_identity: bool = False,
+) -> str | None:
+    """Validate an optional BYO object-store URI (`hf://buckets/...`, or `az://` / `file://` when opted in)."""
     if raw is None or str(raw).strip() == "":
         return None
     uri = str(raw).strip().rstrip("/")
     if uri.startswith("az://"):
+        if not allow_managed_identity:
+            raise PipelineError("az:// Managed Identity destination requires operator privileges")
         rest = uri[len("az://") :]
         parts = [p for p in rest.split("/") if p]
         if len(parts) < 1 or any(".." in p for p in parts):
@@ -469,9 +477,11 @@ def validate_custom_hf_uri(raw: Any) -> str | None:
             raise PipelineError("custom URI must look like 'az://<container>/<prefix>' or 'hf://buckets/<org>/<bucket>'")
         return uri
     if uri.startswith("file://"):
+        if not allow_local_files:
+            raise PipelineError("file:// URIs are not allowed in content pipelines")
         return uri
     raise PipelineError(
-        "destination URI must start with 'az://<container>/<prefix>' (Azure Blob Storage), 'file://', or leave blank for managed Azure storage"
+        "destination URI must start with 'az://<container>/<prefix>' (Azure Blob Storage), 'hf://buckets/<org>/<bucket>', or leave blank for managed Azure storage"
     )
 
 
@@ -518,7 +528,13 @@ def validate_public_https_url(url: str, *, resolve_dns: bool = True) -> str:
     return url.strip()
 
 
-def normalise_sources(raw_sources: Any, *, default_rights: str) -> list[dict[str, Any]]:
+def normalise_sources(
+    raw_sources: Any,
+    *,
+    default_rights: str,
+    allow_local_files: bool = False,
+    allow_managed_identity: bool = False,
+) -> list[dict[str, Any]]:
     if raw_sources is None:
         return []
     if not isinstance(raw_sources, list):
@@ -596,8 +612,24 @@ def normalise_sources(raw_sources: Any, *, default_rights: str) -> list[dict[str
                 clean["media_assets"] = int(item["media_assets"])
         elif kind == "azure_blob":
             uri = str(item.get("uri") or "").strip().rstrip("/")
-            if not uri.startswith(("az://", "file://")):
-                raise PipelineError(f"source #{idx} (azure_blob): uri must start with 'az://' (Azure Blob Storage)")
+            if uri.startswith("file://"):
+                if not allow_local_files:
+                    raise PipelineError(f"source #{idx} (azure_blob): file:// URIs are not allowed in content pipelines")
+            elif uri.startswith("az://"):
+                if not allow_managed_identity:
+                    raise PipelineError(
+                        f"source #{idx} (azure_blob): az:// Managed Identity access requires operator privileges or an HTTPS SAS URL"
+                    )
+                rest = uri[len("az://") :]
+                parts = [p for p in rest.split("/") if p]
+                if not parts or any(".." in p for p in parts):
+                    raise PipelineError(f"source #{idx} (azure_blob): invalid az:// URI")
+            elif uri.startswith("https://"):
+                validate_public_https_url(uri, resolve_dns=False)
+                if "sig=" not in urllib.parse.urlsplit(uri).query:
+                    raise PipelineError(f"source #{idx} (azure_blob): HTTPS Azure Blob URI must include a SAS signature (`sig=`)")
+            else:
+                raise PipelineError(f"source #{idx} (azure_blob): uri must start with 'az://' (operator/local) or an HTTPS SAS URL")
             clean["uri"] = uri
             clean["prefix"] = str(item.get("prefix") or "").strip().strip("/")[:240]
             clean["max_records"] = max(1, min(2000, int(item.get("max_records") or 500)))
@@ -839,7 +871,13 @@ def get_pipeline(pipeline_id: str, *, caller_username: str | None) -> dict[str, 
     raise NotFound(f"no pipeline {pid!r}")
 
 
-def save_pipeline(owner: str, payload: dict[str, Any]) -> dict[str, Any]:
+def save_pipeline(
+    owner: str,
+    payload: dict[str, Any],
+    *,
+    allow_local_files: bool = False,
+    allow_managed_identity: bool = False,
+) -> dict[str, Any]:
     """Create or update a pipeline owned by `owner`."""
     if not owner:
         raise PermissionError("log in first")
@@ -875,7 +913,12 @@ def save_pipeline(owner: str, payload: dict[str, Any]) -> dict[str, Any]:
         raw_sources = tpl["sources"]
     elif raw_sources is None and prev is not None:
         raw_sources = prev.get("sources") or []
-    sources = normalise_sources(raw_sources, default_rights=licence_id)
+    sources = normalise_sources(
+        raw_sources,
+        default_rights=licence_id,
+        allow_local_files=allow_local_files,
+        allow_managed_identity=allow_managed_identity,
+    )
 
     visibility = str(payload.get("visibility") or (prev["visibility"] if prev else "private")).strip().lower()
     if visibility not in ("private", "shared"):
@@ -898,7 +941,9 @@ def save_pipeline(owner: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise PipelineError(f"choose at least one target shard size ({', '.join(SIZE_TOKENISERS)})")
 
     custom_hf_uri = validate_custom_hf_uri(
-        payload.get("custom_hf_uri") if "custom_hf_uri" in payload else (prev.get("custom_hf_uri") if prev else None)
+        payload.get("custom_hf_uri") if "custom_hf_uri" in payload else (prev.get("custom_hf_uri") if prev else None),
+        allow_local_files=allow_local_files,
+        allow_managed_identity=allow_managed_identity,
     )
 
     pid = prev["pipeline_id"] if prev else _ulid()
@@ -1215,21 +1260,32 @@ def _extract_uploaded_text(filename: str, raw: str) -> str:
 
 
 def _http_get_bytes(url: str, *, timeout: int = 45, max_bytes: int = MAX_HTTP_BYTES) -> bytes:
-    validate_public_https_url(url, resolve_dns=True)
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    ctx = _ssl_ctx()
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            buf = resp.read(262_144)
-            if not buf:
-                break
-            total += len(buf)
-            if total > max_bytes:
-                raise PipelineError(f"response from {url[:80]} exceeded {max_bytes:,} bytes ceiling")
-            chunks.append(buf)
-        return b"".join(chunks)
+    max_redirects = 3
+    current_url = url
+    with httpx.Client(follow_redirects=False, timeout=timeout, headers={"User-Agent": UA}) as client:
+        for hop in range(max_redirects + 1):
+            validate_public_https_url(current_url, resolve_dns=True)
+            with client.stream("GET", current_url) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    if hop >= max_redirects:
+                        raise PipelineError(f"too many redirects fetching {url[:80]}")
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise PipelineError(f"redirect without Location header from {current_url[:80]}")
+                    current_url = urllib.parse.urljoin(current_url, location)
+                    continue
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for buf in resp.iter_bytes(chunk_size=262_144):
+                    if not buf:
+                        continue
+                    total += len(buf)
+                    if total > max_bytes:
+                        raise PipelineError(f"response from {url[:80]} exceeded {max_bytes:,} bytes ceiling")
+                    chunks.append(buf)
+                return b"".join(chunks)
+    raise PipelineError(f"too many redirects fetching {url[:80]}")
 
 
 def _fetch_openfda(src: dict[str, Any]) -> list[str]:
@@ -1430,28 +1486,58 @@ def _fetch_media_upload(owner: str, pipeline_id: str, src: dict[str, Any]) -> li
     return samples
 
 
-def _fetch_azure_blob(src: dict[str, Any], stage_dir: Path) -> tuple[list[str], list[dict[str, Any]]]:
+def _fetch_azure_blob(
+    src: dict[str, Any],
+    stage_dir: Path,
+    *,
+    allow_local_files: bool = False,
+    allow_managed_identity: bool = False,
+) -> tuple[list[str], list[dict[str, Any]]]:
     """Pull text documents or canonical multimodal bundles from an Azure Blob Storage container (`az://...`)."""
     from nothingup.kernel import object_store
 
     uri = str(src.get("uri") or "").strip()
-    if not uri.startswith(("az://", "file://")):
-        raise PipelineError("azure_blob connector requires `uri` starting with `az://` (or `file://` for local tests)")
-    store_obj = object_store.open_store(uri)
+    sas_url = str(src.get("sas_url") or "").strip() or None
+    if uri.startswith("file://"):
+        if not allow_local_files:
+            raise PipelineError("file:// URIs are not allowed in content pipelines")
+        store_obj = object_store.open_store(uri)
+    elif uri.startswith("az://"):
+        if sas_url:
+            validate_public_https_url(sas_url, resolve_dns=True)
+            store_obj = object_store.AzureBlobObjectStore(uri, sas_url=sas_url)
+        elif allow_managed_identity:
+            store_obj = object_store.open_store(uri)
+        else:
+            raise PipelineError("az:// Managed Identity access requires operator privileges or an HTTPS SAS URL")
+    elif uri.startswith("https://"):
+        validate_public_https_url(uri, resolve_dns=True)
+        if "sig=" not in urllib.parse.urlsplit(uri).query:
+            raise PipelineError("HTTPS Azure Blob URI must include a SAS signature (`sig=`)")
+        store_obj = object_store.AzureBlobObjectStore(uri, sas_url=uri)
+    else:
+        raise PipelineError("azure_blob connector requires `uri` starting with `az://` or an HTTPS SAS URL")
     if store_obj is None:
         raise PipelineError(f"could not open Azure Blob store: {uri}")
     prefix = str(src.get("prefix") or "").strip().strip("/")
     limit = min(500, int(src.get("max_records") or 500))
     keys = store_obj.list_prefix(prefix)
     stage_dir.mkdir(parents=True, exist_ok=True)
+    stage_root = stage_dir.resolve()
     text_docs: list[str] = []
     mm_samples: list[dict[str, Any]] = []
+
+    def _safe_dest(rel_key: str) -> Path:
+        cand = (stage_dir / rel_key).resolve()
+        if cand != stage_root and stage_root not in cand.parents:
+            raise PipelineError(f"unsafe blob path traversal: {rel_key!r}")
+        return cand
 
     # First stage any media blobs referenced by canonical.jsonl
     for key in keys:
         if "/media/" in f"/{key}" or key.startswith("media/"):
             rel = key[len(prefix) + 1 :] if prefix and key.startswith(prefix + "/") else key
-            dest = stage_dir / rel
+            dest = _safe_dest(rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
             store_obj.download_file(key, dest)
 
@@ -1460,7 +1546,7 @@ def _fetch_azure_blob(src: dict[str, Any], stage_dir: Path) -> tuple[list[str], 
         if not low.endswith((".jsonl", ".txt", ".md")):
             continue
         rel = key[len(prefix) + 1 :] if prefix and key.startswith(prefix + "/") else key
-        dest = stage_dir / rel
+        dest = _safe_dest(rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
         store_obj.download_file(key, dest)
         body = dest.read_text(encoding="utf-8", errors="replace")
@@ -1646,6 +1732,8 @@ def run_pipeline(
     *,
     hf_token: str | None = None,
     fetcher_override: Any = None,
+    allow_local_files: bool = False,
+    allow_managed_identity: bool = False,
 ) -> dict[str, Any]:
     """Execute `fetch -> scrub -> volume write -> tokenise -> shard_bucket.push` synchronously."""
     from nothingup.viable.s1_operations import shard_bucket
@@ -1653,6 +1741,11 @@ def run_pipeline(
     rec = get_pipeline(pipeline_id, caller_username=owner)
     if rec["owner_username"] != owner:
         raise NotFound(f"no pipeline {pipeline_id!r}")
+    validated_custom_uri = validate_custom_hf_uri(
+        rec.get("custom_hf_uri"),
+        allow_local_files=allow_local_files,
+        allow_managed_identity=allow_managed_identity,
+    )
     sources = list(rec.get("sources") or [])
     if not sources:
         raise PipelineError("add at least one source connector or uploaded file before running the pipeline")
@@ -1718,7 +1811,12 @@ def run_pipeline(
                 ]
             elif kind == "azure_blob":
                 az_stage = _pipeline_dir(owner, pipeline_id) / "azure_stage"
-                docs, az_mm = _fetch_azure_blob(src, az_stage)
+                docs, az_mm = _fetch_azure_blob(
+                    src,
+                    az_stage,
+                    allow_local_files=allow_local_files,
+                    allow_managed_identity=allow_managed_identity,
+                )
                 gathered_mm_samples.extend(az_mm)
                 for row in az_mm:
                     txt_joined = " ".join(
@@ -1809,8 +1907,16 @@ def run_pipeline(
             )
 
         azure_canonical_push: dict[str, Any] | None = None
-        base_store_uri_preview = (rec.get("custom_hf_uri") or shard_bucket.store_uri() or "").strip().rstrip("/")
-        if gathered_mm_samples and base_store_uri_preview.startswith(("az://", "file://")):
+        safe_custom_uri = validate_custom_hf_uri(
+            validated_custom_uri,
+            allow_local_files=allow_local_files,
+            allow_managed_identity=allow_managed_identity,
+        )
+        base_store_uri_preview = (safe_custom_uri or shard_bucket.store_uri() or "").strip().rstrip("/")
+        if gathered_mm_samples and (
+            base_store_uri_preview.startswith("az://")
+            or (base_store_uri_preview.startswith("file://") and allow_local_files)
+        ):
             azure_canonical_push = push_canonical_bundle_to_store(
                 canonical_dir,
                 base_store_uri_preview,
@@ -1831,7 +1937,7 @@ def run_pipeline(
         manifests_out: dict[str, Any] = {}
         total_chunks_pushed = 0
 
-        base_store_uri = (rec.get("custom_hf_uri") or shard_bucket.store_uri() or "").strip().rstrip("/")
+        base_store_uri = (safe_custom_uri or shard_bucket.store_uri() or "").strip().rstrip("/")
         clean_token = (hf_token or "").strip() or None
 
         pushed_by_tok: dict[str, dict[str, Any]] = {}
@@ -1929,11 +2035,18 @@ def start_pipeline_background(
     pipeline_id: str,
     *,
     hf_token: str | None = None,
+    allow_local_files: bool = False,
+    allow_managed_identity: bool = False,
 ) -> dict[str, Any]:
     """Validate and launch `run_pipeline` in a daemon worker thread so HTTP returns immediately with status `running`."""
     rec = get_pipeline(pipeline_id, caller_username=owner)
     if rec["owner_username"] != owner:
         raise NotFound(f"no pipeline {pipeline_id!r}")
+    validate_custom_hf_uri(
+        rec.get("custom_hf_uri"),
+        allow_local_files=allow_local_files,
+        allow_managed_identity=allow_managed_identity,
+    )
     if not rec.get("sources"):
         raise PipelineError("add at least one source connector or uploaded file before running the pipeline")
 
@@ -1948,7 +2061,13 @@ def start_pipeline_background(
 
     def _worker() -> None:
         try:
-            run_pipeline(owner, pipeline_id, hf_token=hf_token)
+            run_pipeline(
+                owner,
+                pipeline_id,
+                hf_token=hf_token,
+                allow_local_files=allow_local_files,
+                allow_managed_identity=allow_managed_identity,
+            )
         except Exception:  # noqa: BLE001
             pass
 

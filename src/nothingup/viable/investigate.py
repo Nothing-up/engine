@@ -80,15 +80,13 @@ def load(name: str) -> dict:
 
 
 def check(spec: dict, name: str | None = None) -> list[str]:
-    from nothingup.viable import fleet
-
     out = []
     if spec.get("kind") != "investigation":
         out.append("kind must be 'investigation'")
     if name is not None and spec.get("name") != name:
         out.append(f"name {spec.get('name')!r} does not match its file {name!r}")
-    if spec.get("expedition") not in fleet.EXPEDITIONS:
-        out.append(f"expedition {spec.get('expedition')!r} is not in fleet.EXPEDITIONS")
+    if not isinstance(spec.get("expedition"), str) or not spec["expedition"].strip():
+        out.append(f"expedition {spec.get('expedition')!r} must be a non-empty string")
     run = spec.get("run")
     if not (isinstance(run, list) and run and all(isinstance(x, str | int | float) for x in run)):
         out.append("run must be a list: a script or -m module, then its arguments")

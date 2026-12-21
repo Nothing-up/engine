@@ -600,10 +600,13 @@ def test_binary_zip_media_upload_and_azure_store_roundtrip(
     monkeypatch.setenv("NOTHINGUP_DATA", str(tmp_path / "data"))
     monkeypatch.delenv("NOTHINGUP_PG", raising=False)
 
-    # Azure Blob URI validation
-    assert content_pipelines.validate_custom_hf_uri("az://nothingup-data/multimodal") == "az://nothingup-data/multimodal"
+    # Azure Blob URI validation (requires allow_managed_identity=True for bare az:// destinations)
+    assert (
+        content_pipelines.validate_custom_hf_uri("az://nothingup-data/multimodal", allow_managed_identity=True)
+        == "az://nothingup-data/multimodal"
+    )
     with pytest.raises(content_pipelines.PipelineError):
-        content_pipelines.validate_custom_hf_uri("az://../escape")
+        content_pipelines.validate_custom_hf_uri("az://../escape", allow_managed_identity=True)
 
     # Declarative azure-blob pipeline.yaml
     az_yaml = """name: azure-vision-pack
@@ -694,10 +697,11 @@ sources:
     assert push_res["files_uploaded"] == 3  # canonical.jsonl + manifest.json + 1 PNG media asset
     assert (store_root / "pipelines/alice/zip-vision-test/canonical.jsonl").is_file()
 
-    # Pull back via _fetch_azure_blob
+    # Pull back via _fetch_azure_blob (explicit local file opt-in for unit test double)
     txt_back, mm_back = content_pipelines._fetch_azure_blob(
         {"uri": f"file://{store_root}", "prefix": "pipelines/alice/zip-vision-test"},
         tmp_path / "az_stage",
+        allow_local_files=True,
     )
     assert len(mm_back) == 1
     assert Path(mm_back[0]["messages"][0]["content"][0]["source_path"]).is_file()

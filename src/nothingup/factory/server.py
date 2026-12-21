@@ -115,6 +115,7 @@ def _configure_dash_router(*, local_mode: bool) -> None:
         q_fn=q_fn,
         body_limit=16 * 1024 * 1024,
         caller_fn=caller_fn,
+        local_mode=local_mode,
     )
 
 
@@ -149,6 +150,7 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             from nothingup.viable import api_keys
 
             auth_hdr = request.headers.get("authorization")
+            authed_via_key = False
             if api_keys.extract_bearer_api_key(auth_hdr):
                 try:
                     info = await asyncio.to_thread(
@@ -161,6 +163,11 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
                     return JSONResponse(status_code=403, content={"error": str(exc)})
                 if info is None:
                     return JSONResponse(status_code=401, content={"error": "API key is invalid or revoked"})
+                authed_via_key = True
+            if not authed_via_key and auth.needs_login(request.method, request.url.path):
+                who = await asyncio.to_thread(auth.request_user, request.headers.get("cookie"))
+                if not who:
+                    return JSONResponse(status_code=401, content={"error": "Authentication required."})
         return await call_next(request)
 
     # Register CORSMiddleware AFTER the auth middleware so Starlette runs CORS outermost:
@@ -224,10 +231,6 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
     def api_factory_capabilities() -> dict[str, Any]:
         return get_capabilities(local_mode=local_mode)
 
-    @app.get("/api/factory/hardware")
-    def api_factory_hardware() -> dict[str, Any]:
-        return probe_hardware()
-
     @app.get("/api/factory/schema")
     def api_factory_schema() -> dict[str, Any]:
         schema = _load_run_schema()
@@ -239,12 +242,6 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             "schema": schema,
             "templates": templates,
         }
-
-    @app.post("/api/factory/smoke")
-    async def api_factory_smoke(request: Request) -> dict[str, Any]:
-        body = await request.json() if await request.body() else {}
-        steps = int(body.get("steps", 20))
-        return await asyncio.to_thread(run_local_smoke, steps)
 
     @app.post("/api/factory/experiment/plan")
     async def api_factory_experiment_plan(request: Request) -> dict[str, Any]:
@@ -258,6 +255,8 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             arms=body.get("arms"),
         )
         if body.get("save"):
+            if not local_mode:
+                raise HTTPException(status_code=400, detail="Local experiment persistence is only available in local mode.")
             saved = local_desktop.save_local_job(
                 run_name=f"exp-{plan['ship']}-{plan['axis']}-{int(time.time())}",
                 kind="experiment-plan",
@@ -279,129 +278,144 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             "yaml": render_openshell_policy_yaml(model=model, posture=posture),
         }
 
-    @app.get("/api/factory/local/runs")
-    def api_factory_local_runs() -> dict[str, Any]:
-        return {"ok": True, "runs": local_desktop.list_local_jobs()}
+    # Local-only hardware probe, smoke runner, SQLite endpoints, and overrides
+    if local_mode:
+        @app.get("/api/factory/hardware")
+        def api_factory_hardware() -> dict[str, Any]:
+            return probe_hardware()
 
-    @app.get("/api/factory/local/pipelines")
-    def api_factory_local_pipelines() -> dict[str, Any]:
-        return {"ok": True, "pipelines": local_desktop.list_local_pipelines()}
-
-    @app.post("/api/factory/local/pipelines")
-    async def api_factory_local_pipelines_save(request: Request) -> dict[str, Any]:
-        body = await request.json()
-        yaml_text = str(body.get("yaml") or body.get("yaml_text") or "")
-        try:
-            parsed = pipeline_yaml.parse_pipeline_yaml(yaml_text)
-        except pipeline_yaml.PipelineYamlError as exc:
-            return {"ok": False, "error": str(exc), "field": exc.field}
-
-        slug = re.sub(r"[^a-z0-9-]+", "-", parsed["name"].lower()).strip("-") or "local-pack"
-        out_dir = local_desktop.default_desktop_db_path().parent / "datasets" / slug
-        docs = [f"Source `{s['label']}` ({s['kind']}, rights={s['rights']})" for s in parsed["sources"]]
-        canon = content_pipelines.write_canonical_jsonl(
-            out_dir,
-            docs,
-            licence_id=parsed["licence_id"],
-            posture=parsed["licence_posture"],
-            vertical=parsed["vertical"],
-            region=parsed["region"],
-        )
-        canonical_yaml = pipeline_yaml.pipeline_to_yaml(parsed)
-        saved = local_desktop.save_local_pipeline(
-            name=parsed["name"],
-            yaml_text=canonical_yaml,
-            canonical_sha256=canon["sha256"],
-        )
-        return {"ok": True, "pipeline": saved, "canonical": canon, "yaml": canonical_yaml}
-
-    @app.post("/api/factory/local/hf-finetune")
-    async def api_factory_local_hf_finetune(request: Request) -> dict[str, Any]:
-        body = await request.json()
-        repo_id = str(body.get("repo_id") or "").strip()
-        license_tag = str(body.get("license_tag") or "unknown").strip()
-        posture = str(body.get("posture") or "commercial").strip()
-        method = str(body.get("method") or "lora").strip()
-        corpus_text = str(body.get("corpus_text") or "Sample local fine-tune document.")
-        multimodal_samples = body.get("multimodal_samples")
-        modalities = body.get("modalities")
-        train_scope = body.get("train_scope")
-        execute = bool(body.get("execute", False))
-
-        if not repo_id:
-            return {"ok": False, "error": "repo_id is required."}
-
-        slug = re.sub(r"[^a-z0-9-]+", "-", f"{repo_id.split('/')[-1]}-{method}-{int(time.time())}".lower())
-        root = local_desktop.default_desktop_db_path().parent / "runs" / slug
-        canon_posture = "commercial_clean" if posture == "commercial" else "research"
-        if isinstance(multimodal_samples, list) and multimodal_samples:
+        @app.post("/api/factory/smoke")
+        async def api_factory_smoke(request: Request) -> dict[str, Any]:
+            body = await request.json() if await request.body() else {}
             try:
-                content_pipelines.write_canonical_multimodal_jsonl(
+                steps = int(body.get("steps", 20))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="steps must be an integer between 1 and 100.") from exc
+            if not (1 <= steps <= 100):
+                raise HTTPException(status_code=400, detail="steps must be between 1 and 100.")
+            return await asyncio.to_thread(run_local_smoke, steps)
+
+        @app.get("/api/factory/local/runs")
+        def api_factory_local_runs() -> dict[str, Any]:
+            return {"ok": True, "runs": local_desktop.list_local_jobs()}
+
+        @app.get("/api/factory/local/pipelines")
+        def api_factory_local_pipelines() -> dict[str, Any]:
+            return {"ok": True, "pipelines": local_desktop.list_local_pipelines()}
+
+        @app.post("/api/factory/local/pipelines")
+        async def api_factory_local_pipelines_save(request: Request) -> dict[str, Any]:
+            body = await request.json()
+            yaml_text = str(body.get("yaml") or body.get("yaml_text") or "")
+            try:
+                parsed = pipeline_yaml.parse_pipeline_yaml(yaml_text)
+            except pipeline_yaml.PipelineYamlError as exc:
+                return {"ok": False, "error": str(exc), "field": exc.field}
+
+            slug = re.sub(r"[^a-z0-9-]+", "-", parsed["name"].lower()).strip("-") or "local-pack"
+            out_dir = local_desktop.default_desktop_db_path().parent / "datasets" / slug
+            docs = [f"Source `{s['label']}` ({s['kind']}, rights={s['rights']})" for s in parsed["sources"]]
+            canon = content_pipelines.write_canonical_jsonl(
+                out_dir,
+                docs,
+                licence_id=parsed["licence_id"],
+                posture=parsed["licence_posture"],
+                vertical=parsed["vertical"],
+                region=parsed["region"],
+            )
+            canonical_yaml = pipeline_yaml.pipeline_to_yaml(parsed)
+            saved = local_desktop.save_local_pipeline(
+                name=parsed["name"],
+                yaml_text=canonical_yaml,
+                canonical_sha256=canon["sha256"],
+            )
+            return {"ok": True, "pipeline": saved, "canonical": canon, "yaml": canonical_yaml}
+
+        @app.post("/api/factory/local/hf-finetune")
+        async def api_factory_local_hf_finetune(request: Request) -> dict[str, Any]:
+            body = await request.json()
+            repo_id = str(body.get("repo_id") or "").strip()
+            license_tag = str(body.get("license_tag") or "unknown").strip()
+            posture = str(body.get("posture") or "commercial").strip()
+            method = str(body.get("method") or "lora").strip()
+            corpus_text = str(body.get("corpus_text") or "Sample local fine-tune document.")
+            multimodal_samples = body.get("multimodal_samples")
+            modalities = body.get("modalities")
+            train_scope = body.get("train_scope")
+            execute = bool(body.get("execute", False))
+
+            if not repo_id:
+                return {"ok": False, "error": "repo_id is required."}
+
+            slug = re.sub(r"[^a-z0-9-]+", "-", f"{repo_id.split('/')[-1]}-{method}-{int(time.time())}".lower())
+            root = local_desktop.default_desktop_db_path().parent / "runs" / slug
+            canon_posture = "commercial_clean" if posture == "commercial" else "research"
+            if isinstance(multimodal_samples, list) and multimodal_samples:
+                try:
+                    content_pipelines.write_canonical_multimodal_jsonl(
+                        root / "canon",
+                        multimodal_samples,
+                        licence_id="own",
+                        posture=canon_posture,
+                        vertical="other",
+                        region="LOCAL",
+                    )
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+            else:
+                docs = [p.strip() for p in corpus_text.split("\n\n") if p.strip()] or [corpus_text.strip() or "Sample text."]
+                content_pipelines.write_canonical_jsonl(
                     root / "canon",
-                    multimodal_samples,
+                    docs,
                     licence_id="own",
                     posture=canon_posture,
                     vertical="other",
                     region="LOCAL",
                 )
-            except ValueError as exc:
+            hf_base_cfg: dict[str, Any] = {
+                "repo_id": repo_id,
+                "license": license_tag,
+                "method": method,
+                "lora": {"rank": int(body.get("rank", 16)), "alpha": int(body.get("alpha", 32))},
+                "iters": int(body.get("iters", 60)),
+            }
+            if isinstance(modalities, list) and modalities:
+                hf_base_cfg["modalities"] = [str(m).strip().lower() for m in modalities if str(m).strip()]
+            if isinstance(train_scope, str) and train_scope.strip():
+                hf_base_cfg["train_scope"] = train_scope.strip().lower()
+            spec = {
+                "name": slug,
+                "licence": posture,
+                "hf_base": hf_base_cfg,
+            }
+            requested_backend = str(body.get("backend") or "").strip().lower()
+            backend = requested_backend if requested_backend in ("mlx", "torch") else ("mlx" if sys.platform == "darwin" else "torch")
+            try:
+                plan = finetune_hf.build_hf_finetune_plan(
+                    spec,
+                    canonical_jsonl=root / "canon" / "canonical.jsonl",
+                    work_dir=root,
+                    backend=backend,
+                )
+            except finetune_hf.HfFineTuneError as exc:
                 return {"ok": False, "error": str(exc)}
-        else:
-            docs = [p.strip() for p in corpus_text.split("\n\n") if p.strip()] or [corpus_text.strip() or "Sample text."]
-            content_pipelines.write_canonical_jsonl(
-                root / "canon",
-                docs,
-                licence_id="own",
-                posture=canon_posture,
-                vertical="other",
-                region="LOCAL",
-            )
-        hf_base_cfg: dict[str, Any] = {
-            "repo_id": repo_id,
-            "license": license_tag,
-            "method": method,
-            "lora": {"rank": int(body.get("rank", 16)), "alpha": int(body.get("alpha", 32))},
-            "iters": int(body.get("iters", 60)),
-        }
-        if isinstance(modalities, list) and modalities:
-            hf_base_cfg["modalities"] = [str(m).strip().lower() for m in modalities if str(m).strip()]
-        if isinstance(train_scope, str) and train_scope.strip():
-            hf_base_cfg["train_scope"] = train_scope.strip().lower()
-        spec = {
-            "name": slug,
-            "licence": posture,
-            "hf_base": hf_base_cfg,
-        }
-        requested_backend = str(body.get("backend") or "").strip().lower()
-        backend = requested_backend if requested_backend in ("mlx", "torch") else ("mlx" if sys.platform == "darwin" else "torch")
-        try:
-            plan = finetune_hf.build_hf_finetune_plan(
-                spec,
-                canonical_jsonl=root / "canon" / "canonical.jsonl",
-                work_dir=root,
-                backend=backend,
-            )
-        except finetune_hf.HfFineTuneError as exc:
-            return {"ok": False, "error": str(exc)}
 
-        res = await asyncio.to_thread(finetune_hf.execute_hf_finetune, plan, dry_run=not execute)
-        saved = local_desktop.save_local_job(
-            run_name=slug,
-            kind="hf-finetune",
-            spec=spec,
-            status="prepared" if not execute else ("completed" if res.get("ok") else "failed"),
-            passport=plan.passport,
-        )
-        return {
-            "ok": bool(res.get("ok")),
-            "job": saved,
-            "command": plan.command,
-            "passport": plan.passport,
-            "result": res,
-        }
+            res = await asyncio.to_thread(finetune_hf.execute_hf_finetune, plan, dry_run=not execute)
+            saved = local_desktop.save_local_job(
+                run_name=slug,
+                kind="hf-finetune",
+                spec=spec,
+                status="prepared" if not execute else ("completed" if res.get("ok") else "failed"),
+                passport=plan.passport,
+            )
+            return {
+                "ok": bool(res.get("ok")),
+                "job": saved,
+                "command": plan.command,
+                "passport": plan.passport,
+                "result": res,
+            }
 
-    # In local mode, override `/api/factory/jobs` and `/api/factory/pipelines` to merge/serve SQLite cleanly
-    if local_mode:
         @app.get("/api/factory/jobs")
         def api_factory_jobs_local() -> dict[str, Any]:
             runs = local_desktop.list_local_jobs()

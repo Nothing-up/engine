@@ -8,7 +8,6 @@ from nothingup.kernel import step_mlx, train_common
 from nothingup.viable import (
     fleet,
     fleet_catalog,
-    fleet_expeditions,
     liberty_audit,
     liberty_machine,
     liberty_policy_checks,
@@ -49,7 +48,6 @@ def test_lr_at_cosine_wsd_and_wsd_slope():
 def test_split_viable_modules_reexport_symbols():
     assert fleet.STARS is fleet_catalog.STARS
     assert fleet.TRICKS is fleet_catalog.TRICKS
-    assert fleet.EXPEDITIONS is fleet_expeditions.EXPEDITIONS
     assert liberty_machine.Policy is liberty_policy_checks.Policy
     assert liberty_machine.audit is liberty_audit.audit
     assert lanes._run_loop is lane_daemon._run_loop

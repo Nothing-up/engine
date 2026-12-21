@@ -87,23 +87,27 @@ def all_runs() -> list[dict]:
 
 def runs_meta() -> list[dict]:
     """Every run's identity plus the few spec fields the dashboard filters by (preset, seed, sop, fitout,
-    batch_tokens, first eval set), extracted in SQL: 21 endpoints used to read every run and its whole `spec_json` text
-    to learn one of these (24 November, audit #3). `spec_json` is carried too, for a caller that needs it in full."""
+    batch_tokens, first eval set), extracted in SQL via indexed columns and a single LATERAL JSONB cast.
+    Raw `spec_json` is omitted so callers never ship full spec blobs over the wire."""
 
     from nothingup.viable import store
 
     with store.session() as s:
         got = s.execute(
             text(
-                "select run_id, name, ship, status, started, finished, tokens_seen, wall_minutes, \"commit\", hardware,"
-                " yard_id, spec_json, corpus_sha, corpus_version,"
-                " case when spec_json ~ '^\\s*\\{' then spec_json::jsonb else '{}'::jsonb end -> 'model' ->> 'preset' as preset,"
-                " case when spec_json ~ '^\\s*\\{' then spec_json::jsonb else '{}'::jsonb end -> 'seed' as seed,"
-                " case when spec_json ~ '^\\s*\\{' then spec_json::jsonb else '{}'::jsonb end ->> 'sop' as sop,"
-                " case when spec_json ~ '^\\s*\\{' then spec_json::jsonb else '{}'::jsonb end ->> 'fitout' as fitout,"
-                " case when spec_json ~ '^\\s*\\{' then spec_json::jsonb else '{}'::jsonb end -> 'optim' ->> 'batch_tokens' as batch_tokens,"
-                " case when spec_json ~ '^\\s*\\{' then spec_json::jsonb else '{}'::jsonb end -> 'eval' -> 'sets' ->> 0 as first_set"
-                " from fleet.runs order by started"
+                "select r.run_id, r.name, r.ship, r.status, r.started, r.finished, r.tokens_seen, r.wall_minutes,"
+                ' r."commit", r.hardware, r.yard_id, r.corpus_sha, r.corpus_version,'
+                " coalesce(r.spec_preset, j.d -> 'model' ->> 'preset') as preset,"
+                " coalesce(to_jsonb(r.seed), j.d -> 'seed') as seed,"
+                " coalesce(r.spec_sop, j.d ->> 'sop') as sop,"
+                " j.d ->> 'fitout' as fitout,"
+                " j.d -> 'optim' ->> 'batch_tokens' as batch_tokens,"
+                " j.d -> 'eval' -> 'sets' ->> 0 as first_set"
+                " from fleet.runs r"
+                " cross join lateral ("
+                "   select coalesce(r.spec, case when r.spec_json ~ '^\\s*\\{' then r.spec_json::jsonb else '{}'::jsonb end) as d"
+                " ) j"
+                " order by r.started"
             )
         ).mappings()
         out = []

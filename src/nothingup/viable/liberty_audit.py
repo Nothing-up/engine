@@ -169,64 +169,18 @@ def helm() -> dict | None:
 
 
 def _compute_expedition_states() -> dict[str, str]:
-    """The six-state value from the helm and the queue (not the declared status): 'at sea' (its voyage
-    holds the helm: at most one), 'under way' (voyages queued), and otherwise its declared state:
-    'home' (done), 'in port' (planned), 'paused', or 'awaiting orders' (declared running with nothing at
-    sea and nothing queued: stalled, or finished and not yet closed). Computed in memory now the
-    expedition tables are retired."""
-
-    from nothingup.viable import fleet
-
-    h = helm()
-    sea = None
-    if h and h.get("kind") == "voyage":
-        sea = fleet.expedition_of_label(h["name"], _label_of(h["name"]))
-    elif h is None:  # a voyage launched before the helm existed
-        from nothingup.viable.ledger import reader
-
-        for r in reader().query("select run_id, name, ship from runs where status='running'"):
-            if _sailing_without_helm(r["name"]):
-                sea = fleet.expedition_of_run(r)
-    from nothingup.viable.s2_coordination import queue_read
-    from nothingup.viable.s2_coordination import specs as spec_io
-
-    under = set()
-    for ln in queue_read.pending():  # the store's queue (11 November), not the specs/queue.txt export
-        _lane, body, _fill = spec_io.strip_queue_prefixes(ln)
-        if body.startswith("cmd:"):
-            # an investigation queued beside the voyages names its expedition outright (thorp/viable/investigate.py)
-            from nothingup.viable import investigate
-
-            inv = investigate.of_line(body)
-            if inv:
-                under.add(inv["expedition"])
-            continue
-        if body and not body.startswith(("#", "wait:", "hold:")):
-            spec = spec_io.load_spec(body)
-            if spec:
-                under.add(fleet.expedition_of_spec(spec))
-    out = {}
-    for k, e in fleet.EXPEDITIONS.items():
-        out[k] = (
-            "at sea"
-            if k == sea
-            else "under way"
-            if k in under
-            else {"done": "home", "planned": "in port", "paused": "paused"}.get(
-                e.status, "awaiting orders"
-            )
-        )
-    return out
+    """Expeditions are retired; returns an empty mapping for backwards-compatible S1 audit payloads."""
+    return {}
 
 
 def refresh_expedition_states() -> dict[str, str]:
-    """Compute the states from the helm and queue (kept in memory now the expedition tables are retired)."""
-    return _compute_expedition_states()
+    """Expeditions are retired; returns an empty mapping."""
+    return {}
 
 
 def expedition_states() -> dict[str, str]:
-    """The current states, computed from the helm and queue."""
-    return _compute_expedition_states()
+    """Expeditions are retired; returns an empty mapping."""
+    return {}
 
 
 def _sailing_without_helm(name: str) -> bool:

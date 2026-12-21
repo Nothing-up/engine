@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from nothingup.app.dash.routes._router import caller
+from nothingup.app.dash.routes._router import caller, is_local_mode
 
 # ---------------------------------------------------------------- User Content & HF Shard Pipelines
 
@@ -30,6 +30,15 @@ def api_factory_pipelines() -> dict[str, Any]:
     return {**listed, "username": who, "login": False}
 
 
+def _pipeline_privileges(who: str) -> tuple[bool, bool]:
+    """Return `(allow_local_files, allow_managed_identity)` for the caller."""
+    if is_local_mode():
+        return True, True
+    from nothingup.app.dash import auth
+
+    return False, bool(auth.is_operator(who))
+
+
 def post_factory_pipelines_save(body: dict[str, Any]) -> dict[str, Any]:
     """Create or update a user-owned content pipeline."""
     from nothingup.viable import content_pipelines
@@ -37,8 +46,14 @@ def post_factory_pipelines_save(body: dict[str, Any]) -> dict[str, Any]:
     who = caller()
     if not who:
         return {"ok": False, "error": "log in first", "login": True}
+    allow_local, allow_mi = _pipeline_privileges(who)
     try:
-        pipeline = content_pipelines.save_pipeline(who, body or {})
+        pipeline = content_pipelines.save_pipeline(
+            who,
+            body or {},
+            allow_local_files=allow_local,
+            allow_managed_identity=allow_mi,
+        )
         return {"ok": True, "pipeline": pipeline}
     except (content_pipelines.PipelineError, content_pipelines.NotFound, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -82,11 +97,24 @@ def post_factory_pipelines_run(body: dict[str, Any]) -> dict[str, Any]:
     pid = str((body or {}).get("pipeline_id") or "").strip()
     hf_token = str((body or {}).get("hf_token") or "").strip() or None
     sync_mode = bool((body or {}).get("sync"))
+    allow_local, allow_mi = _pipeline_privileges(who)
     try:
         if sync_mode:
-            pipeline = content_pipelines.run_pipeline(who, pid, hf_token=hf_token)
+            pipeline = content_pipelines.run_pipeline(
+                who,
+                pid,
+                hf_token=hf_token,
+                allow_local_files=allow_local,
+                allow_managed_identity=allow_mi,
+            )
         else:
-            pipeline = content_pipelines.start_pipeline_background(who, pid, hf_token=hf_token)
+            pipeline = content_pipelines.start_pipeline_background(
+                who,
+                pid,
+                hf_token=hf_token,
+                allow_local_files=allow_local,
+                allow_managed_identity=allow_mi,
+            )
         return {"ok": True, "pipeline": pipeline}
     except (content_pipelines.PipelineError, content_pipelines.NotFound, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}

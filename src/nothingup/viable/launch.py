@@ -37,7 +37,6 @@ from typing import Any
 from nothingup.kernel import paths
 from nothingup.kernel.errors import NotFound
 from nothingup.kernel.models import registry
-from nothingup.viable import fleet
 
 VERSION = "0.1"
 NAME = "Nothing Up"
@@ -696,15 +695,67 @@ def current_values(detail: Callable[[dict], dict]) -> dict[str, dict[str, str | 
     return charter_values(details)
 
 
+_STATUS_CTX: dict = {"at": 0.0, "seats": set(), "queued": set()}
+
+
+def _seats() -> set[str]:
+    """Run names holding a Mac helm seat now (S2)."""
+    try:
+        from nothingup.viable import liberty_machine, store
+        from nothingup.viable.records import Lane
+
+        with store.session() as s:
+            row = s.get(Lane, "mac")
+            n = (row.seats if row else 1) or 1
+        return {str(h.get("name")) for h in liberty_machine.helms(n) if h.get("name")}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _queued() -> set[str]:
+    """Voyage names currently in the standing queue."""
+    import yaml
+
+    from nothingup.viable import store
+    from nothingup.viable.s2_coordination import queue_read
+
+    out: set[str] = set()
+    try:
+        pending = queue_read.pending()
+    except store.StoreDown:
+        return out
+    for ln in pending:
+        ln = ln.strip()
+        if not ln or ln.startswith(("#", "cmd:")):
+            continue
+        p = paths.resolve(f"specs/{ln}.yaml")
+        if not p.exists():
+            continue
+        try:
+            spec = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            continue
+        if spec.get("name"):
+            out.add(str(spec["name"]))
+    return out
+
+
+def _status_ctx() -> tuple[set[str], set[str]]:
+    import time
+
+    now = time.time()
+    if now - _STATUS_CTX["at"] > 10.0:
+        _STATUS_CTX.update(at=now, seats=_seats(), queued=_queued())
+    return _STATUS_CTX["seats"], _STATUS_CTX["queued"]
+
+
 def payload(detail: Callable[[dict], dict]) -> dict:
     """The one expedition: its phases, its fleet, its charter and every goal's part in it."""
-    from nothingup.viable import expeditions as voyages
-
     specs = _specs()
     draft, versions = _draft()
     frozen = False  # VERSION (0.1) was never an SOP version, and the register that would have said so is deleted (17 November)
     runs = _runs()
-    seats, queued = voyages._status_ctx()
+    seats, queued = _status_ctx()
     wall = _wall()
     goals, store_up = _goals()
     by_id = {g["goal_id"]: g for g in goals}
@@ -764,8 +815,8 @@ def payload(detail: Callable[[dict], dict]) -> dict:
     cells = [s[v] for s in ships for v in ("base", "instruct") if s[v]["ship"]]
     home = sum(1 for c in cells if c["state"] == "home")
 
-    # ---- every goal's part
-    open_keys = {k for k, e in fleet.EXPEDITIONS.items() if e.status != "done"}
+    # ---- every goal's part (static expedition catalog retired)
+    open_keys: set[str] = set()
     decides_of: dict[str, list[str]] = {}
     for p in PARAMS.values():
         for g in p.goals:
@@ -786,7 +837,7 @@ def payload(detail: Callable[[dict], dict]) -> dict:
 
     # ---- the preparations: what each decides and how much of it still stands in the launch's way
     preps: dict[str, dict] = {}
-    for k in fleet.EXPEDITIONS:
+    for k in sorted({x["expedition"] for x in parts if x.get("expedition")}):
         mine = [x for x in parts if x["expedition"] == k]
         if not mine:
             continue

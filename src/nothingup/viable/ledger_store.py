@@ -328,26 +328,48 @@ def tables() -> list:
 # and, in the dual-write phase, the recorder)
 
 
-def _bind_launch(s, row: dict) -> None:
-    """Carry the launch's own binding on the upsert. `fleet.create_launch_row` has already written the run's row, but
-    Postgres checks the proposed INSERT row against runs_new_launch_required BEFORE it looks for the conflict, so a
-    fold that leaves these columns NULL is refused even though the stored row has them all."""
+def _bind_launch(s, row: dict) -> tuple[bool, bool]:
+    """Carry the launch's own binding on the upsert and report `(exists, spec_unchanged)`.
+
+    `fleet.create_launch_row` has already written the run's row, but Postgres checks the proposed INSERT row
+    against runs_new_launch_required BEFORE it looks for the conflict, so a fold that leaves these columns NULL
+    is refused even though the stored row has them all. Returning whether the row already existed with the same
+    `spec_sha` lets heartbeat updates skip redundant `_bind_ship_base`/`_bind_stages`/`_bind_documents` savepoints."""
     if not row.get("run_id"):
-        return
+        return False, False
     got = s.execute(
-        select(Run.charter_key, Run.charter_version, Run.charter_stage, Run.launch_id).where(
-            Run.run_id == row["run_id"], Run.launch_id.is_not(None)
-        )
+        select(
+            Run.charter_key,
+            Run.charter_version,
+            Run.charter_stage,
+            Run.launch_id,
+            Run.spec_sha,
+            Run.spec_json.is_not(None),
+        ).where(Run.run_id == row["run_id"])
     ).first()
-    if got:
-        row["charter_key"], row["charter_version"], row["charter_stage"], row["launch_id"] = got
+    if not got:
+        return False, False
+    charter_key, charter_version, charter_stage, launch_id, existing_spec_sha, has_spec_json = got
+    if launch_id is not None:
+        row["charter_key"], row["charter_version"], row["charter_stage"], row["launch_id"] = (
+            charter_key,
+            charter_version,
+            charter_stage,
+            launch_id,
+        )
+    incoming_spec_json = row.get("spec_json")
+    incoming_spec_sha = row.get("spec_sha")
+    spec_unchanged = not incoming_spec_json or (
+        bool(has_spec_json) and bool(incoming_spec_sha) and incoming_spec_sha == existing_spec_sha
+    )
+    return True, spec_unchanged
 
 
 def put_run(s, row: dict) -> None:
     """Upsert a runs row: a later call fills only the columns it carries (as SQLite's coalesce-on-conflict)."""
     row = {k: row.get(k) for k in (*RUN_COLUMNS, "ship_base_id", "licence_track")}
-    _bind_launch(s, row)
     row["spec_sha"] = row.get("spec_sha") or row.get("run_id")
+    existed, spec_unchanged = _bind_launch(s, row)
     if not row.get("yard_id"):
         try:
             from nothingup.viable import yard
@@ -364,15 +386,39 @@ def put_run(s, row: dict) -> None:
         )
     )
     _bind_charter(s, row)
+    if existed and spec_unchanged and not row.get("ship_base_id") and not row.get("licence_track"):
+        return
     _bind_ship_base(s, row)
     _bind_stages(s, row)
     _bind_documents(s, row)
 
 
+_TABLE_EXISTS_CACHE: set[tuple[int, str]] = set()
+
+
+def reset_table_cache() -> None:
+    """Clear the cached `to_regclass` table-existence checks (for tests or after schema switches)."""
+    _TABLE_EXISTS_CACHE.clear()
+
+
 def _table(s, name: str) -> bool:
-    """Whether the store has this table (a database the 1 December migration has not reached yet still writes runs)."""
+    """Whether the store has this table (a database the 1 December migration has not reached yet still writes runs).
+
+    Positive results (`True`) are process-cached per `(id(engine), name)` to avoid repeating `to_regclass` round-trips
+    on every `put_run()` heartbeat while still picking up newly created tables."""
+    bind_key: int | None = None
     try:
-        return bool(s.scalar(text(f"select to_regclass('{name}') is not null")))
+        get_bind = getattr(s, "get_bind", None)
+        bind = get_bind() if callable(get_bind) else None
+        if bind is not None:
+            bind = getattr(bind, "engine", bind)
+            bind_key = id(bind)
+            if (bind_key, name) in _TABLE_EXISTS_CACHE:
+                return True
+        exists = bool(s.scalar(text("select to_regclass(:name) is not null"), {"name": name}))
+        if exists and bind_key is not None:
+            _TABLE_EXISTS_CACHE.add((bind_key, name))
+        return exists
     except Exception:  # noqa: BLE001 - a store that cannot answer keeps the old behaviour
         return False
 

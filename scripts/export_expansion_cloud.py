@@ -17,11 +17,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import queue
-import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -33,14 +30,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-if not os.environ.get("NOTHINGUP_DATA") and Path("/Volumes/Thorp/thorp-data").is_dir():
-    os.environ["NOTHINGUP_DATA"] = "/Volumes/Thorp/thorp-data"
-os.environ.setdefault("NOTHINGUP_LIBRARY_PRIVATE", "az://library-private")
-
 import nothingup.corpus  # noqa: E402, F401
 import nothingup.viable  # noqa: E402, F401
-from nothingup.corpus import library_cloud  # noqa: E402
+from nothingup.corpus import batch_gather, library_cloud  # noqa: E402
 from nothingup.kernel import paths  # noqa: E402
+from nothingup.viable import cloud_env  # noqa: E402
+
+cloud_env.default_data_dir()
+os.environ.setdefault("NOTHINGUP_LIBRARY_PRIVATE", cloud_env.DEFAULT_LIBRARY_PRIVATE_URI)
 
 # Smallest-first so quick sources go live immediately while the 8 large 500-volume sources stream next.
 EXPANSION_ORDER: tuple[str, ...] = (
@@ -67,117 +64,21 @@ EXPANSION_ORDER: tuple[str, ...] = (
     "common-pile-usgpo",
 )
 
-_LOG_LOCK = threading.Lock()
-
-
 def make_logger(log_path: Path):
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    def log(msg: str) -> None:
-        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-        with _LOG_LOCK:
-            print(line, flush=True)
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
-
-    return log
+    return cloud_env.make_script_logger("", log_path)
 
 
 def _ensure_pg_env(log) -> None:
-    if os.environ.get("NOTHINGUP_PG") or os.environ.get("THORP_PG"):
-        return
-    az = shutil.which("az")
-    if not az:
-        raise RuntimeError("NOTHINGUP_PG is unset and `az` CLI is not available.")
-    raw = subprocess.check_output(
-        [
-            az,
-            "containerapp",
-            "secret",
-            "show",
-            "-n",
-            "thorp-dash",
-            "-g",
-            "rg-nothingup-aue",
-            "--secret-name",
-            "thorp-pg",
-            "-o",
-            "json",
-        ],
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-    )
-    pg = json.loads(raw)["value"]
-    if not pg:
-        raise RuntimeError("Azure secret thorp-dash/thorp-pg was empty.")
-    os.environ["NOTHINGUP_PG"] = pg
-    log("Loaded NOTHINGUP_PG from Azure Container App secret (thorp-dash/thorp-pg).")
+    cloud_env.ensure_pg_env(log=log, required=True)
 
 
 def _ensure_azure_blob_env(log) -> None:
-    if os.environ.get("AZURE_STORAGE_CONNECTION_STRING") or os.environ.get("AZURE_STORAGE_ACCOUNT_URL"):
-        return
-    az = shutil.which("az")
-    if not az:
-        raise RuntimeError("AZURE_STORAGE_CONNECTION_STRING is unset and `az` CLI is not available.")
-    raw = subprocess.check_output(
-        [
-            az,
-            "storage",
-            "account",
-            "show-connection-string",
-            "-n",
-            "stnothinguplibrary",
-            "-g",
-            "rg-nothingup-aue",
-            "-o",
-            "json",
-        ],
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-    )
-    conn = json.loads(raw)["connectionString"]
-    if not conn:
-        raise RuntimeError("Azure storage connection string for stnothinguplibrary was empty.")
-    os.environ["AZURE_STORAGE_CONNECTION_STRING"] = conn
-    log("Loaded AZURE_STORAGE_CONNECTION_STRING from Azure storage account (stnothinguplibrary).")
+    cloud_env.ensure_library_private_env(log=log, required=True)
 
 
 def _verify_sources(keys: list[str], log) -> list[str]:
     """Spot-check one document per source straight from Azure Blob (`library_cloud.text` / `site_text`)."""
-    from sqlalchemy import text as sql
-
-    from nothingup.viable import store as pg_store
-
-    failures: list[str] = []
-    for key in keys:
-        with pg_store.session() as s:
-            row = s.execute(
-                sql(
-                    "select d.id, d.chars from library.documents d "
-                    "join library.text_index i on i.document_id = d.id and i.tier = 'private' "
-                    "where d.source = :src order by d.id limit 1"
-                ),
-                {"src": key},
-            ).mappings().first()
-        if not row:
-            log(f"[verify:{key}] FAIL: no row in library.text_index")
-            failures.append(key)
-            continue
-        doc_id = row["id"]
-        try:
-            body = library_cloud.site_text(doc_id)
-            rights = library_cloud.rights(doc_id)
-            if body is None or not body.strip():
-                log(f"[verify:{key}] FAIL: site_text({doc_id}) returned empty (rights={rights})")
-                failures.append(key)
-            else:
-                tag = "research-only" if (rights and rights.get("research_only")) else "commercial"
-                log(f"[verify:{key}] OK: {doc_id} ({len(body):,} chars, {tag})")
-        except Exception as e:  # noqa: BLE001
-            log(f"[verify:{key}] FAIL: {doc_id} raised {type(e).__name__}: {e}")
-            failures.append(key)
-    return failures
+    return batch_gather.verify_cloud_sources(keys, log=log)
 
 
 def main(argv: list[str] | None = None) -> int:

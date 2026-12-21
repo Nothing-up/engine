@@ -66,6 +66,11 @@ class RateLimitError(RuntimeError):
 # course and the public market; every one of these is a read of that material.
 PUBLIC_GET: frozenset[str] = frozenset(
     {
+        # health check and public factory descriptors
+        "/api/health",
+        "/api/factory/capabilities",
+        "/api/factory/schema",
+        "/api/flagship/claims",
         # the ship registry: what the Factory shows before anybody logs in (2 December)
         "/api/factory/ship-classes",
         "/api/factory/modes",
@@ -214,16 +219,18 @@ PUBLIC_GET: frozenset[str] = frozenset(
 # The reads whose address is dynamic: the decisions' slugs (the book is public), and the first run's own token-gated
 # state (on a fresh clone there is no login and no store to keep one in).
 PUBLIC_GET_PREFIXES: tuple[str, ...] = (
-    "/api/decisions/", "/api/onboard/",
+    "/api/decisions/", "/api/onboard/", "/api/charter-screen/",
     # the internet-facing member API (25 November): its GETs carry a bearer token and guard themselves, and the
     # routes answer only where thorp.mode is internet (a local dashboard 404s them)
     "/api/v1/",
 )
 
+_CHARTER_LIVE_STATUS_RE = re.compile(r"^/api/charter/[A-Za-z0-9_.-]+/live-status$")
+
 
 def is_public_get(path: str) -> bool:
     """True when a GET answers without the cookie: an exact `PUBLIC_GET` path, or one of `PUBLIC_GET_PREFIXES`."""
-    return path in PUBLIC_GET or path.startswith(PUBLIC_GET_PREFIXES)
+    return path in PUBLIC_GET or path.startswith(PUBLIC_GET_PREFIXES) or bool(_CHARTER_LIVE_STATUS_RE.match(path))
 
 
 # The POST addresses answered without the cookie (18 November, audit 2.1: the gate for a POST was an allow-list of
@@ -269,6 +276,8 @@ PUBLIC_POST: frozenset[str] = frozenset(
         "/api/universities/intake",
         "/api/governance/ballot",
         "/api/governance/vote",
+        # allowlisted public MCP CORS relay (rate-limited, SSRF-guarded)
+        "/api/mcp/public-proxy",
         # the training course on /new-here, which runs a small sum for the visitor
         "/api/workshop/compute",
         # the fleet's A2A card says this is where agents post (JSON-RPC). The path is open (a protocol endpoint, not a

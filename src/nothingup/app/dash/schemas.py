@@ -13,7 +13,7 @@ column now and then); a model without it is one where an extra key is a change w
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -866,3 +866,370 @@ class FleetLeaderboardResponse(BaseModel):
     scores: list[FleetLeaderboardEntry]
     standard: list[FleetStandardCheck] = []
     standard_readings: list[FleetStandardReading] = []
+
+
+# ---- Auth / Settings / Partner Route Models ----
+
+
+class EmailCodeRequest(BaseModel):
+    """POST /api/login/email/request body."""
+
+    email: str = ""
+    invite_token: str | None = None
+
+
+class EmailCodeVerifyRequest(BaseModel):
+    """POST /api/login/email/verify body."""
+
+    email: str = ""
+    code: str = ""
+    username: str | None = None
+    invite_token: str | None = None
+
+
+class PasskeyOptionsRequest(BaseModel):
+    """POST /api/login/passkey/options body."""
+
+    username: str | None = None
+
+
+class PasskeyVerifyRequest(BaseModel):
+    """POST /api/login/passkey/verify body."""
+
+    credential: dict[str, Any]
+
+
+class PasskeyRegisterVerifyRequest(BaseModel):
+    """POST /api/login/passkey/register/verify body."""
+
+    credential: dict[str, Any]
+    label: str = ""
+
+
+class PasskeyRegisterVerifyResponse(BaseModel):
+    """POST /api/login/passkey/register/verify response."""
+
+    passkey: dict[str, Any]
+
+
+class PasskeyDeleteRequest(BaseModel):
+    """POST /api/login/passkey/delete body."""
+
+    id: str
+
+
+class PasskeyDeleteResponse(BaseModel):
+    """POST /api/login/passkey/delete response."""
+
+    deleted: bool
+
+
+class PasskeySetupOptionsRequest(BaseModel):
+    """POST /api/login/passkey/setup/options body."""
+
+    username: str = "justin"
+
+
+class PasskeySetupVerifyRequest(BaseModel):
+    """POST /api/login/passkey/setup/verify body."""
+
+    credential: dict[str, Any]
+    username: str = "justin"
+    label: str = ""
+
+
+class PasskeySignupOptionsRequest(BaseModel):
+    """POST /api/login/passkey/signup/options body."""
+
+    username: str
+
+
+class PasskeySignupVerifyRequest(BaseModel):
+    """POST /api/login/passkey/signup/verify body."""
+
+    credential: dict[str, Any]
+    username: str
+    label: str = ""
+
+
+class PasskeyEnrollOptionsRequest(BaseModel):
+    """POST /api/login/passkey/enroll/options body."""
+
+    token: str
+
+
+class PasskeyEnrollVerifyRequest(BaseModel):
+    """POST /api/login/passkey/enroll/verify body."""
+
+    token: str
+    credential: dict[str, Any]
+    label: str = ""
+
+
+class PasskeyChallengeResponse(BaseModel):
+    """WebAuthn registration/authentication options payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+
+class ApiKeyCreateRequest(BaseModel):
+    """POST /api/settings/api-keys body."""
+
+    label: str = ""
+    scope: str = "full"
+
+
+class ApiKeyRevokeRequest(BaseModel):
+    """POST /api/settings/api-keys/revoke body."""
+
+    id: str
+
+
+class ApiKeyRevokeResponse(BaseModel):
+    """POST /api/settings/api-keys/revoke response."""
+
+    ok: bool = True
+
+
+class BillingProfileUpdateRequest(BaseModel):
+    """POST /api/settings/billing-profile body."""
+
+    country: str = ""
+    tax_id: str = ""
+
+
+class OrgInviteCreateRequest(BaseModel):
+    """POST /api/partner/orgs/{org_id}/invites body."""
+
+    email: str
+    role: str = "ops"
+
+
+class OrgMemberRoleRequest(BaseModel):
+    """POST /api/partner/orgs/{org_id}/members/role body."""
+
+    member_id: str
+    role: str
+
+
+class OrgMemberRemoveRequest(BaseModel):
+    """POST /api/partner/orgs/{org_id}/members/remove body."""
+
+    member_id: str
+
+
+# ---- Slurm Route Models ----
+
+
+class SlurmConfigPreviewRequest(BaseModel):
+    """POST /api/factory/slurm/config-preview body."""
+
+    operator: str = "Australian Compute Partner"
+    cluster_id: str = "au-dc-slurm-01"
+    facility: str = "Sovereign AI Hall"
+    city: str = "Melbourne"
+    state: str = "VIC"
+    node_range: str = "gpu-[001-032]"
+    production_partition: str = "production"
+    idle_partition: str = "nothingup-idle"
+    slurm_account: str = "nothingup"
+    gpu_model: str = "H100 SXM"
+    gpu_count: int = 8
+    grace_time_s: int = 90
+    container_runtime: str = "pyxis"
+    nem_region: str = "VIC1"
+    api_url: str = "https://nothingup.org"
+
+
+class SlurmConfigPreviewResponse(BaseModel):
+    """POST /api/factory/slurm/config-preview response."""
+
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+
+
+class SlurmClusterCreate(BaseModel):
+    """POST /api/factory/slurm/clusters body."""
+
+    cluster_id: str = ""
+    operator: str = ""
+    facility: str = ""
+    gpu_model: str = ""
+    gpu_count: int = 8
+    mode: str = "mode_b_bridge"
+    provider_id: str = "au-dc"
+    org_id: str | None = None
+    city: str = "Melbourne"
+    state: str = "VIC"
+    country: str = "AU"
+    login_host: str | None = None
+    ssh_port: int = 22
+    ssh_user: str = "nothingup"
+    ssh_key_path: str | None = None
+    rest_url: str | None = None
+    rest_api_version: str | None = None
+    rest_token_env: str | None = None
+    slurm_user: str = "nothingup"
+    partition: str = "nothingup-idle"
+    account: str = "nothingup"
+    qos: str | None = None
+    container_runtime: str = "pyxis"
+    container_image: str | None = None
+    vram_gb: int = 80
+    grace_time_s: int = 90
+    max_walltime_hours: float = 12.0
+    dph_aud: float = 0.0
+    dph_usd: float = 0.0
+    cooling: str = "direct_liquid"
+    pue: float | None = None
+    object_store_uri: str | None = None
+    nem_region: str | None = None
+    status: str = "online"
+
+
+class SlurmClusterResponse(BaseModel):
+    """POST /api/factory/slurm/clusters and bridge heartbeat response."""
+
+    ok: bool = True
+    cluster: dict[str, Any]
+
+
+class SlurmClusterListResponse(BaseModel):
+    """GET /api/factory/slurm/clusters response."""
+
+    ok: bool = True
+    clusters: list[dict[str, Any]] = []
+
+
+class SlurmProbeResponse(BaseModel):
+    """POST /api/factory/slurm/clusters/{cluster_id}/probe response."""
+
+    ok: bool = True
+    probe: dict[str, Any]
+
+
+class SlurmEnqueueRequest(BaseModel):
+    """POST /api/factory/slurm/enqueue body."""
+
+    spec: dict[str, Any]
+    cluster_id: str | None = None
+    owner: str | None = None
+    requested_gpus: int | None = None
+    gpu_model_filter: str | None = None
+
+
+class SlurmLeaseResponse(BaseModel):
+    """POST /api/factory/slurm/enqueue response."""
+
+    ok: bool = True
+    lease: dict[str, Any] | None = None
+
+
+class SlurmLeaseListResponse(BaseModel):
+    """GET /api/factory/slurm/leases response."""
+
+    ok: bool = True
+    leases: list[dict[str, Any]] = []
+
+
+class SlurmBridgeHeartbeatRequest(BaseModel):
+    """POST /api/factory/slurm/bridge/heartbeat body."""
+
+    cluster_id: str
+    gpus_idle: int = 0
+    gpus_active: int = 0
+    gpu_count: int | None = None
+    bridge_version: str | None = None
+    status: str | None = None
+
+
+class SlurmBridgeLeaseRequest(BaseModel):
+    """POST /api/factory/slurm/bridge/lease body."""
+
+    cluster_id: str
+    gpus_idle: int = 0
+    gpus_active: int = 0
+    gpu_count: int | None = None
+    bridge_version: str | None = None
+    work_root: str = "/scratch/nothingup"
+
+
+class SlurmBridgeLeaseResponse(BaseModel):
+    """POST /api/factory/slurm/bridge/lease response."""
+
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    lease: dict[str, Any] | None = None
+
+
+class SlurmBridgeReportRequest(BaseModel):
+    """POST /api/factory/slurm/bridge/report body."""
+
+    cluster_id: str
+    lease_id: str
+    status: str = ""
+    slurm_job_id: str | None = None
+    progress: dict[str, Any] | None = None
+    elapsed_seconds: float | None = None
+    gpu_hours: float | None = None
+    consumed_energy_joules: float | None = None
+    exit_code: int | str | None = None
+    error: str | None = None
+    requeue_on_preempt: bool = True
+
+
+class SlurmBridgeReportResponse(BaseModel):
+    """POST /api/factory/slurm/bridge/report response."""
+
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+
+
+# ---- Marketplace Route Models ----
+
+
+class MarketplaceOfferRequest(BaseModel):
+    """POST /api/marketplace/offer body."""
+
+    name: str = ""
+    contact: str = ""
+    hardware: str = ""
+    gpus: int | str | None = 1
+    availability: str = ""
+    location: str = ""
+    notes: str = ""
+
+
+class MarketplaceOfferResponse(BaseModel):
+    """POST /api/marketplace/offer response."""
+
+    ok: bool = True
+    id: int | str
+    offer: dict[str, Any]
+    notified: bool = False
+    notify_transport: str | None = None
+    receipt_sent: bool = False
+
+
+class MarketplaceOfferListResponse(BaseModel):
+    """GET /api/marketplace/offers response."""
+
+    ok: bool = True
+    offers: list[dict[str, Any]] = []
+
+
+class MarketplaceOfferStatusRequest(BaseModel):
+    """POST /api/marketplace/offers/status body."""
+
+    id: int | str
+    status: str
+
+
+class MarketplaceOfferStatusResponse(BaseModel):
+    """POST /api/marketplace/offers/status response."""
+
+    ok: bool = True
+    offer: dict[str, Any]

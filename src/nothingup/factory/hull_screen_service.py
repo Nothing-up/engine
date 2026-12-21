@@ -1051,15 +1051,63 @@ def api_factory_hull_screen_status(screen_id: str = "") -> dict[str, Any]:
 
     bench_by_hull = _bench_readings()
 
+    _SCREEN_METRIC_NAMES = (
+        "eval/hole-cards-unseen/bpb_mean",
+        "hole-cards-unseen/bpb_mean",
+        "ce_bpb/bpb_mean",
+        "eval/bpb",
+        "eval/hole-cards-au/bpb_mean",
+        "hole-cards-au/bpb_mean",
+        "eval/task-bpb/mean",
+        "task_bpb/mean",
+        "arc_easy/accuracy",
+        "arc_challenge/accuracy",
+        "niah/gain",
+        "niah/extrap/gain",
+        "niah/zero_shot_extrap",
+        "niah/extrap/4096/gain",
+        "niah/extrap/8192/gain",
+        "copying/gain_bpb",
+        "curiosity/r3_copy_gain",
+        "copying/exact",
+        "tokens_per_s",
+        "train/tokens_per_s",
+        "train/mfu",
+        "mfu",
+    )
+    manifest_rids = [str(a.get("run_id") or "") for a in (manifest.get("arms") or []) if a.get("run_id")]
+    batched_latest: dict[str, dict[str, dict[str, Any]]] = {}
+    batched_ok = False
+    if ledger_read.ledger_pg() and manifest_rids:
+        try:
+            for row in store.rows(
+                "select run_id, name, step, value, ts from fleet.metric_latest "
+                "where run_id = any(:rids) and name = any(:names)",
+                rids=manifest_rids,
+                names=list(_SCREEN_METRIC_NAMES),
+            ):
+                batched_latest.setdefault(str(row["run_id"]), {})[str(row["name"])] = row
+            batched_ok = True
+        except Exception:  # noqa: BLE001 - fall back to per-metric query on older/mock stores
+            batched_ok = False
+
     def _fresh_first(run_id: str, since: float | None, *names: str) -> float | None:
         """The latest reading of `names` from this hire's rows only (a restart must not show the last attempt's)."""
+        min_ts = float(since or 0.0)
+        if batched_ok:
+            rmap = batched_latest.get(run_id) or {}
+            for nm in names:
+                row = rmap.get(nm)
+                if row is not None and float(row.get("ts") or 0.0) >= min_ts:
+                    return float(row["value"])
+            return None
         for nm in names:
             try:
                 rs = store.rows(
                     f"select value from {_metrics_table()} where run_id=:r and name=:n and ts>=:t order by step desc limit 1",
                     r=run_id,
                     n=nm,
-                    t=float(since or 0.0),
+                    t=min_ts,
                 )
                 if rs:
                     return float(rs[0]["value"])
@@ -1068,6 +1116,13 @@ def api_factory_hull_screen_status(screen_id: str = "") -> dict[str, Any]:
         return None
 
     def _first_metric(run_id: str, *names: str) -> float | None:
+        if batched_ok:
+            rmap = batched_latest.get(run_id) or {}
+            for nm in names:
+                row = rmap.get(nm)
+                if row is not None and row.get("value") is not None:
+                    return float(row["value"])
+            return None
         for nm in names:
             v = _metric(run_id, nm)
             if v is not None:
@@ -1170,23 +1225,23 @@ def api_factory_hull_screen_status(screen_id: str = "") -> dict[str, Any]:
                     except (TypeError, ValueError):
                         pass
                     break
-                bpb_unseen = _fresh_first(rid, since, "eval/hole-cards-unseen/bpb_mean", "hole-cards-unseen/bpb_mean", "ce_bpb/bpb_mean", "eval/bpb")
-                bpb_au = _fresh_first(rid, since, "eval/hole-cards-au/bpb_mean", "hole-cards-au/bpb_mean")
-                task_bpb = _fresh_first(rid, since, "eval/task-bpb/mean", "task_bpb/mean")
-                arc_easy = _fresh_first(rid, since, "arc_easy/accuracy")
-                arc_chal = _fresh_first(rid, since, "arc_challenge/accuracy")
-                if arc_easy is not None and arc_chal is not None:
-                    arc_acc = round(0.5 * (arc_easy + arc_chal), 4)
-                else:
-                    arc_acc = arc_easy if arc_easy is not None else arc_chal
-                niah_gain = _fresh_first(rid, since, "niah/gain")
-                niah_extrap_gain = _fresh_first(rid, since, "niah/extrap/gain", "niah/zero_shot_extrap")
-                niah_extrap_4k = _fresh_first(rid, since, "niah/extrap/4096/gain")
-                niah_extrap_8k = _fresh_first(rid, since, "niah/extrap/8192/gain")
-                copy_gain_bpb = _fresh_first(rid, since, "copying/gain_bpb", "curiosity/r3_copy_gain")
-                copy_exact = _fresh_first(rid, since, "copying/exact")
-                tok_s = _first_metric(rid, "tokens_per_s", "train/tokens_per_s")
-                mfu = _first_metric(rid, "train/mfu", "mfu")
+            bpb_unseen = _fresh_first(rid, since, "eval/hole-cards-unseen/bpb_mean", "hole-cards-unseen/bpb_mean", "ce_bpb/bpb_mean", "eval/bpb")
+            bpb_au = _fresh_first(rid, since, "eval/hole-cards-au/bpb_mean", "hole-cards-au/bpb_mean")
+            task_bpb = _fresh_first(rid, since, "eval/task-bpb/mean", "task_bpb/mean")
+            arc_easy = _fresh_first(rid, since, "arc_easy/accuracy")
+            arc_chal = _fresh_first(rid, since, "arc_challenge/accuracy")
+            if arc_easy is not None and arc_chal is not None:
+                arc_acc = round(0.5 * (arc_easy + arc_chal), 4)
+            else:
+                arc_acc = arc_easy if arc_easy is not None else arc_chal
+            niah_gain = _fresh_first(rid, since, "niah/gain")
+            niah_extrap_gain = _fresh_first(rid, since, "niah/extrap/gain", "niah/zero_shot_extrap")
+            niah_extrap_4k = _fresh_first(rid, since, "niah/extrap/4096/gain")
+            niah_extrap_8k = _fresh_first(rid, since, "niah/extrap/8192/gain")
+            copy_gain_bpb = _fresh_first(rid, since, "copying/gain_bpb", "curiosity/r3_copy_gain")
+            copy_exact = _fresh_first(rid, since, "copying/exact")
+            tok_s = _first_metric(rid, "tokens_per_s", "train/tokens_per_s")
+            mfu = _first_metric(rid, "train/mfu", "mfu")
         except Exception:  # noqa: BLE001
             pass
 

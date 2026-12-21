@@ -20,6 +20,11 @@ COPY migrations ./migrations
 
 RUN uv pip install --system --no-cache -e ".[store,cloud]"
 
+RUN addgroup --system appuser && adduser --system --ingroup appuser --home /home/appuser appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
+
 ENV HOST=0.0.0.0
 ENV PORT=8787
 EXPOSE 8787

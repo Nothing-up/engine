@@ -308,7 +308,7 @@ def plan() -> dict:
             "base": _base_of(spec),
             "is_experiment": _is_experiment(spec),
             "expedition": ex,
-            "expedition_name": fleet.EXPEDITIONS[ex].name if ex in fleet.EXPEDITIONS else None,
+            "expedition_name": None,
             "preset": m.get("preset"),
             "seed": spec.get("seed"),
             "status": state,
