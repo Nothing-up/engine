@@ -635,4 +635,6 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         exact_next_match_batch=exact_next_match_batch,
         generate=generate,
         generate_batch=generate_batch,
+        raw_model=model,
+        raw_tokeniser=tok,
     )

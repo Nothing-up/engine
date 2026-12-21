@@ -32,6 +32,15 @@ GROUPS = {
     "aa_omniscience": "industry",
     "gpqa_diamond": "industry",
     "math500": "industry",
+    "mmlu_pro": "industry",
+    "multi_if": "industry",
+    "casereportbench": "industry",
+    "bfcl_v3": "tools",
+    "tau2_telecom": "tools",
+    "tau2_retail": "tools",
+    "inference_bench": "industry",
+    "nanobeir_en": "industry",
+    "mkqa_en": "industry",
 }
 
 

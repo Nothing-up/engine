@@ -48,6 +48,8 @@ NAMES = (
     "content_probe", "search", "proofwriter", "ruletaker", "logiqa", "ned_kelly", "tools_generalisation", "browser_tools", "ratings",
     "task_bpb", "au_talk", "niah_bpb", "ontology_v2", "aa_safety",
     "bfcl_v4", "ifbench", "aa_omniscience", "gpqa_diamond", "math500", "mcp_schema_needle",
+    "mmlu_pro", "multi_if", "casereportbench", "bfcl_v3", "tau2_telecom", "tau2_retail",
+    "inference_bench", "nanobeir_en", "mkqa_en",
 )
 
 
@@ -97,6 +99,15 @@ _ENTRY = {
     "ontology_v2": "ontology_v2",  # 6-faculty Nothing Up Tool Ontology v2 + RBAC held-out deck (30 November)
     "aa_safety": "aa_safety",  # Artificial Analysis Safety Index (5 suites + composite, 2 December)
     "bfcl_v4": "bfcl_v4",  # full BFCL v4: single-turn + multi-turn + web-search + memory (2 December)
+    "bfcl_v3": "bfcl_v3",  # BFCL v3: single-turn + multi-turn (21 December)
+    "mmlu_pro": "mmlu_pro",  # MMLU-Pro 10-option reasoning (21 December)
+    "multi_if": "multi_if",  # Multi-IF English 3-turn instruction following (21 December)
+    "casereportbench": "casereportbench",  # CaseReportBench clinical dense extraction (21 December)
+    "tau2_telecom": "tau2_bench:evaluate_telecom",  # τ²-Bench Telecom domain (21 December)
+    "tau2_retail": "tau2_bench:evaluate_retail",  # τ²-Bench Retail domain (21 December)
+    "inference_bench": "inference_bench",  # 2K-context prefill/decode/memory (21 December)
+    "nanobeir_en": "retrieval_en:evaluate_nanobeir_en",  # NanoBEIR English NDCG@10 (21 December)
+    "mkqa_en": "retrieval_en:evaluate_mkqa_en",  # MKQA English Recall@20 (21 December)
     "ifbench": "ifbench",  # AllenAI IFBench: 300 prompts across 83 OOD + classic verifiers (2 December)
     "aa_omniscience": "aa_omniscience",  # Artificial Analysis Omniscience: index, accuracy, honesty (2 December)
     "gpqa_diamond": "gpqa_diamond",  # GPQA Diamond: 198 graduate-level science MCQs (2 December)

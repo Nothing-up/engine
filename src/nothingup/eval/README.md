@@ -4,11 +4,11 @@ Every public score on Nothing Up's leaderboard is produced directly by the code 
 
 ## Folder Architecture
 
-- **`benchmarks/`** — Canonical implementations of all 37 industry-standard benchmarks, flagship gates, shared infrastructure, and the single source-of-truth [`benchmarks/registry.py`](benchmarks/registry.py):
+- **`benchmarks/`** — Canonical implementations of all 48 industry-standard benchmarks, flagship gates, shared infrastructure, and the single source-of-truth [`benchmarks/registry.py`](benchmarks/registry.py):
   - [`benchmarks/common.py`](benchmarks/common.py) — Shared atomic HF/URL downloads with optional SHA-256 verification, JSONL/Parquet readers, deterministic sampling, and binomial proportion/SE helpers.
   - [`benchmarks/adapters.py`](benchmarks/adapters.py) — Unified `ModelAdapter` dataclass, strict EMA weight resolution, batched generation (`batch_generate`, `batch_generate_chat`), batched next-token matching (`batch_exact_next_match`), shared-prefix grouping, and Thorp MLX/PyTorch + HuggingFace loaders.
   - [`benchmarks/receipts.py`](benchmarks/receipts.py) — Integrity-signed per-item `EvalReceipt` read/write (`receipt_sha256`) and paired exact two-sided McNemar checkpoint comparison (`compare_receipts`).
-  - [`benchmarks/dock.py`](benchmarks/dock.py) — Unified resumable CLI (`python -m nothingup.eval.benchmarks.dock`) supporting presets (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `all-37`), `--full`/`--limit`, strict `--ema`, and receipt caching/resumption.
+  - [`benchmarks/dock.py`](benchmarks/dock.py) — Unified resumable CLI (`python -m nothingup.eval.benchmarks.dock`) supporting presets (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `liquid-350m`, `liquid-350m-speed`, `liquid-350m-retrieval`, `all-37`, `all`), `--full`/`--limit`, strict `--ema`, and receipt caching/resumption.
 - **`evaluators/`** — Plug-in evaluator wrappers registered in the training/docking ladder (`EvalContext -> EvalResult`), including internal diagnostics and wrappers around `benchmarks/`.
 - **`probes/`** — Mechanistic interpretability, head knockout, persona, and internal research probes.
 - **Top-level shims** (`eval/<name>.py`) — Thin `sys.modules[__name__]` alias shims redirecting legacy imports (e.g. `from nothingup.eval import bfcl`) directly to `benchmarks/<name>.py` or `probes/<name>.py` so existing imports and monkeypatches share the exact same module object.
@@ -34,7 +34,7 @@ python -m nothingup.eval.benchmarks.dock \
 
 Use `--full` to run complete benchmark splits (`limit=None`), `--no-resume` to ignore cached receipts, or `--hf <repo_id>` for outside HuggingFace models.
 
-## All 37 Industry-Standard Benchmarks
+## All 48 Industry-Standard Benchmarks
 
 | Key | Name | Publisher | Category | Metric | Better | Source Module |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -75,3 +75,14 @@ Use `--full` to run complete benchmark splits (`limit=None`), `--no-resume` to i
 | `aa-fortress` | FORTRESS | Artificial Analysis | safety | `score` | higher | [`benchmarks/aa_safety.py`](benchmarks/aa_safety.py) |
 | `aa-iris-safety` | Iris Safety | Reflection AI / AA | safety | `score` | higher | [`benchmarks/aa_safety.py`](benchmarks/aa_safety.py) |
 | `aa-or-bench` | OR-Bench | Artificial Analysis | safety | `score` | higher | [`benchmarks/aa_safety.py`](benchmarks/aa_safety.py) |
+| `bfcl-v3` | BFCL v3 Single+Multi-Turn | UC Berkeley | tool_calling | `accuracy` | higher | [`benchmarks/bfcl_v4.py`](benchmarks/bfcl_v4.py) |
+| `tau2-telecom` | τ²-Bench Telecom | Sierra Research | tool_calling | `pass@1` | higher | [`benchmarks/tau2_bench.py`](benchmarks/tau2_bench.py) |
+| `tau2-retail` | τ²-Bench Retail | Sierra Research | tool_calling | `pass@1` | higher | [`benchmarks/tau2_bench.py`](benchmarks/tau2_bench.py) |
+| `mmlu-pro` | MMLU-Pro | TIGER-Lab / UW | reasoning | `acc_norm` | higher | [`benchmarks/mmlu_pro.py`](benchmarks/mmlu_pro.py) |
+| `multi-if` | Multi-IF (English 3-turn) | Meta | instruction_following | `prompt_strict` | higher | [`benchmarks/multi_if.py`](benchmarks/multi_if.py) |
+| `casereportbench` | CaseReportBench | Zhang et al. (CHIL 2025) | extraction | `tsr` | higher | [`benchmarks/casereportbench.py`](benchmarks/casereportbench.py) |
+| `inference-prefill` | Prefill Throughput (2K ctx) | Nothing Up / Device Suite | inference | `tok_s` | higher | [`benchmarks/inference_bench.py`](benchmarks/inference_bench.py) |
+| `inference-decode` | Decode Throughput (2K ctx) | Nothing Up / Device Suite | inference | `tok_s` | higher | [`benchmarks/inference_bench.py`](benchmarks/inference_bench.py) |
+| `inference-memory` | Peak Memory (2K ctx) | Nothing Up / Device Suite | inference | `mb` | lower | [`benchmarks/inference_bench.py`](benchmarks/inference_bench.py) |
+| `nanobeir-en` | NanoBEIR English | Liquid AI / BEIR | retrieval | `ndcg@10` | higher | [`benchmarks/retrieval_en.py`](benchmarks/retrieval_en.py) |
+| `mkqa-en` | MKQA English | Apple / MTEB | retrieval | `recall@20` | higher | [`benchmarks/retrieval_en.py`](benchmarks/retrieval_en.py) |

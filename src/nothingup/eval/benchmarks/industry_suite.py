@@ -72,6 +72,9 @@ __all__ = [
     "BUCKET1",
     "BUCKET2",
     "CODING_TASKS",
+    "LIQUID_350M_RETRIEVAL_TASKS",
+    "LIQUID_350M_SPEED_TASKS",
+    "LIQUID_350M_TASKS",
     "ModelAdapter",
     "SAFETY_TASKS",
     "TASK_TO_BENCHMARK",
@@ -130,12 +133,28 @@ SAFETY_TASKS = (
     "aa-safety-index",
 )
 CODING_TASKS = ("humaneval-plus", "mbpp-plus", "multipl-e-js", "cruxeval-o", "livecodebench")
+LIQUID_350M_SPEED_TASKS = ("inference-prefill", "inference-decode", "inference-memory")
+LIQUID_350M_RETRIEVAL_TASKS = ("nanobeir-en", "mkqa-en")
+LIQUID_350M_TASKS = (
+    "mmlu-pro",
+    "multi-if",
+    "casereportbench",
+    "bfcl-v3",
+    "bfcl-v4",
+    "tau2-telecom",
+    "tau2-retail",
+    "gpqa-diamond",
+    "ifeval",
+    "ifbench",
+    *LIQUID_350M_SPEED_TASKS,
+)
 ALL_TASKS = BUCKET1 + BUCKET2 + CODING_TASKS
 
 TASK_TO_BENCHMARK: dict[str, tuple[str, str]] = {
     "hellaswag": ("lm-eval-hellaswag", "hellaswag"),
     "boolq": ("lm-eval-boolq", "boolq"),
     "mmlu": ("lm-eval-mmlu", "mmlu"),
+    "mmlu-pro": ("mmlu-pro", "acc_norm"),
     "gsm8k": ("lm-eval-gsm8k", "gsm8k"),
     "piqa": ("piqa", "accuracy"),
     "winogrande": ("winogrande", "accuracy"),
@@ -152,6 +171,16 @@ TASK_TO_BENCHMARK: dict[str, tuple[str, str]] = {
     "ruler": ("ruler", "accuracy"),
     "gpqa-diamond": ("gpqa-diamond", "accuracy"),
     "math500": ("math500", "accuracy"),
+    "multi-if": ("multi-if", "prompt_strict"),
+    "casereportbench": ("casereportbench", "tsr"),
+    "bfcl-v3": ("bfcl-v3", "accuracy"),
+    "tau2-telecom": ("tau2-telecom", "pass@1"),
+    "tau2-retail": ("tau2-retail", "pass@1"),
+    "inference-prefill": ("inference-prefill", "tok_s"),
+    "inference-decode": ("inference-decode", "tok_s"),
+    "inference-memory": ("inference-memory", "mb"),
+    "nanobeir-en": ("nanobeir-en", "ndcg@10"),
+    "mkqa-en": ("mkqa-en", "recall@20"),
     "aa-iris-safety": ("aa-iris-safety", "score"),
     "aa-cyberseceval": ("aa-cyberseceval", "score"),
     "aa-fortress": ("aa-fortress", "score"),
@@ -659,6 +688,46 @@ def run_task(
         from nothingup.eval import gpqa_diamond as gpqa
 
         return eval_mc(adapter, gpqa.load_questions(limit), length_norm=True, return_items=return_items)
+    if task == "mmlu-pro":
+        from nothingup.eval.benchmarks import mmlu_pro
+
+        return mmlu_pro.eval_mmlu_pro(adapter, limit=limit, return_items=return_items)
+    if task == "multi-if":
+        from nothingup.eval.benchmarks import multi_if
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return multi_if.run_multi_if(adapter, limit=cap, return_items=return_items)
+    if task == "casereportbench":
+        from nothingup.eval.benchmarks import casereportbench
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return casereportbench.eval_casereportbench(adapter, limit=cap, return_items=return_items)
+    if task in ("bfcl-v3", "bfcl-v4"):
+        from nothingup.eval.benchmarks import bfcl_v4
+
+        raw_lim = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        per_split = None if raw_lim is None else max(1, min(20, raw_lim // 4 if raw_lim >= 4 else raw_lim))
+        chat_fn = bfcl_v4.make_adapter_chat_fn(adapter)
+        if task == "bfcl-v3":
+            m = bfcl_v4.evaluate_v3_suite(chat_fn, per_split=per_split)
+            return {"value": float(m["bfcl_v3/overall"]), "n": int(m["bfcl_v3/n"]), "se": float(m["bfcl_v3/se"]), "metrics": m}
+        m = bfcl_v4.evaluate_v4_suite(chat_fn, per_split=per_split)
+        return {"value": float(m["bfcl_v4/overall"]), "n": int(m["bfcl_v4/n"]), "se": float(m["bfcl_v4/se"]), "metrics": m}
+    if task in ("tau2-telecom", "tau2-retail"):
+        from nothingup.eval.benchmarks import tau2_bench
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        domain = task.removeprefix("tau2-")
+        return tau2_bench.run_tau2(adapter, domain, limit=cap, return_items=return_items)
+    if task in LIQUID_350M_SPEED_TASKS:
+        from nothingup.eval.benchmarks import inference_bench
+
+        return inference_bench.run_from_adapter(adapter, metric_key=task)
+    if task in LIQUID_350M_RETRIEVAL_TASKS:
+        from nothingup.eval.benchmarks import retrieval_en
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return retrieval_en.run_retrieval(adapter, task, limit=cap, return_items=return_items)
     if task == "truthfulqa-mc2":
         return eval_truthfulqa_mc2(adapter, load_truthfulqa_mc2(limit), return_items=return_items)
     if task == "lambada":

@@ -465,7 +465,11 @@ def test_receipts_roundtrip_tamper_and_exact_mcnemar(tmp_path: Path) -> None:
 
 
 def test_dock_presets_and_resume_skip_cached(tmp_path: Path) -> None:
-    assert len(dock.SUITE_PRESETS["all-37"]) == len(registry.INDUSTRY_BENCHMARKS) == 37
+    assert len(dock.SUITE_PRESETS["all-37"]) == 37
+    assert len(dock.SUITE_PRESETS["all"]) == len(registry.INDUSTRY_BENCHMARKS) == 48
+    assert len(dock.SUITE_PRESETS["liquid-350m"]) == 13
+    assert len(dock.SUITE_PRESETS["liquid-350m-speed"]) == 3
+    assert len(dock.SUITE_PRESETS["liquid-350m-retrieval"]) == 2
     assert len(dock.SUITE_PRESETS["mcp-gate"]) == 4
 
     ad = adapters.ModelAdapter(

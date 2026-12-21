@@ -685,11 +685,13 @@ def evaluate_v4_suite(
     agentic_acc = 0.5 * (ws["accuracy"] + mem["accuracy"])
 
     overall = (float(single_turn_acc) + multi_turn_acc + agentic_acc) / 3.0
+    v3_overall = 0.5 * (float(single_turn_acc) + multi_turn_acc)
     total_n = float(mt_total + ws_n + mem_n)
     se = common.proportion_se(overall, int(total_n))
 
     metrics: dict[str, float] = {
         "bfcl_v4/overall": round(overall, 6),
+        "bfcl_v4/v3_overall": round(v3_overall, 6),
         "bfcl_v4/single_turn": round(float(single_turn_acc), 6),
         "bfcl_v4/multi_turn": round(multi_turn_acc, 6),
         "bfcl_v4/agentic": round(agentic_acc, 6),
@@ -703,4 +705,108 @@ def evaluate_v4_suite(
     for sp, (read, of) in counts.items():
         metrics[f"bfcl_v4/{sp}/n"] = float(read)
         metrics[f"bfcl_v4/{sp}/of"] = float(of)
+    return metrics
+
+
+def make_adapter_chat_fn(adapter: Any, max_new: int = 224) -> ChatGenFn:
+    """Build a BFCL `ChatGenFn` backed by any `ModelAdapter` (Thorp MLX/PyTorch or HF)."""
+    from nothingup.eval.benchmarks import adapters as _ad
+
+    def _chat(messages: list[dict[str, str]], functions: list[dict]) -> str:
+        tools_json = json.dumps(functions, ensure_ascii=False, separators=(",", ":"))
+        if getattr(adapter, "uses_marks", False):
+            parts = [f"{marks.TOOLS_OPEN}{tools_json}{marks.TOOLS_CLOSE}\n"] if functions else []
+            for m in messages:
+                role = m.get("role")
+                content = str(m.get("content") or "").strip()
+                if role == "system":
+                    parts.append(f"[System: {content}]\n")
+                elif role == "user":
+                    parts.append(f"{marks.QUESTION_OPEN}{content}")
+                elif role == "assistant":
+                    parts.append(f"{content}{marks.END}")
+                elif role == "tool":
+                    parts.append(f"{marks.TOOL_RESPONSE_OPEN}{content}{marks.TOOL_RESPONSE_CLOSE}")
+            prompt = "".join(parts)
+            gen = adapter.generate(prompt, max_new)
+            return _ad.strip_ship_thought(gen)
+
+        lines: list[str] = []
+        if functions:
+            lines.append(f"List of tools: {tools_json}")
+        for m in messages:
+            role = str(m.get("role") or "user").capitalize()
+            lines.append(f"{role}: {str(m.get('content') or '').strip()}")
+        lines.append("Assistant:")
+        prompt = "\n\n".join(lines)
+        gen = adapter.generate(prompt, max_new)
+        for stop in ("\nUser:", "\n\nUser:", "<end>"):
+            if stop in gen:
+                gen = gen.split(stop, 1)[0]
+        return gen.strip()
+
+    return _chat
+
+
+def evaluate_v3_suite(
+    chat_gen: ChatGenFn,
+    per_split: int | None = DEFAULT_PER_SPLIT,
+    base: Path | None = None,
+) -> dict[str, float]:
+    """Run BFCL v3 (all 6 single-turn splits + all 4 stateful multi-turn splits; no v4 agentic splits).
+
+    Featured in Liquid AI's LFM2.5-350M marketing table (published claim: 44.11).
+    Headline metric: `bfcl_v3/overall = 0.5 * (single_turn + multi_turn)`.
+    """
+    root = Path(base) if base else bfcl_st.root()
+
+    st_scores: dict[str, float] = {}
+    counts: dict[str, tuple[int, int]] = {}
+    st_total = 0
+    for sp in bfcl_st.SPLITS:
+        full = bfcl_st.load(sp, base=root)
+        items = _even_sample(full, per_split)
+        hit = 0
+        for it in items:
+            req = bfcl_st.request(it)
+            fns = it.get("function") or []
+            out = chat_gen([{"role": "user", "content": req}], fns)
+            raw_calls = extract_tool_calls(out, fns)
+            formatted = [{"name": c["name"], "args": c["arguments"]} for c in raw_calls]
+            right, _ = bfcl_st.score(sp, formatted, it)
+            hit += int(right)
+        st_scores[sp] = hit / max(1, len(items))
+        counts[sp] = (len(items), len(full))
+        st_total += len(items)
+    single_turn_acc = sum(st_scores.values()) / len(st_scores)
+
+    mt_scores: dict[str, float] = {}
+    mt_total = mt_full = 0
+    for sp in MULTI_TURN_SPLITS:
+        full = load_v4_split(sp, limit=FULL_SPLIT, base=root)
+        mt_full += len(full)
+        items = _even_sample(full, per_split)
+        ok = sum(int(eval_multi_turn_item(it, sp, chat_gen, base=root)) for it in items)
+        mt_scores[sp] = ok / max(1, len(items))
+        counts[sp] = (len(items), len(full))
+        mt_total += len(items)
+    multi_turn_acc = sum(mt_scores.values()) / len(mt_scores)
+    counts["multi_turn"] = (mt_total, mt_full)
+
+    overall = 0.5 * (float(single_turn_acc) + multi_turn_acc)
+    total_n = float(st_total + mt_total)
+    se = common.proportion_se(overall, int(total_n))
+
+    metrics: dict[str, float] = {
+        "bfcl_v3/overall": round(overall, 6),
+        "bfcl_v3/single_turn": round(float(single_turn_acc), 6),
+        "bfcl_v3/multi_turn": round(multi_turn_acc, 6),
+        "bfcl_v3/n": total_n,
+        "bfcl_v3/se": round(se, 6),
+    }
+    for sp, val in (*st_scores.items(), *mt_scores.items()):
+        metrics[f"bfcl_v3/{sp}"] = round(val, 6)
+    for sp, (read, of) in counts.items():
+        metrics[f"bfcl_v3/{sp}/n"] = float(read)
+        metrics[f"bfcl_v3/{sp}/of"] = float(of)
     return metrics

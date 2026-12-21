@@ -1,6 +1,7 @@
 """Unified resumable docking CLI (`python -m nothingup.eval.benchmarks.dock`).
 
-Runs any preset (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `all-37`) or explicit
+Runs any preset (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `liquid-350m`,
+`liquid-350m-speed`, `liquid-350m-retrieval`, `all-37`, `all`) or explicit
 task list on a local Thorp checkpoint (MLX or PyTorch, with strict `--ema`) or a HuggingFace model,
 writing signed per-item receipts (`receipts.py`) and skipping verified cached receipts on resume.
 """
@@ -31,7 +32,11 @@ SUITE_PRESETS: dict[str, tuple[str, ...]] = {
     "bucket2": industry_suite.BUCKET2,
     "coding": industry_suite.CODING_TASKS,
     "safety": industry_suite.SAFETY_TASKS,
-    "all-37": tuple(spec.key for spec in registry.INDUSTRY_BENCHMARKS),
+    "liquid-350m": industry_suite.LIQUID_350M_TASKS,
+    "liquid-350m-speed": industry_suite.LIQUID_350M_SPEED_TASKS,
+    "liquid-350m-retrieval": industry_suite.LIQUID_350M_RETRIEVAL_TASKS,
+    "all-37": registry.ALL_37_KEYS,
+    "all": tuple(spec.key for spec in registry.INDUSTRY_BENCHMARKS),
 }
 
 
@@ -88,7 +93,18 @@ _EVALUATOR_METRIC_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
     "arc-ai2-challenge": ("arc_ai2", "arc_challenge/accuracy", "arc_challenge/n", None),
     "when2call": ("when2call", "when2call/acc", "when2call/n", None),
     "bfcl": ("bfcl", "bfcl/single_turn", None, None),
+    "bfcl-v3": ("bfcl_v3", "bfcl_v3/overall", "bfcl_v3/n", None),
     "bfcl-v4": ("bfcl_v4", "bfcl_v4/overall", None, None),
+    "mmlu-pro": ("mmlu_pro", "mmlu_pro/accuracy", "mmlu_pro/n", None),
+    "multi-if": ("multi_if", "multi_if/prompt_strict", "multi_if/n", None),
+    "casereportbench": ("casereportbench", "casereportbench/tsr", "casereportbench/n", "casereportbench/of"),
+    "tau2-telecom": ("tau2_telecom", "tau2_telecom/pass1", "tau2_telecom/n", "tau2_telecom/of"),
+    "tau2-retail": ("tau2_retail", "tau2_retail/pass1", "tau2_retail/n", "tau2_retail/of"),
+    "inference-prefill": ("inference_bench", "inference/prefill_tok_s", None, None),
+    "inference-decode": ("inference_bench", "inference/decode_tok_s", None, None),
+    "inference-memory": ("inference_bench", "inference/memory_mb", None, None),
+    "nanobeir-en": ("nanobeir_en", "nanobeir_en/ndcg@10", "nanobeir_en/n", None),
+    "mkqa-en": ("mkqa_en", "mkqa_en/recall@20", "mkqa_en/n", None),
     "ifeval": ("ifeval", "ifeval/prompt_strict", "ifeval/n_prompts", None),
     "ifbench": ("ifbench", "ifbench/prompt_loose", "ifbench/n", None),
     "aa-omniscience": ("aa_omniscience", "aa_omniscience/index", "aa_omniscience/n", None),
@@ -168,6 +184,8 @@ def _run_single_task(
     eval_cache: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     gen_limit = 0 if effective_limit is None else effective_limit
+    if task == "bfcl-v4" and not adapter.run_id:
+        return industry_suite.run_task(adapter, task, effective_limit, gen_limit, return_items=True)
     if task in industry_suite.TASK_TO_BENCHMARK:
         return industry_suite.run_task(adapter, task, effective_limit, gen_limit, return_items=True)
     spec = registry.by_key(task)

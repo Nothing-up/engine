@@ -142,6 +142,57 @@ def _value(node: ast.AST):
 
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)```", re.DOTALL)
+_LFM_TOOL_CALL_RE = re.compile(r"<\|tool_call_start\|>(.*?)<\|tool_call_end\|>", re.DOTALL)
+
+
+def _parse_python_call_expr(
+    node: ast.AST,
+    functions: list[dict] | None,
+    *,
+    strip_namespace: bool,
+    strict_literals: bool,
+    pos_prefix: str,
+) -> list[dict[str, Any]]:
+    """Convert an AST `Call` or `List`/`Tuple` of `Call` nodes into canonical call dicts."""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        calls: list[dict[str, Any]] = []
+        for elt in node.elts:
+            calls.extend(
+                _parse_python_call_expr(
+                    elt,
+                    functions,
+                    strip_namespace=strip_namespace,
+                    strict_literals=strict_literals,
+                    pos_prefix=pos_prefix,
+                )
+            )
+        return calls
+    if not isinstance(node, ast.Call):
+        return []
+    raw_name = _name(node.func)
+    if not raw_name:
+        return []
+    fn_name = raw_name.split(".")[-1] if strip_namespace else raw_name
+    order: list[str] = []
+    for f in functions or []:
+        fname = f.get("name")
+        if fname == raw_name or (strip_namespace and isinstance(fname, str) and fname.split(".")[-1] == fn_name):
+            order = list(((f.get("parameters") or {}).get("properties") or {}).keys())
+            break
+    args: dict[str, Any] = {}
+    for i, a in enumerate(node.args):
+        val = _value(a)
+        if strict_literals and val is _UNREADABLE:
+            return []
+        args[order[i] if i < len(order) else f"{pos_prefix}{i}"] = val
+    for kw in node.keywords:
+        if kw.arg is None:
+            return []
+        val = _value(kw.value)
+        if strict_literals and val is _UNREADABLE:
+            return []
+        args[kw.arg] = val
+    return [{"name": fn_name, "arguments": args}]
 
 
 def _normalize_json_call(obj: Any, *, strip_namespace: bool = False) -> dict[str, Any] | None:
@@ -268,6 +319,32 @@ def extract_calls(
             out.append({"name": cname, "arguments": dict(c.get("arguments") or {})})
         return out
 
+    # Liquid AI / LFM native `<|tool_call_start|>[fn(a=1)]<|tool_call_end|>` blocks
+    lfm_calls: list[dict[str, Any]] = []
+    for match in _LFM_TOOL_CALL_RE.finditer(s):
+        body = match.group(1).strip()
+        if not body:
+            continue
+        j_calls = _extract_json_calls_from_text(body, strip_namespace=strip_namespace)
+        if j_calls:
+            lfm_calls.extend(j_calls)
+            continue
+        try:
+            tree = ast.parse(body, mode="eval")
+        except SyntaxError:
+            continue
+        lfm_calls.extend(
+            _parse_python_call_expr(
+                tree.body,
+                functions,
+                strip_namespace=strip_namespace,
+                strict_literals=strict_literals,
+                pos_prefix=pos_prefix,
+            )
+        )
+    if lfm_calls:
+        return lfm_calls
+
     # Markdown fenced JSON blocks take priority over scanning surrounding prose
     fenced_calls: list[dict[str, Any]] = []
     for match in _FENCE_RE.finditer(s):
@@ -283,11 +360,26 @@ def extract_calls(
         if json_calls:
             return json_calls
 
-    # Python AST call lines (single-line or multi-line)
+    # Python AST call lines (single-line, multi-line, or `[fn1(...), fn2(...)]`)
     py_calls: list[dict[str, Any]] = []
     for line in s.splitlines():
         cand = line.strip().strip("`")
-        if not cand or "(" not in cand or not cand.endswith(")"):
+        if not cand or "(" not in cand or not cand.endswith((")", "]")):
+            continue
+        if cand.startswith("[") and cand.endswith("]"):
+            try:
+                tree = ast.parse(cand, mode="eval")
+            except SyntaxError:
+                continue
+            py_calls.extend(
+                _parse_python_call_expr(
+                    tree.body,
+                    functions,
+                    strip_namespace=strip_namespace,
+                    strict_literals=strict_literals,
+                    pos_prefix=pos_prefix,
+                )
+            )
             continue
         parsed = _parse_python_call_line(
             cand,
