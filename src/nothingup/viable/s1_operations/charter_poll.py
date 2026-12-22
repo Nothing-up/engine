@@ -467,11 +467,33 @@ def _box_hardware(led: Path, rid: str) -> str:
     return (r[0] if r and r[0] else "torch").replace("unknown (FileNotFoundError) · ", "")
 
 
-def _measured_rate(rec: Ledger, rid: str, start: int) -> float | None:
-    rows = rec.query(
-        "select value from metrics where run_id=:rid and name='tokens_per_s' and step>:step order by value",
-        {"rid": rid, "step": start + 5},
-    )
+_NO_RATE_ERROR_PREFIXES = ("slow host", "never boarded", "never booted", "fit-out", "sea trial", "box trial")
+_NO_RATE_STATUS_PREFIXES = ("hedged", "refused hire", "hedge record failed") + _NO_RATE_ERROR_PREFIXES
+
+
+def _should_measure_rate(status: str, error: str | None, timing: dict) -> bool:
+    """Only stamp `tokens_per_s` on a released row when this box actually reached training
+    and was not rejected as a slow host, hedge loser, or fit-out/boarding failure."""
+    if timing.get("sailed") is False:
+        return False
+    if str(status or "").strip().lower().startswith(_NO_RATE_STATUS_PREFIXES):
+        return False
+    if str(error or "").strip().lower().startswith(_NO_RATE_ERROR_PREFIXES):
+        return False
+    return True
+
+
+def _measured_rate(rec: Ledger, rid: str, start: int, since_ts: float | None = None) -> float | None:
+    if since_ts is not None:
+        rows = rec.query(
+            "select value from metrics where run_id=:rid and name='tokens_per_s' and step>:step and ts>=:since_ts order by value",
+            {"rid": rid, "step": start + 5, "since_ts": float(since_ts)},
+        )
+    else:
+        rows = rec.query(
+            "select value from metrics where run_id=:rid and name='tokens_per_s' and step>:step order by value",
+            {"rid": rid, "step": start + 5},
+        )
     return rows[len(rows) // 2]["value"] if rows else None
 
 
@@ -771,7 +793,11 @@ def _release(vast, hire: dict, status: str, rec: Ledger, log, error: str | None 
         if ph is not None:
             timing = ph.record(ended)
     if released:
-        rate = _measured_rate(rec, rid, int(hire.get("start_step") or 0))
+        rate = (
+            _measured_rate(rec, rid, int(hire.get("start_step") or 0), since_ts=hire.get("started"))
+            if rec is not None and _should_measure_rate(status, error, timing)
+            else None
+        )
         s3.record("released", instance=instance, run_id=rid, provider=hire.get("provider") or "vast", gpu=hire.get("gpu"), dph=hire["dph"], preset=hire.get("preset"),
                   started=hire["started"], ended=ended, cost=s3.cost_of(hire, ended), status=status, tokens_per_s=rate,
                   name=hire.get("name"), **timing,

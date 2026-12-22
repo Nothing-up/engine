@@ -178,3 +178,205 @@ def test_is_non_pretrain_rate_direct_call_without_run_arg(monkeypatch) -> None:
     assert market._is_non_pretrain_rate(_rel("simpo", "100m-simpo", 1000.0)) is True
     assert market._is_non_pretrain_rate(_rel("short-1", "100m-pretrain-a", 1000.0)) is True
     assert market._is_non_pretrain_rate(_rel("ok-1", "100m-pretrain-b", 300_000.0)) is False
+
+
+def test_stage3_incident_excludes_slow_never_boarded_and_hedge_losers(monkeypatch) -> None:
+    """Replay the 6 live Stage 3 RTX 5090 / 100m released rows: keep preempted and completed
+    real runs, exclude slow host, never boarded, and tiny-cost hedge losers."""
+    rows = [
+        {
+            "event": "released",
+            "instance": 67159605,
+            "run_id": "stage3",
+            "name": "ned-kelly-100m-stage3",
+            "gpu": "RTX 5090",
+            "preset": "100m",
+            "tokens_per_s": 152_321.58,
+            "cost": 0.42,
+            "started": 1_797_876_000.0,
+            "ended": 1_797_877_000.0,
+            "status": "lost",
+            "error": "slow host: its sea trial read 149,131 tokens/s, under 80% of 350,000",
+        },
+        {
+            "event": "released",
+            "instance": 67172039,
+            "run_id": "stage3",
+            "name": "ned-kelly-100m-stage3",
+            "gpu": "RTX 5090",
+            "preset": "100m",
+            "tokens_per_s": 152_321.58,
+            "cost": 0.002,
+            "started": 1_797_877_140.9,
+            "ended": 1_797_877_776.0,
+            "error": None,
+        },
+        {
+            "event": "released",
+            "instance": 67172035,
+            "run_id": "stage3",
+            "name": "ned-kelly-100m-stage3",
+            "gpu": "RTX 5090",
+            "preset": "100m",
+            "tokens_per_s": 152_321.58,
+            "cost": 0.331,
+            "started": 1_797_877_140.9,
+            "ended": 1_797_878_000.0,
+            "error": "never boarded: ssh root@host Connection refused",
+        },
+        {
+            "event": "released",
+            "instance": 67174480,
+            "run_id": "stage3",
+            "name": "ned-kelly-100m-stage3",
+            "gpu": "RTX 5090",
+            "preset": "100m",
+            "tokens_per_s": 152_321.58,
+            "cost": 0.001,
+            "started": 1_797_878_101.2,
+            "ended": 1_797_878_141.9,
+            "error": None,
+        },
+        {
+            "event": "released",
+            "instance": 67174488,
+            "run_id": "stage3",
+            "name": "ned-kelly-100m-stage3",
+            "gpu": "RTX 5090",
+            "preset": "100m",
+            "tokens_per_s": 392_912.70,
+            "cost": 10.135,
+            "started": 1_797_878_101.2,
+            "ended": 1_797_896_101.2,
+            "status": "lost",
+            "error": "preempted: instance gone (404)",
+            "sailed": True,
+        },
+        {
+            "event": "released",
+            "instance": 67217794,
+            "run_id": "stage3",
+            "name": "ned-kelly-100m-stage3",
+            "gpu": "RTX 5090",
+            "preset": "100m",
+            "tokens_per_s": 445_725.41,
+            "cost": 1.758,
+            "started": 1_797_896_200.0,
+            "ended": 1_797_900_200.0,
+            "status": "home",
+            "error": None,
+            "sailed": True,
+        },
+    ]
+    calls: list[str] = []
+    runs = {"stage3": {"run_id": "stage3", "name": "ned-kelly-100m-stage3", "tokens_seen": 500_000_000, "spec_json": "{}"}}
+    monkeypatch.setattr(s3, "log", lambda: rows)
+    monkeypatch.setattr(ledger, "reader", _fake_reader(runs, calls))
+    monkeypatch.setattr(hires, "train_seconds", lambda r: 100.0)  # high wall rate so step rate wins
+
+    assert market.throughput("RTX 5090", "100m") == pytest.approx(392_912.70)
+    assert len(calls) == 2  # only 67174488 and 67217794 hit the ledger
+
+
+@pytest.mark.parametrize(
+    "bad_extra",
+    [
+        {"error": "slow host: its sea trial read 149,131 tokens/s"},
+        {"error": "never boarded: ssh Connection refused"},
+        {"error": "never booted: container exited"},
+        {"error": "fit-out timed out"},
+        {"error": "sea trial failed"},
+        {"error": "box trial failed"},
+        {"status": "hedged: the other box came up first"},
+        {"status": "hedged: released with its pair"},
+        {"status": "slow host"},
+        {"cost": 0.001},
+        {"started": 1_000.0, "ended": 1_040.7},
+        {"sailed": False},
+        {"train_s": 0.0},
+    ],
+)
+def test_non_training_release_rows_excluded_from_throughput(monkeypatch, bad_extra: dict) -> None:
+    good = _rel("good-1", "100m@pretrain", 400_000.0)
+    bad = _rel("bad-1", "100m@pretrain", 150_000.0)
+    bad.update(bad_extra)
+    runs = {"good-1": {"run_id": "good-1", "tokens_seen": 500_000_000, "spec_json": "{}"}}
+    monkeypatch.setattr(s3, "log", lambda: [good, bad])
+    monkeypatch.setattr(ledger, "reader", _fake_reader(runs))
+    monkeypatch.setattr(hires, "train_seconds", lambda r: 100.0)
+
+    assert market.throughput("RTX 5090", "100m") == pytest.approx(400_000.0)
+
+
+def test_minimal_synthetic_release_dict_remains_compatible(monkeypatch) -> None:
+    rows = [
+        {"event": "released", "gpu": "RTX 5090", "preset": "100m", "tokens_per_s": 350_000.0},
+        {"event": "released", "gpu": "RTX 5090", "preset": "100m", "tokens_per_s": 375_000.0},
+    ]
+    monkeypatch.setattr(s3, "log", lambda: rows)
+    monkeypatch.setattr(ledger, "reader", lambda: SimpleNamespace(get_run=lambda _rid: None))
+
+    assert market.throughput("RTX 5090", "100m") == pytest.approx(350_000.0)
+
+
+def test_release_writer_does_not_stamp_stale_tokens_per_s(monkeypatch) -> None:
+    from nothingup.viable.s1_operations import charter_poll
+    from nothingup.viable.s2_coordination import charter as s2
+
+    recorded: list[dict] = []
+    queries: list[tuple[str, dict]] = []
+
+    class _FakePhases:
+        def __init__(self, sailed: bool):
+            self._sailed = sailed
+
+        def record(self, _ended: float) -> dict:
+            return {"sailed": self._sailed, "train_s": 100.0 if self._sailed else None, "failed_in": None if self._sailed else "provision"}
+
+    class _FakeRec:
+        def query(self, sql: str, params: dict) -> list[dict]:
+            queries.append((sql, params))
+            since = params.get("since_ts")
+            rows = [
+                {"value": 152_321.58, "ts": 1_000.0},  # prior slow host
+                {"value": 392_912.70, "ts": 5_000.0},  # current box
+            ]
+            return [r for r in rows if since is None or r["ts"] >= since]
+
+    class _FakeVast:
+        def release(self, _instance: int) -> None:
+            pass
+
+    monkeypatch.delenv("NOTHINGUP_KEEP_BOX", raising=False)
+    monkeypatch.setattr(s3, "record", lambda event, **kw: recorded.append({"event": event, **kw}) or {"event": event, **kw})
+    monkeypatch.setattr(s2, "note", lambda *_a, **_kw: None)
+
+    def _run_case(instance: int, status: str, error: str | None, sailed: bool, started: float) -> dict:
+        recorded.clear()
+        queries.clear()
+        monkeypatch.setattr(charter_poll, "_pop_phases", lambda _inst: _FakePhases(sailed))
+        hire = {"instance": instance, "run_id": "stage3", "gpu": "RTX 5090", "dph": 0.4, "preset": "100m", "started": started, "start_step": 0}
+        charter_poll._release(_FakeVast(), hire, status, _FakeRec(), lambda _m: None, error=error)
+        return recorded[-1]
+
+    # Hedge loser never sailed -> None, no query
+    out = _run_case(67174480, "hedged: the other box came up first", None, sailed=False, started=4_000.0)
+    assert out["tokens_per_s"] is None
+    assert queries == []
+
+    # Never boarded -> None, no query
+    out = _run_case(67172035, "lost", "never boarded: ssh Connection refused", sailed=False, started=4_000.0)
+    assert out["tokens_per_s"] is None
+    assert queries == []
+
+    # Slow host rejected after sea trial started -> None, no query
+    out = _run_case(67159605, "lost", "slow host: its sea trial read 149,131 tokens/s", sailed=True, started=4_000.0)
+    assert out["tokens_per_s"] is None
+    assert queries == []
+
+    # Real preempted run that sailed -> queries with ts >= started and skips prior 152,321.58 metric
+    out = _run_case(67174488, "lost", "preempted: instance gone", sailed=True, started=4_000.0)
+    assert out["tokens_per_s"] == pytest.approx(392_912.70)
+    assert len(queries) == 1
+    assert "ts>=:since_ts" in queries[0][0]
+    assert queries[0][1]["since_ts"] == pytest.approx(4_000.0)

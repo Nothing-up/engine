@@ -29,10 +29,10 @@ def class_of(spec: dict) -> str | None:
     return _class_of(spec)
 
 
-def _measured_rate(rec: Ledger, rid: str, start_step: int) -> float | None:
+def _measured_rate(rec: Ledger, rid: str, start_step: int, since_ts: float | None = None) -> float | None:
     from nothingup.viable.s1_operations import charter
 
-    return charter._measured_rate(rec, rid, start_step)
+    return charter._measured_rate(rec, rid, start_step, since_ts=since_ts)
 
 
 def _pop_phase(instance: int):
@@ -141,7 +141,7 @@ def _keep_warm(hire: dict, status: str, until: float, rec: Ledger, log) -> float
         ph = _pop_phase(instance)
         if ph is not None:
             timing = ph.record(ended)
-    rate = _measured_rate(rec, rid, int(hire.get("start_step") or 0))
+    rate = _measured_rate(rec, rid, int(hire.get("start_step") or 0), since_ts=hire.get("started"))
     s3.record("released", instance=instance, run_id=rid, gpu=hire.get("gpu"), dph=hire["dph"], preset=hire.get("preset"),
               started=hire["started"], ended=ended, cost=s3.cost_of(hire, ended), status=status, tokens_per_s=rate,
               name=hire.get("name"), kept_warm=True, **timing)  # fmt: skip

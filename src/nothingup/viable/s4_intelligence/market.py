@@ -27,7 +27,44 @@ SPEED_TEST_TOKENS = 25_000_000
 
 # Path B RL / preference / smoke run name markers excluded from pretrain throughput quotes.
 _NON_PRETRAIN_NAME_MARKERS = ("rlvr", "simpo", "drgrpo", "grpo", "dpo", "rft", "smoke")
+# Released rows whose error/status indicates the box never trained or was rejected as slow.
+_NON_TRAINING_ERROR_PREFIXES = ("slow host", "never boarded", "never booted", "fit-out", "sea trial", "box trial")
+_NON_TRAINING_STATUS_PREFIXES = ("hedged", "refused hire", "hedge record failed") + _NON_TRAINING_ERROR_PREFIXES
+MIN_RELEASE_COST = 0.05  # exclude tiny-cost hedge losers that never trained (when cost is recorded)
+MIN_RELEASE_DURATION_S = 120.0  # exclude sub-2-minute hires that never trained (when started/ended are recorded)
+MIN_RELEASE_TRAIN_S = 60.0  # matches hires.train_seconds floor (when train_s is explicitly recorded)
 _UNSET = object()
+
+
+def _is_non_training_release(r: dict) -> bool:
+    """True for released rows that must not enter throughput quotes: rejected slow hosts,
+    boxes that never boarded/booted/finished fit-out, hedge losers, or rows explicitly marked
+    unsailed / tiny-cost / sub-2-minute. Missing optional fields are treated permissively so
+    minimal synthetic records continue to work."""
+    status = str(r.get("status") or "").strip().lower()
+    if status.startswith(_NON_TRAINING_STATUS_PREFIXES):
+        return True
+    err = str(r.get("error") or "").strip().lower()
+    if err.startswith(_NON_TRAINING_ERROR_PREFIXES):
+        return True
+    if r.get("sailed") is False:
+        return True
+    train_s = r.get("train_s")
+    if train_s is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            if float(train_s) < MIN_RELEASE_TRAIN_S:
+                return True
+    cost = r.get("cost")
+    if cost is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            if float(cost) < MIN_RELEASE_COST:
+                return True
+    started, ended = r.get("started"), r.get("ended")
+    if started is not None and ended is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            if float(ended) - float(started) < MIN_RELEASE_DURATION_S:
+                return True
+    return False
 
 
 def _name_is_non_pretrain(name: object) -> bool:
@@ -124,6 +161,8 @@ def throughput(gpu: str, preset: str) -> float | None:
     rates = []
     for r in s3.log():
         if r["event"] == "released" and r.get("gpu") == gpu and r.get("preset") == preset and r.get("tokens_per_s"):
+            if _is_non_training_release(r):
+                continue  # skip slow hosts, never-boarded boxes, hedge losers, and tiny/short releases
             if _name_is_non_pretrain(r.get("name")):
                 continue  # skip RL/preference/smoke rows without hitting the ledger
             run = _load_run(r)
