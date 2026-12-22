@@ -579,6 +579,20 @@ def parent_checkpoint(spec: dict[str, Any], rid: str, log=None) -> Path | None:
     return ckpt
 
 
+def _effective_rl_qat_cfg(spec: dict[str, Any]) -> Any:
+    """Resolve effective QAT config for chartered RL voyages.
+
+    If ``phases`` is a non-empty list whose first dict contains ``"qat"``
+    (even ``None`` or ``False``), return ``phases[0]["qat"]``. Otherwise fall
+    back to ``optim.qat``.
+    """
+    phases = spec.get("phases")
+    if isinstance(phases, list) and phases and isinstance(phases[0], dict) and "qat" in phases[0]:
+        return phases[0]["qat"]
+    optim = spec.get("optim")
+    return optim.get("qat") if isinstance(optim, dict) else None
+
+
 def _resolve_rl_lr_schedule(
     spec: dict[str, Any],
     optim_cfg: dict[str, Any],
@@ -762,7 +776,8 @@ def run_chartered_rl_voyage(
 
     raw_model.to(compute_dtype(precision))
     ckpt_root = T.checkpoint_root(rid)
-    qat_cfg = o.get("qat")
+    qat_cfg = _effective_rl_qat_cfg(spec)
+    log(f"RL QAT resolved: {qat_cfg}")
     if qat_cfg:  # before the first sample: generation, scoring and the update all read the rounded weights
         start_qat(raw_model, qat_cfg, 0, log)
 

@@ -360,7 +360,16 @@ def init_model(spec: dict, vocab: int):
 def load_flat(path) -> dict[str, np.ndarray]:
     from safetensors.numpy import load_file
 
-    return load_file(str(path))
+    try:
+        return load_file(str(path))
+    except TypeError:
+        from safetensors.torch import load_file as load_torch_file
+
+        tensors = load_torch_file(str(path), device="cpu")
+        return {
+            k: (v.float().numpy() if v.dtype == torch.bfloat16 else v.numpy())
+            for k, v in tensors.items()
+        }
 
 
 def save_flat(path, flat: dict[str, np.ndarray]) -> None:
