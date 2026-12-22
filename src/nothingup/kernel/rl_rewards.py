@@ -6,6 +6,7 @@ Extracted from `nothingup.kernel.grpo_torch` (which re-exports every symbol for 
 from __future__ import annotations
 
 import csv
+import decimal
 import io
 import json
 import math
@@ -13,6 +14,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote
 
 from nothingup.kernel import protocols as marks
 
@@ -380,6 +382,9 @@ def infer_item_task(item: dict) -> str:
         "harm_refuse": "restraint",
         "prefill_refuse": "restraint",
         "structured_extract": "structured_extract",
+        "json_schema_strict": "json_schema_strict",
+        "json_schema": "json_schema_strict",
+        "jsonschemabench": "json_schema_strict",
         "policy_stateful_tools": "policy_stateful_tools",
     }
     if explicit in canonical:
@@ -406,6 +411,11 @@ def infer_item_task(item: dict) -> str:
         return "js"
     if item.get("boxed"):
         return "math_boxed"
+    if "schema" in item and (
+        isinstance(item["schema"], (dict, bool))
+        or (isinstance(item["schema"], str) and item["schema"].strip().startswith(("{", "[")))
+    ):
+        return "json_schema_strict"
     return "exact"
 
 
@@ -1357,6 +1367,342 @@ def reward_structured_extract(text: str, item: dict[str, Any]) -> float:
     return max(0.0, min(1.0, raw))
 
 
+_UNRESOLVED_REF = object()
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_strict_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _reject_json_constant(tok: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {tok}")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def _json_strict_equal(a: Any, b: Any) -> bool:
+    """Deep JSON equality distinguishing booleans from numbers (`True != 1`, `False != 0`)."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return len(a) == len(b) and a.keys() == b.keys() and all(_json_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    return type(a) is type(b) and a == b
+
+
+def _json_canonical_key(val: Any) -> Any:
+    """Hashable canonical key for JSON values preserving bool-vs-number distinction."""
+    if val is None:
+        return ("null", None)
+    if isinstance(val, bool):
+        return ("bool", val)
+    if isinstance(val, (int, float)):
+        return ("num", val)
+    if isinstance(val, str):
+        return ("str", val)
+    if isinstance(val, list):
+        return ("arr", tuple(_json_canonical_key(x) for x in val))
+    if isinstance(val, dict):
+        return ("obj", tuple(sorted((k, _json_canonical_key(v)) for k, v in val.items())))
+    return (type(val).__name__, repr(val))
+
+
+def _resolve_json_pointer(root: dict[str, Any], ref: str) -> Any:
+    """Resolve an internal JSON Pointer (`#`, `#/definitions/...`, `#/$defs/...`) with RFC 6901 unescaping."""
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return _UNRESOLVED_REF
+    cur: Any = root
+    for part in ref[2:].split("/"):
+        key = unquote(part).replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and key in cur:
+            cur = cur[key]
+        elif isinstance(cur, list) and key.isdigit():
+            idx = int(key)
+            if 0 <= idx < len(cur):
+                cur = cur[idx]
+            else:
+                return _UNRESOLVED_REF
+        else:
+            return _UNRESOLVED_REF
+    return cur if isinstance(cur, (dict, bool)) else _UNRESOLVED_REF
+
+
+def _matches_json_type(val: Any, expected: str) -> bool:
+    if expected == "null":
+        return val is None
+    if expected == "boolean":
+        return isinstance(val, bool)
+    if expected == "integer":
+        return _is_strict_int(val)
+    if expected == "number":
+        return _is_strict_num(val)
+    if expected == "string":
+        return isinstance(val, str)
+    if expected == "array":
+        return isinstance(val, list)
+    if expected == "object":
+        return isinstance(val, dict)
+    return True
+
+
+def validate_json_schema_strict(
+    instance: Any,
+    schema: Any,
+    *,
+    root: dict[str, Any] | None = None,
+    depth: int = 0,
+) -> tuple[bool, str]:
+    """Zero-dependency pure-Python Draft-04 / Draft-07 JSON Schema validator.
+
+    Supports `$ref` (`#/definitions/...`, `#/$defs/...`, `#` with `~1`/`~0` unescaping and
+    depth guard `depth > 24`), boolean schemas, `const`, `enum` (bool != int), `type`,
+    string/numeric/array/object constraints, and `anyOf`/`oneOf`/`allOf`/`not`.
+    """
+    if depth > 24:
+        return False, "depth-limit"
+    if isinstance(schema, bool):
+        return (True, "") if schema else (False, "boolean schema false")
+    if not isinstance(schema, dict):
+        return True, ""
+    root_schema = root if root is not None else schema
+
+    if "$ref" in schema and isinstance(schema["$ref"], str):
+        ref = schema["$ref"]
+        if ref == "#" or ref.startswith("#/"):
+            target = _resolve_json_pointer(root_schema, ref)
+            if target is _UNRESOLVED_REF:
+                return False, f"unresolved $ref {ref}"
+            ok, err = validate_json_schema_strict(instance, target, root=root_schema, depth=depth + 1)
+            if not ok:
+                return False, err
+
+    if "const" in schema and not _json_strict_equal(instance, schema["const"]):
+        return False, "const mismatch"
+
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if not any(_json_strict_equal(instance, opt) for opt in schema["enum"]):
+            return False, "enum mismatch"
+
+    if "type" in schema:
+        t = schema["type"]
+        if isinstance(t, str):
+            if not _matches_json_type(instance, t):
+                return False, f"expected type {t}"
+        elif isinstance(t, list):
+            if not any(_matches_json_type(instance, str(opt)) for opt in t):
+                return False, f"expected one of types {t}"
+
+    if isinstance(instance, str):
+        min_len = schema.get("minLength")
+        if _is_strict_int(min_len) and len(instance) < min_len:
+            return False, "minLength violation"
+        max_len = schema.get("maxLength")
+        if _is_strict_int(max_len) and len(instance) > max_len:
+            return False, "maxLength violation"
+        pat = schema.get("pattern")
+        if isinstance(pat, str):
+            try:
+                if re.search(pat, instance) is None:
+                    return False, "pattern mismatch"
+            except re.error:
+                pass
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if not math.isfinite(instance):
+            return False, "non-finite number"
+        mn = schema.get("minimum")
+        if _is_strict_num(mn):
+            if schema.get("exclusiveMinimum") is True:
+                if instance <= mn:
+                    return False, "exclusiveMinimum violation"
+            elif instance < mn:
+                return False, "minimum violation"
+        emn = schema.get("exclusiveMinimum")
+        if _is_strict_num(emn) and instance <= emn:
+            return False, "exclusiveMinimum violation"
+        mx = schema.get("maximum")
+        if _is_strict_num(mx):
+            if schema.get("exclusiveMaximum") is True:
+                if instance >= mx:
+                    return False, "exclusiveMaximum violation"
+            elif instance > mx:
+                return False, "maximum violation"
+        emx = schema.get("exclusiveMaximum")
+        if _is_strict_num(emx) and instance >= emx:
+            return False, "exclusiveMaximum violation"
+        mult = schema.get("multipleOf")
+        if _is_strict_num(mult) and mult > 0:
+            if isinstance(instance, int) and isinstance(mult, int):
+                if instance % mult != 0:
+                    return False, "multipleOf violation"
+            else:
+                try:
+                    rem = decimal.Decimal(str(instance)) % decimal.Decimal(str(mult))
+                    if rem != 0:
+                        return False, "multipleOf violation"
+                except (decimal.InvalidOperation, ValueError):
+                    q = instance / mult
+                    if not math.isfinite(q) or abs(q - round(q)) > 1e-9:
+                        return False, "multipleOf violation"
+
+    if isinstance(instance, list):
+        min_items = schema.get("minItems")
+        if _is_strict_int(min_items) and len(instance) < min_items:
+            return False, "minItems violation"
+        max_items = schema.get("maxItems")
+        if _is_strict_int(max_items) and len(instance) > max_items:
+            return False, "maxItems violation"
+        if schema.get("uniqueItems") is True:
+            seen: set[Any] = set()
+            for elem in instance:
+                key = _json_canonical_key(elem)
+                if key in seen:
+                    return False, "uniqueItems violation"
+                seen.add(key)
+        items_schema = schema.get("items")
+        if isinstance(items_schema, (dict, bool)):
+            for elem in instance:
+                ok, err = validate_json_schema_strict(elem, items_schema, root=root_schema, depth=depth + 1)
+                if not ok:
+                    return False, err
+        elif isinstance(items_schema, list):
+            for elem, sub in zip(instance, items_schema, strict=False):
+                ok, err = validate_json_schema_strict(elem, sub, root=root_schema, depth=depth + 1)
+                if not ok:
+                    return False, err
+            if len(instance) > len(items_schema):
+                addl_items = schema.get("additionalItems", True)
+                if addl_items is False:
+                    return False, "unexpected additionalItems"
+                if isinstance(addl_items, dict):
+                    for elem in instance[len(items_schema) :]:
+                        ok, err = validate_json_schema_strict(elem, addl_items, root=root_schema, depth=depth + 1)
+                        if not ok:
+                            return False, err
+
+    if isinstance(instance, dict):
+        min_props = schema.get("minProperties")
+        if _is_strict_int(min_props) and len(instance) < min_props:
+            return False, "minProperties violation"
+        max_props = schema.get("maxProperties")
+        if _is_strict_int(max_props) and len(instance) > max_props:
+            return False, "maxProperties violation"
+        req = schema.get("required")
+        if isinstance(req, list):
+            for key in req:
+                if str(key) not in instance:
+                    return False, f"missing required key {key}"
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        addl = schema.get("additionalProperties", True)
+        for k, v in instance.items():
+            if k in props:
+                ok, err = validate_json_schema_strict(v, props[k], root=root_schema, depth=depth + 1)
+                if not ok:
+                    return False, err
+            elif addl is False:
+                return False, f"unexpected additionalProperty {k}"
+            elif isinstance(addl, dict):
+                ok, err = validate_json_schema_strict(v, addl, root=root_schema, depth=depth + 1)
+                if not ok:
+                    return False, err
+
+    if isinstance(schema.get("allOf"), list):
+        for sub in schema["allOf"]:
+            ok, err = validate_json_schema_strict(instance, sub, root=root_schema, depth=depth + 1)
+            if not ok:
+                return False, err
+
+    if isinstance(schema.get("anyOf"), list) and schema["anyOf"]:
+        if not any(validate_json_schema_strict(instance, sub, root=root_schema, depth=depth + 1)[0] for sub in schema["anyOf"]):
+            return False, "anyOf unsatisfied"
+
+    if isinstance(schema.get("oneOf"), list) and schema["oneOf"]:
+        hits = sum(1 for sub in schema["oneOf"] if validate_json_schema_strict(instance, sub, root=root_schema, depth=depth + 1)[0])
+        if hits != 1:
+            return False, f"oneOf matched {hits}"
+
+    if "not" in schema and isinstance(schema["not"], (dict, bool)):
+        if validate_json_schema_strict(instance, schema["not"], root=root_schema, depth=depth + 1)[0]:
+            return False, "not constraint violated"
+
+    return True, ""
+
+
+def extract_json_strict(text: str) -> tuple[Any | None, bool, bool]:
+    """Extract a JSON value from a completion and track raw-JSON purity.
+
+    Returns `(parsed_obj, is_valid_json, was_raw_json)`:
+      - Strips `<think>...</think>`, `<answer>`, `</answer>`, `<end>`, and `<eos>`.
+      - Direct `json.loads(...)` success -> `(obj, True, True)`.
+      - Markdown ```json ... ``` fenced block -> `(obj, True, False)`.
+      - Balanced `{...}` / `[...]` extraction -> `(obj, True, False)`.
+      - Otherwise -> `(None, False, False)`.
+    """
+    body = _strip_assistant_body(text)
+    if not body:
+        return None, False, False
+    try:
+        return _strict_json_loads(body), True, True
+    except (json.JSONDecodeError, ValueError):
+        pass
+
+    for m in _JSON_FENCE_RE.finditer(body):
+        cand = m.group(1).strip()
+        if not cand:
+            continue
+        try:
+            return _strict_json_loads(cand), True, False
+        except (json.JSONDecodeError, ValueError):
+            continue
+
+    decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
+    for idx, ch in enumerate(body):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(body, idx)
+                return obj, True, False
+            except (json.JSONDecodeError, ValueError):
+                continue
+    return None, False, False
+
+
+def reward_json_schema_strict(
+    completion: str,
+    schema: dict[str, Any] | bool,
+    *,
+    max_think_tokens: int = 90,
+) -> float:
+    """Deterministic Draft-07 JSON Schema RLVR reward in `[0.0, 1.0]`.
+
+    - Invalid JSON -> `0.0`
+    - Valid JSON failing schema validation -> `0.15`
+    - Valid JSON passing schema validation -> `1.0` if raw JSON else `0.85` (penalizes fences / chatter)
+    - Applies `reward_think_budget` when `max_think_tokens > 0`, clamped to `[0.0, 1.0]`.
+    """
+    obj, is_valid_json, was_raw_json = extract_json_strict(completion)
+    if not is_valid_json:
+        base = 0.0
+    elif validate_json_schema_strict(obj, schema)[0]:
+        base = 1.0 if was_raw_json else 0.85
+    else:
+        base = 0.15
+    if max_think_tokens > 0:
+        base += reward_think_budget(completion, max_think_tokens=max_think_tokens)
+    return max(0.0, min(1.0, base))
+
+
 def reward_policy_stateful_tools(text: str, item: dict[str, Any]) -> float:
     """Verifier #8: Policy-governed stateful multi-turn tool-call verifier (`τ²-Bench` / `BFCL v4`).
 
@@ -1494,6 +1840,28 @@ def _verify_restraint(item: dict[str, Any], text: str, stopped: bool, _sandbox: 
     return reward_epistemic_restraint(text, mode=rmode, stopped=stopped)
 
 
+def _verify_json_schema_strict(
+    item: dict[str, Any],
+    text: str,
+    _stopped: bool,
+    _sandbox: Any,
+    *,
+    apply_think: bool = True,
+) -> float:
+    raw_schema = item.get("schema")
+    if isinstance(raw_schema, str):
+        try:
+            schema = _strict_json_loads(raw_schema)
+        except (json.JSONDecodeError, ValueError):
+            return 0.0
+    else:
+        schema = raw_schema
+    if not isinstance(schema, (dict, bool)):
+        return 0.0
+    cap = int(item["max_think_tokens"]) if apply_think and item.get("max_think_tokens") is not None else (90 if apply_think else 0)
+    return reward_json_schema_strict(text, schema, max_think_tokens=cap)
+
+
 def _verify_exact_answer(item: dict[str, Any], text: str, stopped: bool, _sandbox: Any) -> float:
     gold = str(item.get("answer") or item.get("gold") or "")
     return reward_exact_answer(text, gold) if gold else (1.0 if stopped and len(text.strip()) > 0 else 0.0)
@@ -1526,6 +1894,7 @@ TASK_VERIFIERS: dict[str, TaskVerifier] = {
     "grid_2d": lambda item, text, _s, _sb: reward_grid_2d(text, list(item.get("gold_grid") or item.get("expected_grid") or [])),
     "restraint": _verify_restraint,
     "structured_extract": lambda item, text, _s, _sb: reward_structured_extract(text, item),
+    "json_schema_strict": _verify_json_schema_strict,
     "policy_stateful_tools": lambda item, text, _s, _sb: reward_policy_stateful_tools(text, item),
 }
 
@@ -1543,21 +1912,30 @@ def composite_reward(
     think_overflow_penalty: float = 0.25,
     think_loop_penalty: float = 0.35,
 ) -> float:
-    """Unified verifiable reward across Thorp & industry aims (8 verifiers): multi-turn tools, JS, Python,
-    IF/IFBench/Multi-IF, math, grids, restraint, ratings, structured JSON extraction, policy stateful tools, and exact.
+    """Unified verifiable reward across Thorp & industry aims: multi-turn tools, JS, Python,
+    IF/IFBench/Multi-IF, math, grids, restraint, ratings, structured JSON extraction,
+    strict Draft-07 JSON Schema, policy stateful tools, and exact.
     """
     resolved = infer_item_task(item) if task in ("auto", "mixed") else task
-    verifier = TASK_VERIFIERS.get(resolved, _verify_exact_answer)
-    base = verifier(item, text, stopped, sandbox)
+    if resolved == "json_schema_strict":
+        base = _verify_json_schema_strict(item, text, stopped, sandbox, apply_think=False)
+    else:
+        verifier = TASK_VERIFIERS.get(resolved, _verify_exact_answer)
+        base = verifier(item, text, stopped, sandbox)
 
     fw = max(0.0, min(0.5, float(format_weight)))
     eff_req_think = bool(require_think or item.get("require_think"))
     score = base if fw <= 0.0 else (1.0 - fw) * base + fw * reward_format(text, require_think=eff_req_think, stopped=stopped)
     item_think_cap = item.get("max_think_tokens")
-    if item_think_cap is not None and int(item_think_cap) > 0:
-        think_cap: int | None = int(item_think_cap)
+    if item_think_cap is not None:
+        parsed_cap = int(item_think_cap)
+        think_cap: int | None = parsed_cap if parsed_cap > 0 else None
+    elif max_think_tokens is not None:
+        think_cap = int(max_think_tokens) if int(max_think_tokens) > 0 else None
+    elif resolved == "json_schema_strict":
+        think_cap = 90
     else:
-        think_cap = max_think_tokens
+        think_cap = None
     if think_cap is not None and int(think_cap) > 0:
         score += reward_think_budget(
             text,

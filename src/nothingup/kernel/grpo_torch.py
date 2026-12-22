@@ -44,6 +44,7 @@ from nothingup.kernel.rl_rewards import (
     _strip_assistant_body,
     check_if_constraint,
     composite_reward,
+    extract_json_strict,
     infer_item_task,
     reward_epistemic_restraint,
     reward_exact_answer,
@@ -52,6 +53,7 @@ from nothingup.kernel.rl_rewards import (
     reward_if_constraints,
     reward_js_execution,
     reward_js_unit_test,
+    reward_json_schema_strict,
     reward_math_boxed,
     reward_multi_turn_tools,
     reward_policy_stateful_tools,
@@ -60,6 +62,7 @@ from nothingup.kernel.rl_rewards import (
     reward_structured_extract,
     reward_think_budget,
     reward_tool_call,
+    validate_json_schema_strict,
     validate_tool_call_args,
 )
 from nothingup.kernel.rl_rollout import (
@@ -105,6 +108,7 @@ __all__ = [
     "check_if_constraint",
     "composite_reward",
     "dr_grpo_loss",
+    "extract_json_strict",
     "group_advantages",
     "grpo_step_torch",
     "infer_item_task",
@@ -116,6 +120,7 @@ __all__ = [
     "reward_if_constraints",
     "reward_js_execution",
     "reward_js_unit_test",
+    "reward_json_schema_strict",
     "reward_math_boxed",
     "reward_multi_turn_tools",
     "reward_policy_stateful_tools",
@@ -125,5 +130,6 @@ __all__ = [
     "reward_think_budget",
     "reward_tool_call",
     "rft_sample_and_filter",
+    "validate_json_schema_strict",
     "validate_tool_call_args",
 ]
