@@ -338,9 +338,11 @@ def load_thorp_torch(
     state = json.loads((ck / "state.json").read_text(encoding="utf-8"))
     tok = tokmod.load(state["tokeniser_id"])
     model = train_torch.build_model(spec, tok.vocab_size, torch.device(device))
+    from safetensors.torch import load_file as st_load_torch
+
     flat_w = {
-        k: torch.from_numpy(v.astype(np.float32)).to(device)
-        for k, v in step_torch.load_flat(weights_path).items()
+        k: v.to(device=device, dtype=torch.float32)
+        for k, v in st_load_torch(str(weights_path)).items()
     }
     step_torch.set_weights(model, flat_w)
     model.to(dtype).eval()
