@@ -36,15 +36,15 @@ class EmbargoActiveError(RuntimeError):
     """Raised when a Hugging Face push is attempted before the configured press embargo date."""
 
 
-# Canonical Charter v10 checkpoint-branch catalogue (branch names + lineage metadata).
-# Live Postgres runs enrich `state`, `step`, and `tokens_seen` when available.
+# Canonical Charter v11 checkpoint-branch catalogue (branch names + lineage metadata).
+# Live Postgres runs enrich `status`, `step`, and `tokens_seen` when available.
 FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
     {
         "id": "stage1-10b",
         "revision": "stage1-10b-ema",
         "stage_ordinal": 1,
         "phase_group": "Pretraining",
-        "label": "Stage 1 Clean Foundation + LR Duel Fork (10.0B)",
+        "label": "Stage 1 · 10.0B Clean Foundation & LR-Duel Fork",
         "run_id": "2aa4147691cffae5601d010c953a520d7753ab26",
         "step": 38000,
         "use_ema": True,
@@ -57,7 +57,7 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "revision": "stage1-27b-ema",
         "stage_ordinal": 1,
         "phase_group": "Pretraining",
-        "label": "Stage 1 WSD-Slope Early Crossing (26.9B)",
+        "label": "Stage 1 · 26.9B WSD-Slope Crossing (@64528 EMA)",
         "run_id": "d4243f9f40b932e36da8f86c25a456446bfe38fe",
         "step": 64528,
         "use_ema": True,
@@ -70,7 +70,7 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "revision": "stage1-30b-ema",
         "stage_ordinal": 1,
         "phase_group": "Pretraining",
-        "label": "Stage 1 Mid-Crossing · WSD-Slope (30.6B)",
+        "label": "Stage 1 · 30.6B Mid-Crossing (@78548 EMA)",
         "run_id": "d4243f9f40b932e36da8f86c25a456446bfe38fe",
         "step": 78548,
         "use_ema": True,
@@ -83,7 +83,7 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "revision": "stage1-35b-ema",
         "stage_ordinal": 1,
         "phase_group": "Pretraining",
-        "label": "Stage 1 Late Crossing · WSD-Slope (34.9B)",
+        "label": "Stage 1 · 34.9B Late Crossing (@94800 EMA)",
         "run_id": "d4243f9f40b932e36da8f86c25a456446bfe38fe",
         "step": 94800,
         "use_ema": True,
@@ -96,7 +96,7 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "revision": "stage1-40b-ema",
         "stage_ordinal": 1,
         "phase_group": "Pretraining",
-        "label": "Stage 1 Foundation Complete (40.0B)",
+        "label": "Stage 1 · 40.0B Foundation Base Complete (@114441 EMA)",
         "run_id": "d4243f9f40b932e36da8f86c25a456446bfe38fe",
         "step": 114441,
         "use_ema": True,
@@ -109,7 +109,7 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "revision": "stage3-41b-s2176-ema",
         "stage_ordinal": 3,
         "phase_group": "Mid-Training",
-        "label": "Stage 3 Early 4K Boosted Mid-Train (41.1B)",
+        "label": "Stage 3 · 41.1B Early 4K Boosted Mid-Train (@2176 EMA)",
         "run_id": "d4d37ec6c2bb999c632b373ee34f9fca344f5eee",
         "step": 2176,
         "use_ema": True,
@@ -122,7 +122,7 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "revision": "stage3-51b-s22048-ema",
         "stage_ordinal": 3,
         "phase_group": "Mid-Training",
-        "label": "Stage 3 4K Boosted Mid-Train (51.6B · Latest Scored)",
+        "label": "Stage 3 · 51.6B Mid-4K Boosted Mid-Train (@22048 EMA)",
         "run_id": "d4d37ec6c2bb999c632b373ee34f9fca344f5eee",
         "step": 22048,
         "use_ema": True,
@@ -135,34 +135,60 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "revision": "stage3-57b-ema",
         "stage_ordinal": 3,
         "phase_group": "Mid-Training",
-        "label": "Stage 3 4K Boosted Mid-Train End (57.0B)",
+        "label": "Stage 3 · 56.8B 4K Boosted Mid-Train Complete (@32065 EMA)",
         "run_id": "d4d37ec6c2bb999c632b373ee34f9fca344f5eee",
-        "step": 32425,
+        "step": 32065,
         "use_ema": True,
-        "tokens_b": 57.0,
+        "tokens_b": 56.81,
         "context": 4096,
-        "default_status": "sailing",
+        "default_status": "embargoed_ready",
+    },
+    {
+        "id": "stage4-59b-s4928",
+        "revision": "stage4-59b-s4928-ema",
+        "stage_ordinal": 4,
+        "phase_group": "Cooldown + QAT",
+        "label": "Stage 4 · 59.4B Early 8K Boosted Cooldown (@4928 EMA)",
+        "run_id": "eab230ebf676c0a8af10232d3b8f4eb83b53e3d6",
+        "step": 4928,
+        "use_ema": True,
+        "tokens_b": 59.39,
+        "context": 8192,
+        "default_status": "embargoed_ready",
+    },
+    {
+        "id": "stage4a-64b-bf16",
+        "revision": "stage4a-64b-bf16-ema",
+        "stage_ordinal": 4,
+        "phase_group": "Cooldown + QAT",
+        "label": "Stage 4a · 63.8B 8K Boosted Cooldown Complete (@13351 BF16 EMA)",
+        "run_id": "eab230ebf676c0a8af10232d3b8f4eb83b53e3d6",
+        "step": 13351,
+        "use_ema": True,
+        "tokens_b": 63.81,
+        "context": 8192,
+        "default_status": "embargoed_ready",
     },
     {
         "id": "stage4-65b-qat",
         "revision": "stage4-65b-qat-ema",
         "stage_ordinal": 4,
         "phase_group": "Cooldown + QAT",
-        "label": "Stage 4 · 8K Boosted Cooldown + Final-1B QAT EMA (65.0B)",
-        "run_id": None,
-        "step": None,
+        "label": "Stage 4b · 65.0B 8K FP16-Emb INT4-g64 QAT Base (@1907 EMA)",
+        "run_id": "962fb8b8ee3416ebea94f91b2ecf7163735f6652",
+        "step": 1907,
         "use_ema": True,
         "tokens_b": 65.0,
         "context": 8192,
-        "default_status": "queued",
+        "default_status": "embargoed_ready",
     },
     {
-        "id": "stage5-sft-v7",
-        "revision": "stage5-sft-v7",
+        "id": "stage5-sft-v8",
+        "revision": "stage5-sft-v8",
         "stage_ordinal": 5,
         "phase_group": "Post-Training",
-        "label": "Stage 5 · Surgical SFT v7 + Precision Polish (8K QAT)",
-        "run_id": None,
+        "label": "Stage 5 · Charter v11 SFT v8 + Balanced Polish v8 (8K QAT)",
+        "run_id": "36083e6a99135b81559b0743b530b89cd0229f2d",
         "step": None,
         "use_ema": False,
         "tokens_b": 65.2,
@@ -170,29 +196,29 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
         "default_status": "queued",
     },
     {
-        "id": "stage6-simpo-v6",
-        "revision": "stage6-simpo-v6",
+        "id": "stage6-simpo-v7",
+        "revision": "stage6-simpo-v7",
         "stage_ordinal": 6,
         "phase_group": "Post-Training",
-        "label": "Stage 6 · SimPO v6 All-Domain Preference Tuning (4K QAT)",
+        "label": "Stage 6 · Reference-Free SimPO v7 All-Domain (36k Pairs · 8K QAT)",
         "run_id": None,
         "step": None,
         "use_ema": False,
-        "tokens_b": 65.23,
-        "context": 4096,
+        "tokens_b": 65.25,
+        "context": 8192,
         "default_status": "queued",
     },
     {
-        "id": "stage7-rlvr-v5-main",
+        "id": "stage7-rlvr-v6",
         "revision": "main",
         "stage_ordinal": 7,
         "phase_group": "Post-Training",
-        "label": "Stage 7 · Dr. GRPO RLVR v5 All-9 Final Release (main)",
+        "label": "Stage 7 · Dr. GRPO RLVR v6 All-10 Final Release (main)",
         "run_id": None,
         "step": None,
         "use_ema": False,
         "tokens_b": 65.31,
-        "context": 4096,
+        "context": 8192,
         "default_status": "queued",
     },
 )
@@ -356,7 +382,7 @@ def export_checkpoint_branch(
     use_ema: bool = True,
     include_optimizer: bool = False,
     stage_label: str | None = None,
-    charter_version: int = 10,
+    charter_version: int = 11,
     metrics: dict[str, Any] | None = None,
     tokenizer_path: str | Path | None = None,
     export_fn: Callable[..., Path] | None = None,
@@ -478,7 +504,7 @@ def publish_checkpoint_branch(
     use_ema: bool = True,
     include_optimizer: bool = False,
     stage_label: str | None = None,
-    charter_version: int = 10,
+    charter_version: int = 11,
     metrics: dict[str, Any] | None = None,
     tokenizer_path: str | Path | None = None,
     push: bool = False,
@@ -551,7 +577,7 @@ def publish_checkpoint_series(
             use_ema=bool(item.get("use_ema", True)),
             include_optimizer=bool(item.get("include_optimizer", False)),
             stage_label=item.get("stage_label") or item.get("label"),
-            charter_version=int(item.get("charter_version", 10)),
+            charter_version=int(item.get("charter_version", 11)),
             metrics=item.get("metrics"),
             tokenizer_path=item.get("tokenizer_path"),
             push=push,
@@ -575,13 +601,13 @@ def publish_checkpoint_series(
 def checkpoints_payload(size: str = "100m") -> dict[str, Any]:
     """Live Charter checkpoint-journey status payload for `/api/flagship/checkpoints`."""
     charter_key = size
-    version: int | None = 10
+    version: int | None = 11
     run_status_by_id: dict[str, dict[str, Any]] = {}
     stage_rows: list[dict[str, Any]] = []
 
     try:
         charter_key = S.key_of(size)
-        version = S.current_version(size) or S.latest_version(size) or 10
+        version = S.current_version(size) or S.latest_version(size) or 11
         run_ids = sorted({str(c["run_id"]) for c in FLAGSHIP_100M_CHECKPOINT_SERIES if c.get("run_id")})
         if run_ids:
             for r in store.rows(
@@ -606,7 +632,10 @@ def checkpoints_payload(size: str = "100m") -> dict[str, Any]:
         rid = entry.get("run_id")
         live_run = run_status_by_id.get(str(rid)) if rid else None
         status = entry["default_status"]
-        if live_run and live_run.get("status") == "finished" and status == "sailing":
+        live_st = str(live_run.get("status") or "") if live_run else ""
+        if status == "queued" and live_st == "sailing":
+            status = "sailing"
+        elif status in ("sailing", "queued") and (live_st == "finished" or live_st.startswith("chartered:")):
             status = "embargoed_ready"
         items.append(
             {
@@ -622,7 +651,7 @@ def checkpoints_payload(size: str = "100m") -> dict[str, Any]:
         "available": True,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "charter": charter_key,
-        "version": int(version) if version is not None else 10,
+        "version": int(version) if version is not None else 11,
         "hf_repo": HF_FLAGSHIP_REPO,
         "embargo_until": DEFAULT_EMBARGO_UNTIL,
         "stages": stage_rows,

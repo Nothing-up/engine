@@ -59,7 +59,7 @@ def test_export_checkpoint_branch_dry_run_selects_ema_and_writes_card(tmp_path: 
     assert (out / "model.safetensors").read_bytes() == b"ema-weights-bytes"
     readme = (out / "README.md").read_text(encoding="utf-8")
     assert 'rev = "stage3-51b-s22048-ema"' in readme
-    assert "Charter v10" in readme
+    assert "Charter v11" in readme
     assert "`when2call` | `0.63`" in readme
 
 
@@ -119,7 +119,7 @@ def test_publish_checkpoint_series_batch_dry_run(tmp_path: Path):
     assert (tmp_path / "series" / "stage3-51b-s22048-ema" / "README.md").is_file()
 
 
-def test_checkpoints_payload_lists_charter_v10_series():
+def test_checkpoints_payload_lists_charter_v11_series():
     payload = CP.checkpoints_payload("100m")
     assert payload["available"] is True
     assert payload["hf_repo"] == CP.HF_FLAGSHIP_REPO
@@ -130,6 +130,9 @@ def test_checkpoints_payload_lists_charter_v10_series():
     assert "stage1-35b-ema" in revs
     assert "stage1-40b-ema" in revs
     assert "stage3-51b-s22048-ema" in revs
+    assert "stage4a-64b-bf16-ema" in revs
+    assert "stage4-65b-qat-ema" in revs
+    assert "stage5-sft-v8" in revs
     assert "main" in revs
     assert "bakeoff-arm1-2b" not in revs
     assert "stage1-unmasked-28b-ema" not in revs
