@@ -373,8 +373,12 @@ def load_thorp_torch(
         encoded.sort(key=lambda t: (len(t[1]), t[3]))
         loss_fn = torch.nn.CrossEntropyLoss(reduction="none")
         with torch.no_grad():
-            for start in range(0, len(encoded), batch_size):
-                chunk = encoded[start : start + batch_size]
+            pos = 0
+            while pos < len(encoded):
+                next_l = len(encoded[pos][1])
+                step_bs = 1 if next_l > 4096 else (2 if next_l > 2048 else batch_size)
+                chunk = encoded[pos : pos + step_bs]
+                pos += len(chunk)
                 max_l = max(len(t[1]) for t in chunk)
                 inp = torch.full((len(chunk), max_l), eos_id, dtype=torch.long, device=device)
                 for bi, (_, seq, _, _) in enumerate(chunk):
@@ -595,9 +599,9 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
     ).to(device)
     model.eval()
     ctx_len = int(getattr(model.config, "max_position_embeddings", 2048) or 2048)
-    ctx_len = min(ctx_len, 4096)
-    # a 256k vocabulary (Gemma) leaves GBs of logits in the MPS pool after every batch: hand them back each time
-    big_vocab = device == "mps" and int(getattr(model.config, "vocab_size", 0) or 0) > 160_000
+    ctx_len = min(ctx_len, 8192)
+    # Large vocabularies (Gemma 256k, Llama-3/MobileLLM 128k) leave GBs of logits in the MPS pool after every batch
+    big_vocab = device == "mps" and int(getattr(model.config, "vocab_size", 0) or 0) > 100_000
 
     def score_continuations(pairs: list[tuple[str, str]], batch_size: int = 8) -> list[tuple[float, int]]:
         results: list[tuple[float, int]] = [(float("-inf"), 0)] * len(pairs)
@@ -620,8 +624,12 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         encoded.sort(key=lambda t: (len(t[1]), t[3]))
         loss_fn = torch.nn.CrossEntropyLoss(reduction="none")
         with torch.no_grad():
-            for start in range(0, len(encoded), batch_size):
-                chunk = encoded[start : start + batch_size]
+            pos = 0
+            while pos < len(encoded):
+                next_l = len(encoded[pos][1])
+                step_bs = 1 if (big_vocab and next_l > 1024) else (2 if next_l > 2048 else batch_size)
+                chunk = encoded[pos : pos + step_bs]
+                pos += len(chunk)
                 max_l = max(len(t[1]) for t in chunk)
                 pad_id = tok.pad_token_id
                 inp = torch.full((len(chunk), max_l), pad_id, dtype=torch.long, device=device)
