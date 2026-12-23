@@ -29,8 +29,10 @@ def test_default_100m_hardware_profiles_cover_all_7_stages():
 
 def test_stage_cost_summary_computes_spend_and_usd_per_billion(monkeypatch):
     monkeypatch.setattr(charter_store, "key_of", lambda s: s)
+    seen_sql: list[str] = []
 
     def _fake_rows(sql: str, **kw):
+        seen_sql.append(sql)
         if "fleet.charter_stages" in sql:
             return [
                 {"ordinal": 1, "name": "stage1-pretrain", "gpu": "RTX 5090", "cards": 4, "max_usd_per_hr": 3.2, "spend_cap_usd": 240.0},
@@ -44,11 +46,15 @@ def test_stage_cost_summary_computes_spend_and_usd_per_billion(monkeypatch):
 
     monkeypatch.setattr(store, "rows", _fake_rows)
     summary = charter_stages.stage_cost_summary("100m", 7)
+    runs_sql = [s for s in seen_sql if "fleet.runs" in s][0]
+    assert "metasystem.s3_spend_events" in runs_sql
+    assert "r.tokens_seen" in runs_sql
     assert summary["charter"] == "100m"
     assert summary["version"] == 7
     assert summary["total_usd_spent"] == 156.0
     assert summary["total_tokens"] == 50_300_000_000
     assert summary["total_spend_cap_usd"] == 260.0
+    assert summary["total_usd_per_b_tokens"] == summary["usd_per_billion_tokens"]
 
     s1 = summary["stages"][0]
     assert s1["ordinal"] == 1

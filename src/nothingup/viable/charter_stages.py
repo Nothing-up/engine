@@ -125,8 +125,18 @@ def stage_cost_summary(charter: str, version: int) -> dict[str, object]:
         v=int(version),
     )
     run_rows = store.rows(
-        "select charter_stage, cost_usd, tokens from fleet.runs "
-        "where charter_key = :c and charter_version = :v",
+        "with run_spend as ("
+        "  select run_id, sum(coalesce((detail->>'cost')::double precision, 0.0)) as cost_usd "
+        "  from metasystem.s3_spend_events "
+        "  where event = 'released' and run_id is not null "
+        "  group by run_id"
+        ") "
+        "select r.charter_stage, "
+        "       coalesce(rs.cost_usd, 0.0) as cost_usd, "
+        "       coalesce(r.tokens_seen, 0) as tokens "
+        "from fleet.runs r "
+        "left join run_spend rs on rs.run_id = r.run_id "
+        "where r.charter_key = :c and r.charter_version = :v",
         c=key,
         v=int(version),
     )
@@ -187,6 +197,7 @@ def stage_cost_summary(charter: str, version: int) -> dict[str, object]:
             "usd_spent": round(b["usd_spent"], 4),
             "usd_per_billion_tokens": round((b["usd_spent"] / (b["tokens"] / 1e9)), 4) if b["tokens"] > 0 else None,
         })
+    usd_per_b = round((total_usd / (total_tokens / 1e9)), 4) if total_tokens > 0 else None
     return {
         "charter": key,
         "version": int(version),
@@ -194,7 +205,8 @@ def stage_cost_summary(charter: str, version: int) -> dict[str, object]:
         "total_usd_spent": round(total_usd, 4),
         "total_tokens": int(total_tokens),
         "total_spend_cap_usd": round(total_cap, 4),
-        "usd_per_billion_tokens": round((total_usd / (total_tokens / 1e9)), 4) if total_tokens > 0 else None,
+        "usd_per_billion_tokens": usd_per_b,
+        "total_usd_per_b_tokens": usd_per_b,
     }
 
 
