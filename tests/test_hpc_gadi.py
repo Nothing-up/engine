@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 
 import pytest
 
@@ -43,6 +44,8 @@ def test_scripts_are_valid_bash_and_use_the_current_command(devices: int) -> Non
     assert '-m nothingup.cli train "$RUN_DIR/spec.json"' in pack["job_script"]
     assert "thorp run" not in pack["job_script"]
     assert "ghcr.io/nothing-up/nothingup-cuda" in pack["stage_script"]
+    if sys.platform == "win32":
+        return  # no usable bash there, and the scripts only ever run on Gadi's Linux
     for script in (pack["job_script"], pack["stage_script"]):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
