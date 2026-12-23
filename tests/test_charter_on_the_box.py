@@ -440,7 +440,10 @@ def test_the_unread_list_matches_the_code() -> None:
     from nothingup.kernel.spec import RLSpec
 
     kernel = Path(rl_runner.__file__).parent
-    code = "".join((kernel / f).read_text(encoding="utf-8") for f in ("rl_runner.py", "grpo_torch.py", "pocket_rl.py"))
+    code = "".join(
+        (kernel / f).read_text(encoding="utf-8")
+        for f in ("rl_runner.py", "grpo_torch.py", "pocket_rl.py", "rl_rewards.py")
+    )
     read = {f for f in RLSpec.model_fields if re.search(rf"""(\.get\(\s*|\[\s*)["']{f}["']""", code)}
     assert set(RLSpec.model_fields) - read - {"verifiers"} == set(UNREAD_RL_SETTINGS)
 

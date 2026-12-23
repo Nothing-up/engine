@@ -213,9 +213,9 @@ def test_run_chartered_rl_voyage_live_lr_and_sft_alpha(
 
     orig_simpo_loss = simpo_torch.simpo_loss
 
-    def _spy_simpo_loss(c_lp, r_lp, cfg):
+    def _spy_simpo_loss(c_lp, r_lp, cfg, **kwargs):
         captured_simpo_cfgs.append(cfg)
-        return orig_simpo_loss(c_lp, r_lp, cfg)
+        return orig_simpo_loss(c_lp, r_lp, cfg, **kwargs)
 
     fake_opt_holder: dict[str, Any] = {}
     orig_build_opt = grpo_torch.build_post_train_optimizer

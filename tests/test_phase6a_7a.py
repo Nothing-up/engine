@@ -133,6 +133,8 @@ def test_task_verifiers_dispatch_table_covers_all_tasks() -> None:
         "policy_stateful_tools",
         "json_schema_strict",
         "js_exec_unit",
+        "js_assisted_math",
+        "stateful_multiturn_env",
     }
     assert set(R.TASK_VERIFIERS.keys()) == expected
 
