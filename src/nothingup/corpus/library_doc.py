@@ -21,7 +21,13 @@ from nothingup.kernel import protocols as _protocols
 purposes = _protocols.hook_proxy("purposes_mod")
 
 SCHEMA = paths.ROOT / "backend/thorp/kernel/schemas/library-1.schema.json"
-CURRENT = paths.ROOT / "ships/library/library-v1.json"
+# A checkout with a ships/ folder keeps the document at ships/library/. The engine image has no ships/ folder (and
+# must not get one: paths.ships_dir() would then stop using the user data dir), so the package carries its own copy
+# beside this module, the same file the site publishes at src/data/library/library-v1.json (23 December: every
+# /api/factory/compose and /api/factory/library-eligibility call failed in production reading the ships/ path).
+_REPO_DOC = paths.ROOT / "ships/library/library-v1.json"
+_PACKAGED_DOC = Path(__file__).with_name("library-v1.json")
+CURRENT = _REPO_DOC if _REPO_DOC.is_file() else _PACKAGED_DOC
 
 # What the Conversation wing's talk is about (the Chat wing's categories, its rooms since 28 November) (28 November, Justin: "we should define what conversations people have
 # with this model and they should be separated into 5 major categories of conversations", then "wire up the categories
