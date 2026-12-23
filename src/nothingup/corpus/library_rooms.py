@@ -815,8 +815,8 @@ def books(
 # ------------------------------------------------------------------------------------------- search, across every wing
 
 SEARCH_LIMIT_MAX = 100
-SEARCH_CAP = 1000  # the matches read and ranked for one search; past this the reader is better served by another word
-SEARCH_TITLE_CAP = 200  # of which, the titles that begin with the search, read first so that a common word finds them
+SEARCH_CAP = 250  # the matches read and ranked for one search; past this the reader is better served by another word
+SEARCH_TITLE_CAP = 100  # of which, the titles that begin with the search, read first so that a common word finds them
 SEARCH_CHARS_MAX = 200
 SEARCH_WORDS_MAX = 8
 SEARCH_TIMEOUT_MS = 5000
