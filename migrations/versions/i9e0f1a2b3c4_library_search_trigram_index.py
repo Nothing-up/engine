@@ -1,7 +1,7 @@
 """Two indexes on the Library's titles and authors, for the search across every wing.
 
 Revision ID: i9e0f1a2b3c4
-Revises: g7c8d9e0f1a2
+Revises: h8d9e0f1a2b3
 Create Date: 2026-12-23 13:00:00.000000
 
 `GET /api/library/search` (nothingup.corpus.library_rooms.search) looks for words anywhere in a title or an author. With
@@ -27,7 +27,7 @@ from alembic import context, op
 from sqlalchemy import text
 
 revision: str = "i9e0f1a2b3c4"
-down_revision: str | Sequence[str] | None = "g7c8d9e0f1a2"
+down_revision: str | Sequence[str] | None = "h8d9e0f1a2b3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
