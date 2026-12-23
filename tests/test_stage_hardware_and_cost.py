@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from nothingup.viable import charter_stages, charter_store, store
 
 
@@ -63,6 +65,8 @@ def test_stage_cost_summary_computes_spend_and_usd_per_billion(monkeypatch):
 
 def test_set_stage_hardware_profiles_script_dry_run():
     script = Path(__file__).resolve().parents[2] / "charter-v6" / "top100" / "set_stage_hardware_profiles.py"
+    if not script.is_file():
+        pytest.skip(f"sibling workspace script not present: {script}")
     proc = subprocess.run(
         [sys.executable, str(script), "--version", "7"],
         capture_output=True,

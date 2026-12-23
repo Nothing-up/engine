@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import math
 import os
-import resource
 import shutil
 import sys
 import warnings
 from typing import Any, cast
+
+try:
+    import resource
+except ImportError:  # Windows lacks the POSIX resource module
+    resource = None  # type: ignore[assignment]
 
 import numpy as np
 import torch
@@ -130,6 +134,8 @@ def hardware(dev: torch.device) -> str:
 def peak_memory_gb(dev: torch.device) -> float:
     if dev.type == "cuda":
         return torch.cuda.max_memory_allocated(dev) / 1e9
+    if resource is None:
+        return 0.0
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # bytes on macOS, KiB on Linux
     return rss / 1e9 if sys.platform == "darwin" else rss * 1024 / 1e9
 
