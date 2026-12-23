@@ -31,7 +31,6 @@ import argparse
 import json
 import math
 import os
-import resource
 import shutil
 import statistics
 import subprocess
@@ -39,6 +38,11 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    import resource
+except ImportError:  # Windows lacks the POSIX resource module
+    resource = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -80,6 +84,8 @@ def _stdev(values: list[float]) -> float:
 
 
 def _process_rss_mb() -> float:
+    if resource is None:
+        return 0.0
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # macOS reports ru_maxrss in bytes; Linux reports KiB
     if sys.platform == "darwin":

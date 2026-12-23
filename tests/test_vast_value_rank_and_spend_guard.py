@@ -52,6 +52,7 @@ def test_check_stage_spend_cap_thresholds():
 
 
 def test_train_torch_reexports_extracted_helpers():
+    pytest.importorskip("torch")
     from nothingup.kernel import torch_ckpt_helpers, torch_eval_helpers, train_torch
 
     assert train_torch.save_torch_checkpoint is torch_ckpt_helpers.save_torch_checkpoint

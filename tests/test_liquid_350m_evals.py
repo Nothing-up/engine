@@ -324,6 +324,7 @@ def test_inference_bench_llama_parser_and_torch_runner() -> None:
     assert inference_bench._parse_macos_time_l_rss_mb("   455081984  maximum resident set size\n") == pytest.approx(434.0, rel=1e-3)
 
     # Pure-PyTorch tiny model benchmark (CPU, bf16/fp32 and 4bit)
+    pytest.importorskip("torch")
     import torch.nn as nn
 
     class TinyLM(nn.Module):
