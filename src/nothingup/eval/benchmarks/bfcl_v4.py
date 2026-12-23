@@ -405,11 +405,11 @@ def _diff_state(actual: dict[str, Any], expected: dict[str, Any], *, max_mismatc
     def _walk(prefix: str, act: dict[str, Any], exp: dict[str, Any]) -> None:
         exp_keys = set(exp)
         act_keys = set(act)
-        for k in sorted(exp_keys - act_keys):
+        for k in sorted(exp_keys - act_keys, key=str):
             missing_keys.append(f"{prefix}{k}")
-        for k in sorted(act_keys - exp_keys):
+        for k in sorted(act_keys - exp_keys, key=str):
             extra_keys.append(f"{prefix}{k}")
-        for k in sorted(exp_keys & act_keys):
+        for k in sorted(exp_keys & act_keys, key=str):
             av, ev = act[k], exp[k]
             if isinstance(av, dict) and isinstance(ev, dict):
                 _walk(f"{prefix}{k}.", av, ev)
