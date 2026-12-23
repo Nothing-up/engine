@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import time
@@ -28,6 +29,10 @@ from nothingup.factory.templates import registered_specs_dir as _registered_spec
 from nothingup.kernel import curriculum, execution
 from nothingup.kernel import spec as spec_mod
 from nothingup.viable import spec_store, spec_tiers, store
+
+
+class _MetaBuildSkipped(Exception):
+    """PyTorch is not installed (the API image), so the meta-device build in spec validation is skipped."""
 
 
 def api_factory_templates() -> dict[str, Any]:
@@ -346,7 +351,13 @@ def post_factory_inspect(body: dict[str, Any]) -> dict[str, Any]:
     params_info: dict[str, Any] = {}
     exec_info: dict[str, Any] = {}
     rl_memory: dict[str, Any] | None = None
+    # The API image installs no PyTorch (Dockerfile: .[store,cloud]), so there the meta-device build cannot run. It is
+    # a check, not a gate: the box builds the real model at launch. Say it was skipped instead of refusing every spec
+    # (23 December: every compose from /factory/scratch came back invalid in production for this reason alone).
+    meta_skipped = importlib.util.find_spec("torch") is None
     try:
+        if meta_skipped:
+            raise _MetaBuildSkipped
         import torch
 
         from nothingup.kernel import pocket_rl, quant_train, train_torch
@@ -389,6 +400,8 @@ def post_factory_inspect(body: dict[str, Any]) -> dict[str, Any]:
         exec_info = prof.to_machine_artifact()
         if unaligned:
             errors.append(f"tensor_core_align violation: {len(unaligned)} unaligned linear(s)")
+    except _MetaBuildSkipped:
+        pass
     except Exception as exc:  # noqa: BLE001
         errors.append(f"meta-device build failed: {exc}")
 
@@ -405,7 +418,9 @@ def post_factory_inspect(body: dict[str, Any]) -> dict[str, Any]:
         errors.append(f"leak gate refused: {refuse_msg}")
 
     phases_summary: list[dict[str, Any]] = []
-    warnings: list[str] = []
+    warnings: list[str] = (
+        ["parameter count and tensor-core alignment not checked here: this server has no PyTorch"] if meta_skipped else []
+    )
 
     # A repair the pipeline cannot yet perform is said out loud rather than recorded and forgotten. The target is
     # valid and the spec is honest about *intending* a fine-tune; what is missing is the data recipe that would
