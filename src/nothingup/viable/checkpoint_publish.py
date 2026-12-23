@@ -36,7 +36,7 @@ class EmbargoActiveError(RuntimeError):
     """Raised when a Hugging Face push is attempted before the configured press embargo date."""
 
 
-# Canonical Charter v11 checkpoint-branch catalogue (branch names + lineage metadata).
+# Canonical Charter v12 checkpoint-branch catalogue (branch names + lineage metadata).
 # Live Postgres runs enrich `status`, `step`, and `tokens_seen` when available.
 FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
     {
@@ -184,42 +184,55 @@ FLAGSHIP_100M_CHECKPOINT_SERIES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "stage5-sft-v8",
-        "revision": "stage5-sft-v8",
+        "revision": "stage5a-sft-v8",
         "stage_ordinal": 5,
         "phase_group": "Post-Training",
-        "label": "Stage 5 · Charter v11 SFT v8 + Balanced Polish v8 (8K QAT)",
+        "label": "Stage 5a · SFT v8 (317k Docs · 8K QAT · @1305)",
         "run_id": "36083e6a99135b81559b0743b530b89cd0229f2d",
-        "step": None,
+        "step": 1305,
         "use_ema": False,
-        "tokens_b": 65.2,
+        "tokens_b": 65.17,
         "context": 8192,
-        "default_status": "queued",
+        "default_status": "embargoed_ready",
+    },
+    {
+        "id": "stage5b-polish-v8",
+        "revision": "stage5b-polish-v8",
+        "stage_ordinal": 5,
+        "phase_group": "Post-Training",
+        "label": "Stage 5b · Balanced Polish v8 (118k Docs · 8K QAT · @297)",
+        "run_id": "1efceb27442f7e24c1a804d4c6585158ccb1db4a",
+        "step": 297,
+        "use_ema": False,
+        "tokens_b": 65.21,
+        "context": 8192,
+        "default_status": "embargoed_ready",
     },
     {
         "id": "stage6-simpo-v7",
         "revision": "stage6-simpo-v7",
         "stage_ordinal": 6,
         "phase_group": "Post-Training",
-        "label": "Stage 6 · Reference-Free SimPO v7 All-Domain (36k Pairs · 8K QAT)",
-        "run_id": None,
-        "step": None,
+        "label": "Stage 6 · Reference-Free SimPO v7 All-Domain (@1125)",
+        "run_id": "b464f0c0782530c03525d09cc4aeae2031c990fc",
+        "step": 1125,
         "use_ema": False,
-        "tokens_b": 65.25,
+        "tokens_b": 65.22,
         "context": 8192,
-        "default_status": "queued",
+        "default_status": "embargoed_ready",
     },
     {
         "id": "stage7-rlvr-v6",
         "revision": "main",
         "stage_ordinal": 7,
         "phase_group": "Post-Training",
-        "label": "Stage 7 · Dr. GRPO RLVR v6 All-10 Final Release (main)",
-        "run_id": None,
-        "step": None,
+        "label": "Stage 7 · Dr. GRPO RLVR v6 All-10 Final Release (@1625 · main)",
+        "run_id": "c300aab138409b8d7fe0042e81e58904891b998a",
+        "step": 1625,
         "use_ema": False,
-        "tokens_b": 65.31,
+        "tokens_b": 65.23,
         "context": 8192,
-        "default_status": "queued",
+        "default_status": "embargoed_ready",
     },
 )
 
@@ -348,7 +361,7 @@ def _default_export_hf(spec: dict[str, Any], weights_path: Path, out_dir: Path, 
         weights,
         out_dir,
         tok=tok,
-        model_name="Ned Kelly 100M (Charter v10)",
+        model_name="Ned Kelly 100M (Charter v12)",
         repo_id=repo_id,
         licence="apache-2.0",
     )
@@ -382,7 +395,7 @@ def export_checkpoint_branch(
     use_ema: bool = True,
     include_optimizer: bool = False,
     stage_label: str | None = None,
-    charter_version: int = 11,
+    charter_version: int = 12,
     metrics: dict[str, Any] | None = None,
     tokenizer_path: str | Path | None = None,
     export_fn: Callable[..., Path] | None = None,
@@ -504,7 +517,7 @@ def publish_checkpoint_branch(
     use_ema: bool = True,
     include_optimizer: bool = False,
     stage_label: str | None = None,
-    charter_version: int = 11,
+    charter_version: int = 12,
     metrics: dict[str, Any] | None = None,
     tokenizer_path: str | Path | None = None,
     push: bool = False,
@@ -601,13 +614,13 @@ def publish_checkpoint_series(
 def checkpoints_payload(size: str = "100m") -> dict[str, Any]:
     """Live Charter checkpoint-journey status payload for `/api/flagship/checkpoints`."""
     charter_key = size
-    version: int | None = 11
+    version: int | None = 12
     run_status_by_id: dict[str, dict[str, Any]] = {}
     stage_rows: list[dict[str, Any]] = []
 
     try:
         charter_key = S.key_of(size)
-        version = S.current_version(size) or S.latest_version(size) or 11
+        version = S.current_version(size) or S.latest_version(size) or 12
         run_ids = sorted({str(c["run_id"]) for c in FLAGSHIP_100M_CHECKPOINT_SERIES if c.get("run_id")})
         if run_ids:
             for r in store.rows(
@@ -651,7 +664,7 @@ def checkpoints_payload(size: str = "100m") -> dict[str, Any]:
         "available": True,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "charter": charter_key,
-        "version": int(version) if version is not None else 11,
+        "version": int(version) if version is not None else 12,
         "hf_repo": HF_FLAGSHIP_REPO,
         "embargo_until": DEFAULT_EMBARGO_UNTIL,
         "stages": stage_rows,
