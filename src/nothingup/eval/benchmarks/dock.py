@@ -199,7 +199,14 @@ def _run_single_task(
         items = flagship_100m_gate.build_schema_needle_eval(
             n_items=(effective_limit if effective_limit is not None else 24)
         )
-        gens = adapters.batch_generate_chat(adapter, [it["prompt"] for it in items], 128)
+        if getattr(adapter, "uses_marks", False):
+            prompts = [
+                (it["prompt"] + "</question>\n<answer>") if "<question>" in it["prompt"] else it["prompt"]
+                for it in items
+            ]
+            gens = adapters.batch_generate(adapter, prompts, 128)
+        else:
+            gens = adapters.batch_generate_chat(adapter, [it["prompt"] for it in items], 128)
         rows = []
         ok = 0
         for it, gen in zip(items, gens, strict=True):
@@ -217,6 +224,63 @@ def _run_single_task(
         res: dict[str, Any] = common.proportion_score(ok, len(items))
         res["of"] = len(items)
         res["items"] = rows
+        return res
+    if task == "js_assisted_math":
+        items = flagship_100m_gate.build_js_assisted_math_eval(
+            n_items=(effective_limit if effective_limit is not None else 40)
+        )
+        rep = flagship_100m_gate.evaluate_js_assisted_math(
+            flagship_100m_gate.make_js_math_adapter_runner(adapter), items=items
+        )
+        res = common.proportion_score(int(rep["passed"]), int(rep["n"]))
+        res["of"] = int(rep["n"])
+        res["tool_used_rate"] = float(rep["tool_used_rate"])
+        res["items"] = rep["items"]
+        return res
+    if task in ("think_median_tokens", "think_loop_rate"):
+        cache = eval_cache if eval_cache is not None else {}
+        if "_think_budget" not in cache:
+            items = flagship_100m_gate.build_think_budget_eval(
+                n_items=(effective_limit if effective_limit is not None else 40)
+            )
+            rep = flagship_100m_gate.evaluate_think_budget(
+                flagship_100m_gate.make_think_budget_adapter_runner(adapter),
+                adapter.raw_tokeniser,
+                items=items,
+            )
+            cache["_think_budget"] = rep
+        rep = cache["_think_budget"]
+        n = int(rep["n"])
+        if task == "think_median_tokens":
+            return {
+                "value": float(rep["think_median_tokens"]),
+                "se": 0.0,
+                "n": n,
+                "of": n,
+                "think_present_rate": float(rep["think_present_rate"]),
+                "think_loop_rate": float(rep["think_loop_rate"]),
+                "items": rep["items"],
+            }
+        res = common.proportion_score(int(rep["loop_count"]), n)
+        res["of"] = n
+        res["think_median_tokens"] = float(rep["think_median_tokens"])
+        res["think_present_rate"] = float(rep["think_present_rate"])
+        res["items"] = rep["items"]
+        return res
+    if task in ("top100_mcp", "top100_mcp/pass_rate"):
+        from nothingup.eval.benchmarks import top100_mcp_eval
+
+        items = top100_mcp_eval.build_top100_mcp_eval()
+        if effective_limit is not None:
+            items = items[:effective_limit]
+        rep = top100_mcp_eval.evaluate_top100_mcp(
+            flagship_100m_gate.make_top100_mcp_adapter_runner(adapter), items=items
+        )
+        res = common.proportion_score(int(rep["passed"]), int(rep["n"]))
+        res["of"] = len(top100_mcp_eval.build_top100_mcp_eval())
+        res["slices"] = rep["slices"]
+        res["extra_key_rejections"] = int(rep["extra_key_rejections"])
+        res["items"] = rep["results"]
         return res
     raise ValueError(
         f"Task {task!r} requires a specialized evaluator runner not wired into dock.py's default dispatch"

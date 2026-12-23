@@ -36,6 +36,7 @@ class NothingUpGDNConfig(PretrainedConfig):
         bos_token_id: int = 1,
         eos_token_id: int | list[int] = 2,
         pad_token_id: int = 0,
+        use_cache: bool = True,
         **kwargs,
     ) -> None:
         self.vocab_size = int(vocab_size)
@@ -66,8 +67,10 @@ class NothingUpGDNConfig(PretrainedConfig):
         self.deltanet_head_dim = int(deltanet_head_dim)
         self.deltanet_conv = int(deltanet_conv)
         self.allow_neg_eigval = bool(allow_neg_eigval)
+        self.use_cache = bool(use_cache)
         kwargs.setdefault("bos_token_id", bos_token_id)
         kwargs.setdefault("eos_token_id", eos_token_id)
         kwargs.setdefault("pad_token_id", pad_token_id)
         kwargs.setdefault("tie_word_embeddings", tie_word_embeddings)
+        kwargs.setdefault("use_cache", self.use_cache)
         super().__init__(**kwargs)

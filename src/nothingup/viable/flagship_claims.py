@@ -142,14 +142,27 @@ def _safe_latest_scores(run_id: str | None) -> dict[str, float | str | None]:
         return {}
     try:
         rows = store.rows(
-            "select distinct on (s.metric) s.metric, s.value "
+            "select distinct on (s.benchmark_key, s.metric) s.benchmark_key, s.metric, s.value "
             "from fleet.scores s "
             "join fleet.model_variants mv on mv.variant_key = s.variant_key "
             "where mv.run_id = :r "
-            "order by s.metric, s.step desc nulls last, s.id desc",
+            "order by s.benchmark_key, s.metric, s.step desc nulls last, s.id desc",
             r=run_id,
         )
-        return {str(r["metric"]): r["value"] for r in rows if r.get("metric")}
+        out: dict[str, float | str | None] = {}
+        for r in rows:
+            metric = str(r.get("metric") or "").strip()
+            if not metric:
+                continue
+            val = r["value"]
+            bkey = str(r.get("benchmark_key") or "").strip()
+            if bkey:
+                out[f"{bkey}/{metric}"] = val
+                norm_bk = bkey.replace("-", "_")
+                if norm_bk != bkey:
+                    out[f"{norm_bk}/{metric}"] = val
+            out[metric] = val
+        return out
     except Exception as exc:  # noqa: BLE001 - optional fleet.scores table in older/mock stores
         log.warning("failed to read latest scores for run %s: %r", run_id, exc)
         return {}
@@ -168,16 +181,16 @@ def _lantern_readings(scores: dict[str, float | str | None]) -> list[dict]:
 
     t = Flagship100MThresholds()
     specs = (
-        ("bfcl_live", "BFCL v4 Live", ">=", t.bfcl_live_min, ("bfcl_live", "bfcl_v4/live_simple")),
-        ("bfcl_multiturn", "BFCL v4 Multi-Turn", ">=", t.bfcl_multiturn_min, ("bfcl_multiturn", "bfcl_v4/multi_turn")),
-        ("bfcl_irrelevance", "BFCL v4 Irrelevance", ">=", t.bfcl_irrelevance_min, ("bfcl_irrelevance", "bfcl_v4/irrelevance")),
-        ("js_assisted_math", "JS/Math Tool Accuracy", ">=", t.js_assisted_math_min, ("js_assisted_math",)),
-        ("think_median_tokens", "Median <think> Tokens", "<=", t.think_median_tokens_max, ("think_median_tokens",)),
-        ("think_loop_rate", "Reasoning Loop Rate", "<=", t.think_loop_rate_max, ("think_loop_rate",)),
-        ("webgpu_q4_mb", "WebGPU Q4 Size (MB)", "<=", t.webgpu_q4_max_mb, ("webgpu_q4_mb",)),
-        ("hf_parity_max_abs_diff", "HF Export Logit Drift", "<=", t.hf_parity_max_abs_diff, ("hf_parity_max_abs_diff",)),
-        ("schema_needle_recall", "20-Tool Schema Needle", ">=", t.schema_needle_recall_min, ("schema_needle_recall", "mcp_needle/recall")),
-        ("top100_mcp", "Top-100 Real MCP", ">=", t.top100_mcp_min, ("top100_mcp", "top100_mcp/pass_rate")),
+        ("bfcl_live", "BFCL v4 Live", ">=", t.bfcl_live_min, ("bfcl_live", "bfcl-v4/bfcl_live", "bfcl_v4/live_simple", "bfcl-v4/live_simple")),
+        ("bfcl_multiturn", "BFCL v4 Multi-Turn", ">=", t.bfcl_multiturn_min, ("bfcl_multiturn", "bfcl-v4/bfcl_multiturn", "bfcl_v4/multi_turn", "bfcl-v4/multi_turn")),
+        ("bfcl_irrelevance", "BFCL v4 Irrelevance", ">=", t.bfcl_irrelevance_min, ("bfcl_irrelevance", "bfcl-v4/bfcl_irrelevance", "bfcl_v4/irrelevance", "bfcl-v4/irrelevance")),
+        ("js_assisted_math", "JS/Math Tool Accuracy", ">=", t.js_assisted_math_min, ("js_assisted_math", "js-assisted-math/js_assisted_math", "js-assisted-math/accuracy")),
+        ("think_median_tokens", "Median <think> Tokens", "<=", t.think_median_tokens_max, ("think_median_tokens", "think-budget/think_median_tokens", "think-budget/median_tokens")),
+        ("think_loop_rate", "Reasoning Loop Rate", "<=", t.think_loop_rate_max, ("think_loop_rate", "think-budget/think_loop_rate", "think-budget/loop_rate")),
+        ("webgpu_q4_mb", "WebGPU Q4 Size (MB)", "<=", t.webgpu_q4_max_mb, ("webgpu_q4_mb", "webgpu-q4/webgpu_q4_mb", "webgpu-q4/size_mb")),
+        ("hf_parity_max_abs_diff", "HF Export Logit Drift", "<=", t.hf_parity_max_abs_diff, ("hf_parity_max_abs_diff", "hf-parity/hf_parity_max_abs_diff", "hf-parity/max_abs_diff")),
+        ("schema_needle_recall", "20-Tool Schema Needle", ">=", t.schema_needle_recall_min, ("schema_needle_recall", "mcp-schema-needle/schema_needle_recall", "mcp-schema-needle/recall", "mcp_needle/recall")),
+        ("top100_mcp", "Top-100 Real MCP", ">=", t.top100_mcp_min, ("top100_mcp", "top100-mcp/top100_mcp", "top100-mcp/pass_rate", "top100_mcp/pass_rate")),
     )
     lanterns: list[dict] = []
     for key, label, op, target, aliases in specs:

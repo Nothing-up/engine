@@ -967,6 +967,7 @@ def export_hf_nothingup_gdn(
         "deltanet_head_dim": info["deltanet_head_dim"],
         "deltanet_conv": info["deltanet_conv"],
         "allow_neg_eigval": info["allow_neg_eigval"],
+        "use_cache": True,
         "bos_token_id": bos_id,
         "eos_token_id": eos_ids if len(eos_ids) > 1 else primary_eos,
         "pad_token_id": 0,
