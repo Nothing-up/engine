@@ -8,6 +8,7 @@ nothing about what any ship reads.
     tree()                      the wings, their rooms and what each holds
     room(wing, room)            one room: its bookcases, its sources, and the filters' counts
     books(wing, room=..., ...)  a page of a room's (or a wing's, or a bookcase's) books, with the filters applied
+    search(q, limit, offset)    the books in every wing whose title or author holds the words, each book once
 
 The filters, and the data behind each:
 
@@ -808,4 +809,151 @@ def books(
             for r2 in rows
         ],
         "facets": facets,
+    }
+
+
+# ------------------------------------------------------------------------------------------- search, across every wing
+
+SEARCH_LIMIT_MAX = 100
+SEARCH_CAP = 1000  # the matches read and ranked for one search; past this the reader is better served by another word
+SEARCH_TITLE_CAP = 200  # of which, the titles that begin with the search, read first so that a common word finds them
+SEARCH_CHARS_MAX = 200
+SEARCH_WORDS_MAX = 8
+SEARCH_TIMEOUT_MS = 5000
+
+# What a search reads: the expressions of the indexes bookcase_books_search and bookcase_books_title (migration
+# i9e0f1a2b3c4). Postgres uses an index only while the two are the same. The space in front lets "% word" find a word at
+# the start of a title too.
+SEARCH_TEXT = "' ' || coalesce(v.title, '') || ' ' || coalesce(v.author, '')"
+SEARCH_TITLE = "lower(left(v.title, 100)) collate \"C\""
+
+
+class SearchTimeout(RuntimeError):
+    """A search was stopped at SEARCH_TIMEOUT_MS, so that one search cannot hold the store."""
+
+
+def _like(s: str) -> str:
+    """`s` with LIKE's own signs made ordinary."""
+    return s.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+
+
+def _search_patterns(q: str) -> list[str]:
+    """One LIKE pattern a word. A word is found anywhere in the text, except that one with no run of three letters or
+    digits (which gives the trigram index nothing to look up) is found where a word begins."""
+    out = []
+    for word in dict.fromkeys(q.lower().split()):
+        runs = re.findall(r"[^\W_]+", word)
+        if runs:
+            whole = max(map(len, runs)) >= 3
+            out.append(f"%{_like(word)}%" if whole else f"% {_like(word)}%")
+    return out
+
+
+def search(q: str, limit: int = 50, offset: int = 0) -> dict:
+    """The books in every wing whose title or author holds each word of `q`, a book once, at its primary room.
+
+    A title that is the search comes first, then titles that begin with it, then the rest by title. At most SEARCH_CAP
+    matches are read: `total` is exact below that, and `total_capped` says when there are more than it counts. There are
+    no filter counts here; they need every match read, which is what makes a wing's search in `books()` slow."""
+    from sqlalchemy.exc import OperationalError
+
+    from nothingup.viable import store
+
+    phrase = " ".join((q or "").split())
+    if len(phrase) > SEARCH_CHARS_MAX:
+        raise ValueError(f"q: at most {SEARCH_CHARS_MAX} characters")
+    patterns = _search_patterns(phrase)
+    if not patterns:
+        raise ValueError("q: give at least one letter or number to search for")
+    if len(patterns) > SEARCH_WORDS_MAX:
+        raise ValueError(f"q: at most {SEARCH_WORDS_MAX} different words")
+    limit = min(SEARCH_LIMIT_MAX, max(1, int(limit)))
+    offset = max(0, int(offset))
+
+    # in this order a title that is the whole search is the first to begin with it, so the cap never leaves it out
+    begins = (
+        f"select v.id from library.bookcase_books v where v.is_primary and {SEARCH_TITLE} like :begins "
+        f"order by {SEARCH_TITLE} limit :title_cap"
+    )
+    columns = "v.id, v.title, v.author, v.source, v.posture, v.reader_label, v.readable_on_site, v.wing_key, v.room_key"
+    match = " and ".join(f"({SEARCH_TEXT}) ilike :w{i}" for i in range(len(patterns)))
+    params = {f"w{i}": p for i, p in enumerate(patterns)}
+    sql = (
+        f"with begins as materialized (select {columns} from library.bookcase_books v "
+        " where v.is_primary and v.id = any(:ids)), "
+        f"holds as materialized (select {columns} from library.bookcase_books v "
+        f" where v.is_primary and {match} limit :cap + 1), "
+        "found as materialized (select * from begins union select * from holds), "
+        "page as (select f.*, case when lower(f.title) = lower(:phrase) then 0 when f.title ilike :title then 1 else 2 end rank "
+        " from found f order by rank, f.title nulls last, f.id limit :limit offset :offset) "
+        "select c.total, c.held, p.*, src.name source_name, w.name wing_name, r.name room_name "
+        "from (select (select count(*) from found) total, (select count(*) from holds) held) c "
+        "left join page p on true "
+        "left join library.sources src on src.id = p.source "
+        "left join library.wings w on w.key = p.wing_key "
+        "left join library.rooms r on r.key = p.room_key "
+        "order by p.rank, p.title nulls last, p.id"
+    )
+    with store.session() as s:
+        for setting in (
+            f"statement_timeout = {SEARCH_TIMEOUT_MS}",
+            "enable_seqscan = off",
+            "max_parallel_workers_per_gather = 0",
+            "plan_cache_mode = force_custom_plan",
+            "jit = off",
+        ):
+            s.execute(text(f"set local {setting}"))
+        try:
+            ids = list(
+                s.execute(
+                    text(begins),
+                    {"begins": f"{_like(phrase[:100].lower())}%", "title_cap": SEARCH_TITLE_CAP},
+                ).scalars()
+            )
+            # From here the plan is held to the trigram index, read in the table's own order. Left to itself Postgres may
+            # walk the whole table for a word it takes to be common, and an order that changed between two pages would
+            # repeat or lose a book.
+            s.execute(text("set local enable_indexscan = off"))
+            rows = (
+                s.execute(
+                    text(sql),
+                    {
+                        **params,
+                        "ids": ids,
+                        "title": f"{_like(phrase)}%",
+                        "phrase": phrase,
+                        "cap": SEARCH_CAP,
+                        "limit": limit,
+                        "offset": offset,
+                    },
+                )
+                .mappings()
+                .all()
+            )
+        except OperationalError as exc:
+            if getattr(exc.orig, "sqlstate", None) == "57014":  # query_canceled: the timeout above
+                raise SearchTimeout("the search took too long; try a longer or rarer word") from exc
+            raise
+    return {
+        "q": phrase,
+        "total": rows[0]["total"],
+        "total_capped": rows[0]["held"] > SEARCH_CAP,
+        "offset": offset,
+        "limit": limit,
+        "books": [
+            {
+                "id": b["id"],
+                "title": b["title"] or "",
+                "author": b["author"] or "",
+                "source": b["source"],
+                "source_name": b["source_name"] or b["source"],
+                "licence": b["reader_label"],
+                "licence_group": POSTURE_TO_GROUP.get(b["posture"], "unrecorded"),
+                "read": bool(b["readable_on_site"]),
+                "wing": {"key": b["wing_key"], "name": b["wing_name"]},
+                "room": {"key": b["room_key"].split("/", 1)[1], "name": b["room_name"]},
+            }
+            for b in rows
+            if b["id"] is not None
+        ],
     }

@@ -4,6 +4,7 @@ Mounted by `nothingup.factory.server.create_app`:
   - `GET /api/library/tree`       — all five wings, their 25 rooms, bookcases, counts, and unsorted sources
   - `GET /api/library/room`       — one room's bookcases, sources, and filter facet counts
   - `GET /api/library/room_books` — paginated, filtered book rows for a wing, room, or bookcase
+  - `GET /api/library/search`     — titles and authors across every wing, each book once
   - `GET /api/library_sources`    — source catalogue (publishers, licences, provenance)
   - `GET /api/library/summary`    — per-source and per-language document/word counts
   - `GET /api/book`               — chunked book text with licence/research-only gating
@@ -478,6 +479,28 @@ def build_library_router(*, local_mode: bool = False) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/api/library/search")
+    async def api_library_search(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(default=50, ge=1, le=library_rooms.SEARCH_LIMIT_MAX),
+        offset: int = Query(default=0, ge=0, le=library_rooms.SEARCH_CAP + library_rooms.SEARCH_TITLE_CAP),
+    ) -> dict[str, Any]:
+        if local_mode:
+            return {
+                "q": " ".join(q.split()),
+                "total": 0,
+                "total_capped": False,
+                "offset": offset,
+                "limit": limit,
+                "books": [],
+            }
+        try:
+            return await asyncio.to_thread(library_rooms.search, q, limit, offset)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except library_rooms.SearchTimeout as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # ---- Sources & Digest (/library/sources, /library/sources/<key>) ----
 

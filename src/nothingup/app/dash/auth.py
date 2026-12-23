@@ -166,6 +166,7 @@ PUBLIC_GET: frozenset[str] = frozenset(
         "/api/library/tree",
         "/api/library/room",
         "/api/library/room_books",
+        "/api/library/search",
         "/api/wings",
         "/api/wings/library",
         "/api/collection_books",
