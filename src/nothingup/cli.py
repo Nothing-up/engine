@@ -530,7 +530,10 @@ def _cmd_charter(args: argparse.Namespace) -> int:
         print(json.dumps({"blocked": False, "passed": res["gate"]["passed"], "out_dir": str(out_dir)}, indent=2))
         return 0 if res["gate"]["passed"] else 1
     if action == "publish-checkpoint":
-        from nothingup.viable.checkpoint_publish import EmbargoActiveError, publish_checkpoint_branch
+        from nothingup.viable.checkpoint_publish import (
+            EmbargoActiveError,
+            publish_checkpoint_branch,
+        )
 
         metrics = json.loads(Path(args.metrics).read_text(encoding="utf-8")) if args.metrics else None
         out_dir = Path(args.out) if args.out else Path("releases/checkpoints") / args.revision
@@ -558,7 +561,10 @@ def _cmd_charter(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2, default=str))
         return 0
     if action == "publish-checkpoints":
-        from nothingup.viable.checkpoint_publish import EmbargoActiveError, publish_checkpoint_series
+        from nothingup.viable.checkpoint_publish import (
+            EmbargoActiveError,
+            publish_checkpoint_series,
+        )
 
         entries = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
         if isinstance(entries, dict) and "checkpoints" in entries:

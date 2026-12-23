@@ -261,7 +261,7 @@ def eval_jsonschemabench(
     ok = 0
     valid_json_n = 0
     item_rows: list[dict[str, Any]] = []
-    for idx, (it, gen) in enumerate(zip(items, gens, strict=True)):
+    for it, gen in zip(items, gens, strict=True):
         parsed_ok, obj = extract_json_object(gen)
         if parsed_ok:
             valid_json_n += 1

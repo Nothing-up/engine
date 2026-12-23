@@ -18,10 +18,9 @@ def test_alembic_single_linear_head_includes_d3b4c5e6f7a8():
     cfg.set_main_option("script_location", str(REPO_ROOT / "migrations"))
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["e4d5c6b7a8f9"], f"expected single head e4d5c6b7a8f9, got {heads}"
-    head = script.get_revision("e4d5c6b7a8f9")
-    assert head is not None
-    assert head.down_revision == "d3b4c5e6f7a8"
+    assert len(heads) == 1, f"expected a single head, got {heads}"
+    chain = [r.revision for r in script.walk_revisions("base", heads[0])]
+    assert chain.index("e4d5c6b7a8f9") + 1 == chain.index("d3b4c5e6f7a8")
     rev = script.get_revision("d3b4c5e6f7a8")
     assert rev is not None
     assert rev.down_revision == "c2a3b4c5d6e7"

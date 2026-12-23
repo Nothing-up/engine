@@ -131,6 +131,8 @@ def test_task_verifiers_dispatch_table_covers_all_tasks() -> None:
         "restraint",
         "structured_extract",
         "policy_stateful_tools",
+        "json_schema_strict",
+        "js_exec_unit",
     }
     assert set(R.TASK_VERIFIERS.keys()) == expected
 
