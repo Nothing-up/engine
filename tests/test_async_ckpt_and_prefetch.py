@@ -8,11 +8,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
 
-from nothingup.kernel import megashards
-from nothingup.kernel.async_ckpt import AsyncCheckpointWriter
-from nothingup.kernel.object_store import LocalObjectStore
+torch = pytest.importorskip("torch")
+
+from nothingup.kernel import megashards  # noqa: E402
+from nothingup.kernel.async_ckpt import AsyncCheckpointWriter  # noqa: E402
+from nothingup.kernel.object_store import LocalObjectStore  # noqa: E402
 
 
 def test_async_ckpt_snapshots_immutably_before_background_write():

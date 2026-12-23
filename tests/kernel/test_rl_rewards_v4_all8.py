@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 import pytest
 
-from nothingup.kernel import grpo_torch
 from nothingup.kernel.rl_rewards import (
     check_if_constraint,
     composite_reward,
@@ -42,6 +41,9 @@ class _FakeSandbox:
 
 
 def test_grpo_torch_reexports_new_verifiers() -> None:
+    pytest.importorskip("torch")
+    from nothingup.kernel import grpo_torch
+
     assert grpo_torch.check_if_constraint is check_if_constraint
     assert grpo_torch.reward_structured_extract is reward_structured_extract
     assert grpo_torch.reward_policy_stateful_tools is reward_policy_stateful_tools

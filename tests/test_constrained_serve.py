@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import threading
 
-import torch
+import pytest
 
-from nothingup.eval.constrained import ToolCallGrammarProcessor
+torch = pytest.importorskip("torch")
+
+from nothingup.eval.constrained import ToolCallGrammarProcessor  # noqa: E402
 
 
 class _CharTok:

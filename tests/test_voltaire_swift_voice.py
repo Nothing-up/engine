@@ -7,10 +7,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
 
-from nothingup.corpus import tokeniser_bpe
-from nothingup.corpus.voltaire_swift_voice import (
+torch = pytest.importorskip("torch")
+
+from nothingup.corpus import tokeniser_bpe  # noqa: E402
+from nothingup.corpus.voltaire_swift_voice import (  # noqa: E402
     CATEGORIES,
     MAX_SIMPO_TOKENS,
     VOICE_ID,
@@ -24,7 +25,7 @@ from nothingup.corpus.voltaire_swift_voice import (
     validate_voice_record,
     validate_voltaire_swift_distill,
 )
-from nothingup.eval.voltaire_swift_eval import (
+from nothingup.eval.voltaire_swift_eval import (  # noqa: E402
     AXIS_NAMES,
     N_ITEMS,
     build_tools_present_direct_diagnostic,
@@ -33,7 +34,7 @@ from nothingup.eval.voltaire_swift_eval import (
     evaluate_pairs_with_scorer,
     score_completion_logprob,
 )
-from nothingup.kernel.models.packing import assistant_loss_mask_vec, assistant_span_ids
+from nothingup.kernel.models.packing import assistant_loss_mask_vec, assistant_span_ids  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = REPO_ROOT.parent

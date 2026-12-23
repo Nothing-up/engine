@@ -9,14 +9,20 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import torch
-import torch.nn as nn
 
-from nothingup.kernel import torch_ckpt_helpers, torch_eval_helpers, train_common, train_torch
-from nothingup.kernel.async_ckpt import AsyncCheckpointWriter
-from nothingup.kernel.step_torch import AdamW
-from nothingup.kernel.trainer import StepResult, TrainerEngine, TrainerRuntime
-from nothingup.kernel.voyage_state import (
+torch = pytest.importorskip("torch")
+import torch.nn as nn  # noqa: E402
+
+from nothingup.kernel import (  # noqa: E402
+    torch_ckpt_helpers,
+    torch_eval_helpers,
+    train_common,
+    train_torch,
+)
+from nothingup.kernel.async_ckpt import AsyncCheckpointWriter  # noqa: E402
+from nothingup.kernel.step_torch import AdamW  # noqa: E402
+from nothingup.kernel.trainer import StepResult, TrainerEngine, TrainerRuntime  # noqa: E402
+from nothingup.kernel.voyage_state import (  # noqa: E402
     StepCursor,
     VoyageContext,
     VoyageResources,

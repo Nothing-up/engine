@@ -5,11 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import torch
-import torch.nn as nn
-from safetensors.torch import save_file
+import pytest
 
-from nothingup.kernel import quant_train, rl_runner, step_torch
+torch = pytest.importorskip("torch")
+import torch.nn as nn  # noqa: E402
+from safetensors.torch import save_file  # noqa: E402
+
+from nothingup.kernel import quant_train, rl_runner, step_torch  # noqa: E402
 
 
 class _MinimalQATModel(nn.Module):

@@ -17,7 +17,6 @@ import json
 
 import pytest
 
-from nothingup.kernel import grpo_torch
 from nothingup.kernel.rl_rewards import (
     TASK_VERIFIERS,
     composite_reward,
@@ -31,6 +30,9 @@ from nothingup.kernel.rl_rewards import (
 
 
 def test_grpo_torch_reexports() -> None:
+    pytest.importorskip("torch")
+    from nothingup.kernel import grpo_torch
+
     assert grpo_torch.validate_json_schema_strict is validate_json_schema_strict
     assert grpo_torch.extract_json_strict is extract_json_strict
     assert grpo_torch.reward_json_schema_strict is reward_json_schema_strict

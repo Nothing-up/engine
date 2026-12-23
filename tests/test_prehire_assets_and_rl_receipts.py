@@ -7,10 +7,11 @@ import json
 from pathlib import Path
 
 import pytest
-import torch
 
-from nothingup.kernel import quant_train, rl_runner, simpo_torch, step_torch
-from nothingup.viable.s1_operations import store_preflight
+torch = pytest.importorskip("torch")
+
+from nothingup.kernel import quant_train, rl_runner, simpo_torch, step_torch  # noqa: E402
+from nothingup.viable.s1_operations import store_preflight  # noqa: E402
 
 
 class _FakeStore:

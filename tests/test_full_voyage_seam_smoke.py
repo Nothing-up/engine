@@ -17,12 +17,14 @@ import time
 from pathlib import Path
 
 import numpy as np
-import torch
-import torch.nn.functional as F
-from safetensors.numpy import load_file, save_file
+import pytest
 
-from nothingup.eval.flagship_100m_gate import evaluate_flagship_100m_gate
-from nothingup.kernel import (
+torch = pytest.importorskip("torch")
+import torch.nn.functional as F  # noqa: E402
+from safetensors.numpy import load_file, save_file  # noqa: E402
+
+from nothingup.eval.flagship_100m_gate import evaluate_flagship_100m_gate  # noqa: E402
+from nothingup.kernel import (  # noqa: E402
     export,
     grpo_torch,
     quant_train,
@@ -31,8 +33,8 @@ from nothingup.kernel import (
     simpo_torch,
     step_torch,
 )
-from nothingup.kernel.async_ckpt import AsyncCheckpointWriter
-from nothingup.viable.s2_coordination.stage_gate import evaluate_stage_gate
+from nothingup.kernel.async_ckpt import AsyncCheckpointWriter  # noqa: E402
+from nothingup.viable.s2_coordination.stage_gate import evaluate_stage_gate  # noqa: E402
 
 
 class _TinyTok:

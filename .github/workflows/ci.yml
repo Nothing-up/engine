@@ -27,7 +27,9 @@ jobs:
         run: |
           docker build -t nothingup-ci-test -f - . <<'EOF'
           FROM nothingup-ci
+          USER root
           RUN uv pip install --system --no-cache pytest ruff
+          USER appuser
           EOF
       - name: Run ruff, CLI smoke checks, and pytest under 512 MiB container cap
         run: |
@@ -49,8 +51,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --group dev
-      - run: uv run pytest -q
+      - name: Sync dependencies (Linux uses CPU-only PyTorch wheel to avoid multi-GB CUDA packages)
+        if: runner.os == 'Linux'
+        run: |
+          uv sync --group dev --group store --extra cloud
+          uv pip install --no-cache --index-url https://download.pytorch.org/whl/cpu "torch>=2.5"
+      - name: Sync dependencies
+        if: runner.os != 'Linux'
+        run: uv sync --group dev --group store --group torch --extra cloud
+      - run: uv run --no-sync pytest -q
 
   postgres-ci:
     name: Postgres Migration & Charter CI
@@ -74,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --group dev
+      - run: uv sync --group dev --group store
       - name: Verify Alembic upgrade, downgrade -1, and re-upgrade
         run: |
           uv run alembic upgrade head

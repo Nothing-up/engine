@@ -22,7 +22,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from nothingup.kernel.grpo_torch import validate_tool_call_args
+from nothingup.kernel.rl_rewards import validate_tool_call_args
 
 N_ITEMS = 100
 SLICE_NAMES = (

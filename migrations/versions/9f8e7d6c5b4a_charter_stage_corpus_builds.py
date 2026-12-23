@@ -55,7 +55,11 @@ def upgrade() -> None:
             text(
                 "insert into library.corpus_builds "
                 "(id,name,kind,asset_uri,asset_prefix,tokeniser_id,tokens,documents,manifest_uri) "
-                "values (:id,:name,:kind,:asset_uri,:asset_prefix,:tokeniser_id,:tokens,:documents,:manifest)"
+                "select CAST(:id AS text), CAST(:name AS text), CAST(:kind AS text), "
+                "CAST(:asset_uri AS text), CAST(:asset_prefix AS text), CAST(:tokeniser_id AS text), "
+                "CAST(:tokens AS bigint), CAST(:documents AS bigint), CAST(:manifest AS text) "
+                "where exists (select 1 from library.tokenisers where id = CAST(:tokeniser_id AS text)) "
+                "on conflict (id) do nothing"
             ),
             dict(zip(("id","name","kind","asset_uri","asset_prefix","tokeniser_id","tokens","documents"), b, strict=True), manifest=MANIFEST),
         )
@@ -63,7 +67,13 @@ def upgrade() -> None:
         conn.execute(
             text(
                 "insert into library.corpus_build_sources "
-                "(corpus_build_id,source_key,label,share,wing_key) values (:build,:key,:label,:share,:wing)"
+                "(corpus_build_id,source_key,label,share,wing_key) "
+                "select CAST(:build AS text), CAST(:key AS text), CAST(:label AS text), "
+                "CAST(:share AS double precision), CAST(:wing AS text) "
+                "where exists (select 1 from library.corpus_builds where id = CAST(:build AS text)) "
+                "and (CAST(:wing AS text) is null "
+                "     or exists (select 1 from library.wings where key = CAST(:wing AS text))) "
+                "on conflict (corpus_build_id, source_key) do nothing"
             ),
             dict(zip(("build","key","label","share","wing"), s, strict=True)),
         )

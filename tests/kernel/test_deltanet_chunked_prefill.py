@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import pytest
-import torch
-import torch.nn.functional as F
 
-from nothingup.kernel.models import gpt_torch, gpt_torch_ext  # noqa: F401 - avoid circular import order
-from nothingup.kernel.models.gpt_torch import LayerCache
-from nothingup.kernel.models.gpt_torch_ext_ssm import DeltaNet, delta_rule_torch, l2norm
+torch = pytest.importorskip("torch")
+import torch.nn.functional as F  # noqa: E402
+
+from nothingup.kernel.models import (  # noqa: E402
+    gpt_torch,  # noqa: F401 - avoid circular import order
+    gpt_torch_ext,  # noqa: F401 - avoid circular import order
+)
+from nothingup.kernel.models.gpt_torch import LayerCache  # noqa: E402
+from nothingup.kernel.models.gpt_torch_ext_ssm import (  # noqa: E402
+    DeltaNet,
+    delta_rule_torch,
+    l2norm,
+)
 
 
 class _TinyCfg:
