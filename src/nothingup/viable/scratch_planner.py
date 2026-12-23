@@ -910,6 +910,26 @@ _TIER_META: dict[str, dict[str, str]] = {
 }
 
 
+# The per-card TFLOPs below are what each card could do. A real voyage gets less: Ned Kelly 100M's Stage 1 (Charter v12,
+# 4x RTX 5090 on bid at about $2.04/h) cost about $16.70 for its first 10B tokens, about 340k tokens/s once boots, slow
+# hosts (good boxes ran 400-418k, others 250-318k), saves and evals are counted. This scales every tier by what that run
+# measured against what the table promised for it (4 x 88 TFLOPs), so a 100M balanced quote is about $1.67 per 1B tokens.
+NED_MEASURED_TOK_S = 340_000
+NED_HULL_PARAMS = 101_200_000  # the planner's 100M hull
+MEASURED_EFFICIENCY = NED_MEASURED_TOK_S * 6.0 * NED_HULL_PARAMS / (4 * 88.0e12)
+
+# Ned Kelly's pretraining split (Charter v12: 40.0B at 2k, 16.8B at 4k, 8.0B at 8k of 64.8B): 62% / 26% / 12%.
+STAGE_SHARES: tuple[float, float, float] = (0.62, 0.26, 0.12)
+
+
+def stage_bounds(total_tokens: int) -> tuple[int, int, int]:
+    """Cumulative `until_tokens` of the three pretraining stages for `total_tokens`."""
+    t3 = int(total_tokens)
+    t1 = int(round(t3 * STAGE_SHARES[0]))
+    t2 = int(round(t3 * (STAGE_SHARES[0] + STAGE_SHARES[1])))
+    return t1, t2, t3
+
+
 def _hardware_for_size_tier(params: int, tier: str) -> tuple[str, int, str, float, float]:
     """Return `(gpu, cards, offer_type, dph_usd, effective_tflops_per_card)` for continuous `params`."""
     if params < 200_000_000:
@@ -958,7 +978,7 @@ def estimate_continuous_quotes(
     tiers_out: list[dict[str, Any]] = []
     for t_id in ("economy", "balanced", "fast"):
         gpu, cards, offer_type, dph, eff_tflops_card = _hardware_for_size_tier(params, t_id)
-        cluster_flops_s = cards * eff_tflops_card * 1e12
+        cluster_flops_s = cards * eff_tflops_card * 1e12 * MEASURED_EFFICIENCY
         tok_s = max(1, int(round(cluster_flops_s / flops_per_tok)))
         setup_hrs = 0.6
         train_hrs = (target_tokens / tok_s) / 3600.0 + setup_hrs

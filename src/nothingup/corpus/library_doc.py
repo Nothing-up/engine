@@ -23,8 +23,9 @@ purposes = _protocols.hook_proxy("purposes_mod")
 SCHEMA = paths.ROOT / "backend/thorp/kernel/schemas/library-1.schema.json"
 # A checkout with a ships/ folder keeps the document at ships/library/. The engine image has no ships/ folder (and
 # must not get one: paths.ships_dir() would then stop using the user data dir), so the package carries its own copy
-# beside this module, the same file the site publishes at src/data/library/library-v1.json (23 December: every
-# /api/factory/compose and /api/factory/library-eligibility call failed in production reading the ships/ path).
+# beside this module (23 December: every /api/factory/compose and /api/factory/library-eligibility call failed in
+# production reading the ships/ path). That packaged copy is the source: the site's src/data/library/library-v1.json is
+# copied from it by `pnpm sync:library`, and the site's `pnpm check` fails when the two differ.
 _REPO_DOC = paths.ROOT / "ships/library/library-v1.json"
 _PACKAGED_DOC = Path(__file__).with_name("library-v1.json")
 CURRENT = _REPO_DOC if _REPO_DOC.is_file() else _PACKAGED_DOC

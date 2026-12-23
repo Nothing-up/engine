@@ -171,3 +171,12 @@ def test_control_tokens_respect_tool_calling_and_reasoning_toggles():
     assert "<tool_call>" not in spec["tokeniser"]["symbols"]
     assert spec["data"]["tool_calling"] is False
     assert spec["data"]["reasoning"] is True
+
+
+def test_quotes_and_stage_split_follow_ned_kelly() -> None:
+    hull = scratch_planner.synthesize_hull(100_000_000)
+    q = scratch_planner.estimate_continuous_quotes(params=hull["actual_params"], target_tokens=100_000_000_000)
+    sel = q["selected_quote"]
+    assert abs(sel["tok_per_sec"] - 340_000) < 5_000
+    assert 160 < sel["total_usd"] < 175
+    assert scratch_planner.stage_bounds(100_000_000_000) == (62_000_000_000, 88_000_000_000, 100_000_000_000)

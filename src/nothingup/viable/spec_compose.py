@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from nothingup.viable import repair_targets, ship_registry
+from nothingup.viable import repair_targets, scratch_planner, ship_registry
 
 # The five wings, and the keys a Beginner may move.
 WING_KEYS: tuple[str, ...] = ("english", "knowledge", "skills", "conversation", "character")
@@ -72,12 +72,14 @@ SHIP_CLASS_TO_MODEL_CLASS: dict[str, str] = {
 }
 
 # Total token budgets for the 3-stage progressive context curriculum (`2k -> 4k -> 8k`) when `from_scratch=True`.
+# Cumulative stage ends a class's from-scratch run reads, split 62/26/12 as Ned Kelly's was (scratch_planner.STAGE_SHARES).
 _SCRATCH_TOKEN_BUDGETS: dict[str, tuple[int, int, int]] = {
-    "ned-kelly-100m": (75_000_000_000, 92_000_000_000, 100_000_000_000),
-    "fred-emery": (400_000_000_000, 450_000_000_000, 500_000_000_000),  # the 500m at 1,000 tokens a weight (decisions 562, 605)
-    "on-premise-1b": (800_000_000_000, 900_000_000_000, 1_000_000_000_000),
-    "cloud-3b": (2_400_000_000_000, 2_700_000_000_000, 3_000_000_000_000),
+    "ned-kelly-100m": scratch_planner.stage_bounds(100_000_000_000),
+    "fred-emery": scratch_planner.stage_bounds(500_000_000_000),  # the 500m at 1,000 tokens a weight (decisions 562, 605)
+    "on-premise-1b": scratch_planner.stage_bounds(1_000_000_000_000),
+    "cloud-3b": scratch_planner.stage_bounds(3_000_000_000_000),
 }
+_STAGE_PCT = tuple(round(100 * f) for f in scratch_planner.STAGE_SHARES)
 
 # Starter hulls for the >=1B deployment classes where Nothing Up has not yet released a base checkpoint.
 # Every dimension (width, head_dim=128, kv_heads * head_dim, width * ffn_ratio) is a strict multiple of 128.
@@ -405,9 +407,7 @@ def _scratch_three_stage_phases(
 ) -> list[dict[str, Any]]:
     """Build the 3-stage progressive context curriculum (`2048 -> 4096 -> 8192`) for from-scratch runs."""
     if total_tokens_override and total_tokens_override > 0:
-        t3 = int(total_tokens_override)
-        t1 = int(round(t3 * 0.80))
-        t2 = int(round(t3 * 0.90))
+        t1, t2, t3 = scratch_planner.stage_bounds(int(total_tokens_override))
     else:
         t1, t2, t3 = _SCRATCH_TOKEN_BUDGETS.get(class_slug, (64_000_000_000, 72_000_000_000, 80_000_000_000))
     pos = str(model_block.get("positions") or "nope")
@@ -732,12 +732,11 @@ def _describe_continuous_scratch(
         target_tokens=target_tokens,
         selected_tier=comp_tier,
     )
-    t1 = int(round(target_tokens * 0.80))
-    t2 = int(round(target_tokens * 0.90))
+    t1, t2, _ = scratch_planner.stage_bounds(target_tokens)
     curriculum_desc = [
-        {"stage": 1, "name": "stage1_foundation", "context": 2048, "tokens": t1, "share_pct": 80},
-        {"stage": 2, "name": "stage2_mid_context", "context": 4096, "tokens": t2 - t1, "share_pct": 10},
-        {"stage": 3, "name": "stage3_long_anneal", "context": 8192, "tokens": target_tokens - t2, "share_pct": 10},
+        {"stage": 1, "name": "stage1_foundation", "context": 2048, "tokens": t1, "share_pct": _STAGE_PCT[0]},
+        {"stage": 2, "name": "stage2_mid_context", "context": 4096, "tokens": t2 - t1, "share_pct": _STAGE_PCT[1]},
+        {"stage": 3, "name": "stage3_long_anneal", "context": 8192, "tokens": target_tokens - t2, "share_pct": _STAGE_PCT[2]},
     ]
     return {
         "model_class": hull["class_label"].lower(),
@@ -1156,9 +1155,9 @@ def describe(choices: dict[str, Any], *, owner: str | None = None) -> dict[str, 
     t1, t2, t3 = _SCRATCH_TOKEN_BUDGETS.get(cls.slug, (64_000_000_000, 72_000_000_000, 80_000_000_000))
     curriculum_desc = (
         [
-            {"stage": 1, "name": "stage1_foundation", "context": 2048, "tokens": t1, "share_pct": 80},
-            {"stage": 2, "name": "stage2_mid_context", "context": 4096, "tokens": t2 - t1, "share_pct": 10},
-            {"stage": 3, "name": "stage3_long_anneal", "context": 8192, "tokens": t3 - t2, "share_pct": 10},
+            {"stage": 1, "name": "stage1_foundation", "context": 2048, "tokens": t1, "share_pct": _STAGE_PCT[0]},
+            {"stage": 2, "name": "stage2_mid_context", "context": 4096, "tokens": t2 - t1, "share_pct": _STAGE_PCT[1]},
+            {"stage": 3, "name": "stage3_long_anneal", "context": 8192, "tokens": t3 - t2, "share_pct": _STAGE_PCT[2]},
         ]
         if scratch
         else None
