@@ -1258,7 +1258,7 @@ class stoppable:
             say(f"{name}: the step under way finishes, then a checkpoint, then the voyage stops")
 
         if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, signal.SIGHUP):
+            for sig in (s for s in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None):
                 self.old[sig] = signal.signal(sig, handler)
         _stops.append(flag)
         return flag

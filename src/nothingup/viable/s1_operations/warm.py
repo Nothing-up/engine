@@ -156,7 +156,9 @@ def _keep_warm(hire: dict, status: str, until: float, rec: Ledger, log) -> float
 
 @contextlib.contextmanager
 def _warm_lock():
-
+    if fcntl is None:
+        yield
+        return
     d = paths.data_dir()
     d.mkdir(parents=True, exist_ok=True)
     with open(d / WARM_LOCK, "a+") as f:

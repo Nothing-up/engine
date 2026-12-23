@@ -349,6 +349,9 @@ def _uplink_lock(log=None):
     concurrent 7m hires (1.4 GB zstd cargo + 335 MB SQLite each) split the line to 0.5-0.7 MB/s and all
     trip the 30-min fit-out deadline. Holding one lock across line_check + put_tar + put lets each box
     use the full uplink in turn while training still runs in parallel across all seats."""
+    if fcntl is None:
+        yield
+        return
     lock_path = s2.lock_dir() / "uplink.lock"
     with lock_path.open("a+") as fh:
         try:
