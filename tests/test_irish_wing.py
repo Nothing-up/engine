@@ -89,15 +89,6 @@ def test_irish_wing_shape_rooms_and_api_local_mode(monkeypatch: pytest.MonkeyPat
     for k in ("evil", "character", "australian", "records", "xhosa"):
         wings._CACHE.pop(k, None)
 
-    # Provide a minimal kindle_mod hook if running without full app bootstrap
-    from nothingup.kernel import protocols
-
-    class _DummyKindle:
-        READY: set[str] = set()
-
-    if "kindle_mod" not in protocols._HOOKS:
-        protocols.register_hook("kindle_mod", lambda: _DummyKindle)
-
     idx = wings.index()
     assert any(w["key"] == "irish" for w in idx["wings"])
 

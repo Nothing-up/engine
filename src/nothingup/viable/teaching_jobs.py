@@ -244,10 +244,8 @@ def seed_lists(size: str, *, limit: int = 400) -> list[str]:
 
 
 def _library_seeds(list_path: str, limit: int) -> tuple[list[dict], dict[str | None, int]]:
-    from nothingup.corpus import library_books, manifest
-    from nothingup.kernel import protocols
+    from nothingup.corpus import kindle, library_books, manifest
 
-    kindle = protocols.get_hook("kindle_mod")()
     rows: list[dict] = []
     rights: dict[str | None, int] = {}
     for bid in library_books._ids(list_path):

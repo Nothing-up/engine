@@ -3,13 +3,13 @@ with all the books and if possible allows us to read the book or send it to a ki
 
 `books(list_path)` reads a list's rows and returns each book with what the register knows of it, and two answers from
 its rights: may it be READ here (the reader, thorp/../lib/reader.ts, shows the stripped text on this non-commercial
-site), and may a copy be GIVEN for a Kindle (an EPUB anyone may have). `epub(book_id)` makes that copy, written the way
-thorp/kindle.py writes a wing.
+site), and may a copy be GIVEN for a Kindle (an EPUB anyone may have). `epub(book_id)` makes that copy, written with
+`corpus/kindle.py`.
 
 Reading needs only rights the register records: a book with none (`unprovenanced`) is not shown. A Kindle copy is
 narrower, because the EPUB says "public domain" and is handed on: public domain in the US, CC0, and the text we wrote
 ourselves. Public domain in Australia alone is not enough: a book published after 1929 may be in copyright in the
-United States; never a Gutenberg Australia book kindle.py holds back as still in copyright in the United States,
+United States; never a Gutenberg Australia book (kindle.py holds the source back: its United States copyright is unchecked),
 and never CC BY-NC-ND (Hansard's terms among them) or a licence that asks for terms a copy would have to carry.
 """
 
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import html
 import re
 import time
 
@@ -136,8 +135,8 @@ def books(
     from sqlalchemy import text
 
     from nothingup.corpus import context_spans as cs
+    from nothingup.corpus import kindle
 
-    kindle = _protocols.get_hook("kindle_mod")()
     store = _protocols.get_hook("store_mod")()
 
     ctx_clean = (ctx or "").strip().lower()
@@ -189,8 +188,8 @@ def books(
             if summ and summ["crawled"]:
                 crawl = {"pages": summ["count"], "first": summ["crawled"][0][:10], "last": summ["crawled"][1][:10]}
         rt = rights_of(r["rights"] or (r["licence_id"] if r["licence_id"] != "unprovenanced" else None), r["source"])
-        if b in kindle.HELD_BACK:
-            rt = {**rt, "kindle": False, "held_back": kindle.HELD_BACK[b]}
+        if rt["kindle"] and (why := kindle.held_back(r["source"])):
+            rt = {**rt, "kindle": False, "held_back": why}
         author = (r["author"] or "").strip()
         author_from = "the register" if author else None
         if not author and r["source"] in SOURCE_AUTHOR:
@@ -224,38 +223,50 @@ def books(
 
 def epub(book_id: str) -> tuple[bytes, dict]:
     """One book as an EPUB for a Kindle, if its rights let a copy be given; ValueError otherwise."""
-    kindle = _protocols.get_hook("kindle_mod")()
-    from nothingup.corpus import manifest
+    from nothingup.corpus import kindle, manifest
 
     book = manifest.get(book_id)
     if book is None:
         raise LookupError(f"no book {book_id}")
     passport = _protocols.get_hook("passport_mod")()
 
-    row = next(iter(passport._books([book_id])), {})
+    # the source's usual licence is not good enough for a copy: a register that did not answer for this book refuses it
+    row = next(iter(passport._books([book_id])), None)
+    if row is None:
+        raise ValueError(f"{book.title or book_id}: its rights could not be read, so no copy is given")
     rt = rights_of(row.get("rights"), book.source)
-    if not rt["kindle"] or book_id in kindle.HELD_BACK:
+    if not rt["kindle"]:
         raise ValueError(f"{book.title}: its rights ({rt['rights_label']}) do not let a copy be given")
-    text = kindle.body_text(book.source, book_id)
+    if why := kindle.held_back(book.source):
+        raise ValueError(f"{book.title}: held back ({why})")
+    try:
+        text = kindle.body_text(book.source, book_id)
+    except FileNotFoundError as exc:
+        raise LookupError(f"the text of {book_id} is not to hand") from exc
     stamp = time.strftime("%Y-%m-%d")
     title, author = book.title or book_id, book.author or ""
-    front = (f"<h1>{html.escape(title)}</h1>\n<p class=\"by\">{html.escape(author)}</p>\n"
-             f"<p class=\"small\">From the Library of Nothing Up, {stamp}. {html.escape(rt['rights_label'])}.</p>")
-    pages = [("front.xhtml", title, kindle._page(title, front))]
+    lang = book.language or "en"
+    lic = _licences.get_licence(rt.get("rights"), book.source)  # some open licences ask that a copy name and link them
+    terms = f'<br/><a href="{kindle._esc(lic.url)}">{kindle._esc(lic.name)}</a>' if lic is not None and lic.url else ""
+    front = (f"<h1>{kindle._esc(title)}</h1>\n" + (f"<p class=\"by\">{kindle._esc(author)}</p>\n" if author else "")
+             + f"<p class=\"small\">From the Library of Nothing Up, {stamp}. {kindle._esc(rt['rights_label'])}.{terms}</p>")
+    pages = [("front.xhtml", title, kindle._page(title, front, lang))]
     # a chapter a page, named in the contents, where the text shows its chapters (27 November, thorp/chapters.py);
-    # otherwise the whole text as one page, as before
+    # otherwise numbered parts when it is long, or the whole text as one page
     from nothingup.corpus import chapters
 
     found = chapters.find(text)
     cuts = ([{"title": "Opening", "at": 0}] if found and found[0]["at"] > 0 and text[:found[0]["at"]].strip() else []) + found
+    if not cuts and len(text) > 2 * chapters.AUTO_PART:  # a long text in one page is slow to open and has no contents
+        cuts = [{"title": p["title"], "at": p["start"]} for p in chapters.parts(text)]
     cuts = cuts or [{"title": "The text", "at": 0}]
     toc = []
     for n, c in enumerate(cuts):
         end = cuts[n + 1]["at"] if n + 1 < len(cuts) else len(text)
         f = f"text{n + 1:03d}.xhtml"
-        pages.append((f, c["title"], kindle._page(c["title"], kindle._paras(text[c["at"]:end]))))
+        pages.append((f, c["title"], kindle._page(c["title"], kindle._paras(text[c["at"]:end]), lang)))
         toc.append((f, c["title"]))
     nav = [("front.xhtml", title, toc)]
     uid = "urn:nothing-up:book:" + book_id + ":" + hashlib.sha1(text.encode()).hexdigest()[:16]
-    data = kindle._zip(f"{title} (Nothing Up)", uid, stamp, pages, nav)
+    data = kindle._zip(f"{title} (Nothing Up)", uid, stamp, pages, nav, author=author, lang=lang, rights=rt["rights_label"])
     return data, {"book": book_id, "title": title, "bytes": len(data), "words": len(text.split())}

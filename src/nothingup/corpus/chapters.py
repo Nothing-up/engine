@@ -251,8 +251,7 @@ def find(text: str) -> list[dict]:
 def _for_book(book_id: str, chars: int) -> tuple[tuple[tuple[str, int], ...], tuple[int, int]]:
     """(chapters, body): the chapters inside the book's body, and the body's span (kindle.body_span: the stretch the
     reader shows, without a Gutenberg Australia text's banner, licence and closing lines)."""
-    kindle = _protocols.get_hook("kindle_mod")()
-    from nothingup.corpus import manifest
+    from nothingup.corpus import kindle, manifest
 
     text = _whole(book_id)
     book = manifest.get(book_id)

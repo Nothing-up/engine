@@ -326,7 +326,7 @@ def wing(key: str) -> dict:
     counts: dict[str, int] = {}
     for e in entries:
         counts[e["status"]] = counts.get(e["status"], 0) + 1
-    kindle = _protocols.get_hook("kindle_mod")()
+    from nothingup.corpus import kindle
 
     out = {**meta, **body, "counts": counts, "entries": len(entries), "kindle": key in kindle.READY,
            "shelved_chars": sum(e.get("chars") or 0 for e in entries if e["status"] in ("shelved", "partly shelved"))}
