@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from nothingup.eval.benchmarks import adapters, bfcl_v4, multi_if
@@ -11,7 +12,8 @@ class _FakeInstructTokenizer:
     chat_template = "chatml"
     bos_token = "<|startoftext|>"
 
-    def __init__(self, *, reject_system: bool = False, reject_tools: bool = False, reject_tool_role: bool = False) -> None:
+    def __init__(self, *, reject_system: bool = False, reject_tools: bool = False, reject_tool_role: bool = False, ignore_tools: bool = False) -> None:
+        self.ignore_tools = ignore_tools
         self.reject_system = reject_system
         self.reject_tools = reject_tools
         self.reject_tool_role = reject_tool_role
@@ -35,8 +37,8 @@ class _FakeInstructTokenizer:
             raise ValueError("tool role not supported")
         self.calls.append((messages, tools))
         parts = [self.bos_token]
-        if tools:
-            parts.append(f"<|tools|>{len(tools)}")
+        if tools and not self.ignore_tools:
+            parts.append(f"<|tools|>{len(tools)}{json.dumps(tools)}")  # a real template writes the definitions out
         for m in messages:
             parts.append(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n")
         parts.append("<|im_start|>assistant\n")
@@ -105,6 +107,16 @@ def test_format_chat_messages_uses_native_template_and_fallbacks() -> None:
 
     # Base model without chat_template returns None
     assert adapters.format_chat_messages(_FakeBaseTokenizer(), [{"role": "user", "content": "Hi"}]) is None
+
+
+def test_tools_reach_a_model_whose_template_ignores_them() -> None:
+    # SmolLM2 and Gemma 3 take `tools=` and drop it. The conversation naming the tool must not hide that.
+    tools = [{"name": "ls", "description": "List a folder"}]
+    first = [{"role": "user", "content": "Run ls for me"}]
+    later = [*first, {"role": "assistant", "content": "[ls()]"}, {"role": "tool", "name": "ls", "content": "a.txt"}]
+    for messages in (first, later):
+        rendered = adapters.format_chat_messages(_FakeInstructTokenizer(ignore_tools=True), messages, tools=tools)
+        assert rendered is not None and "List of tools:" in rendered and "List a folder" in rendered
 
 
 def test_encode_respecting_bos_avoids_double_bos() -> None:

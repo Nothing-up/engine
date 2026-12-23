@@ -535,6 +535,19 @@ def _normalize_openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]
     return out
 
 
+def _template_shows_tools(tokenizer: Any, messages: list[dict[str, Any]], rendered: str, names: list[str], add_generation_prompt: bool) -> bool:
+    """Whether `rendered` really carries the tools. Some templates (SmolLM2, Gemma 3) silently ignore `tools=`. A tool's
+    name in the prompt does not settle it, because the user or an earlier call may have named the tool; so the names must
+    appear more often than they do in the same conversation rendered without tools."""
+    if not names:
+        return True
+    try:
+        without = str(tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=add_generation_prompt))
+    except Exception:  # noqa: BLE001 - the template takes this conversation only with tools
+        without = ""
+    return any(rendered.count(name) > without.count(name) for name in names)
+
+
 def format_chat_messages(
     tokenizer: Any,
     messages: list[dict[str, Any]],
@@ -575,8 +588,7 @@ def format_chat_messages(
                             add_generation_prompt=add_generation_prompt,
                         )
                     )
-                    # Guard against chat templates (e.g. SmolLM2) that silently ignore `tools=`
-                    if not tool_names or any(name in rendered for name in tool_names):
+                    if _template_shows_tools(tokenizer, m_cand, rendered, tool_names, add_generation_prompt):
                         return rendered
                 except Exception:  # noqa: BLE001
                     continue
