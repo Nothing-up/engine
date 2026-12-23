@@ -564,6 +564,8 @@ def format_chat_messages(
     if not has_chat_template(tokenizer):
         return None
     norm_msgs = [dict(m) for m in messages]
+    ct_str = str(getattr(tokenizer, "chat_template", "") or "")
+    extra_kw: dict[str, Any] = {"enable_thinking": False} if "enable_thinking" in ct_str else {}
     if tools:
         tool_names = [
             str(t.get("name") or (t.get("function") or {}).get("name") or "").strip()
@@ -586,6 +588,7 @@ def format_chat_messages(
                             tools=t_cand,
                             tokenize=False,
                             add_generation_prompt=add_generation_prompt,
+                            **extra_kw,
                         )
                     )
                     if _template_shows_tools(tokenizer, m_cand, rendered, tool_names, add_generation_prompt):
@@ -616,6 +619,7 @@ def format_chat_messages(
                     cand,
                     tokenize=False,
                     add_generation_prompt=add_generation_prompt,
+                    **extra_kw,
                 )
             )
         except Exception:  # noqa: BLE001
@@ -670,11 +674,22 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         loss_fn = torch.nn.CrossEntropyLoss(reduction="none")
         with torch.no_grad():
             pos = 0
+            batches_done = 0
             while pos < len(encoded):
                 next_l = len(encoded[pos][1])
-                step_bs = 1 if (big_vocab and next_l > 1024) else (2 if next_l > 2048 else batch_size)
+                if big_vocab and next_l > 1024:
+                    step_bs = 1
+                elif next_l > 1536:
+                    step_bs = 1
+                elif next_l > 1024:
+                    step_bs = min(batch_size, 2)
+                elif next_l > 512:
+                    step_bs = min(batch_size, 4)
+                else:
+                    step_bs = batch_size
                 chunk = encoded[pos : pos + step_bs]
                 pos += len(chunk)
+                batches_done += 1
                 max_l = max(len(t[1]) for t in chunk)
                 pad_id = tok.pad_token_id
                 inp = torch.full((len(chunk), max_l), pad_id, dtype=torch.long, device=device)
@@ -691,8 +706,8 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
                     c_logits = logits[bi, L - clen : L].float()
                     c_labels = inp[bi, L - clen + 1 : L + 1]
                     results[orig_idx] = (float(-loss_fn(c_logits, c_labels).sum().item()), clen)
-                del logits
-                if big_vocab:
+                del logits, inp, attn
+                if device == "mps" and (big_vocab or next_l > 512 or batches_done % 8 == 0):
                     torch.mps.empty_cache()
         return results
 

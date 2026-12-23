@@ -492,3 +492,19 @@ def test_extract_calls_strips_falcon_thinking_tag() -> None:
     assert adapters.strip_ship_thought("<thinking>plan</thinking>{\"a\": 1}") == '{"a": 1}'
 
 
+def test_format_chat_messages_disables_qwen3_thinking_when_supported() -> None:
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _Qwen3ThinkingTok:
+        chat_template = "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>{%- endif %}"
+
+        def apply_chat_template(self, _msgs: Any, **kw: Any) -> str:
+            seen_kwargs.append(kw)
+            return "RENDERED_NO_THINK"
+
+    out = adapters.format_chat_messages(_Qwen3ThinkingTok(), [{"role": "user", "content": "Hi"}])
+    assert out == "RENDERED_NO_THINK"
+    assert seen_kwargs and seen_kwargs[0].get("enable_thinking") is False
+
+
+
