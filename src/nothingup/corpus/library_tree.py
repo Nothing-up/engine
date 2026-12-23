@@ -333,7 +333,7 @@ TREE: dict[str, tuple[str, str, list[tuple[str, str, str, list[tuple[str, str]]]
     ),
     "irish": (
         "Irish",
-        "Read and write Gaeilge and Hiberno-English: the Irish web, Vicipéid, the Oireachtas and statute book, bilingual parallel corpora, literature and instruction.",
+        "Read and write Gaeilge and Hiberno-English: the Irish web, Vicipéid, bilingual parallel texts and instruction.",
         [
             (
                 "gaeilge-web",
