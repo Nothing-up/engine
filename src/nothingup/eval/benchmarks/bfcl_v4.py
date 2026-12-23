@@ -17,7 +17,9 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import logging
 import re
+import urllib.error
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -34,9 +36,14 @@ from nothingup.eval.bfcl_v4_env.trading_bot import TradingBot
 from nothingup.eval.bfcl_v4_env.travel_booking import TravelAPI
 from nothingup.eval.bfcl_v4_env.vehicle_control import VehicleControlAPI
 
-# 2 (18 December 2026): the single-turn splits are always read here, all six, in the same prompt as the rest. Before,
-# one of our own ships could bring its single-turn mean from the `bfcl` evaluator, read on other splits in another format.
-VERSION = 2
+# 3 (23 December 2026): add ensure_v4() + fail loudly on missing possible_answer, auto-preserve dotted
+# namespaces when offered functions contain `.`, and fix uses_marks prompt framing (closed </question>\n<answer>,
+# <system>...</system>, no <end> between <tool_call> and <tool_response>).
+VERSION = 3
+
+logger = logging.getLogger(__name__)
+
+MEMORY_PREREQ_SCENARIOS = ("customer", "healthcare", "notetaker", "student", "finance")
 
 MULTI_TURN_SPLITS = (
     "multi_turn_base",
@@ -94,11 +101,49 @@ def load_func_docs(class_name: str, base: Path | None = None) -> list[dict[str, 
     return _jsonl(p) if p.exists() else []
 
 
+def ensure_v4(base: Path | None = None) -> Path:
+    """Download all BFCL v4 assets (single-turn, multi-turn, agentic, func docs, and memory prereqs)."""
+    root = Path(base) if base else bfcl_st.root()
+    bfcl_st.ensure(root)
+    want = [f"BFCL_v4_{s}.json" for s in (*MULTI_TURN_SPLITS, *AGENTIC_SPLITS)]
+    want += [f"possible_answer/BFCL_v4_{s}.json" for s in (*MULTI_TURN_SPLITS, *AGENTIC_SPLITS)]
+    want += [f"multi_turn_func_doc/{fn}" for fn in dict.fromkeys(FUNC_DOC_FILES.values())]
+    for rel in want:
+        common.fetch_url_file(f"{bfcl_st.BASE_URL}/{rel}", rel, timeout=60.0, cache_root=root)
+
+    mem_path = root / "BFCL_v4_memory.json"
+    scenarios: list[str] = []
+    if mem_path.exists():
+        seen: set[str] = set()
+        for row in _jsonl(mem_path):
+            scen = str(row.get("scenario") or "").strip()
+            if scen and re.fullmatch(r"[A-Za-z0-9_-]+", scen) and scen not in seen:
+                seen.add(scen)
+                scenarios.append(scen)
+    if not scenarios:
+        scenarios = list(MEMORY_PREREQ_SCENARIOS)
+
+    for scen in scenarios:
+        rel = f"memory_prereq_conversation/memory_{scen}.json"
+        try:
+            common.fetch_url_file(f"{bfcl_st.BASE_URL}/{rel}", rel, timeout=60.0, cache_root=root)
+        except urllib.error.URLError:
+            logger.warning("BFCL v4 memory prereq file unavailable (skipping): %s", rel)
+    return root
+
+
 def load_v4_split(split: str, limit: int | None = DEFAULT_PER_SPLIT, base: Path | None = None) -> list[dict[str, Any]]:
     root = Path(base) if base else bfcl_st.root()
-    items = _jsonl(root / f"BFCL_v4_{split}.json")
+    q_path = root / f"BFCL_v4_{split}.json"
     ans_path = root / "possible_answer" / f"BFCL_v4_{split}.json"
-    ans_by_id = {r["id"]: r for r in _jsonl(ans_path)} if ans_path.exists() else {}
+    if base is None and (not q_path.exists() or not ans_path.exists()):
+        ensure_v4(root)
+    if not ans_path.exists():
+        raise FileNotFoundError(
+            f"Missing BFCL v4 possible_answer file {ans_path}; run ensure_v4() to download BFCL v4 assets."
+        )
+    items = _jsonl(q_path)
+    ans_by_id = {r["id"]: r for r in _jsonl(ans_path)}
     for it in items:
         ans = ans_by_id.get(it["id"], {})
         it["ground_truth"] = ans.get("ground_truth", [])
@@ -112,12 +157,27 @@ def load_v4_split(split: str, limit: int | None = DEFAULT_PER_SPLIT, base: Path 
 # ---------------------------------------------------------------------------
 
 
-def extract_tool_calls(text: str, available_funcs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Extract `[{"name": str, "arguments": dict}, ...]` via the canonical `bfcl.extract_calls()` parser."""
+def extract_tool_calls(
+    text: str,
+    available_funcs: list[dict[str, Any]] | None = None,
+    *,
+    strip_namespace: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Extract `[{"name": str, "arguments": dict}, ...]` via the canonical `bfcl.extract_calls()` parser.
+
+    When `strip_namespace` is `None`, dotted namespaces are preserved if any offered function in
+    `available_funcs` contains `.` in its `name` (e.g. single-turn `live_simple` tools like `uber.ride`),
+    and stripped otherwise (e.g. multi-turn class methods like `GorillaFileSystem.ls` -> `ls`).
+    """
+    if strip_namespace is None:
+        has_dotted = any(
+            isinstance(f, dict) and "." in str(f.get("name") or "") for f in (available_funcs or ())
+        )
+        strip_namespace = not has_dotted
     return bfcl_st.extract_calls(
         text,
         available_funcs,
-        strip_namespace=True,
+        strip_namespace=strip_namespace,
         strict_literals=True,
         pos_prefix="_pos_",
     )
@@ -653,7 +713,7 @@ def evaluate_v4_suite(
             req = bfcl_st.request(it)
             fns = it.get("function") or []
             out = chat_gen([{"role": "user", "content": req}], fns)
-            raw_calls = extract_tool_calls(out, fns)
+            raw_calls = extract_tool_calls(out, fns, strip_namespace=False)
             formatted = [{"name": c["name"], "args": c["arguments"]} for c in raw_calls]
             right, _ = bfcl_st.score(sp, formatted, it)
             hit += int(right)
@@ -708,6 +768,46 @@ def evaluate_v4_suite(
     return metrics
 
 
+def render_marks_prompt(messages: list[dict[str, str]], functions: list[dict]) -> str:
+    """Render a BFCL conversation in Ned Kelly's native training marks format."""
+    tools_json = json.dumps(functions, ensure_ascii=False, separators=(",", ":"))
+    parts = [f"{marks.TOOLS_OPEN}\n{tools_json}\n{marks.TOOLS_CLOSE}\n"] if functions else []
+    for m in messages:
+        role = m.get("role")
+        content = str(m.get("content") or "").strip()
+        if role == "system":
+            parts.append(f"<system>{content}</system>\n")
+        elif role == "user":
+            parts.append(f"{marks.QUESTION_OPEN}{content}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}")
+        elif role == "assistant":
+            if marks.TOOL_CALL_OPEN in content:
+                parts.append(content)
+            else:
+                parts.append(f"{content}{marks.END}")
+        elif role == "tool":
+            parts.append(f"{marks.TOOL_RESPONSE_OPEN}{content}{marks.TOOL_RESPONSE_CLOSE}")
+    return "".join(parts)
+
+
+def clean_marks_reply(gen: str) -> str:
+    """Clean a raw marks-dialect completion, preserving `<tool_call>...</tool_call>` blocks intact."""
+    from nothingup.eval.benchmarks import adapters as _ad
+
+    if marks.TOOL_CALL_CLOSE in (gen or ""):
+        cleaned = gen
+        if marks.THINK_CLOSE in cleaned:
+            cleaned = cleaned.split(marks.THINK_CLOSE, 1)[1]
+        ans_pos = cleaned.find(marks.ANSWER_OPEN)
+        call_pos = cleaned.find(marks.TOOL_CALL_OPEN)
+        if ans_pos != -1 and (call_pos == -1 or ans_pos < call_pos):
+            cleaned = cleaned[ans_pos + len(marks.ANSWER_OPEN) :]
+        for stop in (marks.TOOL_RESPONSE_OPEN, marks.END, "<eos>", marks.QUESTION_OPEN, marks.ANSWER_CLOSE):
+            if stop in cleaned:
+                cleaned = cleaned.split(stop, 1)[0]
+        return cleaned.strip()
+    return _ad.strip_ship_thought(gen)
+
+
 def make_adapter_chat_fn(adapter: Any, max_new: int = 224) -> ChatGenFn:
     """Build a BFCL `ChatGenFn` backed by any `ModelAdapter` (Thorp MLX/PyTorch or HF)."""
     from nothingup.eval.benchmarks import adapters as _ad
@@ -715,21 +815,9 @@ def make_adapter_chat_fn(adapter: Any, max_new: int = 224) -> ChatGenFn:
     def _chat(messages: list[dict[str, str]], functions: list[dict]) -> str:
         tools_json = json.dumps(functions, ensure_ascii=False, separators=(",", ":"))
         if getattr(adapter, "uses_marks", False):
-            parts = [f"{marks.TOOLS_OPEN}{tools_json}{marks.TOOLS_CLOSE}\n"] if functions else []
-            for m in messages:
-                role = m.get("role")
-                content = str(m.get("content") or "").strip()
-                if role == "system":
-                    parts.append(f"[System: {content}]\n")
-                elif role == "user":
-                    parts.append(f"{marks.QUESTION_OPEN}{content}")
-                elif role == "assistant":
-                    parts.append(f"{content}{marks.END}")
-                elif role == "tool":
-                    parts.append(f"{marks.TOOL_RESPONSE_OPEN}{content}{marks.TOOL_RESPONSE_CLOSE}")
-            prompt = "".join(parts)
+            prompt = render_marks_prompt(messages, functions)
             gen = adapter.generate(prompt, max_new)
-            return _ad.strip_ship_thought(gen)
+            return clean_marks_reply(gen)
 
         rendered = _ad.format_chat_messages(
             getattr(adapter, "raw_tokeniser", None),
@@ -781,7 +869,7 @@ def evaluate_v3_suite(
             req = bfcl_st.request(it)
             fns = it.get("function") or []
             out = chat_gen([{"role": "user", "content": req}], fns)
-            raw_calls = extract_tool_calls(out, fns)
+            raw_calls = extract_tool_calls(out, fns, strip_namespace=False)
             formatted = [{"name": c["name"], "args": c["arguments"]} for c in raw_calls]
             right, _ = bfcl_st.score(sp, formatted, it)
             hit += int(right)

@@ -7,6 +7,7 @@ and `lm-evaluation-harness` with verified tokeniser and logit parity against the
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -1012,25 +1013,36 @@ def export_hf_nothingup_gdn(
     return out_dir
 
 
-def pack_q4_0(weight: np.ndarray, *, group_size: int = 32) -> tuple[np.ndarray, np.ndarray]:
-    """Pack a 2D float weight `(N, K)` into symmetric group-wise Q4_0 (`uint32` packed nibbles + `float32` scales).
+def pack_q4_0(
+    weight: np.ndarray,
+    *,
+    group_size: int = 32,
+    scale_dtype: str = "f32",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack a 2D float weight `(N, K)` into symmetric group-wise Q4_0 (`uint32` packed nibbles + `f32`/`f16` scales).
 
-    Each group of `group_size` (default 32, must be divisible by 8) weights shares one `float32` scale
-    `s = max(|w|) / 7.0`. Signed 4-bit integers `q in [-8, 7]` are stored biased by +8 as unsigned nibbles
-    `u in [0, 15]`, 8 consecutive nibbles per little-endian `uint32` word (5.0 bits/weight total).
+    Each group of `group_size` (default 32, must be divisible by 8) weights shares one scale
+    `s = max(|w|) / 7.0` stored as `float32` (`scale_dtype="f32"`, 4 bytes/group) or IEEE-754 `float16`
+    (`scale_dtype="f16"`, 2 bytes/group). Signed 4-bit integers `q in [-8, 7]` are stored biased by +8 as
+    unsigned nibbles `u in [0, 15]`, 8 consecutive nibbles per little-endian `uint32` word.
+
+    Quantisation always uses the `float32` scale for computing nibbles so `packed` is identical between
+    `scale_dtype="f32"` and `scale_dtype="f16"`, avoiding integer-rounding jumps when comparing the two.
     """
+    if scale_dtype not in ("f32", "f16"):
+        raise ValueError(f"scale_dtype must be 'f32' or 'f16', got {scale_dtype!r}")
     arr = np.asarray(weight, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"pack_q4_0 expects 2D weight, got shape {arr.shape}")
     N, K = arr.shape
-    if group_size % 8 != 0 or K % group_size != 0:
-        raise ValueError(f"K={K} must be divisible by group_size={group_size} (multiple of 8)")
+    if group_size <= 0 or group_size % 8 != 0 or K % group_size != 0:
+        raise ValueError(f"K={K} must be divisible by group_size={group_size} (positive multiple of 8)")
     G = K // group_size
     blocks = arr.reshape(N, G, group_size)
     max_abs = np.max(np.abs(blocks), axis=-1)  # (N, G)
-    scales = (max_abs / 7.0).astype(np.float32)
-    inv_scales = np.zeros_like(scales)
-    np.divide(1.0, scales, out=inv_scales, where=scales > 0.0)
+    scales_f32 = (max_abs / 7.0).astype(np.float32)
+    inv_scales = np.zeros_like(scales_f32)
+    np.divide(1.0, scales_f32, out=inv_scales, where=scales_f32 > 0.0)
     inv_scales = inv_scales[..., None]
     q = np.clip(np.rint(blocks * inv_scales), -8, 7).astype(np.int32)
     u = (q + 8).astype(np.uint32)  # [0, 15]
@@ -1038,11 +1050,16 @@ def pack_q4_0(weight: np.ndarray, *, group_size: int = 32) -> tuple[np.ndarray, 
     packed = np.zeros((N, K // 8), dtype=np.uint32)
     for j in range(8):
         packed |= u8[:, :, j] << np.uint32(4 * j)
+    scales = scales_f32.astype(np.float16) if scale_dtype == "f16" else scales_f32
     return packed, scales
 
 
 def unpack_q4_0(packed: np.ndarray, scales: np.ndarray, *, group_size: int = 32) -> np.ndarray:
-    """Exact float32 dequantisation reference matching the WGSL `matmul_q4` / `logits_q4` shaders."""
+    """Exact float32 dequantisation reference matching the WGSL `matmul_q4` / `logits_q4` shaders.
+
+    Accepts either `float32` or `float16` scale arrays (converting `f16` scales cleanly to `float32`,
+    matching WGSL `unpack2x16float`).
+    """
     p = np.asarray(packed, dtype=np.uint32)
     s = np.asarray(scales, dtype=np.float32)
     N, words = p.shape
@@ -1052,6 +1069,26 @@ def unpack_q4_0(packed: np.ndarray, scales: np.ndarray, *, group_size: int = 32)
         u8[:, :, j] = ((p >> np.uint32(4 * j)) & np.uint32(0xF)).astype(np.int32) - 8
     blocks = u8.reshape(N, K // group_size, group_size).astype(np.float32)
     return (blocks * s[..., None]).reshape(N, K)
+
+
+def _resolve_group_size(name: str, default_group_size: int, overrides: dict[str, int] | None) -> int:
+    """Resolve per-tensor `group_size` via exact match, longest prefix match, then regex search."""
+    if not overrides:
+        return int(default_group_size)
+    if name in overrides:
+        return int(overrides[name])
+    best_prefix_len = -1
+    best_prefix_gs: int | None = None
+    for pat, gs in overrides.items():
+        if name.startswith(pat) and len(pat) > best_prefix_len:
+            best_prefix_len = len(pat)
+            best_prefix_gs = int(gs)
+    if best_prefix_gs is not None:
+        return best_prefix_gs
+    for pat, gs in overrides.items():
+        if re.search(pat, name):
+            return int(gs)
+    return int(default_group_size)
 
 
 def qat_group_size(spec: dict, asked: int | None = None) -> int:
@@ -1076,13 +1113,23 @@ def export_webgpu_q4(
     out_dir: Path,
     *,
     group_size: int = 32,
+    scale_dtype: str = "f32",
+    group_size_overrides: dict[str, int] | None = None,
 ) -> Path:
-    """Export an Option C (4:1 GDN + NoPE) checkpoint as a compact ~60 MB Q4_0 browser WebGPU bundle.
+    """Export an Option C (4:1 GDN + NoPE) checkpoint as a compact Q4_0 browser WebGPU bundle.
 
     Writes `manifest.json` + 16-byte-aligned `weights.bin`. Every 2D projection whose inner dimension `K`
-    is divisible by `group_size` (including tied `tok.weight`) is packed with `pack_q4_0`; small 1D norms,
-    convolutions, biases, and DeltaNet dynamics remain `f32` for exact numerical fidelity.
+    is divisible by its resolved `group_size` (including tied `tok.weight`) is packed with `pack_q4_0`;
+    small 1D norms, convolutions, biases, and DeltaNet dynamics remain `f32` for exact numerical fidelity.
+
+    Args:
+        scale_dtype: `"f32"` (default, backward compatible) or `"f16"` (IEEE-754 little-endian `float16`,
+            2 bytes/group — cuts `scales_bytes` by 50%).
+        group_size_overrides: Optional mapping of tensor name, prefix, or regex -> per-tensor `group_size`
+            (e.g., `{"tok.weight": 32, "layers.0.": 8, "layers.1.": 32}`).
     """
+    if scale_dtype not in ("f32", "f16"):
+        raise ValueError(f"scale_dtype must be 'f32' or 'f16', got {scale_dtype!r}")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
@@ -1090,6 +1137,7 @@ def export_webgpu_q4(
 
     buf = bytearray()
     entries: dict[str, dict] = {}
+    scale_np_dtype = "<f2" if scale_dtype == "f16" else "<f4"
 
     def _align16() -> int:
         rem = len(buf) % 16
@@ -1099,18 +1147,22 @@ def export_webgpu_q4(
 
     for name in sorted(infer_weights.keys()):
         arr = np.asarray(infer_weights[name], dtype=np.float32)
-        if arr.ndim == 2 and arr.shape[1] >= group_size and arr.shape[1] % group_size == 0:
-            packed, scales = pack_q4_0(arr, group_size=group_size)
+        tensor_gs = _resolve_group_size(name, group_size, group_size_overrides)
+        if tensor_gs <= 0 or tensor_gs % 8 != 0:
+            raise ValueError(f"Invalid group_size={tensor_gs} for tensor {name!r} (must be positive multiple of 8)")
+        if arr.ndim == 2 and arr.shape[1] >= tensor_gs and arr.shape[1] % tensor_gs == 0:
+            packed, scales = pack_q4_0(arr, group_size=tensor_gs, scale_dtype=scale_dtype)
             data_off = _align16()
             p_bytes = np.ascontiguousarray(packed, dtype="<u4").tobytes()
             buf.extend(p_bytes)
             scales_off = _align16()
-            s_bytes = np.ascontiguousarray(scales, dtype="<f4").tobytes()
+            s_bytes = np.ascontiguousarray(scales, dtype=scale_np_dtype).tobytes()
             buf.extend(s_bytes)
             entries[name] = {
                 "dtype": "q4_0",
                 "shape": list(arr.shape),
-                "group_size": group_size,
+                "group_size": tensor_gs,
+                "scales_dtype": scale_dtype,
                 "offset": data_off,
                 "bytes": len(p_bytes),
                 "scales_offset": scales_off,
@@ -1133,6 +1185,7 @@ def export_webgpu_q4(
     manifest = {
         "format": "nothingup-gdn-q4-v1",
         "group_size": group_size,
+        "scales_dtype": scale_dtype,
         "total_bytes": len(buf),
         "model": {
             "vocab_size": info["vocab"],

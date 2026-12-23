@@ -945,7 +945,18 @@ def _train_body(
     has_state = bool(raw_model.state_tensors()) if hasattr(raw_model, "state_tensors") else False
     has_aux = bool(raw_model.has_aux()) if hasattr(raw_model, "has_aux") else False
     raw_model.to(compute_dtype(precision))
-    mup_scales = raw_model.mup_lr_scales() if hasattr(raw_model, "mup_lr_scales") else {}
+    mup_scales = dict(raw_model.mup_lr_scales()) if hasattr(raw_model, "mup_lr_scales") else {}
+    raw_dn_scale = o.get("deltanet_decay_lr_scale", 1.0)
+    deltanet_decay_lr_scale = float(raw_dn_scale) if raw_dn_scale is not None else 1.0
+    if deltanet_decay_lr_scale != 1.0:
+        dn_keys = [k for k in master if k.endswith((".A_log", ".dt_bias"))]
+        for k in dn_keys:
+            mup_scales[k] = float(mup_scales.get(k, 1.0)) * deltanet_decay_lr_scale
+        if dn_keys:
+            log(
+                f"DeltaNet decay LR protection: scaling {len(dn_keys)} .A_log/.dt_bias param(s) by "
+                f"{deltanet_decay_lr_scale:g}"
+            )
     opt = AdamW(
         o["lr"],
         o["betas"],

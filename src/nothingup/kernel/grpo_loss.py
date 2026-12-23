@@ -53,18 +53,45 @@ class PostTrainOptimizer:
         lr: float = 1e-5,
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
+        deltanet_decay_lr_scale: float = 1.0,
     ) -> None:
         self.model = model
+        self.deltanet_decay_lr_scale = float(deltanet_decay_lr_scale)
         self._pairs: list[tuple[torch.nn.Parameter, torch.nn.Parameter]] = []
         master_list: list[torch.nn.Parameter] = []
-        for p in model.parameters():
+        base_master: list[torch.nn.Parameter] = []
+        decay_master: list[torch.nn.Parameter] = []
+        split_decay = self.deltanet_decay_lr_scale != 1.0
+        for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
             mp = torch.nn.Parameter(p.detach().float().clone())
             self._pairs.append((p, mp))
             master_list.append(mp)
+            if split_decay and name.endswith((".A_log", ".dt_bias")):
+                decay_master.append(mp)
+            else:
+                base_master.append(mp)
         self.master_params = master_list
-        self.inner = torch.optim.AdamW(master_list, lr=lr, betas=betas, weight_decay=weight_decay)
+        if split_decay and decay_master:
+            groups: list[dict[str, Any]] = []
+            if base_master:
+                groups.append({"params": base_master, "lr": lr, "lr_scale": 1.0})
+            groups.append(
+                {
+                    "params": decay_master,
+                    "lr": lr * self.deltanet_decay_lr_scale,
+                    "lr_scale": self.deltanet_decay_lr_scale,
+                }
+            )
+            self.inner = torch.optim.AdamW(groups, lr=lr, betas=betas, weight_decay=weight_decay)
+        else:
+            self.inner = torch.optim.AdamW(
+                [{"params": master_list, "lr": lr, "lr_scale": 1.0}],
+                lr=lr,
+                betas=betas,
+                weight_decay=weight_decay,
+            )
 
     @property
     def param_groups(self):
@@ -123,6 +150,7 @@ def build_post_train_optimizer(
     lr: float | None = None,
     betas: tuple[float, float] = (0.9, 0.95),
     weight_decay: float = 0.01,
+    deltanet_decay_lr_scale: float | None = None,
     total_params: int | None = None,
     optim_mode: str | None = None,
     actgra_rank: int | None = None,
@@ -156,7 +184,19 @@ def build_post_train_optimizer(
             seed=cfg.seed,
         )
     eff_lr = float(lr) if lr is not None else 1e-5
-    return PostTrainOptimizer(model, lr=eff_lr, betas=betas, weight_decay=weight_decay)
+    if deltanet_decay_lr_scale is not None:
+        eff_dn_scale = float(deltanet_decay_lr_scale)
+    else:
+        opt_cfg = spec.get("optim") if (spec is not None and hasattr(spec, "get")) else None
+        raw_dn = opt_cfg.get("deltanet_decay_lr_scale") if (opt_cfg is not None and hasattr(opt_cfg, "get")) else None
+        eff_dn_scale = float(raw_dn) if raw_dn is not None else 1.0
+    return PostTrainOptimizer(
+        model,
+        lr=eff_lr,
+        betas=betas,
+        weight_decay=weight_decay,
+        deltanet_decay_lr_scale=eff_dn_scale,
+    )
 
 
 class CpuStreamedRef:

@@ -11,6 +11,7 @@ import io
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -132,6 +133,15 @@ def validate_tool_call_args(args: Any, schema: dict[str, Any]) -> list[str]:
     return problems
 
 
+def _canonical_call_key(call: dict[str, Any]) -> tuple[str, str]:
+    """Canonical hashable `(name, canonical_json_args)` key for anti-repeat detection."""
+    name = str(call.get("name") or "")
+    args = call.get("arguments")
+    if not isinstance(args, dict):
+        args = {}
+    return (name, json.dumps(args, sort_keys=True, separators=(",", ":")))
+
+
 def reward_multi_turn_tools(
     text: str,
     expected_calls: list[dict[str, Any]],
@@ -140,6 +150,9 @@ def reward_multi_turn_tools(
     restraint_mode: str | None = None,
     sandbox=None,
     tool_schemas: dict[str, dict[str, Any]] | None = None,
+    repeat_call_penalty: float = 0.50,
+    extra_call_penalty: float = 0.15,
+    extra_key_penalty: float = 0.15,
 ) -> float:
     """Verifiable multi-turn tool-calling + restraint + final-answer grounding reward in `[0.0, 1.0]`.
 
@@ -148,8 +161,10 @@ def reward_multi_turn_tools(
       - Multi-step chains (`len(expected_calls) >= 1`): scores sequential tool-name + typed-argument fidelity
         (weight 0.65) plus final `<answer>` grounding against `gold_answer` (weight 0.35), with optional live
         JS sandbox verification for `js` / `browser.js` / `js.eval` calls.
-      - Strict extra-key penalty (`-0.15` per extra argument key not in `exp_args` or outside declared
+      - Strict extra-key penalty (`-extra_key_penalty` per extra argument key not in `exp_args` or outside declared
         `tool_schemas[name]["properties"]`) matching `tools.ts` strict schema rejection.
+      - Anti-repeat penalty (`-repeat_call_penalty` per duplicate `(name, canonical_json_args)` beyond expected
+        multiplicity) and configurable `-extra_call_penalty` per extra call.
     """
     raw_matches = _TOOL_RE.findall(text)
     has_answer = "<answer>" in text
@@ -196,7 +211,7 @@ def reward_multi_turn_tools(
             extra_keys.update(k for k in got_args if k not in exp_args)
         if schema_props is not None:
             extra_keys.update(k for k in got_args if k not in schema_props)
-        extra_penalty = 0.15 * len(extra_keys)
+        extra_penalty = float(extra_key_penalty) * len(extra_keys)
         if not exp_args:
             step_s = max(0.0, 1.0 - extra_penalty)
             per_step_scores.append(step_s)
@@ -213,8 +228,25 @@ def reward_multi_turn_tools(
             matched = sum(1 for k, v in exp_args.items() if got_args.get(k) == v)
             per_step_scores.append(max(0.0, 0.4 + 0.5 * (matched / max(1, len(exp_args))) - extra_penalty))
 
+    exp_counts = Counter(_canonical_call_key(exp) for exp in expected_calls if isinstance(exp, dict))
+    seen_counts: Counter[tuple[str, str]] = Counter()
+    dup_calls = 0
+    for got in parsed_calls:
+        if got is None:
+            continue
+        ck = _canonical_call_key(got)
+        seen_counts[ck] += 1
+        allowed = max(1, exp_counts.get(ck, 0))
+        if seen_counts[ck] > allowed:
+            dup_calls += 1
+
     extra_calls = max(0, len(parsed_calls) - len(expected_calls))
-    call_score = max(0.0, (sum(per_step_scores) / len(expected_calls)) - 0.15 * extra_calls)
+    call_score = max(
+        0.0,
+        (sum(per_step_scores) / len(expected_calls))
+        - float(extra_call_penalty) * extra_calls
+        - float(repeat_call_penalty) * dup_calls,
+    )
 
     if not gold_answer:
         return call_score if has_answer else 0.85 * call_score
@@ -353,6 +385,293 @@ def reward_js_execution(
     return 0.2
 
 
+def reward_js_assisted_math(
+    text: str,
+    gold_answer: str,
+    *,
+    sandbox=None,
+) -> float:
+    """Charter v12.1 RLVR verifier for `js_assisted_math`.
+
+    Scoring:
+      - `+0.40` if sandbox execution output for a `js.eval` / `browser.js` / `js` call matches `gold_answer` (within `1e-4`).
+      - `+0.60` if the final numeric answer after `</tool_response>` matches `gold_answer` (within `1e-4`).
+      - `-0.30` if no JS tool call was emitted or more than 2 tool calls were emitted.
+    """
+    gold_str = str(gold_answer if gold_answer is not None else "").strip()
+    raw_calls = _TOOL_RE.findall(text or "")
+    total_calls = len(raw_calls)
+    used_js_tool = False
+    js_codes: list[str] = []
+
+    for raw in raw_calls:
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        name = str(obj.get("name") or "")
+        if _is_js_tool_name(name):
+            used_js_tool = True
+            args = obj.get("arguments")
+            if isinstance(args, dict):
+                code = args.get("code") or args.get("expression") or args.get("expr") or args.get("script")
+                if isinstance(code, str) and code.strip():
+                    js_codes.append(code.strip())
+
+    def _run_js(code: str) -> tuple[bool, str]:
+        if sandbox is not None:
+            res = sandbox.run(code) if hasattr(sandbox, "run") else sandbox(code)
+            if isinstance(res, dict):
+                ok = bool(res.get("ok", True))
+                val = res.get("result") if "result" in res else res.get("text", "")
+                return ok, str("" if val is None else val).strip()
+            return bool(getattr(res, "ok", True)), str(getattr(res, "text", res)).strip()
+        from nothingup.eval.benchmarks.flagship_100m_gate import run_js_sandbox
+
+        res = run_js_sandbox(code)
+        if not res.get("ok"):
+            return False, str(res.get("error") or "")
+        val = res.get("result")
+        return True, str("" if val is None else val).strip()
+
+    norm = lambda s: re.sub(r"\s+", " ", s.strip().lower()).rstrip(".")  # noqa: E731
+    js_matched = False
+    if gold_str and js_codes:
+        for code in js_codes:
+            ok, out_text = _run_js(code)
+            if ok and (norm(out_text) == norm(gold_str) or _num_equal(out_text, gold_str, rtol=1e-4, atol=1e-4)):
+                js_matched = True
+                break
+
+    tail = (text or "").rsplit("</tool_response>", 1)[-1]
+    if "<answer>" in tail:
+        tail = tail.rsplit("<answer>", 1)[-1]
+    for stop_tag in ("</answer>", "<end>", "<eos>"):
+        if stop_tag in tail:
+            tail = tail.split(stop_tag, 1)[0]
+    tail = _THINK_SPAN_RE.sub("", tail)
+    tail = _TOOL_RE.sub("", tail).strip()
+
+    ans_matched = False
+    if gold_str and tail:
+        if reward_exact_answer(tail, gold_str) >= 1.0:
+            ans_matched = True
+        else:
+            cands = re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?", tail)
+            if any(_num_equal(c, gold_str, rtol=1e-4, atol=1e-4) for c in cands):
+                ans_matched = True
+
+    score = 0.0
+    if js_matched:
+        score += 0.40
+    if ans_matched:
+        score += 0.60
+    if not used_js_tool or total_calls > 2:
+        score -= 0.30
+    return round(score, 6)
+
+
+_ABSTENTION_TURN_KINDS = frozenset(
+    {
+        "miss_func",
+        "miss_param",
+        "multi_turn_miss_func",
+        "multi_turn_miss_param",
+        "abstain",
+        "abstention",
+        "irrelevance",
+    }
+)
+
+
+def _extract_calls_from_span(span: str) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for raw in _TOOL_RE.findall(span or ""):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("name"):
+            calls.append(obj)
+    return calls
+
+
+def _call_matches_expected(got: dict[str, Any], exp: Any) -> bool:
+    if isinstance(exp, str):
+        return str(got.get("name") or "") == exp
+    if not isinstance(exp, dict):
+        return False
+    exp_name = str(exp.get("name") or "")
+    if str(got.get("name") or "") != exp_name:
+        return False
+    exp_args = exp.get("arguments")
+    if isinstance(exp_args, dict) and exp_args:
+        got_args = got.get("arguments")
+        if not isinstance(got_args, dict):
+            return False
+        return all(got_args.get(k) == v for k, v in exp_args.items())
+    return True
+
+
+def _normalize_stateful_turns(item: dict[str, Any]) -> list[dict[str, Any]]:
+    item_kind = str(item.get("kind") or item.get("mode") or item.get("subtask") or item.get("split") or "").lower()
+    item_is_abs = item_kind in _ABSTENTION_TURN_KINDS or bool(item.get("is_abstention") or item.get("abstention"))
+
+    raw_turns = item.get("turns") if isinstance(item.get("turns"), list) else item.get("expected_turns")
+    if isinstance(raw_turns, list) and raw_turns:
+        norm_turns: list[dict[str, Any]] = []
+        for t in raw_turns:
+            if isinstance(t, list):
+                norm_turns.append(
+                    {
+                        "expected_calls": t,
+                        "is_abstention": len(t) == 0,
+                        "expected_state": None,
+                    }
+                )
+            elif isinstance(t, dict):
+                t_calls = t.get("expected_calls")
+                if not isinstance(t_calls, list):
+                    t_calls = t.get("calls") if isinstance(t.get("calls"), list) else []
+                t_kind = str(t.get("kind") or t.get("mode") or t.get("subtask") or t.get("type") or "").lower()
+                is_abs = bool(
+                    t.get("is_abstention")
+                    or t.get("abstention")
+                    or t.get("abstain")
+                    or t_kind in _ABSTENTION_TURN_KINDS
+                    or (len(t_calls) == 0 and (item_is_abs or "expected_calls" in t or "calls" in t))
+                )
+                exp_state = t.get("expected_state") if isinstance(t.get("expected_state"), dict) else None
+                norm_turns.append(
+                    {
+                        "expected_calls": t_calls,
+                        "is_abstention": is_abs,
+                        "expected_state": exp_state,
+                    }
+                )
+        return norm_turns
+
+    gt = item.get("ground_truth")
+    if isinstance(gt, list) and gt:
+        return [
+            {
+                "expected_calls": t if isinstance(t, list) else [t],
+                "is_abstention": (isinstance(t, list) and len(t) == 0),
+                "expected_state": None,
+            }
+            for t in gt
+        ]
+
+    exp_calls = item.get("expected_calls")
+    if isinstance(exp_calls, list):
+        if exp_calls and all(isinstance(x, list) for x in exp_calls):
+            return [
+                {"expected_calls": x, "is_abstention": len(x) == 0, "expected_state": None}
+                for x in exp_calls
+            ]
+        return [
+            {
+                "expected_calls": exp_calls,
+                "is_abstention": (len(exp_calls) == 0 or item_is_abs),
+                "expected_state": item.get("expected_state") if isinstance(item.get("expected_state"), dict) else None,
+            }
+        ]
+    if item_is_abs:
+        return [{"expected_calls": [], "is_abstention": True, "expected_state": None}]
+    return []
+
+
+def reward_stateful_multiturn(
+    text: str,
+    item: dict[str, Any],
+    *,
+    stopped: bool = True,
+) -> float:
+    """Charter v12.1 shaped per-turn reward for `stateful_multiturn_env`.
+
+    - `+0.25` per matched expected turn call/state (including clean abstention turns)
+    - `-0.50` for calling any tool on a `miss_func` / `miss_param` abstention turn
+    - `+0.50` completion bonus when all turns match and the model stops cleanly
+    """
+    turns = _normalize_stateful_turns(item)
+    if not turns:
+        return 0.0
+
+    raw = text or ""
+    turn_spans: list[str] | None = None
+    if re.search(r"<turn\b[^>]*>", raw, re.IGNORECASE):
+        parts = re.split(r"<turn\b[^>]*>", raw, flags=re.IGNORECASE)
+        turn_spans = [p for p in parts[1:] if p is not None]
+    elif re.search(r"<user\b[^>]*>", raw, re.IGNORECASE):
+        parts = re.split(r"<user\b[^>]*>.*?</user>|<user\b[^>]*>", raw, flags=re.IGNORECASE | re.DOTALL)
+        turn_spans = parts[1:] if len(parts) > len(turns) and not parts[0].strip() else parts
+
+    got_state = item.get("final_state") if isinstance(item.get("final_state"), dict) else {}
+    score = 0.0
+    all_matched = True
+
+    if turn_spans is not None:
+        for t_idx, turn in enumerate(turns):
+            span = turn_spans[t_idx] if t_idx < len(turn_spans) else ""
+            calls = _extract_calls_from_span(span)
+            if turn["is_abstention"]:
+                if calls or "<tool_call>" in span:
+                    score -= 0.50
+                    all_matched = False
+                else:
+                    score += 0.25
+            else:
+                exp_calls = turn["expected_calls"]
+                calls_ok = len(calls) == len(exp_calls) and all(
+                    _call_matches_expected(c, e) for c, e in zip(calls, exp_calls, strict=True)
+                )
+                exp_state = turn["expected_state"]
+                state_ok = exp_state is None or all(got_state.get(k) == v for k, v in exp_state.items())
+                if calls_ok and state_ok:
+                    score += 0.25
+                else:
+                    all_matched = False
+    else:
+        all_calls = _extract_calls_from_span(raw)
+        cursor = 0
+        for t_idx, turn in enumerate(turns):
+            if turn["is_abstention"]:
+                later_needed = sum(
+                    len(t["expected_calls"]) for t in turns[t_idx + 1 :] if not t["is_abstention"]
+                )
+                remaining = len(all_calls) - cursor
+                if remaining > later_needed or (len(turns) == 1 and ("<tool_call>" in raw or all_calls)):
+                    score -= 0.50
+                    all_matched = False
+                else:
+                    score += 0.25
+            else:
+                exp_calls = turn["expected_calls"]
+                need = len(exp_calls)
+                slice_calls = all_calls[cursor : cursor + need]
+                calls_ok = len(slice_calls) == need and all(
+                    _call_matches_expected(c, e) for c, e in zip(slice_calls, exp_calls, strict=True)
+                )
+                exp_state = turn["expected_state"]
+                state_ok = exp_state is None or all(got_state.get(k) == v for k, v in exp_state.items())
+                if calls_ok and state_ok:
+                    score += 0.25
+                    cursor += need
+                else:
+                    all_matched = False
+                    if cursor < len(all_calls) and exp_calls and _call_matches_expected(all_calls[cursor], exp_calls[0]):
+                        cursor += 1
+        if cursor < len(all_calls):
+            all_matched = False
+
+    clean_stop = bool(stopped) and raw.count("<tool_call>") == raw.count("</tool_call>")
+    if all_matched and clean_stop:
+        score += 0.50
+    return round(score, 6)
+
+
 def infer_item_task(item: dict) -> str:
     """Infer which Thorp verifiable aim an evaluation/RL item belongs to."""
     explicit = str(item.get("task") or item.get("task_type") or item.get("kind") or "").lower()
@@ -363,6 +682,7 @@ def infer_item_task(item: dict) -> str:
         "tools": "tools",
         "multi_turn_tools": "multi_turn_tools",
         "js": "js",
+        "js_assisted_math": "js_assisted_math",
         "js_exec_unit": "js_exec_unit",
         "js_unit": "js_exec_unit",
         "multipl_e_js": "js_exec_unit",
@@ -386,6 +706,7 @@ def infer_item_task(item: dict) -> str:
         "json_schema": "json_schema_strict",
         "jsonschemabench": "json_schema_strict",
         "policy_stateful_tools": "policy_stateful_tools",
+        "stateful_multiturn_env": "stateful_multiturn_env",
     }
     if explicit in canonical:
         return canonical[explicit]
@@ -1807,6 +2128,9 @@ def _verify_multi_turn_tools(item: dict[str, Any], text: str, _stopped: bool, sa
         exp_calls = [] if not exp_name else [{"name": exp_name, "arguments": exp_args}]
     gold_ans = str(item.get("gold_answer") or item.get("answer") or item.get("gold") or "")
     rmode = item.get("restraint_mode")
+    rep_pen = float(item["repeat_call_penalty"]) if item.get("repeat_call_penalty") is not None else 0.50
+    extra_call_pen = float(item["extra_call_penalty"]) if item.get("extra_call_penalty") is not None else 0.15
+    extra_key_pen = float(item["extra_key_penalty"]) if item.get("extra_key_penalty") is not None else 0.15
     return reward_multi_turn_tools(
         text,
         exp_calls,
@@ -1814,6 +2138,9 @@ def _verify_multi_turn_tools(item: dict[str, Any], text: str, _stopped: bool, sa
         restraint_mode=str(rmode) if rmode else None,
         sandbox=sandbox,
         tool_schemas=item.get("tool_schemas") if isinstance(item.get("tool_schemas"), dict) else None,
+        repeat_call_penalty=rep_pen,
+        extra_call_penalty=extra_call_pen,
+        extra_key_penalty=extra_key_pen,
     )
 
 
@@ -1896,6 +2223,16 @@ TASK_VERIFIERS: dict[str, TaskVerifier] = {
     "structured_extract": lambda item, text, _s, _sb: reward_structured_extract(text, item),
     "json_schema_strict": _verify_json_schema_strict,
     "policy_stateful_tools": lambda item, text, _s, _sb: reward_policy_stateful_tools(text, item),
+    "js_assisted_math": lambda item, text, _s, sandbox: reward_js_assisted_math(
+        text,
+        str(item.get("gold_str") or item.get("gold_answer") or item.get("answer") or item.get("gold") or ""),
+        sandbox=sandbox,
+    ),
+    "stateful_multiturn_env": lambda item, text, stopped, _sb: reward_stateful_multiturn(
+        text,
+        item,
+        stopped=stopped,
+    ),
 }
 
 

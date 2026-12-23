@@ -25,7 +25,9 @@ from typing import Any
 
 from nothingup.eval.benchmarks import adapters, common, jsonschemabench
 
-VERSION = 1
+# 2 (23 December 2026): use Ned Kelly's native <tools>\n...\n</tools>\n<question>...</question>\n<answer> marks
+# instead of non-special <user>...</user> tokens when adapter.uses_marks is True.
+VERSION = 2
 TOTAL_COUNT = 95
 DEFAULT_LIMIT = 95
 CATALOG_SIZE = 6
@@ -154,7 +156,7 @@ def _format_tool_catalog(catalog: list[dict[str, Any]], *, uses_marks: bool) -> 
     ]
     blob = json.dumps(compact, ensure_ascii=False)
     if uses_marks:
-        return f"<tools>{blob}</tools>"
+        return f"<tools>\n{blob}\n</tools>\n"
     return f"Available MCP tools:\n{blob}\n"
 
 
@@ -189,7 +191,7 @@ def eval_livemcpbench(
     for idx, it in enumerate(items):
         cat_str = _format_tool_catalog(it["catalog"], uses_marks=adapter.uses_marks)
         if adapter.uses_marks:
-            prefix = f"{cat_str}<user>{it['question']}</user><tool_call>{{\"name\":\""
+            prefix = f"{cat_str}<question>{it['question']}</question>\n<answer><tool_call>{{\"name\":\""
         else:
             prefix = (
                 f"{cat_str}\nUser request: {it['question']}\n"

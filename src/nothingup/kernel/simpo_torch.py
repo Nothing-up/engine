@@ -38,6 +38,9 @@ class SimPOConfig:
     beta: float = 2.0
     gamma: float = 0.5
     sft_alpha: float = 0.1
+    nll_anchor_coef: float = 0.0
+    ref_kl_beta: float = 0.0
+    deltanet_decay_lr_scale: float = 1.0
     lr: float = 5e-6
     weight_decay: float = 0.01
     grad_clip: float = 1.0
@@ -68,32 +71,85 @@ def length_normalized_logp(
     return (logps * mask).sum(dim=1) / tok_counts
 
 
+def ref_length_normalized_logp(
+    ref_model: grpo_torch.CpuStreamedRef,
+    policy_model,
+    prompt_ids: list[list[int]],
+    response_ids: list[list[int]],
+    context: int,
+    *,
+    micro_batch: int = 8,
+    pad_id: int = 0,
+) -> torch.Tensor:
+    """Mean per-token log-probability `(N,)` from a frozen `CpuStreamedRef` copy under `no_grad()`."""
+    logps, mask = ref_model.compute_logps(
+        policy_model,
+        prompt_ids,
+        response_ids,
+        context,
+        micro_batch=micro_batch,
+        pad_id=pad_id,
+    )
+    tok_counts = mask.sum(dim=1).clamp(min=1.0)
+    return (logps * mask).sum(dim=1) / tok_counts
+
+
 def simpo_loss(
     chosen_lp: torch.Tensor,
     rejected_lp: torch.Tensor,
     cfg: SimPOConfig,
+    *,
+    ref_chosen_lp: torch.Tensor | None = None,
+    ref_rejected_lp: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """SimPO length-normalised margin objective + optional SFT NLL anchor on `chosen`.
+    """SimPO length-normalised margin objective (or KL-anchored DPO when `ref_kl_beta > 0`) + NLL anchor.
 
-    L_SimPO = -log sigmoid(beta * (chosen_lp - rejected_lp) - gamma)
-    L_total = L_SimPO - sft_alpha * chosen_lp
+    When `ref_kl_beta > 0` and reference logps are provided:
+      L_DPO = -log sigmoid(ref_kl_beta * ((pi_chosen - ref_chosen) - (pi_rejected - ref_rejected)))
+    Otherwise (reference-free SimPO default):
+      L_SimPO = -log sigmoid(beta * (chosen_lp - rejected_lp) - gamma)
+    Total loss:
+      L_total = L_pref + (sft_alpha + nll_anchor_coef) * (-chosen_lp).mean()
     """
-    margin = chosen_lp - rejected_lp
-    logits = float(cfg.beta) * margin - float(cfg.gamma)
+    use_dpo = (
+        float(cfg.ref_kl_beta) > 0.0
+        and ref_chosen_lp is not None
+        and ref_rejected_lp is not None
+    )
+    if use_dpo:
+        assert ref_chosen_lp is not None and ref_rejected_lp is not None
+        margin = (chosen_lp - ref_chosen_lp) - (rejected_lp - ref_rejected_lp)
+        logits = float(cfg.ref_kl_beta) * margin
+    else:
+        margin = chosen_lp - rejected_lp
+        logits = float(cfg.beta) * margin - float(cfg.gamma)
     pref_loss = -F.logsigmoid(logits).mean()
     sft_nll = (-chosen_lp).mean()
-    total = pref_loss + float(cfg.sft_alpha) * sft_nll
+    anchor_w = float(cfg.sft_alpha) + float(cfg.nll_anchor_coef)
+    total = pref_loss + anchor_w * sft_nll
     with torch.no_grad():
-        acc = float((chosen_lp > rejected_lp).float().mean().item())
+        acc = (
+            float((margin > 0).float().mean().item())
+            if use_dpo
+            else float((chosen_lp > rejected_lp).float().mean().item())
+        )
         stats = {
             "loss": float(total.item()),
             "simpo_loss": float(pref_loss.item()),
             "sft_nll": float(sft_nll.item()),
+            "nll_anchor": float((float(cfg.nll_anchor_coef) * sft_nll).item()),
             "margin": float(margin.mean().item()),
             "reward_acc": acc,
             "chosen_lp": float(chosen_lp.mean().item()),
             "rejected_lp": float(rejected_lp.mean().item()),
         }
+        if use_dpo:
+            assert ref_chosen_lp is not None and ref_rejected_lp is not None
+            stats["ref_chosen_lp"] = float(ref_chosen_lp.mean().item())
+            stats["ref_rejected_lp"] = float(ref_rejected_lp.mean().item())
+            stats["dpo_kl"] = float(
+                (0.5 * ((ref_chosen_lp - chosen_lp).mean() + (ref_rejected_lp - rejected_lp).mean())).item()
+            )
     return total, stats
 
 
@@ -145,7 +201,7 @@ class SimPOTrainer:
     """Mini-batch PyTorch SimPO trainer with AdamW + cosine decay and Thorp checkpoint export."""
 
     def __init__(self, model, tok, cfg: SimPOConfig | None = None, *, context: int | None = None):
-        from nothingup.kernel.grpo_torch import PostTrainOptimizer
+        from nothingup.kernel.grpo_torch import CpuStreamedRef, PostTrainOptimizer
 
         self.model = model
         self.tok = tok
@@ -156,20 +212,33 @@ class SimPOTrainer:
             lr=self.cfg.lr,
             betas=(0.9, 0.95),
             weight_decay=self.cfg.weight_decay,
+            deltanet_decay_lr_scale=self.cfg.deltanet_decay_lr_scale,
+        )
+        self.ref_model: CpuStreamedRef | None = (
+            CpuStreamedRef(model) if float(self.cfg.ref_kl_beta) > 0.0 else None
         )
 
     def step(self, batch: list[tuple[list[int], list[int], list[int]]]) -> dict[str, float]:
         if not batch:
             return {"loss": 0.0, "reward_acc": 0.0, "margin": 0.0}
-        self.model.train()
-        self.opt.zero_grad(set_to_none=True)
         pad_id = int(getattr(self.tok, "eos_id", 0))
         prompts = [p for p, _, _ in batch]
         chosens = [c for _, c, _ in batch]
         rejecteds = [r for _, _, r in batch]
+        ref_c_lp: torch.Tensor | None = None
+        ref_r_lp: torch.Tensor | None = None
+        if self.ref_model is not None and float(self.cfg.ref_kl_beta) > 0.0:
+            ref_c_lp = ref_length_normalized_logp(
+                self.ref_model, self.model, prompts, chosens, self.context, micro_batch=len(batch), pad_id=pad_id
+            )
+            ref_r_lp = ref_length_normalized_logp(
+                self.ref_model, self.model, prompts, rejecteds, self.context, micro_batch=len(batch), pad_id=pad_id
+            )
+        self.model.train()
+        self.opt.zero_grad(set_to_none=True)
         c_lp = length_normalized_logp(self.model, prompts, chosens, self.context, pad_id=pad_id)
         r_lp = length_normalized_logp(self.model, prompts, rejecteds, self.context, pad_id=pad_id)
-        loss, stats = simpo_loss(c_lp, r_lp, self.cfg)
+        loss, stats = simpo_loss(c_lp, r_lp, self.cfg, ref_chosen_lp=ref_c_lp, ref_rejected_lp=ref_r_lp)
         loss.backward()
         gnorm = float(self.opt.clip_grad_norm_(self.cfg.grad_clip).item())
         self.opt.step()
@@ -424,6 +493,8 @@ def build_simpo_receipt(
         "simpo_beta": float(cfg.beta),
         "simpo_gamma": float(cfg.gamma),
         "sft_alpha": float(cfg.sft_alpha),
+        "nll_anchor_coef": float(cfg.nll_anchor_coef),
+        "ref_kl_beta": float(cfg.ref_kl_beta),
     }
 
 
@@ -547,6 +618,9 @@ def main(argv: list[str] | None = None) -> int:
     tr.add_argument("--beta", type=float, default=2.0)
     tr.add_argument("--gamma", type=float, default=0.5)
     tr.add_argument("--sft-alpha", type=float, default=0.1)
+    tr.add_argument("--nll-anchor-coef", type=float, default=0.0)
+    tr.add_argument("--ref-kl-beta", type=float, default=0.0)
+    tr.add_argument("--deltanet-decay-lr-scale", type=float, default=1.0)
     tr.add_argument("--lr", type=float, default=5e-6)
     tr.add_argument("--batch-size", type=int, default=4)
     tr.add_argument("--epochs", type=int, default=1)
@@ -582,6 +656,9 @@ def main(argv: list[str] | None = None) -> int:
         beta=a.beta,
         gamma=a.gamma,
         sft_alpha=a.sft_alpha,
+        nll_anchor_coef=a.nll_anchor_coef,
+        ref_kl_beta=a.ref_kl_beta,
+        deltanet_decay_lr_scale=a.deltanet_decay_lr_scale,
         lr=a.lr,
         batch_size=a.batch_size,
         epochs=a.epochs,

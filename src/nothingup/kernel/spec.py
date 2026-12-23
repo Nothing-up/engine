@@ -684,6 +684,13 @@ class OptimSpec(SpecModel):
     mtp_weight: Number | None = spec_field(None)
     fp8: StrictBool | Literal["auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8"] | None = spec_field(None)
     zero1: StrictBool | None = spec_field(None, backends=("torch",))
+    deltanet_decay_lr_scale: Number | None = spec_field(
+        None,
+        gt=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="LR multiplier applied to DeltaNet/SSM decay parameters (*.A_log, *.dt_bias).",
+    )
     muon: MuonSpec | None = spec_field(None)
     qat: QATSpec | StrictBool | None = spec_field(None)
     ema: EMASpec | Number | None = spec_field(None)
@@ -869,6 +876,41 @@ class RLSpec(SpecModel):
     simpo_beta: Number | None = spec_field(None, gt=0.0)
     simpo_gamma: Number | None = spec_field(None, ge=0.0)
     sft_alpha: Number | None = spec_field(None, ge=0.0)
+    nll_anchor_coef: Number | None = spec_field(
+        None,
+        ge=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Additional CPO/ORPO-style NLL anchor weight on chosen responses in SimPO/DPO.",
+    )
+    ref_kl_beta: Number | None = spec_field(
+        None,
+        ge=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="When > 0, anchors SimPO/DPO against frozen initial SFT reference weights with DPO beta = ref_kl_beta.",
+    )
+    repeat_call_penalty: Number | None = spec_field(
+        None,
+        ge=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Anti-repeat penalty per duplicate (name, canonical_args) tool call beyond expected multiplicity.",
+    )
+    extra_call_penalty: Number | None = spec_field(
+        None,
+        ge=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Penalty per unexpected extra tool call in multi-turn tool rewards.",
+    )
+    extra_key_penalty: Number | None = spec_field(
+        None,
+        ge=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Penalty per unexpected extra argument key in multi-turn tool rewards.",
+    )
     dr_grpo: StrictBool = spec_field(True)
     staleness_max: StrictInt = spec_field(4, ge=0)
     sync_weights_every: StrictInt = spec_field(2, ge=1)

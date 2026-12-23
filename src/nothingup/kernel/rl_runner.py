@@ -666,7 +666,7 @@ def rl_lr_at(
 
 
 def _set_optimizer_lr(opt: Any, lr: float) -> None:
-    """Update learning rate on every param group of `opt` and any wrapped inner optimizer."""
+    """Update learning rate on every param group of `opt` and any wrapped inner optimizer, preserving `lr_scale`."""
     val = float(lr)
     seen_groups: set[int] = set()
     for target in (opt, getattr(opt, "inner", None), getattr(opt, "optimizer", None)):
@@ -677,7 +677,7 @@ def _set_optimizer_lr(opt: Any, lr: float) -> None:
             for g in groups:
                 if id(g) not in seen_groups:
                     seen_groups.add(id(g))
-                    g["lr"] = val
+                    g["lr"] = val * float(g.get("lr_scale", 1.0))
 
 
 def _wants_multi_turn(batch_items: list[dict[str, Any]], max_turns: int) -> bool:
@@ -687,7 +687,14 @@ def _wants_multi_turn(batch_items: list[dict[str, Any]], max_turns: int) -> bool
         or it.get("expected_calls")
         or it.get("tool_mocks")
         or str(it.get("task") or it.get("task_type") or "").lower()
-        in ("tools", "multi_turn_tools", "js", "policy_stateful_tools")
+        in (
+            "tools",
+            "multi_turn_tools",
+            "js",
+            "js_assisted_math",
+            "policy_stateful_tools",
+            "stateful_multiturn_env",
+        )
         for it in batch_items
     )
 
@@ -815,8 +822,13 @@ def run_chartered_rl_voyage(
             f"persistent={mem_b['persistent_bytes'] / (1024**3):.2f} GiB)"
         )
 
+    mode = str(rl.get("mode", "grpo"))
     kl_beta = float(rl.get("kl_beta", 0.01))
-    ref_wrapper = grpo_torch.CpuStreamedRef(raw_model) if kl_beta > 0.0 else None
+    simpo_ref_kl_beta = float(rl.get("ref_kl_beta") or 0.0)
+    if mode == "simpo":
+        ref_wrapper = grpo_torch.CpuStreamedRef(raw_model) if simpo_ref_kl_beta > 0.0 else None
+    else:
+        ref_wrapper = grpo_torch.CpuStreamedRef(raw_model) if kl_beta > 0.0 else None
     pg = build_rl_process_groups(
         spec,
         rank=dist_ctx.rank,
@@ -887,8 +899,14 @@ def run_chartered_rl_voyage(
             if (item_think_cap is not None and int(item_think_cap) > 0)
             else (cfg.max_think_tokens if rl.get("max_think_tokens") is not None else None)
         )
+        eff_item = item
+        for pen_k in ("repeat_call_penalty", "extra_call_penalty", "extra_key_penalty"):
+            if rl.get(pen_k) is not None and item.get(pen_k) is None:
+                if eff_item is item:
+                    eff_item = dict(item)
+                eff_item[pen_k] = float(rl[pen_k])
         return grpo_torch.composite_reward(
-            item,
+            eff_item,
             text,
             stopped,
             task=str(item.get("task") or item.get("task_type") or "auto"),
@@ -932,7 +950,6 @@ def run_chartered_rl_voyage(
             ppo_epochs=cfg.ppo_epochs,
         )  # fmt: skip
 
-    mode = str(rl.get("mode", "grpo"))
     batch_groups = max(1, min(len(items), int(o.get("batch_tokens") or 1024) // max(1, ctx)))
     per_step_drills = int(rl.get("prompts_per_step") or batch_groups)
     tokens_seen = 0
@@ -992,36 +1009,58 @@ def run_chartered_rl_voyage(
             sft_alpha = (
                 float(raw_sft_alpha) if raw_sft_alpha is not None else simpo_torch.SimPOConfig.sft_alpha
             )
+            nll_anchor_coef = float(rl.get("nll_anchor_coef") or 0.0)
+            raw_dn_scale = o.get("deltanet_decay_lr_scale")
+            dn_scale = float(raw_dn_scale) if raw_dn_scale is not None else 1.0
             s_cfg = simpo_torch.SimPOConfig(
                 lr=cur_lr, max_length=limit, batch_size=len(pairs),
                 beta=float(rl.get("simpo_beta") or 2.0), gamma=float(rl.get("simpo_gamma", 0.5) or 0.0),
                 sft_alpha=sft_alpha,
+                nll_anchor_coef=nll_anchor_coef,
+                ref_kl_beta=simpo_ref_kl_beta,
+                deltanet_decay_lr_scale=dn_scale,
             )  # fmt: skip
-            raw_model.train()
-            post_opt.zero_grad()
             # in micro-batches, each weighted by its share, so a large step fits in memory
             chunk = max(1, int(o.get("micro_batch") or 0) // limit) if o.get("micro_batch") else 8
-            loss_sum, acc_sum, tok_used = 0.0, 0.0, 0
+            ref_c_all = None
+            ref_r_all = None
+            if ref_wrapper is not None and simpo_ref_kl_beta > 0.0 and enc_pairs:
+                all_p = [p for p, _, _ in enc_pairs]
+                all_c = [c for _, c, _ in enc_pairs]
+                all_r = [r for _, _, r in enc_pairs]
+                ref_c_all = simpo_torch.ref_length_normalized_logp(
+                    ref_wrapper, raw_model, all_p, all_c, ctx, micro_batch=chunk, pad_id=pad_id
+                )
+                ref_r_all = simpo_torch.ref_length_normalized_logp(
+                    ref_wrapper, raw_model, all_p, all_r, ctx, micro_batch=chunk, pad_id=pad_id
+                )
+            raw_model.train()
+            post_opt.zero_grad()
+            loss_sum, acc_sum, kl_sum, tok_used = 0.0, 0.0, 0.0, 0
             for at in range(0, len(enc_pairs), chunk):
                 part = enc_pairs[at : at + chunk]
-                c_lp = simpo_torch.length_normalized_logp(
-                    raw_model, [p for p, _, _ in part], [c for _, c, _ in part], ctx, pad_id=pad_id
+                part_p = [p for p, _, _ in part]
+                part_c = [c for _, c, _ in part]
+                part_r = [r for _, _, r in part]
+                ref_c_lp = ref_c_all[at : at + chunk] if ref_c_all is not None else None
+                ref_r_lp = ref_r_all[at : at + chunk] if ref_r_all is not None else None
+                c_lp = simpo_torch.length_normalized_logp(raw_model, part_p, part_c, ctx, pad_id=pad_id)
+                r_lp = simpo_torch.length_normalized_logp(raw_model, part_p, part_r, ctx, pad_id=pad_id)
+                loss_t, st = simpo_torch.simpo_loss(
+                    c_lp, r_lp, s_cfg, ref_chosen_lp=ref_c_lp, ref_rejected_lp=ref_r_lp
                 )
-                r_lp = simpo_torch.length_normalized_logp(
-                    raw_model, [p for p, _, _ in part], [r for _, _, r in part], ctx, pad_id=pad_id
-                )
-                loss_t, st = simpo_torch.simpo_loss(c_lp, r_lp, s_cfg)
                 share = len(part) / len(enc_pairs)
                 (loss_t * share).backward()
                 loss_sum += float(st["loss"]) * share
                 acc_sum += float(st["reward_acc"]) * share
+                kl_sum += float(st.get("dpo_kl", 0.0)) * share
                 tok_used += sum(len(c) + len(r) for _, c, r in part)
             gn = float(post_opt.clip_grad_norm_(cfg.grad_clip).item()) if enc_pairs else 0.0
             if enc_pairs:
                 post_opt.step()
             tok_used = max(1, tok_used)
             metrics = {
-                "loss": loss_sum, "lr": cur_lr, "grad_norm": gn, "rl/reward_mean": acc_sum, "rl/kl": 0.0,
+                "loss": loss_sum, "lr": cur_lr, "grad_norm": gn, "rl/reward_mean": acc_sum, "rl/kl": kl_sum,
                 "rl/zero_advantage_frac": 0.0, "rl/sampler_learner_kl": 0.0, "rl/sampler_learner_max_abs_diff": 0.0,
                 "rl/mean_completion_tokens": float(tok_used / max(1, 2 * len(enc_pairs))),
             }  # fmt: skip
