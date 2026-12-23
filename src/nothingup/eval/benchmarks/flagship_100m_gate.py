@@ -292,7 +292,7 @@ _NUM_TOKEN_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
 _THINK_SPAN_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
-def run_js_sandbox(code: str, *, timeout_s: float = 1.5) -> dict[str, Any]:
+def run_js_sandbox(code: str, *, timeout_s: float = 5.0) -> dict[str, Any]:
     """Execute a short JavaScript expression in an isolated Node `vm` context (no fs/process/require)."""
     expr = str(code or "").strip()
     if not expr or len(expr) > 1000:
@@ -306,7 +306,7 @@ def run_js_sandbox(code: str, *, timeout_s: float = 1.5) -> dict[str, Any]:
     )
     try:
         proc = subprocess.run(
-            ["node", "-e", driver, expr],
+            ["node", "-e", driver, "--", expr],
             capture_output=True,
             text=True,
             timeout=timeout_s,

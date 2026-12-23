@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+import shutil
 
 import pytest
 
@@ -12,8 +11,10 @@ from nothingup.viable import flagship_claims as fc
 
 
 def test_js_assisted_math_sandbox_and_scoring() -> None:
-    res = gate.run_js_sandbox("(17 + 25) * 3")
-    assert res["ok"] is True
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+    res = gate.run_js_sandbox("(17 + 25) * 3", timeout_s=10.0)
+    assert res["ok"] is True, res
     assert res["result"] == 126
 
     items = gate.build_js_assisted_math_eval(n_items=6, seed=42)
@@ -79,6 +80,7 @@ def test_flagship_claims_lantern_lookup_preserves_benchmark_key(monkeypatch: pyt
 
 
 def test_nothingup_gdn_config_has_use_cache_default() -> None:
+    pytest.importorskip("transformers")
     from nothingup.kernel.hf_nothingup_gdn import NothingUpGDNConfig
 
     cfg = NothingUpGDNConfig()
