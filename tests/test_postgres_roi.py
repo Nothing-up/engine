@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -343,7 +344,10 @@ def test_put_run_skips_bind_subtransactions_on_unchanged_heartbeat(monkeypatch):
 
 def test_alembic_single_head_and_offline_sql_renders_cleanly():
     engine_dir = Path(__file__).resolve().parents[1]
-    env = {"NOTHINGUP_PG": "postgresql://localhost/test", "PATH": "/usr/bin:/bin"}
+    env = {"NOTHINGUP_PG": "postgresql://localhost/test", "PATH": "/usr/bin:/bin", "PYTHONUTF8": "1"}
+    for k in ("SYSTEMROOT", "WINDIR"):
+        if k in os.environ:
+            env[k] = os.environ[k]
 
     heads = subprocess.run(
         [sys.executable, "-m", "alembic", "heads"],

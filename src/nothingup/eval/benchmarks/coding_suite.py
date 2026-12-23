@@ -202,25 +202,36 @@ def run_sandboxed(
             "PATH": os.pathsep.join(safe_path_parts),
             "HOME": d,
             "TMPDIR": d,
+            "TEMP": d,
+            "TMP": d,
             "PYTHONDONTWRITEBYTECODE": "1",
             "NO_COLOR": "1",
         }
-        proc = subprocess.Popen(
-            cmd + [str(f)],
-            cwd=d,
-            env=env,
-            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-            preexec_fn=_make_preexec(max_mem_mb, max_fsize_mb, timeout),
-        )
+        is_posix = os.name == "posix"
+        if not is_posix:
+            for k in ("SYSTEMROOT", "WINDIR", "COMSPEC"):
+                if k in os.environ:
+                    env[k] = os.environ[k]
+        popen_kw: dict[str, Any] = {
+            "cwd": d,
+            "env": env,
+            "stdin": subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if is_posix:
+            popen_kw["start_new_session"] = True
+            popen_kw["preexec_fn"] = _make_preexec(max_mem_mb, max_fsize_mb, timeout)
+        proc = subprocess.Popen(cmd + [str(f)], **popen_kw)
         try:
             out, _err = proc.communicate(input=stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                if is_posix:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
             except (ProcessLookupError, OSError):
                 pass
             try:

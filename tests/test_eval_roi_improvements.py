@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -197,6 +198,7 @@ def test_run_sandboxed_strips_secret_env(monkeypatch: pytest.MonkeyPatch) -> Non
     assert seen == {"NOTHINGUP_PG": None, "OPENAI_API_KEY": None}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups only")
 def test_run_sandboxed_kills_runaway_process_group() -> None:
     src = (
         "import subprocess, sys, time\n"
@@ -211,6 +213,7 @@ def test_run_sandboxed_kills_runaway_process_group() -> None:
     assert elapsed < 5.0
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX RLIMIT_FSIZE only")
 def test_run_sandboxed_enforces_fsize_limit() -> None:
     src = (
         "with open('big.bin', 'wb') as f:\n"

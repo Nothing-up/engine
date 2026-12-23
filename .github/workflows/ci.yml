@@ -48,6 +48,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      PGCONNECT_TIMEOUT: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -59,7 +61,7 @@ jobs:
       - name: Sync dependencies
         if: runner.os != 'Linux'
         run: uv sync --group dev --group store --group torch --extra cloud
-      - run: uv run --no-sync pytest -q
+      - run: uv run --no-sync pytest -n auto -q
 
   postgres-ci:
     name: Postgres Migration & Charter CI

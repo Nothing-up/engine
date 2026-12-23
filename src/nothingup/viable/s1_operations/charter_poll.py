@@ -267,7 +267,7 @@ def checkpoints_carried(rid: str, spec: dict, rec: Ledger) -> list[str]:
                         ck = None
 
         if ck:
-            out += [str(f.relative_to(paths.data_dir())) for f in sorted(ck.rglob("*")) if f.is_file()]
+            out += [f.relative_to(paths.data_dir()).as_posix() for f in sorted(ck.rglob("*")) if f.is_file()]
     return out
 
 
@@ -549,7 +549,7 @@ def _recallable(log):
         raise Recalled(name)
 
     old = {}
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in (s for s in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None):
         with contextlib.suppress(ValueError):
             old[sig] = signal.signal(sig, handler)
     try:
