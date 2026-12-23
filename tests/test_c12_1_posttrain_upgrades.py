@@ -12,7 +12,8 @@ torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
-from nothingup.kernel import grpo_loss, rl_rewards, rl_runner, simpo_torch, spec as spec_mod  # noqa: E402
+from nothingup.kernel import grpo_loss, rl_rewards, rl_runner, simpo_torch  # noqa: E402
+from nothingup.kernel import spec as spec_mod  # noqa: E402
 
 
 class _TinyDeltaNetLike(nn.Module):
