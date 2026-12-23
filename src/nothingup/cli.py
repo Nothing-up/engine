@@ -242,6 +242,12 @@ def _cmd_login(args: argparse.Namespace) -> int:
     return int(auth.main(args.rest))
 
 
+def _cmd_hpc(args: argparse.Namespace) -> int:
+    from nothingup.viable.s1_operations import hpc
+
+    return int(hpc.main(args.rest))
+
+
 def _cmd_partner_create(args: argparse.Namespace) -> int:
     from nothingup.viable import orgs
 
@@ -786,6 +792,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_login = sub.add_parser("login", help="Authenticate CLI via email OTP or manage passkey logins")
     s_login.add_argument("rest", nargs=argparse.REMAINDER)
     s_login.set_defaults(fn=_cmd_login)
+
+    s_hpc = sub.add_parser("hpc", help="Write batch scripts and offline bundles for NCI Gadi and Pawsey Setonix")
+    s_hpc.add_argument("rest", nargs=argparse.REMAINDER)
+    s_hpc.set_defaults(fn=_cmd_hpc)
 
     s_partner = sub.add_parser("partner", help="Provision and manage Data Centre partner organisations")
     s_partner_sub = s_partner.add_subparsers(dest="partner_cmd", required=True)

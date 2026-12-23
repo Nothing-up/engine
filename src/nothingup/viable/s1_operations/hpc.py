@@ -6,7 +6,8 @@ live outbound internet on compute nodes:
 
   - **NCI Gadi (`gadi`, ANU Canberra ACT):**
       * Scheduler: **PBS Pro** (`qsub`, `qstat`, `qdel`)
-      * Hardware: `dgxa100` (8x NVIDIA A100 80GB, 12 CPUs/GPU), `gpuvolta` (4x V100 32GB), `gpuhopper` (4x H100)
+      * Hardware: `dgxa100` (8x NVIDIA A100 80GB, 16 CPUs/GPU), `gpuvolta` (4x V100 32GB, 12 CPUs/GPU),
+        `gpuhopper` (4x H200 141GB, 12 CPUs/GPU)
       * Constraints: **Strictly air-gapped compute nodes** (zero outbound internet inside batch jobs; external pulls
         happen on `gadi-dm.nci.org.au` / `copyq`), explicit `#PBS -l storage=scratch/<proj>+gdata/<proj>`, rootless
         Singularity (`singularity exec --nv`).
@@ -19,11 +20,11 @@ live outbound internet on compute nodes:
         (avoiding MIOpen SQLite deadlocks on `/scratch` Lustre).
 
 Workflow:
-  1. `thorp hpc script <spec> --target gadi|setonix --project <code_id>` — print ready-to-submit PBS/Slurm script
-  2. `thorp hpc bundle <spec> --target gadi|setonix --project <code_id> --out <dir>` — package offline bundle
+  1. `nothingup hpc script <spec> --target gadi|setonix --project <code_id>` — print ready-to-submit PBS/Slurm script
+  2. `nothingup hpc bundle <spec> --target gadi|setonix --project <code_id> --out <dir>` — package offline bundle
      (`spec.json`, `voyage.pbs`/`voyage.slurm`, `stage_data_mover.sh`, `ship.sqlite` papers, `shard_manifest.json`,
       and optional `code.tar.zst`)
-  3. `thorp hpc fold <bundle_dir_or_ship_sqlite>` — fold completed `ship.sqlite` metrics, evaluations, and checkpoints
+  3. `nothingup hpc fold <bundle_dir_or_ship_sqlite>` — fold completed `ship.sqlite` metrics, evaluations, and checkpoints
      back into Nothing Up's ledger & Model Passport.
 """
 
@@ -46,9 +47,15 @@ from nothingup.kernel import spec as spec_mod
 from nothingup.viable.s1_operations.slurm import format_walltime as _format_walltime
 from nothingup.viable.s1_operations.slurm import render_sbatch_headers
 
-DEFAULT_CUDA_SIF_URI = "docker://ghcr.io/demitonapp/thorp-box:latest"
+# The public CUDA image (Dockerfile.cuda): anyone can pull it, unlike the private ghcr.io/demitonapp/thorp-box. It carries
+# the virtualenv but not the engine's own code, so a bundle takes the code along (`--include-code`).
+DEFAULT_CUDA_SIF_URI = "docker://ghcr.io/nothing-up/nothingup-cuda:cu128"
+CUDA_VENV_BIN = "/root/thorp/.venv/bin"
 DEFAULT_ROCM_SIF_URI = "docker://rocm/pytorch:rocm6.2.4_ubuntu22.04_py3.10_pytorch_release_2.4.0"
 
+# Gadi's queue rules are NCI's own (opus.nci.org.au, "Queue Limits", read 23 December 2026). `su_per_device_hour` is the
+# queue's charge per CPU-hour times its CPUs per GPU; `walltime_tiers` is (up to this many CPU cores, hours), and a job
+# above the last tier is refused.
 HPC_TARGETS: dict[str, dict[str, Any]] = {
     "gadi": {
         "id": "gadi",
@@ -84,11 +91,12 @@ HPC_TARGETS: dict[str, dict[str, Any]] = {
                 "gpu_model": "NVIDIA A100 80GB",
                 "devices_per_node": 8,
                 "device_unit": "GPU",
-                "cpus_per_device": 12,
+                "cpus_per_device": 16,
                 "mem_gb_per_device": 62,
                 "vram_gb_per_device": 80,
-                "su_per_device_hour": 45.0,
+                "su_per_device_hour": 72.0,  # 4.5 SU x 16
                 "max_walltime_hours": 48,
+                "walltime_tiers": ((128, 48), (256, 5)),
             },
             "gpuvolta": {
                 "id": "gpuvolta",
@@ -99,20 +107,22 @@ HPC_TARGETS: dict[str, dict[str, Any]] = {
                 "cpus_per_device": 12,
                 "mem_gb_per_device": 95,
                 "vram_gb_per_device": 32,
-                "su_per_device_hour": 36.0,
+                "su_per_device_hour": 36.0,  # 3 SU x 12
                 "max_walltime_hours": 48,
+                "walltime_tiers": ((96, 48), (192, 24), (960, 5)),
             },
             "gpuhopper": {
                 "id": "gpuhopper",
-                "label": "gpuhopper · NVIDIA H100 / Hopper Partition",
-                "gpu_model": "NVIDIA H100 80GB",
+                "label": "gpuhopper · NVIDIA H200 141GB",
+                "gpu_model": "NVIDIA H200 141GB",
                 "devices_per_node": 4,
                 "device_unit": "GPU",
                 "cpus_per_device": 12,
                 "mem_gb_per_device": 120,
-                "vram_gb_per_device": 80,
-                "su_per_device_hour": 72.0,
-                "max_walltime_hours": 24,
+                "vram_gb_per_device": 141,
+                "su_per_device_hour": 90.0,  # 7.5 SU x 12
+                "max_walltime_hours": 48,
+                "walltime_tiers": ((96, 48), (192, 24), (720, 5)),
             },
         },
     },
@@ -337,6 +347,23 @@ def load_spec_any(spec_or_path: dict[str, Any] | str | Path) -> dict[str, Any]:
     return dict(train.load_spec(str(spec_or_path)))
 
 
+def _max_walltime(qmeta: dict[str, Any], total_devs: int) -> int:
+    """The longest walltime the queue gives a job of this size. Raises ValueError for a job larger than the queue takes."""
+    tiers = qmeta.get("walltime_tiers")
+    if not tiers:
+        return int(qmeta["max_walltime_hours"])
+    per_gpu = int(qmeta["cpus_per_device"])
+    for cores, hours in tiers:
+        if total_devs * per_gpu <= cores:
+            return int(hours)
+    raise ValueError(f"{qmeta['id']} takes at most {tiers[-1][0] // per_gpu} GPUs in one job; {total_devs} were asked for")
+
+
+def _bundle_spec_arg(name: str, run_name: str) -> str:
+    """What `nothingup hpc bundle` is given for this spec: a starter's class name, or the saved spec's path."""
+    return next((key for key, doc in STARTER_SPECS.items() if doc["name"] == name), f"ships/specs/{run_name}.json")
+
+
 def render_job_pack(
     spec: dict[str, Any],
     *,
@@ -381,7 +408,7 @@ def render_job_pack(
         devs_per_node = req_devs
         total_devs = req_devs
 
-    wall_str, clamped_hours = _format_walltime(walltime_hours, max_hours=int(qmeta["max_walltime_hours"]))
+    wall_str, clamped_hours = _format_walltime(walltime_hours, max_hours=_max_walltime(qmeta, total_devs))
     est_su = round(total_devs * clamped_hours * float(qmeta["su_per_device_hour"]), 1)
 
     if tkey == "gadi":
@@ -396,11 +423,12 @@ def render_job_pack(
                 f'singularity exec --nv \\\n'
                 f'  --bind "/scratch/{proj},/g/data/{proj},$PBS_JOBFS:/tmp" \\\n'
                 f'  "$SIF_PATH" \\\n'
-                f'  torchrun --standalone --nnodes=1 --nproc_per_node={devs_per_node} \\\n'
-                f'  -m thorp run "$RUN_DIR/spec.json"'
+                f'  {CUDA_VENV_BIN}/torchrun --standalone --nnodes=1 --nproc_per_node={devs_per_node} \\\n'
+                f'  -m nothingup.cli train "$RUN_DIR/spec.json"'
             )
         else:
             launch_block = (
+                f'module load openmpi\n'
                 f'MASTER_ADDR=$(head -n 1 "$PBS_NODEFILE")\n'
                 f'MASTER_PORT=29500\n'
                 f'pbsdsh -n 0 -- /bin/bash -lc "echo Master node: $MASTER_ADDR"\n'
@@ -408,9 +436,9 @@ def render_job_pack(
                 f'  singularity exec --nv \\\n'
                 f'  --bind "/scratch/{proj},/g/data/{proj},$PBS_JOBFS:/tmp" \\\n'
                 f'  "$SIF_PATH" \\\n'
-                f'  torchrun --nnodes={nodes} --nproc_per_node={devs_per_node} \\\n'
+                f'  {CUDA_VENV_BIN}/torchrun --nnodes={nodes} --nproc_per_node={devs_per_node} \\\n'
                 f'  --rdzv_backend=c10d --rdzv_endpoint="$MASTER_ADDR:$MASTER_PORT" --rdzv_id="{rid[:12]}" \\\n'
-                f'  -m thorp run "$RUN_DIR/spec.json"'
+                f'  -m nothingup.cli train "$RUN_DIR/spec.json"'
             )
 
         job_script = f"""#!/bin/bash
@@ -439,6 +467,7 @@ module load singularity
 export WORK_ROOT="{work_root}"
 export RUN_DIR="{run_dir}"
 export SIF_PATH="{default_sif}"
+export PYTHONPATH="$RUN_DIR/src"  # the engine's code, unpacked here by stage_data_mover.sh
 
 # Enforce strict offline air-gapped execution on Gadi compute nodes
 export NOTHINGUP_BACKEND=torch
@@ -473,6 +502,12 @@ mkdir -p "$WORK_ROOT/containers" "$WORK_ROOT/data" "$RUN_DIR"
 if [ ! -f "$WORK_ROOT/containers/thorp-box.sif" ]; then
   echo "[gadi-dm] Pulling Nothing Up CUDA container into $WORK_ROOT/containers/thorp-box.sif ..."
   singularity pull "$WORK_ROOT/containers/thorp-box.sif" {tmeta["container_uri"]}
+fi
+
+# Stop here, before a job is queued and charged, if this account cannot run the image's Python.
+if ! singularity exec "$WORK_ROOT/containers/thorp-box.sif" {CUDA_VENV_BIN}/python --version; then
+  echo "[gadi-dm] The container's Python ({CUDA_VENV_BIN}) cannot be read without root. Do not submit; tell Nothing Up." >&2
+  exit 1
 fi
 
 if [ -f "./code.tar.zst" ]; then
@@ -556,7 +591,7 @@ srun -N {nodes} -n {total_devs} --ntasks-per-node={devs_per_node} \\
   singularity exec --rocm \\
   --bind "/scratch/{base_proj}:/scratch/{base_proj},/tmp:/tmp" \\
   "$SIF_PATH" \\
-  bash -lc 'PYTHONPATH="$RUN_DIR/backend:${{PYTHONPATH:-}}" python3 -m thorp run "$RUN_DIR/spec.json"'
+  bash -lc 'PYTHONPATH="$RUN_DIR/src:${{PYTHONPATH:-}}" python3 -m nothingup.cli train "$RUN_DIR/spec.json"'
 
 echo "[Nothing Up · Pawsey Setonix] Finished {rid} at $(date -u +%FT%TZ). Ledger: $RUN_DIR/ship.sqlite"
 """
@@ -622,7 +657,7 @@ Once `{script_file}` finishes, copy `ship.sqlite` (and `data/checkpoints/{rid}`)
 mkdir -p ./home-{rid[:10]}/checkpoints
 rsync -avP <your_username>@{dm_host}:{run_dir}/ship.sqlite ./home-{rid[:10]}/ship.sqlite
 rsync -avP <your_username>@{dm_host}:{work_root}/data/checkpoints/{rid}/ ./home-{rid[:10]}/checkpoints/{rid}/
-thorp hpc fold ./home-{rid[:10]} --run-id {rid}
+nothingup hpc fold ./home-{rid[:10]} --run-id {rid}
 ```
 """
 
@@ -652,10 +687,10 @@ thorp hpc fold ./home-{rid[:10]} --run-id {rid}
         "readme_md": readme_md,
         "spec": clean_spec,
         "cli_bundle_cmd": (
-            f"thorp hpc bundle ships/specs/{run_name}.json --target {tkey} "
-            f"--project {proj} --queue {qname} --devices {total_devs} --hours {clamped_hours:g} --out ./hpc-{rid[:10]}"
+            f"nothingup hpc bundle {_bundle_spec_arg(parsed.name, run_name)} --target {tkey} "
+            f"--project {proj} --queue {qname} --devices {total_devs} --hours {clamped_hours:g} --include-code --out ./hpc-{rid[:10]}"
         ),
-        "cli_fold_cmd": f"thorp hpc fold ./home-{rid[:10]} --run-id {rid}",
+        "cli_fold_cmd": f"nothingup hpc fold ./home-{rid[:10]} --run-id {rid}",
     }
 
 
@@ -889,7 +924,7 @@ def submit_via_ssh(
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        prog="thorp hpc",
+        prog="nothingup hpc",
         description="NCI Gadi (PBS Pro) & Pawsey Setonix (Slurm / AMD MI250X ROCm) supercomputer bundler & fold-home tool",
     )
     sub = p.add_subparsers(dest="action", required=True)
@@ -897,7 +932,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("targets", help="list NCI Gadi & Pawsey Setonix queues, GPU/GCD specs, and SU charge rates")
 
     sp_script = sub.add_parser("script", help="print a ready-to-submit voyage.pbs (Gadi) or voyage.slurm (Setonix)")
-    sp_script.add_argument("spec", help="spec file path (.json/.yaml) or starter class (70m, 500m, 1b, 3b)")
+    sp_script.add_argument("spec", help="spec file path (.json/.yaml) or starter class (100m, 500m, 1b, 3b)")
     sp_script.add_argument("--target", required=True, help="gadi (NCI Canberra) or setonix (Pawsey Perth)")
     sp_script.add_argument("--project", default="", help="NCI project code (e.g. iu98) or Pawsey project (e.g. pawsey1001)")
     sp_script.add_argument("--queue", default="", help="Gadi queue (dgxa100, gpuvolta, gpuhopper) or Setonix partition (gpu, gpu-dev)")
@@ -906,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_script.add_argument("--sif", default="", help="override path to Singularity .sif container on /scratch")
 
     sp_bundle = sub.add_parser("bundle", help="export a self-contained offline HPC bundle directory")
-    sp_bundle.add_argument("spec", help="spec file path (.json/.yaml) or starter class (70m, 500m, 1b, 3b)")
+    sp_bundle.add_argument("spec", help="spec file path (.json/.yaml) or starter class (100m, 500m, 1b, 3b)")
     sp_bundle.add_argument("--target", required=True, help="gadi or setonix")
     sp_bundle.add_argument("--out", required=True, help="output bundle directory")
     sp_bundle.add_argument("--project", default="", help="NCI or Pawsey project code")
@@ -914,7 +949,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_bundle.add_argument("--devices", type=int, default=None, help="GPUs (Gadi) or MI250X GCDs (Setonix)")
     sp_bundle.add_argument("--hours", type=float, default=4.0, help="walltime in hours")
     sp_bundle.add_argument("--sif", default="", help="override Singularity .sif path")
-    sp_bundle.add_argument("--include-code", action="store_true", help="pack git-tracked backend/ + ships/ into code.tar.zst")
+    sp_bundle.add_argument("--include-code", action="store_true", help="pack the engine's code (src/) into code.tar.zst")
     sp_bundle.add_argument("--archive", action="store_true", help="also write <out>.tar.zst archive")
 
     sp_fold = sub.add_parser("fold", help="fold a completed ship.sqlite (and checkpoints/) from Gadi/Setonix into the ledger")
@@ -934,7 +969,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.action in ("script", "bundle"):
-        if args.spec.strip().lower() in ("70m", "500m", "300m", "1b", "3b", "edge", "mobile", "on-premise", "cloud"):
+        if args.spec.strip().lower() in ("100m", "70m", "500m", "300m", "1b", "3b", "edge", "mobile", "on-premise", "cloud"):
             spec_doc = starter_spec_for_class(args.spec, target=args.target)
         else:
             spec_doc = load_spec_any(args.spec)
@@ -975,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
                 + (f" (+{len(res['copied_checkpoints'])} checkpoints)" if res["copied_checkpoints"] else "")
             )
             return 0
-        print(f"thorp hpc fold: could not find {args.path}", file=sys.stderr)
+        print(f"nothingup hpc fold: could not find {args.path}", file=sys.stderr)
         return 1
     return 0
 
