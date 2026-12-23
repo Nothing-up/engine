@@ -451,7 +451,7 @@ def _is_subseq_unordered(want_results: list[str], got_results: list[str]) -> boo
 # Multi-Turn & Agentic Evaluation Runners
 # ---------------------------------------------------------------------------
 
-ChatGenFn = Callable[[list[dict[str, str]], list[dict[str, Any]]], str]
+ChatGenFn = Callable[[list[dict[str, Any]], list[dict[str, Any]]], str]
 
 
 def _make_multi_turn_env(item: dict[str, Any], long_context: bool) -> tuple[dict[str, Any], dict[str, str]]:
@@ -494,7 +494,7 @@ def eval_multi_turn_item_detail(
                 all_docs.append(doc)
 
     active_docs = [d for d in all_docs if d["name"] not in held_out]
-    history: list[dict[str, str]] = []
+    history: list[dict[str, Any]] = []
     all_model_exec_results: list[str] = []
 
     turns_q = item.get("question") or []
@@ -529,10 +529,14 @@ def eval_multi_turn_item_detail(
                 {
                     "role": "assistant",
                     "content": "".join(marks.tool_call(c["name"], c["arguments"]) for c in calls),
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+                        for c in calls
+                    ],
                 }
             )
-            for r_txt in exec_res:
-                history.append({"role": "tool", "content": r_txt})
+            for call, r_txt in zip(calls, exec_res, strict=False):
+                history.append({"role": "tool", "name": call["name"], "content": r_txt})
 
         # Ground-truth check for this turn
         if not gt_calls_str:
@@ -586,7 +590,7 @@ def eval_web_search_split(
     sampled = _even_sample(full_items, limit)
     ok = 0
     for it in sampled:
-        history: list[dict[str, str]] = []
+        history: list[dict[str, Any]] = []
         for turn in it.get("question") or []:
             for m in turn:
                 if m.get("role") in ("user", "system"):
@@ -603,10 +607,14 @@ def eval_web_search_split(
                 {
                     "role": "assistant",
                     "content": "".join(marks.tool_call(c["name"], c["arguments"]) for c in calls),
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+                        for c in calls
+                    ],
                 }
             )
-            for r_txt in exec_res:
-                history.append({"role": "tool", "content": r_txt})
+            for call, r_txt in zip(calls, exec_res, strict=False):
+                history.append({"role": "tool", "name": call["name"], "content": r_txt})
                 final_answer = r_txt  # fallback if cap reached
         if agentic_check(final_answer, [str(x) for x in (it.get("ground_truth") or [])]):
             ok += 1
@@ -658,7 +666,7 @@ def eval_memory_split(
             for mname, _ in inspect.getmembers(mem_env, predicate=inspect.ismethod)
             if not mname.startswith("_")
         }
-        history: list[dict[str, str]] = []
+        history: list[dict[str, Any]] = []
         for turn in it.get("question") or []:
             for m in turn:
                 if m.get("role") in ("user", "system"):
@@ -675,10 +683,14 @@ def eval_memory_split(
                 {
                     "role": "assistant",
                     "content": "".join(marks.tool_call(c["name"], c["arguments"]) for c in calls),
+                    "tool_calls": [
+                        {"type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+                        for c in calls
+                    ],
                 }
             )
-            for r_txt in exec_res:
-                history.append({"role": "tool", "content": r_txt})
+            for call, r_txt in zip(calls, exec_res, strict=False):
+                history.append({"role": "tool", "name": call["name"], "content": r_txt})
                 final_answer = r_txt
         if agentic_check(final_answer, [str(x) for x in (it.get("ground_truth") or [])]):
             ok += 1
@@ -812,16 +824,23 @@ def make_adapter_chat_fn(adapter: Any, max_new: int = 224) -> ChatGenFn:
     """Build a BFCL `ChatGenFn` backed by any `ModelAdapter` (Thorp MLX/PyTorch or HF)."""
     from nothingup.eval.benchmarks import adapters as _ad
 
-    def _chat(messages: list[dict[str, str]], functions: list[dict]) -> str:
+    def _chat(messages: list[dict[str, Any]], functions: list[dict]) -> str:
         tools_json = json.dumps(functions, ensure_ascii=False, separators=(",", ":"))
         if getattr(adapter, "uses_marks", False):
             prompt = render_marks_prompt(messages, functions)
             gen = adapter.generate(prompt, max_new)
             return clean_marks_reply(gen)
 
+        hf_messages: list[dict[str, Any]] = []
+        for m in messages:
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                hf_messages.append({"role": "assistant", "tool_calls": m["tool_calls"]})
+            else:
+                hf_messages.append(dict(m))
+
         rendered = _ad.format_chat_messages(
             getattr(adapter, "raw_tokeniser", None),
-            messages,
+            hf_messages,
             tools=functions or None,
             add_generation_prompt=True,
         )

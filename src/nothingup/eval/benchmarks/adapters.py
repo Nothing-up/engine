@@ -126,8 +126,9 @@ def is_post_trained_ship(run_name: str, spec: dict[str, Any]) -> bool:
 
 def strip_ship_thought(text: str) -> str:
     s = text or ""
-    if "</think>" in s:
-        s = s.split("</think>", 1)[1]
+    for close_tag in ("</think>", "</thinking>"):
+        if close_tag in s:
+            s = s.split(close_tag, 1)[1]
     if "<answer>" in s:
         s = s.split("<answer>", 1)[1]
     for tag in ("</answer>", "<end>", "<eos>", "<question>"):
@@ -523,6 +524,17 @@ def _fold_tool_into_user(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
     return out
 
 
+def _normalize_openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Wrap bare BFCL/JSON function definitions into OpenAI `{"type": "function", "function": ...}` format."""
+    out: list[dict[str, Any]] = []
+    for t in tools:
+        if isinstance(t, dict) and "function" not in t and "name" in t:
+            out.append({"type": "function", "function": t})
+        else:
+            out.append(t)
+    return out
+
+
 def format_chat_messages(
     tokenizer: Any,
     messages: list[dict[str, Any]],
@@ -532,29 +544,48 @@ def format_chat_messages(
 ) -> str | None:
     """Render messages via `tokenizer.apply_chat_template` when the tokenizer defines a `chat_template`.
 
-    Falls back gracefully when a template rejects `tools=` or separate `system`/`tool` roles,
-    and returns `None` for base models without a `chat_template`.
+    Tries OpenAI-wrapped `tools` first (required by FunctionGemma, Qwen, Llama, Granite templates),
+    then bare `tools`, falling back gracefully when a template rejects `tools=` or separate
+    `system`/`tool` roles, and returns `None` for base models without a `chat_template`.
     """
     if not has_chat_template(tokenizer):
         return None
     norm_msgs = [dict(m) for m in messages]
     if tools:
-        try:
-            return str(
-                tokenizer.apply_chat_template(
-                    norm_msgs,
-                    tools=tools,
-                    tokenize=False,
-                    add_generation_prompt=add_generation_prompt,
-                )
-            )
-        except Exception:  # noqa: BLE001
-            tools_json = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
-            sys_note = f"List of tools: {tools_json}"
-            if norm_msgs and norm_msgs[0].get("role") == "system":
-                norm_msgs[0]["content"] = f"{str(norm_msgs[0].get('content') or '')}\n\n{sys_note}".strip()
-            else:
-                norm_msgs.insert(0, {"role": "system", "content": sys_note})
+        tool_names = [
+            str(t.get("name") or (t.get("function") or {}).get("name") or "").strip()
+            for t in tools
+            if isinstance(t, dict)
+        ]
+        tool_names = [n for n in tool_names if n]
+        tool_variants = [_normalize_openai_tools(tools)]
+        if tool_variants[0] != tools:
+            tool_variants.append(tools)
+        msg_variants = [norm_msgs]
+        if any(m.get("role") == "system" for m in norm_msgs):
+            msg_variants.append(_fold_system_into_user(norm_msgs))
+        for t_cand in tool_variants:
+            for m_cand in msg_variants:
+                try:
+                    rendered = str(
+                        tokenizer.apply_chat_template(
+                            m_cand,
+                            tools=t_cand,
+                            tokenize=False,
+                            add_generation_prompt=add_generation_prompt,
+                        )
+                    )
+                    # Guard against chat templates (e.g. SmolLM2) that silently ignore `tools=`
+                    if not tool_names or any(name in rendered for name in tool_names):
+                        return rendered
+                except Exception:  # noqa: BLE001
+                    continue
+        tools_json = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+        sys_note = f"List of tools: {tools_json}"
+        if norm_msgs and norm_msgs[0].get("role") == "system":
+            norm_msgs[0]["content"] = f"{str(norm_msgs[0].get('content') or '')}\n\n{sys_note}".strip()
+        else:
+            norm_msgs.insert(0, {"role": "system", "content": sys_note})
 
     candidates = [norm_msgs]
     has_sys = any(m.get("role") == "system" for m in norm_msgs)
@@ -612,7 +643,7 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         for idx, (pref, cont) in enumerate(pairs):
             p_ids = prefix_cache.get(pref)
             if p_ids is None:
-                p_ids = tok.encode(pref, add_special_tokens=True)
+                p_ids = _encode_respecting_bos(tok, pref)
                 prefix_cache[pref] = p_ids
             c_ids = tok.encode(cont, add_special_tokens=False)
             if not c_ids:
@@ -695,6 +726,48 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
     def exact_next_match(prefix: str, target: str) -> bool:
         return exact_next_match_batch([(prefix, target)], batch_size=1)[0]
 
+    # Preserve all stop tokens from model.generation_config (e.g. Gemma's [<eos>, <start_function_response>, <end_of_turn>])
+    eos_ids: list[int] = []
+    gc_eos = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+    if isinstance(gc_eos, (list, tuple)):
+        eos_ids.extend(int(x) for x in gc_eos if x is not None)
+    elif isinstance(gc_eos, int):
+        eos_ids.append(gc_eos)
+    if tok.eos_token_id is not None and int(tok.eos_token_id) not in eos_ids:
+        eos_ids.append(int(tok.eos_token_id))
+    gen_eos_arg: int | list[int] | None = eos_ids if len(eos_ids) > 1 else (eos_ids[0] if eos_ids else tok.eos_token_id)
+
+    # Preserve structural tags (`<tool_call>`, `</tool_call>`, `<think>`, `</think>`, `<thinking>`,
+    # `</thinking>`, `<|tool_call_start|>`, `<start_function_call>`, `<escape>`) that some models
+    # (e.g. Falcon-H1-Tiny) register as special tokens, while still trimming trailing EOS/PAD/turn tokens.
+    _KEEP_TAGS = frozenset(
+        {
+            "<tool_call>",
+            "</tool_call>",
+            "<|tool_call_start|>",
+            "<|tool_call_end|>",
+            "<start_function_call>",
+            "<end_function_call>",
+            "<escape>",
+            "<think>",
+            "</think>",
+            "<thinking>",
+            "</thinking>",
+        }
+    )
+    _tok_specials = set(getattr(tok, "all_special_tokens", None) or ())
+    _strip_specials = sorted((_tok_specials - _KEEP_TAGS), key=len, reverse=True)
+    _needs_preserve_decode = bool(_tok_specials & _KEEP_TAGS)
+
+    def _decode_generated(token_ids: Any) -> str:
+        if not _needs_preserve_decode:
+            return str(tok.decode(token_ids, skip_special_tokens=True))
+        raw = str(tok.decode(token_ids, skip_special_tokens=False))
+        for sp in _strip_specials:
+            if sp and sp in raw:
+                raw = raw.replace(sp, "")
+        return raw
+
     def generate_batch(prompts: list[str], max_new: int = 96, batch_size: int = 16) -> list[str]:
         if not prompts:
             return []
@@ -722,10 +795,10 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
                         do_sample=False,
                         use_cache=True,
                         pad_token_id=tok.pad_token_id,
-                        eos_token_id=tok.eos_token_id,
+                        eos_token_id=gen_eos_arg,
                     )
                     for bi in range(len(chunk)):
-                        out.append(tok.decode(gen_ids[bi, max_l:], skip_special_tokens=True))
+                        out.append(_decode_generated(gen_ids[bi, max_l:]))
                     del gen_ids, inp, attn
                     if big_vocab:
                         torch.mps.empty_cache()

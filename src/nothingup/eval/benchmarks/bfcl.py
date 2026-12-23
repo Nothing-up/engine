@@ -143,6 +143,140 @@ def _value(node: ast.AST):
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)```", re.DOTALL)
 _LFM_TOOL_CALL_RE = re.compile(r"<\|tool_call_start\|>(.*?)<\|tool_call_end\|>", re.DOTALL)
+_FG_CALL_START_RE = re.compile(r"<start_function_call>\s*call:([A-Za-z0-9_.\-/]+)\s*\{", re.DOTALL)
+
+
+def _fg_skip_ws(s: str, i: int) -> int:
+    n = len(s)
+    while i < n and s[i].isspace():
+        i += 1
+    return i
+
+
+def _fg_parse_escape_str(s: str, i: int) -> tuple[str, int]:
+    """Parse FunctionGemma `<escape>...<escape>` string literal starting at `i`."""
+    tag = "<escape>"
+    i += len(tag)
+    end = s.find(tag, i)
+    if end == -1:
+        return s[i:], len(s)
+    return s[i:end], end + len(tag)
+
+
+def _fg_parse_value(s: str, i: int) -> tuple[Any, int]:
+    i = _fg_skip_ws(s, i)
+    n = len(s)
+    if i >= n:
+        return "", i
+    if s.startswith("<escape>", i):
+        return _fg_parse_escape_str(s, i)
+    ch = s[i]
+    if ch == "{":
+        return _fg_parse_object(s, i)
+    if ch == "[":
+        i += 1
+        out: list[Any] = []
+        while i < n:
+            i = _fg_skip_ws(s, i)
+            if i < n and s[i] == "]":
+                return out, i + 1
+            val, i = _fg_parse_value(s, i)
+            out.append(val)
+            i = _fg_skip_ws(s, i)
+            if i < n and s[i] == ",":
+                i += 1
+            elif i < n and s[i] == "]":
+                return out, i + 1
+            else:
+                break
+        return out, i
+    if ch == '"':
+        try:
+            val, end = json.JSONDecoder().raw_decode(s, i)
+            return val, end
+        except ValueError:
+            pass
+    # Scalar literal (number, bool, null, or unescaped token up to `,`, `}`, `]`, or `<end_function_call>`)
+    start = i
+    while i < n and s[i] not in ",}]" and not s.startswith("<end_function_call>", i):
+        i += 1
+    raw = s[start:i].strip()
+    low = raw.lower()
+    if low == "true":
+        return True, i
+    if low == "false":
+        return False, i
+    if low in ("null", "none"):
+        return None, i
+    try:
+        return int(raw), i
+    except ValueError:
+        pass
+    try:
+        return float(raw), i
+    except ValueError:
+        return raw, i
+
+
+def _fg_parse_object(s: str, i: int) -> tuple[dict[str, Any], int]:
+    """Parse a FunctionGemma `{key:val,...}` object starting at `{`."""
+    n = len(s)
+    if i >= n or s[i] != "{":
+        return {}, i
+    i += 1
+    obj: dict[str, Any] = {}
+    while i < n:
+        i = _fg_skip_ws(s, i)
+        if i >= n or s[i] == "}":
+            return obj, min(n, i + 1)
+        if s.startswith("<end_function_call>", i):
+            return obj, i
+        if s.startswith("<escape>", i):
+            key, i = _fg_parse_escape_str(s, i)
+        elif s[i] == '"':
+            try:
+                key, i = json.JSONDecoder().raw_decode(s, i)
+                key = str(key)
+            except ValueError:
+                break
+        else:
+            kstart = i
+            while i < n and s[i] not in ":,}":
+                i += 1
+            key = s[kstart:i].strip()
+        i = _fg_skip_ws(s, i)
+        if i >= n or s[i] != ":":
+            break
+        i += 1
+        val, i = _fg_parse_value(s, i)
+        if key:
+            obj[key] = val
+        i = _fg_skip_ws(s, i)
+        if i < n and s[i] == ",":
+            i += 1
+        elif i < n and s[i] == "}":
+            return obj, i + 1
+        else:
+            break
+    return obj, i
+
+
+def _extract_functiongemma_calls(text: str, *, strip_namespace: bool = False) -> list[dict[str, Any]]:
+    """Extract FunctionGemma native `<start_function_call>call:name{k:<escape>v<escape>}<end_function_call>` blocks."""
+    calls: list[dict[str, Any]] = []
+    pos = 0
+    while True:
+        m = _FG_CALL_START_RE.search(text, pos)
+        if not m:
+            break
+        raw_name = m.group(1).strip()
+        brace_idx = m.end() - 1
+        args, end_idx = _fg_parse_object(text, brace_idx)
+        cname = raw_name.split(".")[-1] if strip_namespace else raw_name
+        if cname:
+            calls.append({"name": cname, "arguments": args})
+        pos = max(end_idx, m.end())
+    return calls
 
 
 def _parse_python_call_expr(
@@ -306,8 +440,9 @@ def extract_calls(
     s = (text or "").strip()
     if not s:
         return []
-    if "</think>" in s:
-        s = s.split("</think>", 1)[1].strip()
+    for close_tag in ("</think>", "</thinking>"):
+        if close_tag in s:
+            s = s.split(close_tag, 1)[1].strip()
     if not s:
         return []
 
@@ -344,6 +479,12 @@ def extract_calls(
         )
     if lfm_calls:
         return lfm_calls
+
+    # Google FunctionGemma native `<start_function_call>call:fn{k:<escape>v<escape>}<end_function_call>` blocks
+    if "<start_function_call>" in s:
+        fg_calls = _extract_functiongemma_calls(s, strip_namespace=strip_namespace)
+        if fg_calls:
+            return fg_calls
 
     # Markdown fenced JSON blocks take priority over scanning surrounding prose
     fenced_calls: list[dict[str, Any]] = []

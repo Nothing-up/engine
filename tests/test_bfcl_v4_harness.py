@@ -419,3 +419,76 @@ def test_evaluators_use_shared_marks_helpers_and_respect_per_split(monkeypatch: 
     assert "<question>List files.</question>\n<answer>" in expected_prompt
     assert '<tool_call>{"name": "ls", "arguments": {}}</tool_call><end>' not in expected_prompt
     assert expected_reply == '<tool_call>{"name": "ls", "arguments": {}}</tool_call>'
+
+
+# ---------------------------------------------------------------------------
+# 7. FunctionGemma native `<start_function_call>` parser & OpenAI tools wrapping
+# ---------------------------------------------------------------------------
+
+
+def test_extract_calls_functiongemma_syntax_and_namespaces() -> None:
+    single = "<start_function_call>call:calculate_triangle_area{base:10,height:5}<end_function_call>"
+    assert bfcl.extract_calls(single) == [
+        {"name": "calculate_triangle_area", "arguments": {"base": 10, "height": 5}}
+    ]
+
+    escaped = (
+        "<start_function_call>call:math.factorial{number:5}<end_function_call>"
+        "<start_function_call>call:send_msg{body:<escape>Hello, {world}: ok!<escape>,"
+        "tags:[<escape>a<escape>,2,true],meta:{flag:false,ratio:1.5}}<end_function_call>"
+    )
+    assert bfcl.extract_calls(escaped, strip_namespace=False) == [
+        {"name": "math.factorial", "arguments": {"number": 5}},
+        {
+            "name": "send_msg",
+            "arguments": {
+                "body": "Hello, {world}: ok!",
+                "tags": ["a", 2, True],
+                "meta": {"flag": False, "ratio": 1.5},
+            },
+        },
+    ]
+    assert bfcl.extract_calls(escaped, strip_namespace=True)[0]["name"] == "factorial"
+
+
+def test_format_chat_messages_wraps_bare_tools_for_openai_templates() -> None:
+    seen: list[Any] = []
+
+    class _OpenAIOnlyTok:
+        chat_template = "dummy"
+
+        def apply_chat_template(self, msgs: Any, *, tools: Any = None, **_kw: Any) -> str:
+            if tools is not None:
+                for t in tools:
+                    # Mirrors FunctionGemma / Qwen / Llama templates requiring tool['function']['name']
+                    _ = t["function"]["name"]
+            seen.append((msgs, tools))
+            return "RENDERED_NATIVE"
+
+    bare_tools = [{"name": "get_weather", "description": "Get weather", "parameters": {"type": "object"}}]
+    out = adapters.format_chat_messages(_OpenAIOnlyTok(), [{"role": "user", "content": "Rain?"}], tools=bare_tools)
+    assert out == "RENDERED_NATIVE"
+    assert seen[0][1] == [{"type": "function", "function": bare_tools[0]}]
+
+
+def test_format_chat_messages_injects_tools_when_template_silently_ignores_them() -> None:
+    class _IgnoresToolsTok:
+        chat_template = "dummy"
+
+        def apply_chat_template(self, msgs: Any, *, tools: Any = None, **_kw: Any) -> str:
+            del tools
+            return " | ".join(f"{m['role']}:{m['content']}" for m in msgs)
+
+    bare_tools = [{"name": "get_weather", "description": "Get weather", "parameters": {"type": "object"}}]
+    out = adapters.format_chat_messages(_IgnoresToolsTok(), [{"role": "user", "content": "Rain?"}], tools=bare_tools)
+    assert out is not None
+    assert "get_weather" in out
+    assert "List of tools:" in out
+
+
+def test_extract_calls_strips_falcon_thinking_tag() -> None:
+    raw = '<thinking>need weather</thinking><tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>'
+    assert bfcl.extract_calls(raw) == [{"name": "get_weather", "arguments": {"city": "Paris"}}]
+    assert adapters.strip_ship_thought("<thinking>plan</thinking>{\"a\": 1}") == '{"a": 1}'
+
+

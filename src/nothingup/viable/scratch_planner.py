@@ -37,7 +37,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 32768,
         "mtp": 1,
         "lr": 2e-3,
-        "muon_lr": 2e-2,
         "batch_tokens": 131072,
     },
     {
@@ -53,7 +52,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 32768,
         "mtp": 1,
         "lr": 1.2e-3,
-        "muon_lr": 1.5e-2,
         "batch_tokens": 262144,
     },
     {
@@ -69,7 +67,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 32768,
         "mtp": 1,
         "lr": 8e-4,
-        "muon_lr": 1.2e-2,
         "batch_tokens": 262144,
     },
     {
@@ -85,7 +82,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 49152,
         "mtp": 1,
         "lr": 5e-4,
-        "muon_lr": 1e-2,
         "batch_tokens": 262144,
     },
     {
@@ -101,7 +97,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 49152,
         "mtp": 0,
         "lr": 4e-4,
-        "muon_lr": 8e-3,
         "batch_tokens": 524288,
     },
     {
@@ -117,7 +112,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 65536,
         "mtp": 0,
         "lr": 3e-4,
-        "muon_lr": 6e-3,
         "batch_tokens": 524288,
     },
     {
@@ -133,7 +127,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 65536,
         "mtp": 0,
         "lr": 2.5e-4,
-        "muon_lr": 5e-3,
         "batch_tokens": 524288,
     },
     {
@@ -149,7 +142,6 @@ _HULL_ANCHORS: tuple[dict[str, Any], ...] = (
         "vocab": 65536,
         "mtp": 0,
         "lr": 2e-4,
-        "muon_lr": 4e-3,
         "batch_tokens": 1048576,
     },
 )
@@ -243,7 +235,6 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
             vocab = int(anc["vocab"])
             mtp = int(anc["mtp"])
             lr = float(anc["lr"])
-            muon_lr = float(anc["muon_lr"])
             batch_tokens = int(anc["batch_tokens"])
             break
     else:
@@ -265,7 +256,6 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
         ffn_ratio = 3.0
         mtp = 1 if clamped <= 1_100_000_000 else 0
         lr = round(math.exp(math.log(lo["lr"]) + t * (math.log(hi["lr"]) - math.log(lo["lr"]))), 5)
-        muon_lr = round(math.exp(math.log(lo["muon_lr"]) + t * (math.log(hi["muon_lr"]) - math.log(lo["muon_lr"]))), 4)
         batch_tokens = 131072 if clamped < 200_000_000 else (262144 if clamped < 1_500_000_000 else (524288 if clamped < 5_000_000_000 else 1048576))
 
         # Fine-tune width by ±128 if that gets strictly closer to target_params
@@ -336,20 +326,13 @@ def synthesize_hull(target_params: int) -> dict[str, Any]:
         "vocab": vocab,
         "model": model_block,
         "optim": {
-            "name": "adamw+muon",
+            "name": "adamw",
             "lr": lr,
             "betas": [0.9, 0.95],
             "weight_decay": 0.1,
             "grad_clip": 1.0,
             "batch_tokens": batch_tokens,
             "schedule": "wsd-slope",
-            "muon": {
-                "lr": muon_lr,
-                "momentum": 0.95,
-                "weight_decay": 0.01,
-                "rms_match": True,
-                "decoupled_wd": True,
-            },
         },
         **dep,
     }

@@ -25,7 +25,8 @@ def test_synthesize_hull_across_100m_to_7b():
         assert m["head_dim"] == 128
         assert m["attn_gate"] == "softplus"
         assert m["value_residual"] is True
-        assert hull["optim"]["name"] == "adamw+muon"
+        assert hull["optim"]["name"] == "adamw"
+        assert "muon" not in hull["optim"]
         assert hull["ffn_hidden"] % 128 == 0
         assert m["positions"] == "nope"
         assert "deltanet:neg_eigval" in m["pattern"]
