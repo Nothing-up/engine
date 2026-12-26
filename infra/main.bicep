@@ -42,6 +42,12 @@ param apiCpu string = '2.0'
 @description('The API container\'s memory: 2Gi per vCPU on the consumption plan.')
 param apiMemory string = '4Gi'
 
+@description('Minimum API replicas (0 = scale-to-zero idle; set to 1 during launch week to avoid cold starts).')
+param apiMinReplicas int = 0
+
+@description('Maximum API replicas for horizontal burst under press/HN launch traffic (scales back to apiMinReplicas when idle).')
+param apiMaxReplicas int = 5
+
 @description('The registry the API image is pulled from (28 November, Justin: Demiton\'s existing one "for now"), by its identity.')
 param acrName string = 'acrdemitonstaging'
 
@@ -71,18 +77,33 @@ param siteUrl string = 'https://nothingup.org'
 @description('Transactional email provider (acs, resend, postmark, or empty to auto-detect from configured secrets — prefers Azure Communication Services when configured).')
 param mailProvider string = ''
 
-@description('Sender header for auth verification codes, partner invites, and partner inquiry notifications.')
+@description('Sender header for auth verification codes, partner invites, release alerts, and partner inquiry notifications (must be on nothingup.org).')
 param mailFrom string = 'Nothing Up <auth@nothingup.org>'
 
-@description('Optional verified Azure Communication Services sender address override (e.g. DoNotReply@<domain>).')
-param acsEmailSender string = ''
+@description('Verified Azure Communication Services sender address on Nothing Up\'s own nothingup.org domain (never Demiton\'s domain).')
+param acsEmailSender string = 'DoNotReply@nothingup.org'
+
+@description('Optional dedicated @nothingup.org sender for public release-alert emails (defaults to acsEmailSender).')
+param alertsEmailSender string = ''
 
 @description('Destination email address for Compute Partner intake notifications.')
 param partnerNotifyEmail string = 'justin@nothingup.org'
 
 @secure()
-@description('Azure Communication Services Email connection string (Demiton ACS resource; stored in Key Vault when provided).')
+@description('Azure Communication Services Email connection string for Nothing Up\'s dedicated ACS resource (stored in Key Vault; separate from Demiton so Demiton emails are untouched).')
 param acsEmailConnectionString string = ''
+
+@description('When true, provision Nothing Up\'s own isolated Azure Communication Services + Email Service + nothingup.org custom domain (does NOT touch Demiton\'s ACS resource).')
+param provisionNothingUpEmail bool = false
+
+@description('Resource name for Nothing Up\'s dedicated Azure Communication Service (used when provisionNothingUpEmail=true).')
+param nothingUpAcsName string = 'acs-nothingup-ause'
+
+@description('Resource name for Nothing Up\'s dedicated Azure Email Communication Service (used when provisionNothingUpEmail=true).')
+param nothingUpEmailServiceName string = 'ecs-nothingup-ause'
+
+@description('Custom email sending domain for Nothing Up (used when provisionNothingUpEmail=true).')
+param nothingUpEmailDomain string = 'nothingup.org'
 
 @secure()
 @description('Resend API key for transactional auth emails (stored in Key Vault when provided).')
@@ -396,6 +417,11 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'ACS_EMAIL_SENDER'
               value: acsEmailSender
             }
+          ] : [], !empty(alertsEmailSender) ? [
+            {
+              name: 'NOTHINGUP_ALERTS_EMAIL_SENDER'
+              value: alertsEmailSender
+            }
           ] : [], !empty(acsEmailConnectionString) ? [
             {
               name: 'ACS_EMAIL_CONNECTION_STRING'
@@ -410,14 +436,14 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
         }
       ]
       scale: {
-        minReplicas: 0
-        maxReplicas: 1
+        minReplicas: apiMinReplicas
+        maxReplicas: apiMaxReplicas
         rules: [
           {
             name: 'http'
             http: {
               metadata: {
-                concurrentRequests: '20'
+                concurrentRequests: '25'
               }
             }
           }
@@ -759,7 +785,57 @@ resource sweepJob 'Microsoft.App/jobs@2024-03-01' = if (deployCoordinator && dep
   ]
 }
 
+// ---- Isolated Nothing Up Email (Azure Communication Services for nothingup.org ONLY; Demiton untouched) ---------
+
+resource nothingUpEmailService 'Microsoft.Communication/emailServices@2023-04-01' = if (provisionNothingUpEmail) {
+  name: nothingUpEmailServiceName
+  location: 'global'
+  properties: {
+    dataLocation: 'Australia'
+  }
+}
+
+resource nothingUpEmailCustomDomain 'Microsoft.Communication/emailServices/domains@2023-04-01' = if (provisionNothingUpEmail) {
+  parent: nothingUpEmailService
+  name: nothingUpEmailDomain
+  location: 'global'
+  properties: {
+    domainManagement: 'CustomerManaged'
+    userEngagementTracking: 'Disabled'
+  }
+}
+
+resource nothingUpSenderAuth 'Microsoft.Communication/emailServices/domains/senderUsernames@2023-04-01' = if (provisionNothingUpEmail) {
+  parent: nothingUpEmailCustomDomain
+  name: 'auth'
+  properties: {
+    username: 'auth'
+    displayName: 'Nothing Up'
+  }
+}
+
+resource nothingUpSenderAlerts 'Microsoft.Communication/emailServices/domains/senderUsernames@2023-04-01' = if (provisionNothingUpEmail) {
+  parent: nothingUpEmailCustomDomain
+  name: 'alerts'
+  properties: {
+    username: 'alerts'
+    displayName: 'Nothing Up Releases'
+  }
+}
+
+resource nothingUpAcs 'Microsoft.Communication/communicationServices@2023-04-01' = if (provisionNothingUpEmail) {
+  name: nothingUpAcsName
+  location: 'global'
+  properties: {
+    dataLocation: 'Australia'
+    linkedDomains: [
+      nothingUpEmailCustomDomain.id
+    ]
+  }
+}
+
 output pgHost string = pg.properties.fullyQualifiedDomainName
 output appUrl string = 'https://${api.properties.configuration.ingress.fqdn}'
 output coordinatorAppName string = deployCoordinator ? coordinator.name : ''
 output sweepJobName string = (deployCoordinator && deploySweepJob) ? sweepJob.name : ''
+output nothingUpEmailVerificationRecords object = provisionNothingUpEmail ? nothingUpEmailCustomDomain.properties.verificationRecords : {}

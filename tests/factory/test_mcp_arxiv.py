@@ -119,6 +119,11 @@ def test_initialize_and_tools_list_schema_budget():
     assert r_list.status_code == 200
     tools = r_list.json()["result"]["tools"]
     assert [t["name"] for t in tools] == ["search_papers", "get_paper"]
+    assert tools[0]["inputSchema"] == {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    }
     for t in tools:
         assert t["annotations"]["readOnlyHint"] is True
         assert t["annotations"]["destructiveHint"] is False
@@ -154,8 +159,10 @@ def test_search_papers_parses_atom_and_caches_results():
     assert first["authors"] == "Songlin Yang, Jan Kautz, Ali Hatamizadeh et al."
     assert first["published"] == "2024-12-09"
     assert len(first["categories"]) == 3
-    assert len(first["summary"]) <= 220
+    assert len(first["summary"]) <= 280
     assert first["url"] == "https://arxiv.org/abs/2412.06464v1"
+    assert first["pdf_url"] == "https://arxiv.org/pdf/2412.06464v1"
+    assert first["ar5iv_url"] == "https://ar5iv.labs.arxiv.org/html/2412.06464v1"
     assert "cat:cs.CL" in seen_params[0]["search_query"]
 
     # Second identical query hits the 15-min TTL cache (no second upstream call).
@@ -254,5 +261,28 @@ def test_enforces_request_cap_and_caps_multi_paper_output():
     text = r2.json()["result"]["content"][0]["text"]
     assert len(text) <= 1800
     parsed = json.loads(text)
-    assert parsed.get("truncated") is True
-    assert 1 <= len(parsed["papers"]) < 8
+    assert 1 <= len(parsed["papers"]) <= 5
+    for p in parsed["papers"]:
+        assert p["url"].startswith("https://arxiv.org/abs/")
+        assert p["pdf_url"].startswith("https://arxiv.org/pdf/")
+        assert p["ar5iv_url"].startswith("https://ar5iv.labs.arxiv.org/html/")
+
+    # Default limit when omitted is 3, strictly <= 1800 chars with pdf_url + ar5iv_url
+    seen_max_results: list[str] = []
+
+    def tracking_handler(req: httpx.Request) -> httpx.Response:
+        seen_max_results.append(req.url.params.get("max_results", ""))
+        return httpx.Response(200, content=feed)
+
+    ma.clear_cache()
+    ma.set_transport_override(httpx.MockTransport(tracking_handler))
+    r3 = _rpc(c, "tools/call", {"name": "search_papers", "arguments": {"query": "gated deltanet"}})
+    assert r3.status_code == 200
+    assert seen_max_results == ["3"]
+    text3 = r3.json()["result"]["content"][0]["text"]
+    assert len(text3) <= 1800
+    parsed3 = json.loads(text3)
+    assert len(parsed3["papers"]) == 3
+    for p in parsed3["papers"]:
+        assert p["pdf_url"].startswith("https://arxiv.org/pdf/")
+        assert p["ar5iv_url"].startswith("https://ar5iv.labs.arxiv.org/html/")

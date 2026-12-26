@@ -76,6 +76,21 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS release_alert_subscribers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL,
+            email_lower TEXT NOT NULL UNIQUE,
+            source TEXT NOT NULL DEFAULT 'site',
+            unsubscribe_token TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL DEFAULT 'subscribed',
+            subscribed_at TEXT NOT NULL,
+            unsubscribed_at TEXT,
+            confirm_sent INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
     conn.commit()
     return conn
 

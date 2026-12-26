@@ -29,6 +29,7 @@ log = logging.getLogger("nothingup.viable.mail")
 
 DEFAULT_SITE_URL = "https://nothingup.org"
 DEFAULT_MAIL_FROM = "Nothing Up <auth@nothingup.org>"
+DEFAULT_ACS_EMAIL_SENDER = "DoNotReply@nothingup.org"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,9 +38,10 @@ class MailMessage:
     subject: str
     text: str
     html: str
-    kind: str  # "otp" | "partner_invite" | "partner_inquiry" | "partner_receipt"
+    kind: str  # "otp" | "partner_invite" | "partner_inquiry" | "partner_receipt" | "release_alert_confirm"
     meta: dict[str, str]
     reply_to: str | None = None
+    sender_override: str | None = None
 
 
 DEFAULT_PARTNER_NOTIFY_EMAIL = "justin@nothingup.org"
@@ -124,14 +126,37 @@ def _send_postmark(msg: MailMessage, server_token: str) -> None:
             raise RuntimeError(f"Postmark returned HTTP {resp.status}")
 
 
+def acs_sender_address(msg: MailMessage | None = None) -> str:
+    """Resolve the verified Azure Communication Services sender address for Nothing Up emails.
+
+    Defaults to `DoNotReply@nothingup.org` (never a Demiton domain). Logs a warning if an
+    environment override points outside `nothingup.org` in internet mode.
+    """
+    raw = (
+        (msg.sender_override if msg and msg.sender_override else "")
+        or os.environ.get("ACS_EMAIL_SENDER")
+        or mail_from()
+        or DEFAULT_ACS_EMAIL_SENDER
+    ).strip()
+    if "<" in raw and ">" in raw:
+        raw = raw.split("<", 1)[1].split(">", 1)[0].strip()
+    sender = raw or DEFAULT_ACS_EMAIL_SENDER
+    domain = sender.rsplit("@", 1)[-1].lower() if "@" in sender else ""
+    if _is_internet_mode() and domain and domain != "nothingup.org":
+        log.warning(
+            "ACS_EMAIL_SENDER=%s is not on nothingup.org — Nothing Up emails should use a verified @nothingup.org sender",
+            sender,
+            extra={"event": "mail.non_nothingup_sender", "sender": sender},
+        )
+    return sender
+
+
 def _send_acs(msg: MailMessage, endpoint: str, access_key: str) -> None:
     """Send via Azure Communication Services Email REST API (HMAC-SHA256 signed request)."""
     base = endpoint.strip().rstrip("/")
     path_and_query = "/emails:send?api-version=2023-03-31"
     url = f"{base}{path_and_query}"
-    sender = (os.environ.get("ACS_EMAIL_SENDER") or mail_from()).strip()
-    if "<" in sender and ">" in sender:
-        sender = sender.split("<", 1)[1].split(">", 1)[0].strip()
+    sender = acs_sender_address(msg)
     acs_payload: dict[str, object] = {
         "senderAddress": sender,
         "content": {
@@ -447,5 +472,63 @@ def send_compute_partner_receipt(
             kind="partner_receipt",
             meta={"offer_id": str(offer_id), "name": name.strip()},
             reply_to=notify_addr,
+        )
+    )
+
+
+def send_release_alert_confirmation(
+    *,
+    email: str,
+    unsubscribe_token: str,
+    base_url: str | None = None,
+) -> str:
+    """Send a crisp confirmation email from `@nothingup.org` with a 1-click unsubscribe link."""
+    recipient = email.strip()
+    base = (base_url or site_url()).rstrip("/")
+    unsub_url = f"{base}/api/public/release-alerts/unsubscribe?token={quote(unsubscribe_token, safe='')}"
+    alerts_sender = (os.environ.get("NOTHINGUP_ALERTS_EMAIL_SENDER") or "").strip() or None
+    subject = "You’re on the Nothing Up release list"
+    text_body = (
+        "You’re subscribed to Nothing Up release alerts.\n\n"
+        "We only send plain-text notes when a new signed model (starting with Hargrave 400M), "
+        "a new Harbour Bout, or a major Factory release ships. No newsletters, no trackers.\n\n"
+        f"Try Ned Kelly 100M live in your browser: {base}/try\n"
+        f"Inspect the 9–0 Fight Card & receipts: {base}/leaderboard\n\n"
+        f"Unsubscribe in one click anytime: {unsub_url}\n"
+        "— Nothing Up (nothingup.org)\n"
+    )
+    html_body = (
+        "<!doctype html><html><body style=\"font-family:Georgia,'Times New Roman',serif;"
+        "color:#1c1917;background:#fafaf9;padding:24px;\">"
+        "<div style=\"max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #d6c5a3;"
+        "border-radius:10px;padding:28px;\">"
+        "<p style=\"margin:0 0 6px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+        "font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#9e6f22;\">"
+        "Nothing Up &middot; Release Alerts</p>"
+        "<h2 style=\"margin:0 0 12px;font-size:21px;color:#0c0a09;\">You&rsquo;re on the list</h2>"
+        "<p style=\"margin:0 0 14px;color:#44403c;font-size:15px;line-height:1.55;\">"
+        "We only email when a new signed model (starting with <strong>Hargrave 400M</strong>), "
+        "a new Harbour Bout, or a major Apache-2.0 Factory release ships. Zero trackers."
+        "</p>"
+        f"<p style=\"margin:0 0 18px;\">"
+        f"<a href=\"{html.escape(base + '/try')}\" "
+        "style=\"display:inline-block;background:#0c0a09;color:#ffffff;text-decoration:none;"
+        "padding:10px 16px;border-radius:6px;font-family:-apple-system,sans-serif;font-weight:600;font-size:14px;\">"
+        "Try Ned Kelly 100M Live &rarr;</a></p>"
+        f"<p style=\"margin:0;color:#78716c;font-family:-apple-system,sans-serif;font-size:12px;line-height:1.5;\">"
+        f"Sent from nothingup.org &middot; "
+        f"<a href=\"{html.escape(unsub_url)}\" style=\"color:#57534e;\">Unsubscribe in one click</a>"
+        "</p></div></body></html>"
+    )
+    return send(
+        MailMessage(
+            to=recipient,
+            subject=subject,
+            text=text_body,
+            html=html_body,
+            kind="release_alert_confirm",
+            meta={"unsubscribe_url": unsub_url},
+            reply_to=partner_notify_email(),
+            sender_override=alerts_sender,
         )
     )

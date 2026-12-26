@@ -283,6 +283,9 @@ PUBLIC_POST: frozenset[str] = frozenset(
         # first-party zero-auth read-only MCP servers (CORS-open, rate-limited)
         "/api/mcp/nothingup",
         "/api/mcp/arxiv",
+        # public Postgres-backed release-alert signup & 1-click unsubscribe
+        "/api/public/release-alerts",
+        "/api/public/release-alerts/unsubscribe",
         # the training course on /new-here, which runs a small sum for the visitor
         "/api/workshop/compute",
         # the fleet's A2A card says this is where agents post (JSON-RPC). The path is open (a protocol endpoint, not a

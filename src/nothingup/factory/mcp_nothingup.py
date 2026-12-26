@@ -16,6 +16,7 @@ import contextlib
 import contextvars
 import json
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -73,7 +74,7 @@ _STATIC_MODELS: list[dict[str, Any]] = [
         "params_m": 103.1,
         "license": "Apache-2.0",
         "url": "https://nothingup.org/factory/models/ned-kelly",
-        "aliases": ["ned", "ned kelly", "ned-kelly", "100m", "flagship", "op70"],
+        "aliases": ["ned", "ned kelly", "ned-kelly", "ned kelly 100m", "ned-kelly-100m", "100m", "flagship", "op70"],
         "scores": {
             "livemcpbench": 0.3684,
             "jsonschemabench": 0.6667,
@@ -100,7 +101,7 @@ _STATIC_MODELS: list[dict[str, Any]] = [
         "params_m": 354.0,
         "license": "LFM Open License v1.0",
         "url": "https://nothingup.org/leaderboard/bouts/liquid-ai",
-        "aliases": ["liquid", "lfm2", "lfm2.5", "lfm2.5-350m", "lfm"],
+        "aliases": ["liquid", "liquid lfm2", "liquid lfm2.5", "lfm2", "lfm2.5", "lfm 2.5", "lfm2.5-350m", "lfm"],
         "scores": {
             "livemcpbench": 0.2,
             "jsonschemabench": 0.55,
@@ -119,7 +120,7 @@ _STATIC_MODELS: list[dict[str, Any]] = [
         "params_m": 360.0,
         "license": "FAIR Noncommercial",
         "url": "https://nothingup.org/leaderboard/bouts/meta-mobilellm",
-        "aliases": ["meta", "mobilellm", "mobilellm-r1", "mobilellm-360m"],
+        "aliases": ["meta", "meta mobilellm", "mobilellm", "mobilellm-r1", "mobilellm-360m"],
         "scores": {
             "livemcpbench": 0.2421,
             "jsonschemabench": 0.1833,
@@ -138,7 +139,7 @@ _STATIC_MODELS: list[dict[str, Any]] = [
         "params_m": 270.0,
         "license": "Gemma Terms",
         "url": "https://nothingup.org/leaderboard/bouts/google-gemma",
-        "aliases": ["google", "gemma", "gemma-3-270m", "functiongemma", "gemma 270m"],
+        "aliases": ["google", "google gemma", "gemma", "gemma-3-270m", "functiongemma", "function gemma", "gemma 270m"],
         "scores": {
             "livemcpbench": 0.2526,
             "jsonschemabench": 0.1333,
@@ -176,7 +177,7 @@ _STATIC_MODELS: list[dict[str, Any]] = [
         "params_m": 90.0,
         "license": "Apache-2.0",
         "url": "https://nothingup.org/leaderboard/bouts/tii-falcon",
-        "aliases": ["tii", "falcon", "falcon-h1", "falcon-90m", "falcon-h1-tiny"],
+        "aliases": ["tii", "tii falcon", "falcon", "falcon-h1", "falcon h1", "falcon-90m", "falcon-h1-tiny"],
         "scores": {
             "livemcpbench": 0.2737,
             "jsonschemabench": 0.3333,
@@ -195,7 +196,7 @@ _STATIC_MODELS: list[dict[str, Any]] = [
         "params_m": 135.0,
         "license": "Apache-2.0",
         "url": "https://nothingup.org/leaderboard/bouts/huggingface-smollm2",
-        "aliases": ["hf", "huggingface", "smollm2", "smollm2-135m"],
+        "aliases": ["hf", "huggingface", "hf smollm2", "smollm", "smollm2", "smollm 2", "smollm2-135m"],
         "scores": {
             "livemcpbench": 0.2,
             "jsonschemabench": 0.2667,
@@ -214,7 +215,7 @@ _STATIC_MODELS: list[dict[str, Any]] = [
         "params_m": 350.0,
         "license": "Apache-2.0",
         "url": "https://nothingup.org/leaderboard/bouts/ibm-granite",
-        "aliases": ["ibm", "granite", "granite-4", "granite-4.0", "granite-350m"],
+        "aliases": ["ibm", "ibm granite", "granite", "granite-4", "granite 4", "granite-4.0", "granite 4.0", "granite-350m"],
         "scores": {
             "livemcpbench": 0.2632,
             "jsonschemabench": 0.65,
@@ -479,42 +480,165 @@ def _model_summary(m: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_NORM_SEP_RE = re.compile(r"[^a-z0-9.]+")
+_NORM_FLAT_RE = re.compile(r"[^a-z0-9]+")
+_SIZE_BOUND_RE = re.compile(
+    r"(?i)(?:<=|<|≤|\b(?:under|below|sub|max|maximum|up\s+to|at\s+most|less\s+than|smaller\s+than|no\s+more\s+than)\b)"
+    r"[\s\-:=]*(\d+(?:\.\d+)?)\s*(b|bn|billion|m|million)?\b"
+)
+_SEARCH_FILLER_WORDS: frozenset[str] = frozenset({
+    "small", "tiny", "compact", "model", "models", "leaderboard", "top", "best",
+    "list", "all", "under", "below", "less", "than", "sub", "params", "parameters",
+    "param", "language", "llm", "llms", "for", "the", "a", "an", "in", "on", "of",
+    "with", "show", "find", "search", "nothingup", "nothing", "up",
+})
+
+
+def _norm_text(raw: str) -> str:
+    tokens = [tok.strip(".") for tok in _NORM_SEP_RE.sub(" ", raw.lower()).split()]
+    return " ".join(tok for tok in tokens if tok)
+
+
+def _flat_text(raw: str) -> str:
+    return _NORM_FLAT_RE.sub("", raw.lower())
+
+
+def _parse_size_cap(query: str) -> tuple[float | None, str]:
+    """Extract a natural-language parameter ceiling in millions (e.g. 'under 400M', '<= 1B')."""
+    match = _SIZE_BOUND_RE.search(query)
+    if not match:
+        return None, query
+    num_str, unit = match.group(1), (match.group(2) or "").lower()
+    try:
+        val = float(num_str)
+    except ValueError:
+        return None, query
+    if unit in ("b", "bn", "billion"):
+        cap_m = val * 1000.0
+    elif unit in ("m", "million"):
+        cap_m = val
+    elif val >= 5.0:
+        cap_m = val
+    else:
+        return None, query
+    stripped = (query[: match.start()] + " " + query[match.end() :]).strip()
+    return cap_m, stripped
+
+
+def _extract_search_tokens(query: str) -> list[str]:
+    norm = _norm_text(query)
+    if not norm:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in norm.split():
+        if tok in _SEARCH_FILLER_WORDS or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out
+
+
+def _model_search_fields(model: dict[str, Any]) -> tuple[str, str, str, list[str], str, set[str]]:
+    norm_name = _norm_text(model["name"])
+    norm_key = _norm_text(model["key"])
+    norm_lab = _norm_text(model.get("lab") or "")
+    norm_aliases = [_norm_text(a) for a in (model.get("aliases") or []) if _norm_text(a)]
+    combined = " ".join([norm_name, norm_key, norm_lab, *norm_aliases])
+    tokens = set(combined.split())
+    return norm_name, norm_key, norm_lab, norm_aliases, combined, tokens
+
+
+def _token_match_quality(tok: str, combined: str, model_tokens: set[str], flat_combined: str) -> int:
+    """Return 2 for exact/prefix token match, 1 for substring match, 0 for no match."""
+    if tok in model_tokens:
+        return 2
+    flat_tok = _flat_text(tok)
+    if flat_tok and any(mt == flat_tok or (len(tok) >= 2 and mt.startswith(tok)) for mt in model_tokens):
+        return 2
+    if len(tok) >= 3 and tok in combined:
+        return 1
+    if len(flat_tok) >= 4 and flat_tok in flat_combined:
+        return 1
+    return 0
+
+
+def _score_tie_key(model: dict[str, Any]) -> tuple[float, float, str]:
+    scores = model.get("scores") or {}
+    return (
+        -float(scores.get("livemcpbench") or 0.0),
+        -float(scores.get("when2call") or 0.0),
+        model["name"],
+    )
+
+
 def _match_score(model: dict[str, Any], query: str) -> int:
     q = query.strip().lower()
     if not q:
         return 1
-    hay_name = model["name"].lower()
-    hay_key = model["key"].lower()
-    hay_lab = (model.get("lab") or "").lower()
-    aliases = [a.lower() for a in (model.get("aliases") or [])]
+    raw_name = model["name"].lower()
+    raw_key = model["key"].lower()
+    raw_aliases = [a.lower() for a in (model.get("aliases") or [])]
 
-    if q == hay_name or q == hay_key or q in aliases:
+    if q == raw_name or q == raw_key or q in raw_aliases:
         return 100
-    if q in hay_name or q in hay_key or any(q in a for a in aliases):
-        return 80
-    if q in hay_lab:
+
+    norm_q = _norm_text(q)
+    flat_q = _flat_text(q)
+    norm_name, norm_key, norm_lab, norm_aliases, combined, model_tokens = _model_search_fields(model)
+    flat_name = _flat_text(model["name"])
+    flat_key = _flat_text(model["key"])
+    flat_aliases = [_flat_text(a) for a in raw_aliases]
+    flat_combined = _flat_text(combined)
+
+    if norm_q and (norm_q == norm_name or norm_q == norm_key or norm_q in norm_aliases):
+        return 98
+    if flat_q and (flat_q == flat_name or flat_q == flat_key or flat_q in flat_aliases):
+        return 95
+
+    if norm_q:
+        boundary_re = re.compile(rf"(?:^|\s){re.escape(norm_q)}(?:\s|$)")
+        if boundary_re.search(norm_name) or boundary_re.search(norm_key) or any(boundary_re.search(a) for a in norm_aliases):
+            return 88
+        if norm_q in norm_name or norm_q in norm_key or any(norm_q in a for a in norm_aliases):
+            return 80
+        if norm_q in norm_lab:
+            return 65
+    if len(flat_q) >= 4 and flat_q in flat_combined:
         return 60
-    tokens = [tok for tok in q.replace("-", " ").replace("_", " ").split() if tok]
+
+    tokens = [tok for tok in norm_q.split() if tok]
     if not tokens:
         return 0
-    combined = f"{hay_name} {hay_key} {hay_lab} {' '.join(aliases)}"
-    hits = sum(1 for tok in tokens if tok in combined)
+    hits = 0
+    exact_hits = 0
+    for tok in tokens:
+        qual = _token_match_quality(tok, combined, model_tokens, flat_combined)
+        if qual > 0:
+            hits += 1
+            if qual == 2:
+                exact_hits += 1
     if hits == len(tokens):
-        return 50
+        return 50 + min(exact_hits, 5)
     if hits > 0:
-        return 20 + hits
+        return 20 + hits * 2 + min(exact_hits, 3)
     return 0
 
 
-def _find_model(models: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
-    best: tuple[int, dict[str, Any]] | None = None
+def _resolve_model(models: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
+    best: tuple[int, float, float, dict[str, Any]] | None = None
     for m in models:
         sc = _match_score(m, query)
         if sc <= 0:
             continue
-        if best is None or sc > best[0]:
-            best = (sc, m)
-    return best[1] if best else None
+        scores = m.get("scores") or {}
+        cand = (sc, float(scores.get("livemcpbench") or 0.0), float(scores.get("when2call") or 0.0), m)
+        if best is None or cand[:3] > best[:3]:
+            best = cand
+    return best[3] if best else None
+
+
+_find_model = _resolve_model
 
 
 def _tool_search_models(args: dict[str, Any]) -> dict[str, Any]:
@@ -528,6 +652,11 @@ def _tool_search_models(args: dict[str, Any]) -> dict[str, Any]:
             max_p = float(max_params_m)
         except (TypeError, ValueError) as exc:
             raise McpToolError("max_params_m must be a number") from exc
+
+    parsed_cap, query_without_size = _parse_size_cap(query)
+    if max_p is None and parsed_cap is not None:
+        max_p = parsed_cap
+
     raw_limit = args.get("limit", 5)
     try:
         limit = max(1, min(10, int(raw_limit)))
@@ -535,17 +664,42 @@ def _tool_search_models(args: dict[str, Any]) -> dict[str, Any]:
         limit = 5
 
     models = _load_models()
-    ranked: list[tuple[int, float, dict[str, Any]]] = []
-    for m in models:
-        if max_p is not None and m.get("params_m") is not None and float(m["params_m"]) > max_p:
-            continue
-        sc = _match_score(m, query)
-        if sc <= 0:
-            continue
-        ranked.append((sc, -(float(m.get("scores", {}).get("livemcpbench") or 0.0)), m))
+    eligible = [
+        m for m in models
+        if max_p is None or m.get("params_m") is None or float(m["params_m"]) <= max_p
+    ]
+    tokens = _extract_search_tokens(query_without_size)
 
-    ranked.sort(key=lambda item: (-item[0], item[1], item[2]["name"]))
-    return {"models": [_model_summary(item[2]) for item in ranked[:limit]]}
+    def _score_tokens(pool: list[dict[str, Any]]) -> list[tuple[int, int, tuple[float, float, str], dict[str, Any]]]:
+        matches: list[tuple[int, int, tuple[float, float, str], dict[str, Any]]] = []
+        for m in pool:
+            _, _, _, _, combined, model_tokens = _model_search_fields(m)
+            flat_combined = _flat_text(combined)
+            hits = 0
+            exact_hits = 0
+            for tok in tokens:
+                qual = _token_match_quality(tok, combined, model_tokens, flat_combined)
+                if qual > 0:
+                    hits += 1
+                    if qual == 2:
+                        exact_hits += 1
+            if hits > 0:
+                matches.append((hits, exact_hits, _score_tie_key(m), m))
+        matches.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        return matches
+
+    if tokens:
+        matched = _score_tokens(eligible)
+        if matched:
+            return {"models": [_model_summary(item[3]) for item in matched[:limit]]}
+        # If the query named a real model excluded by max_params_m, honour the cap with [].
+        if max_p is not None and _score_tokens(models):
+            return {"models": []}
+
+    # No non-filler tokens left (e.g. "small models under 400M parameters") or no catalog matches:
+    # return top eligible models ranked by LiveMCPBench / When2Call descending.
+    fallback = sorted(eligible, key=_score_tie_key)
+    return {"models": [_model_summary(m) for m in fallback[:limit]]}
 
 
 def _tool_compare_models(args: dict[str, Any]) -> dict[str, Any]:
@@ -555,8 +709,8 @@ def _tool_compare_models(args: dict[str, Any]) -> dict[str, Any]:
         raise McpToolError("model_a and model_b are required")
 
     models = _load_models()
-    ma = _find_model(models, name_a)
-    mb = _find_model(models, name_b)
+    ma = _resolve_model(models, name_a)
+    mb = _resolve_model(models, name_b)
     if ma is None:
         raise McpToolError(f"model not found: {name_a}")
     if mb is None:
@@ -646,8 +800,6 @@ def build_nothingup_mcp_server() -> McpServer:
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
-                        "max_params_m": {"type": "number"},
-                        "limit": {"type": "integer"},
                     },
                     "required": ["query"],
                 },
@@ -677,6 +829,7 @@ def build_nothingup_mcp_server() -> McpServer:
                             "enum": ["specs", "benchmarks", "bouts", "cost", "architecture"],
                         },
                     },
+                    "required": ["topic"],
                 },
                 handler=_tool_flagship_info,
             ),

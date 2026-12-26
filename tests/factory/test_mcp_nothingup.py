@@ -77,6 +77,20 @@ def test_tools_list_compact_schema_budget():
     assert r.status_code == 200
     tools = r.json()["result"]["tools"]
     assert [t["name"] for t in tools] == ["search_models", "compare_models", "flagship_info"]
+    by_name = {t["name"]: t for t in tools}
+    assert by_name["search_models"]["inputSchema"] == {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    }
+    assert by_name["flagship_info"]["inputSchema"]["required"] == ["topic"]
+    assert by_name["flagship_info"]["inputSchema"]["properties"]["topic"]["enum"] == [
+        "specs",
+        "benchmarks",
+        "bouts",
+        "cost",
+        "architecture",
+    ]
     for t in tools:
         assert t["annotations"]["readOnlyHint"] is True
         assert t["annotations"]["destructiveHint"] is False
@@ -117,6 +131,84 @@ def test_search_models_filters_and_caps_response():
         {"name": "search_models", "arguments": {"query": "granite", "max_params_m": 150}},
     )
     assert json.loads(r_none.json()["result"]["content"][0]["text"])["models"] == []
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_cap"),
+    [
+        ("small models under 400M parameters", 400.0),
+        ("top compact llms < 200m", 200.0),
+        ("models below 500M", 500.0),
+        ("sub-400M leaderboard", 400.0),
+        ("best tiny models <= 1B", 1000.0),
+        ("list models <= 350m", 350.0),
+        ("best reasoning models under 400M", 400.0),
+    ],
+)
+def test_search_models_natural_language_size_filters(query: str, expected_cap: float):
+    c = _client()
+    r = _rpc(c, "tools/call", {"name": "search_models", "arguments": {"query": query}})
+    assert r.status_code == 200
+    res = r.json()["result"]
+    assert res["isError"] is False
+    text = res["content"][0]["text"]
+    assert len(text) <= 1800
+    models = json.loads(text)["models"]
+    assert len(models) >= 1
+    assert len(models) <= 5
+    assert all((m["params_m"] or 0) <= expected_cap for m in models)
+    assert models[0]["name"] == "Ned Kelly 100M"
+    # Verify descending LiveMCPBench tie-broken by When2Call ordering
+    ranks = [
+        (float(m["scores"].get("livemcpbench") or 0.0), float(m["scores"].get("when2call") or 0.0))
+        for m in models
+    ]
+    assert ranks == sorted(ranks, reverse=True)
+
+
+def test_search_models_filler_only_and_multi_token_scoring():
+    c = _client()
+    r_all = _rpc(c, "tools/call", {"name": "search_models", "arguments": {"query": "top small models leaderboard"}})
+    all_models = json.loads(r_all.json()["result"]["content"][0]["text"])["models"]
+    assert len(all_models) == 5
+    assert all_models[0]["name"] == "Ned Kelly 100M"
+
+    r_pair = _rpc(c, "tools/call", {"name": "search_models", "arguments": {"query": "IBM Granite Liquid LFM2"}})
+    pair_models = json.loads(r_pair.json()["result"]["content"][0]["text"])["models"]
+    names = [m["name"] for m in pair_models[:2]]
+    assert "IBM Granite-4.0-350M" in names
+    assert "Liquid AI LFM2.5-350M" in names
+
+
+@pytest.mark.parametrize(
+    ("alias", "expected_name"),
+    [
+        ("IBM Granite", "IBM Granite-4.0-350M"),
+        ("Granite", "IBM Granite-4.0-350M"),
+        ("Liquid LFM2", "Liquid AI LFM2.5-350M"),
+        ("LFM2.5", "Liquid AI LFM2.5-350M"),
+        ("MobileLLM", "Meta MobileLLM-R1-360M"),
+        ("SmolLM2", "Hugging Face SmolLM2-135M"),
+        ("Gemma", "Google FunctionGemma-270M"),
+        ("Ned Kelly", "Ned Kelly 100M"),
+    ],
+)
+def test_resolve_model_natural_aliases(alias: str, expected_name: str):
+    models = mn._load_models()
+    resolved = mn._resolve_model(models, alias)
+    assert resolved is not None
+    assert resolved["name"] == expected_name
+
+
+def test_resolve_model_punctuation_and_qwen3_aliases():
+    catalog = [
+        {"key": "qwen/qwen3-0.6b", "name": "Qwen3-0.6B", "lab": "Qwen", "params_m": 600.0, "aliases": ["qwen3", "qwen3-0.6b"], "scores": {"livemcpbench": 0.2}},
+        {"key": "aa/qwen35-4b", "name": "Qwen3.5 4B", "lab": "Alibaba", "params_m": 4660.0, "aliases": ["qwen35-4b"], "scores": {"bfcl_v4": 0.62}},
+    ]
+    assert mn._resolve_model(catalog, "Qwen3")["name"] == "Qwen3-0.6B"
+    assert mn._resolve_model(catalog, "qwen 3 0.6b")["name"] == "Qwen3-0.6B"
+    assert mn._resolve_model(catalog, "QWEN3_0.6B")["name"] == "Qwen3-0.6B"
+    assert mn._resolve_model(catalog, "Qwen3-0.6B")["name"] == "Qwen3-0.6B"
 
 
 def test_compare_models_with_harbour_bout_scorecard():

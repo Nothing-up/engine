@@ -11,6 +11,7 @@ Wraps the official arXiv Atom API (`https://export.arxiv.org/api/query`) with:
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -239,9 +240,9 @@ def _tool_search_papers(args: dict[str, Any]) -> dict[str, Any]:
         raw_cat = ""
 
     try:
-        limit = max(1, min(8, int(args.get("limit", 5))))
+        limit = max(1, min(5, int(args.get("limit", 3))))
     except (TypeError, ValueError):
-        limit = 5
+        limit = 3
 
     cache_key = f"s:{raw_cat}:{limit}:{query.lower()}"
     cached = _cache_get(_SEARCH_CACHE, cache_key, SEARCH_CACHE_TTL_S)
@@ -266,19 +267,45 @@ def _tool_search_papers(args: dict[str, Any]) -> dict[str, Any]:
         }
     )
     entries = _parse_atom_feed(xml_bytes)
-    papers = [
-        {
-            "id": e["id"],
-            "title": _truncate(e["title"], 120),
-            "authors": _format_authors(e["authors"]),
-            "published": e["published"],
-            "categories": e["categories"][:3],
-            "summary": _truncate(e["summary"], 220),
-            "url": f"https://arxiv.org/abs/{e['id']}",
-        }
-        for e in entries[:limit]
-    ]
-    result = {"papers": papers}
+    selected = entries[:limit]
+    result: dict[str, Any] = {"papers": []}
+    for summary_cap in (280, 240, 200, 160, 120, 80, 40, 0):
+        papers = []
+        for e in selected:
+            aid = e["id"]
+            item: dict[str, Any] = {
+                "id": aid,
+                "title": _truncate(e["title"], 120),
+                "authors": _format_authors(e["authors"]),
+                "published": e["published"],
+                "categories": e["categories"][:3],
+                "summary": _truncate(e["summary"], summary_cap) if summary_cap > 0 else "",
+                "url": f"https://arxiv.org/abs/{aid}",
+                "pdf_url": f"https://arxiv.org/pdf/{aid}",
+                "ar5iv_url": f"https://ar5iv.labs.arxiv.org/html/{aid}",
+            }
+            if summary_cap == 0:
+                item.pop("summary", None)
+            papers.append(item)
+        candidate = {"papers": papers}
+        if len(json.dumps(candidate, ensure_ascii=False)) <= 1800:
+            result = candidate
+            break
+    else:
+        papers = [
+            {
+                "id": e["id"],
+                "title": _truncate(e["title"], 90),
+                "authors": _format_authors(e["authors"]),
+                "published": e["published"],
+                "summary": "",
+                "url": f"https://arxiv.org/abs/{e['id']}",
+                "pdf_url": f"https://arxiv.org/pdf/{e['id']}",
+                "ar5iv_url": f"https://ar5iv.labs.arxiv.org/html/{e['id']}",
+            }
+            for e in selected
+        ]
+        result = {"papers": papers}
     _cache_put(_SEARCH_CACHE, cache_key, result)
     return result
 
@@ -327,8 +354,6 @@ def build_arxiv_mcp_server() -> McpServer:
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
-                        "category": {"type": "string"},
-                        "limit": {"type": "integer"},
                     },
                     "required": ["query"],
                 },

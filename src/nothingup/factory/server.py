@@ -457,6 +457,9 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
 
     app.include_router(build_marketplace_router(local_mode=local_mode))
     app.include_router(build_slurm_router(local_mode=local_mode))
+    from nothingup.factory.release_alert_routes import build_release_alert_router
+
+    app.include_router(build_release_alert_router(local_mode=local_mode))
 
     # Mount the complete `/api/factory/*` router (templates, ship-classes, modes, inspect, compose, register,
     # hull-screen, teaching, repairs, pipelines/catalogue, hpc, etc.)
