@@ -173,8 +173,19 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
     # Register CORSMiddleware AFTER the auth middleware so Starlette runs CORS outermost:
     # browser/WKWebView preflight OPTIONS requests from tauri://localhost succeed without
     # sending X-NothingUp-Token, and error responses still carry Access-Control headers.
+    # Public zero-auth MCP endpoints (`/api/mcp/nothingup`, `/api/mcp/arxiv`) handle their
+    # own open `Access-Control-Allow-Origin: *` headers so HF Space clients can call directly.
+    from nothingup.factory.mcp_server_base import PUBLIC_MCP_SERVER_PATHS
+
+    class _ScopedCORSMiddleware(CORSMiddleware):
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http" and scope.get("path") in PUBLIC_MCP_SERVER_PATHS:
+                await self.app(scope, receive, send)
+                return
+            await super().__call__(scope, receive, send)
+
     app.add_middleware(
-        CORSMiddleware,
+        _ScopedCORSMiddleware,
         allow_origins=[
             "tauri://localhost",
             "http://tauri.localhost",

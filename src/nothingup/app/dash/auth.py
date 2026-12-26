@@ -280,6 +280,9 @@ PUBLIC_POST: frozenset[str] = frozenset(
         "/api/governance/vote",
         # allowlisted public MCP CORS relay (rate-limited, SSRF-guarded)
         "/api/mcp/public-proxy",
+        # first-party zero-auth read-only MCP servers (CORS-open, rate-limited)
+        "/api/mcp/nothingup",
+        "/api/mcp/arxiv",
         # the training course on /new-here, which runs a small sum for the visitor
         "/api/workshop/compute",
         # the fleet's A2A card says this is where agents post (JSON-RPC). The path is open (a protocol endpoint, not a

@@ -1,4 +1,4 @@
-"""Hardened public MCP CORS relay for the 8 verified open, no-login public MCP endpoints.
+"""Hardened public MCP CORS relay for the 7 verified open, no-login public MCP endpoints.
 
 Strict security invariants:
 - Exact allowlist matching scheme (`https`), host (no userinfo, no custom port), and exact path.
@@ -28,7 +28,6 @@ ALLOWED_PUBLIC_MCP_URLS: frozenset[str] = frozenset(
         "https://docs.mcp.cloudflare.com/mcp",
         "https://huggingface.co/mcp",
         "https://mcp.firecrawl.dev/v2/mcp",
-        "https://mcp.api.coingecko.com/mcp",
         "https://mcp.docs.astro.build/mcp",
     }
 )
@@ -134,7 +133,7 @@ def reset_rate_limiter() -> None:
 
 
 def validate_public_mcp_url(raw_url: str) -> str:
-    """Return canonical URL only if it matches the exact 8-endpoint allowlist."""
+    """Return canonical URL only if it matches the exact 7-endpoint allowlist."""
     url = str(raw_url or "").strip()
     if not url:
         raise ProxyError(403, "target URL is required and must be on the public MCP allowlist")

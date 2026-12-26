@@ -384,6 +384,36 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
         return Response(content=res.body, status_code=res.status_code, headers=res.headers)
 
+    @router.options("/api/mcp/nothingup")
+    async def api_mcp_nothingup_options():
+        from nothingup.factory.mcp_nothingup import NOTHINGUP_MCP_SERVER
+
+        return NOTHINGUP_MCP_SERVER.handle_options()
+
+    @router.post("/api/mcp/nothingup")
+    async def api_mcp_nothingup_post(request: Request):
+        from nothingup.factory.deps import client_ip as _resolve_client_ip
+        from nothingup.factory.mcp_nothingup import handle_post as _handle_nothingup_mcp
+
+        raw_body = await request.body()
+        ip = _resolve_client_ip(request) or "unknown"
+        return await asyncio.to_thread(_handle_nothingup_mcp, raw_body, client_ip=ip, local_mode=local_mode)
+
+    @router.options("/api/mcp/arxiv")
+    async def api_mcp_arxiv_options():
+        from nothingup.factory.mcp_arxiv import ARXIV_MCP_SERVER
+
+        return ARXIV_MCP_SERVER.handle_options()
+
+    @router.post("/api/mcp/arxiv")
+    async def api_mcp_arxiv_post(request: Request):
+        from nothingup.factory.deps import client_ip as _resolve_client_ip
+        from nothingup.factory.mcp_arxiv import ARXIV_MCP_SERVER
+
+        raw_body = await request.body()
+        ip = _resolve_client_ip(request) or "unknown"
+        return await asyncio.to_thread(ARXIV_MCP_SERVER.handle_post, raw_body, client_ip=ip)
+
     @router.get("/api/model-market")
     async def api_model_market() -> dict[str, Any]:
         if local_mode:

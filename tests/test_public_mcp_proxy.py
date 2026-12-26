@@ -25,7 +25,7 @@ def _client() -> TestClient:
     return TestClient(create_app(local_mode=True, api_token=""))
 
 
-def test_allowlist_contains_exact_8_endpoints():
+def test_allowlist_contains_exact_7_endpoints():
     expected = {
         "https://mcp.context7.com/mcp",
         "https://mcp.deepwiki.com/mcp",
@@ -33,11 +33,11 @@ def test_allowlist_contains_exact_8_endpoints():
         "https://docs.mcp.cloudflare.com/mcp",
         "https://huggingface.co/mcp",
         "https://mcp.firecrawl.dev/v2/mcp",
-        "https://mcp.api.coingecko.com/mcp",
         "https://mcp.docs.astro.build/mcp",
     }
     assert expected == pmp.ALLOWED_PUBLIC_MCP_URLS
-    assert len(pmp.ALLOWED_PUBLIC_MCP_URLS) == 8
+    assert "https://mcp.api.coingecko.com/mcp" not in pmp.ALLOWED_PUBLIC_MCP_URLS
+    assert len(pmp.ALLOWED_PUBLIC_MCP_URLS) == 7
 
 
 @pytest.mark.parametrize(
