@@ -422,10 +422,22 @@ def _load_models() -> list[dict[str, Any]]:
                         entry["n"].setdefault(bk, n_val)
                 for mk, entry in by_key.items():
                     if mk in merged:
-                        merged[mk]["scores"].update(entry["scores"])
-                        merged[mk]["n"].update(entry["n"])
+                        # Keep verified static Harbour Bouts / Charter v20 scores authoritative; fill only missing keys.
+                        for bk, val in entry["scores"].items():
+                            merged[mk]["scores"].setdefault(bk, val)
+                        for bk, nv in entry["n"].items():
+                            merged[mk]["n"].setdefault(bk, nv)
                     else:
-                        merged[mk] = entry
+                        # Deduplicate against canonical static models (e.g. ibm/granite-4.0-h-350m vs ibm/granite-4.0-350m,
+                        # multiverse-computing/littlelamb vs multiverse/littlelamb-300m).
+                        existing = _resolve_model(list(merged.values()), entry["name"])
+                        if existing is not None and _match_score(existing, entry["name"]) >= 80:
+                            for bk, val in entry["scores"].items():
+                                existing["scores"].setdefault(bk, val)
+                            for bk, nv in entry["n"].items():
+                                existing["n"].setdefault(bk, nv)
+                        else:
+                            merged[mk] = entry
         except Exception:  # noqa: BLE001
             pass
 
@@ -715,6 +727,9 @@ def _tool_compare_models(args: dict[str, Any]) -> dict[str, Any]:
         raise McpToolError(f"model not found: {name_a}")
     if mb is None:
         raise McpToolError(f"model not found: {name_b}")
+    # Keep Ned Kelly 100M consistently in slot A when present so delta_pp and Harbour Bout WIN/LOSS align.
+    if mb["key"] == "nothing-up/ned-kelly-100m" and ma["key"] != "nothing-up/ned-kelly-100m":
+        ma, mb = mb, ma
 
     shared_keys = [
         k for k in _CORE_BENCH_KEYS if k in ma.get("scores", {}) and k in mb.get("scores", {})
@@ -750,7 +765,13 @@ def _tool_compare_models(args: dict[str, Any]) -> dict[str, Any]:
     elif mb["key"] == "nothing-up/ned-kelly-100m" and ma.get("bout"):
         bout = ma["bout"]
     if bout:
-        out["bout"] = {"scorecard": bout["scorecard"], "result": bout["result"], "url": bout["url"]}
+        winner = ma["name"] if str(bout.get("result") or "").upper() == "WIN" else mb["name"]
+        out["bout"] = {
+            "winner": winner,
+            "scorecard": bout["scorecard"],
+            "result": bout["result"],
+            "url": bout["url"],
+        }
     return out
 
 
