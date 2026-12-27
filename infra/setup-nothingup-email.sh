@@ -27,8 +27,7 @@ az communication email domain create \
   --email-service-name "$ECS_NAME" \
   --resource-group "$RG" \
   --location global \
-  --domain-management CustomerManaged \
-  --user-engagement-tracking Disabled
+  --domain-management CustomerManaged
 
 echo "==> 3. DNS records to add in nothingup.org DNS (Domain TXT, SPF TXT, DKIM CNAME, DKIM2 CNAME):"
 az communication email domain show \
