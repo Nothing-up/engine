@@ -14,8 +14,10 @@ from nothingup.kernel.models.gpt_torch_ext_primitives import (
     FFN,
     KeepsState,
     RMSNorm,
+    fused_linear_split,
     softplus_gate,
 )
+from nothingup.kernel.models.packing import _flash_varlen_attn
 
 
 class MoE(KeepsState):
@@ -379,10 +381,15 @@ class AttnX(nn.Module):
         """The matrices that read the layer's input (initialised at the hidden std; `proj` writes the residual)."""
         return [self.qkv] if self.kv_heads == self.heads else [self.q_proj, self.k_proj, self.v_proj]
 
-    def needs_dense_mask(self) -> bool:
-        """Whether a document mask must be the dense one: neither FlexAttention's block mask nor FlashAttention's
-        variable-length kernel carries a window or a sink."""
-        return bool(self.window) or self.has_sink()
+    def needs_dense_mask(self, *, allow_window_sparse: bool = False) -> bool:
+        """Whether a document mask must be the dense one.
+
+        Sinks always require the dense path; sliding `window` also does unless the caller opts into a
+        sparse sliding-window backend (`allow_window_sparse=True`, e.g. FA varlen `window_size` or FlexAttention).
+        """
+        if self.has_sink():
+            return True
+        return bool(self.window) and not allow_window_sparse
 
     def _window_mask(self, T_q: int, T_k: int, device: torch.device) -> torch.Tensor | None:
         if not self.window:
@@ -443,7 +450,7 @@ class AttnX(nn.Module):
         if KV == H:
             q, k, v = torch.split(self.qkv(x), hd * H, dim=-1)
         else:
-            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            q, k, v = fused_linear_split(self, "_fused_qkv", x, (self.q_proj, self.k_proj, self.v_proj))
         q = q.reshape(B, T, H, hd).transpose(1, 2)
         k = k.reshape(B, T, KV, hd).transpose(1, 2)
         v = v.reshape(B, T, KV, hd).transpose(1, 2)
@@ -491,8 +498,22 @@ class AttnX(nn.Module):
         use_gqa = self.kv_heads != self.heads
         if self.has_sink():
             y = self._sink_attention(q, k, v, attn_mask)
-        elif block_mask is not None and flex_attn is not None and not cached and not self.window:
-            y = flex_attn(q, k, v, block_mask=block_mask, scale=self.attn_scale, enable_gqa=use_gqa)
+        elif block_mask is not None and flex_attn is not None and not cached:
+            if self.window and flex_attn is _flash_varlen_attn:
+                y = flex_attn(
+                    q, k, v, block_mask=block_mask, scale=self.attn_scale, enable_gqa=use_gqa, window=self.window
+                )
+            elif not self.window or not isinstance(block_mask, tuple):
+                y = flex_attn(q, k, v, block_mask=block_mask, scale=self.attn_scale, enable_gqa=use_gqa)
+            else:
+                mask = attn_mask
+                wmask = self._window_mask(T, k.shape[2], q.device)
+                if wmask is not None:
+                    mask = wmask if mask is None else (mask & wmask)
+                is_causal = mask is None and (T > 1)
+                y = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, is_causal=is_causal, scale=self.attn_scale, enable_gqa=use_gqa
+                )
         else:
             mask = attn_mask
             if self.window:
@@ -568,7 +589,7 @@ class MLA(AttnX):
         qs = [self.q_down, self.q_up] if self.q_rank else [self.q_proj]
         return [*qs, self.kv_down, self.k_rope, self.k_up, self.v_up]
 
-    def needs_dense_mask(self) -> bool:
+    def needs_dense_mask(self, *, allow_window_sparse: bool = False) -> bool:  # noqa: ARG002
         """Always: a query and a key are wider than a value, which FlashAttention's variable-length kernel does not
         take; FlexAttention's block mask may, and can follow behind kernel_check."""
         return True

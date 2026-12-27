@@ -189,7 +189,7 @@ def fused_linear_ce_zloss(
             )
             return base, ce.detach().float().reshape(1).expand(B)
     if chunk is None:
-        chunk = 16384 if hidden.is_cuda else 4096
+        chunk = 2048 if hidden.is_cuda else 4096
     flat_h = hidden.reshape(B * T, C)
     flat_y = y_eff.reshape(B * T)
     ce_parts = []
@@ -460,6 +460,11 @@ def set_weights(model, master: dict[str, torch.Tensor]) -> None:
         else:
             for p, m in zip(plist, mlist, strict=True):
                 p.copy_(m)
+    if hasattr(model, "modules"):
+        import nothingup.kernel.models.gpt_torch_ext  # noqa: F401 - avoid partial-import cycle via gpt_torch.__getattr__
+        from nothingup.kernel.models.gpt_torch_ext_primitives import invalidate_fused_cache
+
+        invalidate_fused_cache(model)
 
 
 def load_model(spec: dict, vocab: int, ckpt):
@@ -546,11 +551,152 @@ def _maybe_pull_seed_cloud_checkpoint(seed: dict | None, cloud_store, log):
 # ---------------------------------------------------------------- the optimiser (MLX's, exactly)
 
 
+def _copy_compute_params(master: dict[str, torch.Tensor], compute_params: dict[str, torch.Tensor], keys: list[str]) -> None:
+    dsts: list[torch.Tensor] = []
+    srcs: list[torch.Tensor] = []
+    for k in keys:
+        cp = compute_params.get(k)
+        if cp is None:
+            continue
+        p = master[k]
+        if cp.data_ptr() == p.data_ptr() and cp.dtype == p.dtype and cp.device == p.device:
+            continue
+        if cp.dtype == p.dtype and cp.device == p.device:
+            dsts.append(cp)
+            srcs.append(p)
+        else:
+            cp.copy_(p)
+    if dsts:
+        if len(dsts) > 1 and all(d.dtype == dsts[0].dtype and d.device == dsts[0].device for d in dsts):
+            torch._foreach_copy_(dsts, srcs)
+        else:
+            for d, s in zip(dsts, srcs, strict=True):
+                d.copy_(s)
+
+
+class FlatGradBuffer:
+    """Single contiguous FP32 gradient accumulation buffer with zero-copy per-parameter `.view()` slices.
+
+    Replaces dict-of-tensors `drain_grads` + `torch.cat` in `all_reduce_grads` + per-tensor `_foreach_norm`:
+      - `zero_()` clears all gradients in 1 kernel launch.
+      - `drain_from(params)` accumulates every non-None `p.grad` into its view and sets `p.grad = None`.
+      - `clip_norm(max_norm)` computes a single `torch.linalg.vector_norm(self.flat)` and scales in place.
+      - `all_reduce(dist_ctx, wire_dtype=None)` reduces `self.flat` in one contiguous collective (zero `torch.cat`).
+    """
+
+    def __init__(self, params: dict[str, torch.Tensor]) -> None:
+        self.keys: list[str] = sorted(params)
+        if self.keys:
+            dev = params[self.keys[0]].device
+            total = sum(int(params[k].numel()) for k in self.keys)
+        else:
+            dev = torch.device("cpu")
+            total = 0
+        self.flat: torch.Tensor = torch.zeros(total, dtype=torch.float32, device=dev)
+        self.views: dict[str, torch.Tensor] = {}
+        at = 0
+        for k in self.keys:
+            p = params[k]
+            n = int(p.numel())
+            self.views[k] = self.flat[at : at + n].view(p.shape)
+            at += n
+
+    @torch.no_grad()
+    def zero_(self) -> None:
+        self.flat.zero_()
+
+    @torch.no_grad()
+    def drain_from(self, params: dict[str, torch.Tensor]) -> None:
+        dsts: list[torch.Tensor] = []
+        srcs: list[torch.Tensor] = []
+        for k, p in params.items():
+            g = p.grad
+            if g is None:
+                continue
+            p.grad = None
+            v = self.views.get(k)
+            if v is None:
+                continue
+            dsts.append(v)
+            srcs.append(g)
+        if not dsts:
+            return
+        if (
+            len(dsts) > 1
+            and all(d.dtype == dsts[0].dtype and d.device == dsts[0].device for d in dsts)
+            and all(s.dtype == srcs[0].dtype and s.device == srcs[0].device for s in srcs)
+        ):
+            try:
+                torch._foreach_add_(dsts, srcs)
+                return
+            except RuntimeError:
+                pass
+        for d, s in zip(dsts, srcs, strict=True):
+            d.add_(s)
+
+    @torch.no_grad()
+    def clip_norm(self, max_norm: float) -> torch.Tensor:
+        if self.flat.numel() == 0:
+            return torch.zeros((), dtype=torch.float32, device=self.flat.device)
+        total = torch.linalg.vector_norm(self.flat)
+        scale = torch.clamp(float(max_norm) / (total + 1e-6), max=1.0)
+        self.flat.mul_(scale)
+        return total
+
+    @torch.no_grad()
+    def all_reduce(
+        self,
+        dist_ctx,
+        wire_dtype: torch.dtype | None = None,
+        *,
+        local_weight: float | None = None,
+    ) -> float | None:
+        if dist_ctx is None or not getattr(dist_ctx, "is_distributed", False):
+            return float(local_weight) if local_weight is not None else None
+        import torch.distributed as dist
+
+        from nothingup.kernel import distributed
+
+        wire = wire_dtype if wire_dtype is not None else distributed.grad_comm_dtype()
+        denom = float(dist_ctx.world_size)
+        total_w: float | None = None
+        if local_weight is not None:
+            w = float(max(0.0, local_weight))
+            w_t = torch.tensor([w], dtype=torch.float64, device=self.flat.device)
+            dist.all_reduce(w_t, op=dist.ReduceOp.SUM)
+            total_w = float(w_t.item())
+            if total_w > 0.0:
+                self.flat.mul_(w)
+                denom = total_w
+        if wire == torch.float32:
+            dist.all_reduce(self.flat, op=dist.ReduceOp.SUM)
+            self.flat.div_(denom)
+        else:
+            sent = self.flat.to(wire)
+            dist.all_reduce(sent, op=dist.ReduceOp.SUM)
+            self.flat.copy_(sent)
+            self.flat.div_(denom)
+        return total_w
+
+    def as_dict(self) -> dict[str, torch.Tensor]:
+        return dict(self.views)
+
+
 class AdamW:
     """mlx.optimizers.AdamW with its defaults (eps 1e-8, bias_correction False): w <- w (1 - lr wd), then
     m <- b1 m + (1 - b1) g, v <- b2 v + (1 - b2) g^2, w <- w - lr m / (sqrt(v) + eps). In place, fp32."""
 
-    def __init__(self, lr: float, betas, weight_decay: float, eps: float = 1e-8, fused: bool = False):
+    def __init__(
+        self,
+        lr: float,
+        betas,
+        weight_decay: float,
+        eps: float = 1e-8,
+        fused: bool = False,
+        *,
+        backend: str = "auto",
+        stochastic_rounding: bool = False,
+    ):
         self.learning_rate, self.betas, self.weight_decay, self.eps = (
             lr,
             tuple(betas),
@@ -561,6 +707,8 @@ class AdamW:
         self.v: dict[str, torch.Tensor] = {}
         self.step = 0
         self.fused = fused
+        self.backend = str(backend or "auto").strip().lower()
+        self.stochastic_rounding = bool(stochastic_rounding)
 
     @torch.no_grad()
     def apply(
@@ -568,14 +716,37 @@ class AdamW:
         grads: dict[str, torch.Tensor],
         master: dict[str, torch.Tensor],
         lr_scales: dict[str, float] | None = None,
+        *,
+        compute_params: dict[str, torch.Tensor] | None = None,
     ) -> None:
         keys = [k for k in master if k in grads]
         for k in keys:
             if k not in self.m:
                 self.m[k], self.v[k] = torch.zeros_like(master[k]), torch.zeros_like(master[k])
         self.step += 1
-        if self.fused and keys and not lr_scales:
-            self._apply_fused(keys, grads, master)
+        if self.fused and keys and self.backend != "eager":
+            from nothingup.kernel import triton_kernels
+
+            lr, (b1, b2), eps, wd = self.learning_rate, self.betas, self.eps, self.weight_decay
+            cp_all = compute_params is not None and all(k in compute_params for k in keys)
+            triton_kernels.fused_adamw_step(
+                [master[k] for k in keys],
+                [grads[k] for k in keys],
+                [self.m[k] for k in keys],
+                [self.v[k] for k in keys],
+                lr=lr,
+                beta1=b1,
+                beta2=b2,
+                weight_decay=wd,
+                eps=eps,
+                lr_scales=[float(lr_scales.get(k, 1.0)) for k in keys] if lr_scales else None,
+                compute_params=[compute_params[k] for k in keys] if (cp_all and compute_params is not None) else None,
+                stochastic_rounding=self.stochastic_rounding,
+                seed=self.step,
+                use_triton=(self.backend in ("auto", "triton")),
+            )
+            if compute_params is not None and not cp_all:
+                _copy_compute_params(master, compute_params, keys)
             return
         lr, (b1, b2), eps, wd = self.learning_rate, self.betas, self.eps, self.weight_decay
         for k in keys:
@@ -585,6 +756,8 @@ class AdamW:
             m.mul_(b1).add_(g, alpha=1 - b1)
             v.mul_(b2).addcmul_(g, g, value=1 - b2)
             p.sub_(klr * m / (v.sqrt() + eps))
+        if compute_params is not None:
+            _copy_compute_params(master, compute_params, keys)
 
     def _apply_fused(self, keys: list[str], grads: dict[str, torch.Tensor], master: dict[str, torch.Tensor]) -> None:
         """The same update in one pass of multi-tensor kernels (CUDA): no per-parameter Python launch.
@@ -658,52 +831,69 @@ class Muon:
 
     def __init__(self, lr: float, momentum: float = 0.95, weight_decay: float = 0.01,
                  nesterov: bool = True, ns_steps: int = 5, *, decoupled_wd: bool = False,
-                 rms_match: bool = False):
+                 rms_match: bool = False, ortho_method: str = "ns5", use_sym_xxt: bool = True):
         self.learning_rate, self.momentum, self.weight_decay, self.nesterov, self.ns_steps = (
             lr, momentum, weight_decay, nesterov, ns_steps)
         self.decoupled_wd = bool(decoupled_wd)
         self.rms_match = bool(rms_match)
+        self.ortho_method = str(ortho_method or "ns5").strip().lower()
+        self.use_sym_xxt = bool(use_sym_xxt)
         self.v: dict[str, torch.Tensor] = {}
         self.step = 0
 
     @staticmethod
-    def _ns5(X: torch.Tensor, steps: int, use_bf16: bool = False) -> torch.Tensor:
-        """The zeropower Newton-Schulz pass (the MLX coefficients); bf16 on CUDA for 3-5x speedup, fp32 on CPU."""
-        a, b, c = (3.4445, -4.7750, 2.0315)
-        X = X.to(torch.bfloat16 if (use_bf16 and X.is_cuda) else torch.float32)
-        trans = X.shape[-2] > X.shape[-1]
-        if trans:
-            X = X.T
-        X = X / (X.norm() + 1e-7)
-        for _ in range(steps):
-            A = X @ X.T
-            B = b * A + c * (A @ A)
-            X = a * X + B @ X
-        return X.T if trans else X
+    def _ns5(
+        X: torch.Tensor,
+        steps: int,
+        use_bf16: bool = False,
+        *,
+        ortho_method: str = "ns5",
+        use_sym_xxt: bool = True,
+    ) -> torch.Tensor:
+        """Newton-Schulz / Polar Express pass (symmetric XX^T Triton kernel on CUDA when available)."""
+        from nothingup.kernel import triton_kernels
+
+        return triton_kernels.muon_orthogonalize(
+            X, steps=steps, use_bf16=use_bf16, method=ortho_method, use_sym_xxt=use_sym_xxt
+        )
 
     @staticmethod
-    def _ns5_batched(X: torch.Tensor, steps: int, use_bf16: bool = False) -> torch.Tensor:
-        """Batched Newton-Schulz over `(N, R, C)` same-shape matrices: 1 batched GEMM per shape group."""
-        a, b, c = (3.4445, -4.7750, 2.0315)
-        X = X.to(torch.bfloat16 if (use_bf16 and X.is_cuda) else torch.float32)
-        trans = X.shape[-2] > X.shape[-1]
-        if trans:
-            X = X.transpose(-2, -1)
-        norms = X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7
-        X = X / norms
-        for _ in range(steps):
-            A = X @ X.transpose(-2, -1)
-            B = b * A + c * (A @ A)
-            X = a * X + B @ X
-        return X.transpose(-2, -1) if trans else X
+    def _ns5_batched(
+        X: torch.Tensor,
+        steps: int,
+        use_bf16: bool = False,
+        *,
+        ortho_method: str = "ns5",
+        use_sym_xxt: bool = True,
+    ) -> torch.Tensor:
+        """Batched Newton-Schulz / Polar Express over `(N, R, C)` same-shape matrices."""
+        from nothingup.kernel import triton_kernels
+
+        return triton_kernels.muon_orthogonalize(
+            X, steps=steps, use_bf16=use_bf16, method=ortho_method, use_sym_xxt=use_sym_xxt
+        )
 
     def _orth(self, us: list[torch.Tensor], use_bf16: bool) -> list[torch.Tensor]:
-        """Newton-Schulz over same-shape matrices: one pass alone, one batched pass for several."""
+        """Orthogonalize same-shape matrices: one pass alone, one batched pass for several."""
         if not us:
             return []
         if len(us) == 1:
-            return [self._ns5(us[0], self.ns_steps, use_bf16=use_bf16)]
-        orth = self._ns5_batched(torch.stack(us, dim=0), self.ns_steps, use_bf16=use_bf16)
+            return [
+                self._ns5(
+                    us[0],
+                    self.ns_steps,
+                    use_bf16=use_bf16,
+                    ortho_method=self.ortho_method,
+                    use_sym_xxt=self.use_sym_xxt,
+                )
+            ]
+        orth = self._ns5_batched(
+            torch.stack(us, dim=0),
+            self.ns_steps,
+            use_bf16=use_bf16,
+            ortho_method=self.ortho_method,
+            use_sym_xxt=self.use_sym_xxt,
+        )
         return [orth[i] for i in range(len(us))]
 
     def _orth_shared(self, us: list[torch.Tensor], use_bf16: bool, ctx) -> list[torch.Tensor]:
@@ -733,6 +923,8 @@ class Muon:
         master: dict[str, torch.Tensor],
         lr_scales: dict[str, float] | None = None,
         ctx=None,
+        *,
+        compute_params: dict[str, torch.Tensor] | None = None,
     ) -> None:
         """One step. `ctx` (the cards, `distributed.DistContext`) with NOTHINGUP_MUON_SHARD=1 shares the Newton-Schulz
         passes over the cards (`_orth_shared`); without it every card runs every pass, as before 27 November."""
@@ -741,6 +933,8 @@ class Muon:
             if k not in self.v:
                 self.v[k] = torch.zeros_like(master[k])
         self.step += 1
+        if not keys:
+            return
         lr, mu, wd = self.learning_rate, self.momentum, self.weight_decay
         use_bf16 = os.environ.get("NOTHINGUP_MUON_BF16", "1") != "0"
         shared = False
@@ -748,15 +942,37 @@ class Muon:
             from nothingup.kernel import distributed
 
             shared = distributed.muon_shard_wanted(ctx)
+
+        # Vectorized momentum & Nesterov preparation grouped by (device, dtype)
+        prep_groups: dict[tuple[torch.device, torch.dtype], list[str]] = {}
+        for k in keys:
+            p = master[k]
+            prep_groups.setdefault((p.device, p.dtype), []).append(k)
+        u_map: dict[str, torch.Tensor] = {}
+        for (_dev, _dt), gkeys in prep_groups.items():
+            ps = [master[k] for k in gkeys]
+            gs = [grads[k].to(torch.float32) if grads[k].dtype != torch.float32 else grads[k] for k in gkeys]
+            vs = [self.v[k] for k in gkeys]
+            if len(gkeys) > 1 and all(v.dtype == torch.float32 for v in vs) and all(p.dtype == torch.float32 for p in ps):
+                if wd and not self.decoupled_wd:
+                    gs = list(torch._foreach_add(gs, ps, alpha=wd))
+                torch._foreach_mul_(vs, mu)
+                torch._foreach_add_(vs, gs, alpha=1.0 - mu)
+                us_grp = list(torch._foreach_add(gs, vs, alpha=mu)) if self.nesterov else vs
+                for k, u in zip(gkeys, us_grp, strict=True):
+                    u_map[k] = u
+            else:
+                for k, p, g, v in zip(gkeys, ps, gs, vs, strict=True):
+                    if wd and not self.decoupled_wd:
+                        g = g + wd * p
+                    v.mul_(mu).add_(g, alpha=1.0 - mu)
+                    u_map[k] = (g + mu * v) if self.nesterov else v
+
         by_shape: dict[tuple[int, int, int], list[tuple[str, torch.Tensor]]] = {}
         for k in keys:
-            p, g, v = master[k], grads[k].to(torch.float32), self.v[k]
-            if wd and not self.decoupled_wd:
-                g = g + wd * p
-            v.mul_(mu).add_(g, alpha=1 - mu)
-            u = (g + mu * v) if self.nesterov else v
+            p = master[k]
             splits = 3 if (k.endswith(".delta.qkv.weight") and p.shape[0] % 3 == 0) else 1
-            by_shape.setdefault((p.shape[0] // splits, p.shape[1], splits), []).append((k, u))
+            by_shape.setdefault((p.shape[0] // splits, p.shape[1], splits), []).append((k, u_map[k]))
         for (rows, cols, splits), items in by_shape.items():
             if splits > 1:
                 raw = [s for _, u in items for s in u.chunk(splits, dim=0)]
@@ -775,6 +991,8 @@ class Muon:
                 if wd and self.decoupled_wd:
                     p.mul_(1.0 - lr * k_scale * wd)
                 p.sub_(u.to(p.dtype), alpha=lr * k_scale * scale)
+        if compute_params is not None:
+            _copy_compute_params(master, compute_params, keys)
 
     def state_flat(self) -> dict[str, np.ndarray]:
         out = {
@@ -1305,7 +1523,14 @@ def topk_batch_slice(reader, batch_obj, bsz: int, seq_len: int, cur_step: int, d
     )
 
 
-def make_muon(o: dict, master: dict, log, *, allow_legacy_missing: bool = False):
+def make_muon(
+    o: dict,
+    master: dict,
+    log,
+    *,
+    allow_legacy_missing: bool = False,
+    ortho_method: str | None = None,
+):
     """Muon for the layers' matrices when the spec asks for it: (the optimiser, the weights it steps),
     or (None, an empty set) for AdamW. AdamW keeps every other weight.
 
@@ -1336,12 +1561,23 @@ def make_muon(o: dict, master: dict, log, *, allow_legacy_missing: bool = False)
         raise ValueError(
             f"optim.name={name!r} needs optim.muon with {', '.join(MUON_REQUIRED)}; missing: {', '.join(missing)}"
         )
+    resolved_ortho = ortho_method
+    if not resolved_ortho:
+        env_ortho = (os.environ.get("NOTHINGUP_MUON_ORTHO") or "").strip().lower()
+        if env_ortho in ("ns5", "polar_express"):
+            resolved_ortho = env_ortho
+        else:
+            from nothingup.kernel import execution
+
+            prof = execution.get_active_profile()
+            resolved_ortho = getattr(prof, "muon_ortho", "ns5") if prof is not None else "ns5"
     muon = Muon(
         float(mo["lr"]),
         float(mo["momentum"]),
         float(mo["weight_decay"]),
         decoupled_wd=bool(mo["decoupled_wd"]),
         rms_match=bool(mo["rms_match"]),
+        ortho_method=resolved_ortho,
     )
     if muon.rms_match and muon.decoupled_wd and muon.learning_rate * muon.weight_decay > 5e-4:
         decay_per_step = muon.learning_rate * muon.weight_decay

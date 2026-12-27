@@ -45,6 +45,12 @@ cuda = [
     "liger-kernel; sys_platform == 'linux'",
     "fla-core>=0.6.0; sys_platform == 'linux'",
 ]
+cuda-pinnacle = [
+    "ninja; sys_platform == 'linux'",
+    "flash-attn; sys_platform == 'linux'",
+    "causal-conv1d; sys_platform == 'linux'",
+    "transformer-engine; sys_platform == 'linux'",
+]
 hf = [
     "peft>=0.15",
     "transformers>=4.50",
@@ -78,6 +84,12 @@ cuda = [
     "torchao>=0.18.0; sys_platform == 'linux'",
     "liger-kernel; sys_platform == 'linux'",
     "fla-core>=0.6.0; sys_platform == 'linux'",
+]
+cuda-pinnacle = [
+    "ninja; sys_platform == 'linux'",
+    "flash-attn; sys_platform == 'linux'",
+    "causal-conv1d; sys_platform == 'linux'",
+    "transformer-engine; sys_platform == 'linux'",
 ]
 torch = [
     "torch>=2.5",

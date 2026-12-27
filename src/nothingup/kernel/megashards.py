@@ -11,6 +11,7 @@ while holding only ~100-500 open file descriptors instead of millions.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import math
@@ -71,9 +72,101 @@ def _split_eos_spans(arr: np.ndarray, eos_id: int) -> list[np.ndarray]:
 def recommended_shard_tokens(preset: str | None = None) -> int:
     """Choose 2.0 GB shards (1B uint16 tokens) for >=300M packs to maximize `hf_xet` CDN throughput."""
     p = str(preset or "").lower().strip()
-    if any(p.startswith(k) for k in ("300m", "500m", "700m", "1b", "1.5b", "2b", "3b", "7b")):
+    if any(p.startswith(k) for k in ("300m", "400m", "hargrave", "500m", "700m", "1b", "1.5b", "2b", "3b", "7b")):
         return DEFAULT_SHARD_TOKENS_LARGE
     return DEFAULT_SHARD_TOKENS
+
+
+def bfd_pack_spans(spans: list[np.ndarray], context: int, *, eos_id: int) -> list[np.ndarray]:
+    """Best-Fit Decreasing (BFD) bin packing of variable-length token spans into fixed `context`-token bins.
+
+    Splits any span longer than `context` into contiguous `context`-sized chunks (carrying any tail remainder
+    into BFD so zero tokens are lost), packs remaining spans in descending length order into the tightest open
+    bin with `remaining >= len(span)`, and pads trailing slots of each bin with `eos_id`.
+    """
+    cap = int(context)
+    if cap <= 0:
+        raise ValueError(f"context must be > 0, got {context}")
+    non_empty = [np.asarray(sp).reshape(-1) for sp in spans]
+    non_empty = [sp for sp in non_empty if sp.size > 0]
+    if not non_empty:
+        return []
+    out_dtype = np.result_type(non_empty[0].dtype, np.min_scalar_type(max(0, int(eos_id))))
+
+    full_bins: list[np.ndarray] = []
+    pieces_rem: list[np.ndarray] = []
+    for sp in non_empty:
+        if sp.size > cap:
+            pos = 0
+            while pos + cap <= sp.size:
+                full_bins.append(np.ascontiguousarray(sp[pos : pos + cap], dtype=out_dtype))
+                pos += cap
+            if pos < sp.size:
+                pieces_rem.append(sp[pos:])
+        elif sp.size == cap:
+            full_bins.append(np.ascontiguousarray(sp, dtype=out_dtype))
+        else:
+            pieces_rem.append(sp)
+
+    if not pieces_rem:
+        return full_bins
+
+    pieces_rem.sort(key=lambda a: -int(a.size))
+    bins: list[list[np.ndarray]] = []
+    bin_assign = None
+    try:
+        from nothingup.kernel import cpp_ext
+
+        if getattr(cpp_ext, "available", lambda: False)() and hasattr(cpp_ext, "bfd_pack_indices_cpp"):
+            lengths = np.array([int(p.size) for p in pieces_rem], dtype=np.int64)
+            bin_assign = cpp_ext.bfd_pack_indices_cpp(lengths, cap)
+    except (ImportError, RuntimeError, OSError, AttributeError):
+        bin_assign = None
+
+    if bin_assign is not None:
+        grouped: dict[int, list[np.ndarray]] = {}
+        for piece, bi in zip(pieces_rem, np.asarray(bin_assign).tolist(), strict=True):
+            grouped.setdefault(int(bi), []).append(piece)
+        bins = [grouped[k] for k in sorted(grouped)]
+    else:
+        open_caps: list[int] = []
+        open_buckets: dict[int, list[int]] = {}
+        for piece in pieces_rem:
+            need = int(piece.size)
+            pos = bisect.bisect_left(open_caps, need)
+            if pos < len(open_caps):
+                rem = open_caps[pos]
+                b_list = open_buckets[rem]
+                bi = b_list.pop()
+                if not b_list:
+                    del open_buckets[rem]
+                    open_caps.pop(pos)
+                bins[bi].append(piece)
+                new_rem = rem - need
+            else:
+                bi = len(bins)
+                bins.append([piece])
+                new_rem = cap - need
+            if new_rem > 0:
+                b_new = open_buckets.get(new_rem)
+                if b_new is None:
+                    open_buckets[new_rem] = [bi]
+                    bisect.insort(open_caps, new_rem)
+                else:
+                    b_new.append(bi)
+
+    out: list[np.ndarray] = list(full_bins)
+    for parts in bins:
+        if not parts:
+            continue
+        row = np.full(cap, eos_id, dtype=out_dtype)
+        at = 0
+        for p in parts:
+            n = int(p.size)
+            row[at : at + n] = p
+            at += n
+        out.append(row)
+    return out
 
 
 def _sha256_file(path: Path) -> str:
@@ -140,6 +233,7 @@ def pack_arrays(
     shard_tokens: int | None = None,
     write_span_sidecars: bool = False,
     sort_by_span_tier: bool = False,
+    bfd_context: int | None = None,
     answer_id: int | None = None,
     end_id: int | None = None,
 ) -> dict:
@@ -261,8 +355,37 @@ def pack_arrays(
                 continue
             if buf_len > 0:
                 flush_shard()
-            for book_id, sp, meta, is_first in tier_items:
-                _emit_array(book_id, sp, meta, first_chunk=is_first)
+            if bfd_context is not None and int(bfd_context) > 0:
+                tier_spans = [sp for _, sp, _, _ in tier_items]
+                packed_bins = bfd_pack_spans(tier_spans, int(bfd_context), eos_id=int(eos_id))
+                buckets_seen = {str(m.get("bucket") or "") for _, _, m, _ in tier_items}
+                b_meta = (
+                    tier_items[0][2]
+                    if len(buckets_seen) == 1
+                    else {"bucket": "mixed", "family": ""}
+                )
+                for bi, packed in enumerate(packed_bins):
+                    _emit_array(f"bfd-t-{bi:06d}", packed, b_meta, first_chunk=True)
+            else:
+                for book_id, sp, meta, is_first in tier_items:
+                    _emit_array(book_id, sp, meta, first_chunk=is_first)
+    elif bfd_context is not None and int(bfd_context) > 0:
+        all_spans: list[np.ndarray] = []
+        buckets_seen: set[str] = set()
+        first_meta: dict = {}
+        for _, raw_arr, meta in items:
+            arr = np.asarray(raw_arr, dtype=np_dtype).reshape(-1)
+            if arr.size == 0:
+                continue
+            if int(arr[-1]) != int(eos_id):
+                arr = np.concatenate([arr, np.array([eos_id], dtype=np_dtype)])
+            all_spans.extend(_split_eos_spans(arr, int(eos_id)))
+            buckets_seen.add(str(meta.get("bucket") or ""))
+            if not first_meta:
+                first_meta = meta
+        b_meta = first_meta if len(buckets_seen) == 1 else {"bucket": "mixed", "family": ""}
+        for bi, packed in enumerate(bfd_pack_spans(all_spans, int(bfd_context), eos_id=int(eos_id))):
+            _emit_array(f"bfd-{bi:06d}", packed, b_meta, first_chunk=True)
     else:
         for book_id, raw_arr, meta in items:
             arr = np.asarray(raw_arr, dtype=np_dtype).reshape(-1)
@@ -286,6 +409,7 @@ def pack_arrays(
         "total_tokens": int(total_tokens),
         "bucket_tokens": bucket_tokens,
         **({"tier_tokens": tier_totals} if tier_totals else {}),
+        **({"bfd_context": int(bfd_context)} if (bfd_context is not None and int(bfd_context) > 0) else {}),
         "shards": shard_records,
         "books": book_records,
         "sha256": digest_h.hexdigest(),
@@ -817,6 +941,7 @@ class PrefetchedLoader:
         doc_eos_id: int | None = None,
         micro_rows: int | None = None,
         ignore_index: int = -100,
+        static_cu_seqlens_len: int | None = None,
     ):
         self.stream = stream
         self.start_step = int(start_step)
@@ -828,6 +953,9 @@ class PrefetchedLoader:
         self.doc_eos_id = int(doc_eos_id) if doc_eos_id is not None else None
         self.micro_rows = int(micro_rows) if micro_rows is not None and int(micro_rows) > 0 else None
         self.ignore_index = int(ignore_index)
+        self.static_cu_seqlens_len = (
+            int(static_cu_seqlens_len) if static_cu_seqlens_len is not None and int(static_cu_seqlens_len) > 0 else None
+        )
 
     def __iter__(self):
         import torch
@@ -837,26 +965,81 @@ class PrefetchedLoader:
         q: queue.Queue = queue.Queue(maxsize=self.prefetch)
         stop = threading.Event()
         is_cuda = self.device is not None and getattr(self.device, "type", "") == "cuda"
+        ring_size = self.prefetch + 2
+        # Per-key fixed ring of pinned CPU tensors (allocated lazily on first batch; reallocated only on shape/dtype change)
+        ring: dict[str, tuple[tuple[int, ...], np.dtype, list[torch.Tensor]]] = {}
+        # Growable 1-D pinned ring buffers for variable-length cu_seqlens (avoids per-step reallocation)
+        varlen_ring: dict[str, tuple[int, np.dtype, list[torch.Tensor]]] = {}
+        slot_events: list[object | None] = [None] * ring_size
+        max_docs = (self.static_cu_seqlens_len - 1) if self.static_cu_seqlens_len is not None else None
 
-        def _pin(t: torch.Tensor) -> torch.Tensor:
-            return t.pin_memory() if is_cuda else t
+        def _stage(key: str, arr: np.ndarray, slot_idx: int) -> torch.Tensor:
+            src = np.ascontiguousarray(arr)
+            entry = ring.get(key)
+            if entry is None or entry[0] != src.shape or entry[1] != src.dtype:
+                torch_dt = torch.from_numpy(np.empty(0, dtype=src.dtype)).dtype
+                slots = [
+                    torch.empty(src.shape, dtype=torch_dt, pin_memory=True)
+                    if is_cuda
+                    else torch.empty(src.shape, dtype=torch_dt)
+                    for _ in range(ring_size)
+                ]
+                ring[key] = (src.shape, src.dtype, slots)
+            else:
+                slots = entry[2]
+            dst = slots[slot_idx]
+            np.copyto(dst.numpy(), src)
+            return dst
 
-        def _pack_one(x_slice: np.ndarray, eos_id: int):
-            cu_np, max_len, doc_np, pos_np = packing.cu_seqlens_and_positions_np(x_slice, eos_id)
-            return (_pin(torch.from_numpy(cu_np)), max_len, _pin(torch.from_numpy(doc_np)), _pin(torch.from_numpy(pos_np)))
+        def _stage_varlen_1d(key: str, arr: np.ndarray, slot_idx: int) -> torch.Tensor:
+            src = np.ascontiguousarray(arr).reshape(-1)
+            need = int(src.size)
+            entry = varlen_ring.get(key)
+            if entry is None or entry[0] < need or entry[1] != src.dtype:
+                cap = max(256, 1 << (max(1, need) - 1).bit_length())
+                torch_dt = torch.from_numpy(np.empty(0, dtype=src.dtype)).dtype
+                slots = [
+                    torch.empty((cap,), dtype=torch_dt, pin_memory=True)
+                    if is_cuda
+                    else torch.empty((cap,), dtype=torch_dt)
+                    for _ in range(ring_size)
+                ]
+                varlen_ring[key] = (cap, src.dtype, slots)
+            else:
+                slots = entry[2]
+            dst = slots[slot_idx][:need]
+            if need > 0:
+                np.copyto(dst.numpy(), src)
+            return dst
 
-        def _doc_pack(x_np: np.ndarray):
+        def _pack_one(x_slice: np.ndarray, eos_id: int, slot_idx: int, tag: str):
+            cu_np, max_len, doc_np, pos_np = packing.cu_seqlens_and_positions_np(
+                x_slice, eos_id, max_docs=max_docs
+            )
+            if self.static_cu_seqlens_len is None or cu_np.shape[0] != self.static_cu_seqlens_len:
+                cu_t = _stage_varlen_1d(f"cu_var_{tag}", cu_np, slot_idx)
+            else:
+                cu_t = _stage(f"cu_{tag}", cu_np, slot_idx)
+            return (cu_t, max_len, _stage(f"doc_{tag}", doc_np, slot_idx), _stage(f"pos_{tag}", pos_np, slot_idx))
+
+        def _doc_pack(x_np: np.ndarray, slot_idx: int):
             eos_id = self.doc_eos_id
             if eos_id is None:
                 return None
             rows = x_np.shape[0]
             if self.micro_rows is not None and 0 < self.micro_rows < rows and rows % self.micro_rows == 0:
                 n_micro = rows // self.micro_rows
-                return [_pack_one(x_np[j * self.micro_rows : (j + 1) * self.micro_rows], eos_id) for j in range(n_micro)]
-            return _pack_one(x_np, eos_id)
+                return [
+                    _pack_one(x_np[j * self.micro_rows : (j + 1) * self.micro_rows], eos_id, slot_idx, str(j))
+                    for j in range(n_micro)
+                ]
+            return _pack_one(x_np, eos_id, slot_idx, "0")
 
         def _to_dev(t: torch.Tensor) -> torch.Tensor:
-            return t.to(self.device, non_blocking=is_cuda) if self.device is not None else t
+            if is_cuda:
+                return t.to(self.device, non_blocking=True)
+            # On CPU, clone out of the reused ring slot so callers holding multiple batches never see aliasing.
+            return t.to(self.device).clone() if self.device is not None else t.clone()
 
         def _doc_to_dev(dm):
             if dm is None:
@@ -872,11 +1055,19 @@ class PrefetchedLoader:
                 # set_device refuses (it wants an index) and which already means the right card.
                 if is_cuda and self.device is not None and torch.device(self.device).index is not None:
                     torch.cuda.set_device(self.device)
+                slot_idx = 0
                 for batch in self.stream.iter_from(self.start_step):
                     if stop.is_set() or (self.stop_step is not None and batch.step >= self.stop_step):
                         break
+                    cur_slot = slot_idx
+                    slot_idx = (slot_idx + 1) % ring_size
+                    if is_cuda:
+                        ev = slot_events[cur_slot]
+                        if ev is not None:
+                            ev.synchronize()  # type: ignore[union-attr]
+                            slot_events[cur_slot] = None
                     arr = np.asarray(batch.tokens, dtype=np.int64)
-                    dm = _doc_pack(arr[:, :-1])
+                    dm = _doc_pack(arr[:, :-1], cur_slot)
                     if self.loss_mask_fn is not None:
                         x_np = arr[:, :-1]
                         y_np = arr[:, 1:]
@@ -886,20 +1077,20 @@ class PrefetchedLoader:
                             m_np = self.loss_mask_fn(x_np, y_np)
                         y_masked_np = np.where(m_np > 0, y_np, self.ignore_index).astype(np.int64)
                         valid_count = int((m_np > 0).sum())
-                        xt = _pin(torch.from_numpy(np.ascontiguousarray(x_np)))
-                        yt = _pin(torch.from_numpy(np.ascontiguousarray(y_masked_np)))
-                        q.put((batch, (xt, yt, valid_count, dm), None))
+                        xt = _stage("x", x_np, cur_slot)
+                        yt = _stage("y", y_masked_np, cur_slot)
+                        q.put((batch, cur_slot, (xt, yt, valid_count, dm), None))
                     elif self.lmask_fn is not None:
-                        m_np = np.ascontiguousarray(self.lmask_fn(arr), dtype=np.float32)
+                        m_np = np.asarray(self.lmask_fn(arr), dtype=np.float32)
                         valid_count = float(m_np.sum())
-                        t = _pin(torch.from_numpy(arr))
-                        mt = _pin(torch.from_numpy(m_np))
-                        q.put((batch, (t, mt, valid_count, dm), None))
+                        t = _stage("tokens", arr, cur_slot)
+                        mt = _stage("lmask", m_np, cur_slot)
+                        q.put((batch, cur_slot, (t, mt, valid_count, dm), None))
                     else:
-                        t = _pin(torch.from_numpy(arr))
-                        q.put((batch, (t, dm), None))
+                        t = _stage("tokens", arr, cur_slot)
+                        q.put((batch, cur_slot, (t, dm), None))
             except BaseException as exc:
-                q.put((None, None, exc))
+                q.put((None, -1, None, exc))
             finally:
                 q.put(None)
 
@@ -910,27 +1101,42 @@ class PrefetchedLoader:
                 item = q.get()
                 if item is None:
                     break
-                batch, payload, err = item
+                batch, cur_slot, payload, err = item
                 if err is not None:
                     raise err
                 if self.loss_mask_fn is not None:
                     xt, yt, valid_count, dm = payload
-                    if dm is not None:
-                        yield batch, _to_dev(xt), _to_dev(yt), valid_count, _doc_to_dev(dm)
+                    xd, yd, dmd = _to_dev(xt), _to_dev(yt), _doc_to_dev(dm)
+                    if is_cuda:
+                        ev = torch.cuda.Event()
+                        ev.record(torch.cuda.current_stream(self.device))
+                        slot_events[cur_slot] = ev
+                    if dmd is not None:
+                        yield batch, xd, yd, valid_count, dmd
                     else:
-                        yield batch, _to_dev(xt), _to_dev(yt), valid_count
+                        yield batch, xd, yd, valid_count
                 elif self.lmask_fn is not None:
                     tensor, mt, valid_count, dm = payload
-                    if dm is not None:
-                        yield batch, _to_dev(tensor), _to_dev(mt), valid_count, _doc_to_dev(dm)
+                    td, md, dmd = _to_dev(tensor), _to_dev(mt), _doc_to_dev(dm)
+                    if is_cuda:
+                        ev = torch.cuda.Event()
+                        ev.record(torch.cuda.current_stream(self.device))
+                        slot_events[cur_slot] = ev
+                    if dmd is not None:
+                        yield batch, td, md, valid_count, dmd
                     else:
-                        yield batch, _to_dev(tensor), _to_dev(mt), valid_count
+                        yield batch, td, md, valid_count
                 else:
                     tensor, dm = payload
-                    if dm is not None:
-                        yield batch, _to_dev(tensor), _doc_to_dev(dm)
+                    td, dmd = _to_dev(tensor), _doc_to_dev(dm)
+                    if is_cuda:
+                        ev = torch.cuda.Event()
+                        ev.record(torch.cuda.current_stream(self.device))
+                        slot_events[cur_slot] = ev
+                    if dmd is not None:
+                        yield batch, td, dmd
                     else:
-                        yield batch, _to_dev(tensor)
+                        yield batch, td
         finally:
             stop.set()
             while not q.empty():

@@ -73,6 +73,10 @@ class VoyageSpec:
     grad_clip: float = 1.0
     o_cfg: dict[str, Any] = field(default_factory=dict)
     m_cfg: dict[str, Any] = field(default_factory=dict)
+    fp8_backend: str = "auto"
+    muon_ortho: str = "ns5"
+    use_flat_grad_buffer: bool = False
+    cuda_graphs_mode: str = "off"
 
 
 @dataclass
@@ -118,6 +122,8 @@ class VoyageResources:
     lr_fn: Any = None
     empty_f32: Any = None
     one_f32: Any = None
+    grad_buffer: Any = None
+    cuda_graph_runner: Any = None
 
 
 @dataclass
@@ -129,6 +135,7 @@ class StepCursor:
     stretch_applied: bool = False
     qat_enabled: bool = False
     fp8_active: bool = False
+    fp8_recipe: str | None = None
     ema_updates: int = 0
     ema_weights: dict[str, Any] | None = None
     mtp_weight: float = 0.0

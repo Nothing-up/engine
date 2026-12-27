@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 import torch
@@ -156,9 +157,37 @@ def fp8_coverage(model: nn.Module) -> tuple[int, int, float]:
 
 FP8_RECIPE_ENV = "NOTHINGUP_FP8_RECIPE"
 FP8_DEFAULT_RECIPE = "rowwise"
-# torchao.float8's recipes (Float8LinearConfig.from_recipe_name), and MXFP8 (torchao's prototype training config:
-# block-scaled FP8, whose matmul only a card of compute capability 10.0, Blackwell, has; an H100 is 9.0)
-FP8_RECIPES = ("auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8")
+# torchao.float8's recipes (Float8LinearConfig.from_recipe_name), MXFP8 (Blackwell SM 10.0+), and NVFP4
+# (Blackwell SM 10.0+ via torchao.prototype.mx_formats or NVIDIA TransformerEngine NVFP4BlockScaling).
+FP8_RECIPES = ("auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8", "nvfp4")
+FP8_BACKENDS = ("auto", "torchao", "transformer_engine")
+
+
+def _has_transformer_engine() -> bool:
+    """Safely probe whether `transformer_engine.pytorch` is importable."""
+    try:
+        import transformer_engine.pytorch  # type: ignore[import-not-found]  # noqa: F401
+    except Exception:  # noqa: BLE001 - optional CUDA dependency
+        return False
+    return True
+
+
+def _has_torchao_nvfp4() -> bool:
+    """True when the installed `torchao` exposes NVFP4 dynamic training config."""
+    try:
+        from torchao.prototype import mx_formats  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return False
+    return hasattr(mx_formats, "NVFP4DynamicActivationNVFP4WeightConfig") or hasattr(
+        mx_formats, "NVFP4LinearConfig"
+    )
+
+
+def _validate_fp8_backend(backend: str) -> str:
+    b = str(backend or "auto").strip().lower()
+    if b not in FP8_BACKENDS:
+        raise ValueError(f"fp8_backend {b!r}: one of {', '.join(FP8_BACKENDS)}")
+    return b
 
 
 def fp8_recipe(spec_val) -> str | None:
@@ -190,29 +219,54 @@ def rocm_arch(device_index: int = 0) -> str:
         return ""
 
 
-def fp8_unready(recipe: str | None = None) -> str | None:
-    """Why this machine cannot train in FP8, or None when it can: a CUDA card of compute capability 8.9 or more (Ada,
-    Hopper; an A100 is 8.0 and has no FP8 matmul) or AMD CDNA3+ (`gfx942` MI300X; MI250X `gfx90a` reports capability
-    9.0 under HIP but has no FP8 matrix cores), plus `torchao` installed (the `fp8` dependency group). The `mxfp8`
-    recipe needs NVIDIA compute capability 10.0 (Blackwell)."""
+def fp8_unready(recipe: str | None = None, *, backend: str = "auto") -> str | None:
+    """Why this machine cannot train in FP8/NVFP4, or None when it can: a CUDA card of compute capability 8.9 or more
+    (Ada, Hopper; an A100 is 8.0 and has no FP8 matmul) or AMD CDNA3+ (`gfx942` MI300X; MI250X `gfx90a` reports
+    capability 9.0 under HIP but has no FP8 matrix cores), plus `torchao` or `transformer_engine` installed. The
+    `mxfp8` and `nvfp4` recipes need NVIDIA compute capability 10.0 (Blackwell)."""
+    be = _validate_fp8_backend(backend)
     if not torch.cuda.is_available():
         return "no CUDA card"
     if is_rocm():
-        if recipe == "mxfp8":
-            return "AMD ROCm does not support NVIDIA Blackwell MXFP8"
+        if recipe in ("mxfp8", "nvfp4"):
+            return f"AMD ROCm does not support NVIDIA Blackwell {recipe.upper()}"
+        if be == "transformer_engine":
+            return "AMD ROCm does not support NVIDIA TransformerEngine"
         arch = rocm_arch().split(":", 1)[0].strip().lower()
         if not arch.startswith(("gfx94", "gfx95")):
             return f"AMD ROCm card ({arch or 'CDNA2 / MI250X'}) has no FP8 matmul; train in bf16"
     else:
         cc = torch.cuda.get_device_capability()
-        need = (10, 0) if recipe == "mxfp8" else (8, 9)
+        need = (10, 0) if recipe in ("mxfp8", "nvfp4") else (8, 9)
         if cc < need:
-            return f"the card is compute capability {cc[0]}.{cc[1]}; {'MXFP8' if recipe == 'mxfp8' else 'FP8'} needs {need[0]}.{need[1]} or more"
+            label = recipe.upper() if recipe in ("mxfp8", "nvfp4") else "FP8"
+            return f"the card is compute capability {cc[0]}.{cc[1]}; {label} needs {need[0]}.{need[1]} or more"
+
+    if be == "transformer_engine":
+        if not _has_transformer_engine():
+            return "transformer_engine is not installed: `uv sync --group cuda --group cuda-pinnacle`"
+        return None
+    if be == "torchao":
+        try:
+            import torchao.float8  # type: ignore[import-not-found]  # noqa: F401
+        except ImportError as e:
+            return f"torchao is not installed ({e}): `uv sync --group torch --group fp8`"
+        if recipe == "nvfp4" and not _has_torchao_nvfp4():
+            return "this torchao has no NVFP4 training config (NVFP4DynamicActivationNVFP4WeightConfig / NVFP4LinearConfig)"
+        return None
+
+    # backend == "auto"
+    if recipe == "nvfp4":
+        if _has_torchao_nvfp4() or _has_transformer_engine():
+            return None
+        return "NVFP4 requires torchao with NVFP4 support or transformer_engine (`uv sync --group cuda-pinnacle`)"
     try:
         import torchao.float8  # type: ignore[import-not-found]  # noqa: F401
+        return None
     except ImportError as e:
+        if _has_transformer_engine():
+            return None
         return f"torchao is not installed ({e}): `uv sync --group torch --group fp8`"
-    return None
 
 
 def fp8_config(recipe: str | None):
@@ -244,16 +298,118 @@ def _enable_mxfp8(model: nn.Module) -> None:
     quantize_(model, config=cfg, filter_fn=fp8_eligible)
 
 
-def enable_fp8(model: nn.Module, recipe: str | None = None) -> tuple[int, int, float]:
-    """Convert the eligible linears to `torchao` FP8 training under `recipe` (`fp8_recipe`; None is the default,
-    row-wise); returns `fp8_coverage`. Raises RuntimeError (with `fp8_unready`'s reason) rather than training on in
-    bf16: until 26 November it returned False and the voyage sailed on unconverted, since torchao was never installed
-    on a box."""
+def _enable_nvfp4(model: nn.Module) -> None:
+    """Dense NVFP4 training via torchao.prototype.mx_formats (Blackwell SM 10.0+)."""
+    try:
+        from torchao.prototype import mx_formats  # type: ignore[import-not-found]
+        from torchao.quantization import quantize_  # type: ignore[import-not-found]
+    except ImportError as e:
+        raise RuntimeError(f"optim.fp8: this torchao has no NVFP4 training ({e})") from e
+    cfg_cls = getattr(mx_formats, "NVFP4DynamicActivationNVFP4WeightConfig", None) or getattr(
+        mx_formats, "NVFP4LinearConfig", None
+    )
+    if cfg_cls is None:
+        raise RuntimeError(
+            "optim.fp8: this torchao lacks NVFP4DynamicActivationNVFP4WeightConfig and NVFP4LinearConfig"
+        )
+    quantize_(model, config=cfg_cls(), filter_fn=fp8_eligible)
+
+
+def _te_fp8_recipe(recipe: str | None):
+    """Build the matching NVIDIA TransformerEngine recipe object."""
+    from transformer_engine.common import recipe as te_recipe  # type: ignore[import-not-found]
+
+    name = recipe or FP8_DEFAULT_RECIPE
+    if name == "nvfp4" and hasattr(te_recipe, "NVFP4BlockScaling"):
+        return te_recipe.NVFP4BlockScaling()
+    if name == "mxfp8" and hasattr(te_recipe, "MXFP8BlockScaling"):
+        return te_recipe.MXFP8BlockScaling()
+    if name == "rowwise" and hasattr(te_recipe, "Float8CurrentScaling"):
+        return te_recipe.Float8CurrentScaling()
+    return te_recipe.DelayedScaling()
+
+
+def _use_te_backend(recipe: str | None, backend: str) -> bool:
+    be = _validate_fp8_backend(backend)
+    if be == "transformer_engine":
+        return True
+    if be == "torchao":
+        return False
+    if recipe == "nvfp4":
+        return (not _has_torchao_nvfp4()) and _has_transformer_engine()
+    try:
+        import torchao.float8  # type: ignore[import-not-found]  # noqa: F401
+        return False
+    except ImportError:
+        return _has_transformer_engine()
+
+
+def _enable_te_fp8(model: nn.Module) -> None:
+    """Replace eligible `nn.Linear` modules inside `layers.*` with `transformer_engine.pytorch.Linear`,
+    preserving exact `weight`/`bias` `nn.Parameter` instances."""
+    try:
+        import transformer_engine.pytorch as te  # type: ignore[import-not-found]
+    except ImportError as e:
+        raise RuntimeError(f"optim.fp8: transformer_engine is not installed ({e})") from e
+    for name, parent in list(model.named_modules()):
+        if not (name == "layers" or name.startswith("layers.")):
+            continue
+        for child_name, child in list(parent.named_children()):
+            fqn = f"{name}.{child_name}" if name else child_name
+            if not fp8_eligible(child, fqn):
+                continue
+            te_lin = te.Linear(
+                child.in_features,
+                child.out_features,
+                bias=(child.bias is not None),
+                params_dtype=child.weight.dtype,
+                device=child.weight.device,
+            )
+            te_lin.weight = child.weight
+            if child.bias is not None:
+                te_lin.bias = child.bias
+            te_lin._nothingup_te_fp8 = True  # type: ignore[attr-defined]
+            setattr(parent, child_name, te_lin)
+
+
+def fp8_autocast_context(recipe: str | None = None, backend: str = "auto"):
+    """Return `te.fp8_autocast(...)` when TransformerEngine is active, else `contextlib.nullcontext()`."""
+    if recipe is None or not torch.cuda.is_available():
+        return contextlib.nullcontext()
+    try:
+        be = _validate_fp8_backend(backend)
+    except ValueError:
+        return contextlib.nullcontext()
+    if be == "torchao":
+        return contextlib.nullcontext()
+    if not _use_te_backend(recipe, be) or not _has_transformer_engine():
+        return contextlib.nullcontext()
+    try:
+        import transformer_engine.pytorch as te  # type: ignore[import-not-found]
+
+        return te.fp8_autocast(enabled=True, fp8_recipe=_te_fp8_recipe(recipe))
+    except Exception:  # noqa: BLE001 - safe fallback when TE lacks requested recipe
+        return contextlib.nullcontext()
+
+
+def enable_fp8(model: nn.Module, recipe: str | None = None, *, backend: str = "auto") -> tuple[int, int, float]:
+    """Convert eligible linears to FP8/NVFP4 training via `torchao` or `transformer_engine`.
+
+    Returns `fp8_coverage(model)`. Raises RuntimeError (with `fp8_unready`'s reason) rather than
+    training on silently in bf16.
+    """
+    be = _validate_fp8_backend(backend)
     recipe = recipe or fp8_recipe(True)
-    why = fp8_unready(recipe)
+    why = fp8_unready(recipe, backend=be)
     if why:
         raise RuntimeError(f"optim.fp8: {why}")
     cover = fp8_coverage(model)
+    if _use_te_backend(recipe, be):
+        _enable_te_fp8(model)
+        return cover
+    if recipe == "nvfp4":
+        _enable_nvfp4(model)
+        return cover
     if recipe == "mxfp8":
         _enable_mxfp8(model)
         return cover
@@ -264,9 +420,17 @@ def enable_fp8(model: nn.Module, recipe: str | None = None) -> tuple[int, int, f
 
 
 def disable_fp8(model: nn.Module) -> int:
-    """Revert any `Float8Linear` / `MXLinear` modules inside `layers.*` back to plain `nn.Linear` for
-    clean BF16 WSD cooldown stages, preserving the exact `nn.Parameter` instances (`weight`, `bias`) so
-    optimizer `params` / `master` / ZeRO-1 references remain valid without re-binding."""
+    """Revert any `Float8Linear`, `MXLinear`, or `te.Linear` modules inside `layers.*` back to plain
+    `nn.Linear` for clean BF16 WSD cooldown stages, preserving the exact `nn.Parameter` instances
+    (`weight`, `bias`) so optimizer `params` / `master` / ZeRO-1 references remain valid without re-binding."""
+    te_linear_cls: type[nn.Module] | None = None
+    try:
+        import transformer_engine.pytorch as te  # type: ignore[import-not-found]
+
+        te_linear_cls = getattr(te, "Linear", None)
+    except Exception:  # noqa: BLE001 - TE is optional
+        te_linear_cls = None
+
     restored = 0
     for name, parent in list(model.named_modules()):
         if not (name == "layers" or name.startswith("layers.")):
@@ -275,18 +439,24 @@ def disable_fp8(model: nn.Module) -> int:
             fqn = f"{name}.{child_name}" if name else child_name
             if not fqn.startswith("layers."):
                 continue
-            if type(child) is nn.Linear or not isinstance(child, nn.Linear):
-                continue
-            plain = nn.Linear(
-                child.in_features,
-                child.out_features,
-                bias=(child.bias is not None),
-                device=child.weight.device,
-                dtype=child.weight.dtype,
+            is_te = bool(
+                getattr(child, "_nothingup_te_fp8", False)
+                or (te_linear_cls is not None and isinstance(child, te_linear_cls))
             )
-            plain.weight = child.weight
-            if child.bias is not None:
-                plain.bias = child.bias
+            if not is_te and (type(child) is nn.Linear or not isinstance(child, nn.Linear)):
+                continue
+            w = child.weight
+            b = getattr(child, "bias", None)
+            plain = nn.Linear(
+                int(child.in_features),
+                int(child.out_features),
+                bias=(b is not None),
+                device=w.device,
+                dtype=w.dtype,
+            )
+            plain.weight = w
+            if b is not None:
+                plain.bias = b
             setattr(parent, child_name, plain)
             restored += 1
     return restored
@@ -297,28 +467,30 @@ def select_fp8_recipe(
     *,
     requested: str | bool = "auto",
     width: int = 1024,
+    backend: str = "auto",
     log=None,
 ) -> str:
-    """Auto-select `mxfp8` vs. `rowwise` on consumer Blackwell `SM 12.0` (`cc == (12, 0)`) (Phase 6.2).
+    """Auto-select `nvfp4` / `mxfp8` / `rowwise` on Blackwell GPUs (`cc >= (10, 0)`).
 
     Consumer `SM 12.0` (RTX 5090) uses different block-scaled MMA instructions than datacenter `SM 10.0`.
-    When `requested` is `"auto"` (or `"mxfp8"` on `SM 12.0`), benchmarks 5 micro-steps of `mxfp8` vs.
-    `rowwise` inside a `layers.0` ModuleDict wrapper (so `fp8_eligible` converts the layer!), checks
-    gradient finiteness, and falls back to `"rowwise"` if `mxfp8` is unsupported or slower.
+    When `requested` is `"auto"` (or `"mxfp8"` / `"nvfp4"` on `SM 12.0`), benchmarks 5 micro-steps of each
+    candidate inside a `layers.0` ModuleDict wrapper (so `fp8_eligible` converts the layer!), checks
+    gradient finiteness, and falls back to `"rowwise"` if a candidate is unsupported or slower.
     Under distributed training, only Rank 0 benchmarks and broadcasts the chosen recipe to all ranks.
     """
     import time
 
+    be = _validate_fp8_backend(backend)
     req = "auto" if requested == "auto" else fp8_recipe(requested)
-    if req not in ("auto", "mxfp8"):
+    if req not in ("auto", "mxfp8", "nvfp4"):
         return req or FP8_DEFAULT_RECIPE
     if not torch.cuda.is_available():
         return "rowwise"
     cc = torch.cuda.get_device_capability()
     if cc < (10, 0):
         return "rowwise"
-    if req == "mxfp8" and cc != (12, 0):
-        return "mxfp8"
+    if req in ("mxfp8", "nvfp4") and cc != (12, 0):
+        return req
 
     dist_mod = getattr(torch, "distributed", None)
     is_dist = bool(dist_mod is not None and dist_mod.is_available() and dist_mod.is_initialized())
@@ -330,21 +502,22 @@ def select_fp8_recipe(
             w = max(16, (int(width) // 16) * 16)
             layers_list = nn.ModuleList([nn.Linear(w, w, bias=False, device=dev, dtype=torch.bfloat16)])
             wrapper = nn.ModuleDict({"layers": layers_list})
-            n_fp8, _, _ = enable_fp8(wrapper, recipe=recipe_name)
+            n_fp8, _, _ = enable_fp8(wrapper, recipe=recipe_name, backend=be)
             if n_fp8 != 1:
                 raise RuntimeError(f"select_fp8_recipe: expected 1 converted linear under {recipe_name}, got {n_fp8}")
             lin = layers_list[0]
-            assert isinstance(lin, nn.Linear)
             x = torch.randn(2, 2048, w, device=dev, dtype=torch.bfloat16, requires_grad=True)
             for _ in range(2):
-                y = lin(x)
+                with fp8_autocast_context(recipe_name, be):
+                    y = lin(x)
                 y.float().pow(2).mean().backward()
                 wrapper.zero_grad(set_to_none=True)
                 x.grad = None
             torch.cuda.synchronize(dev)
             t0 = time.perf_counter()
             for _ in range(5):
-                y = lin(x)
+                with fp8_autocast_context(recipe_name, be):
+                    y = lin(x)
                 loss = y.float().pow(2).mean()
                 loss.backward()
                 if not torch.isfinite(loss) or (lin.weight.grad is not None and not torch.isfinite(lin.weight.grad).all()):
@@ -353,20 +526,27 @@ def select_fp8_recipe(
                 x.grad = None
             torch.cuda.synchronize(dev)
             return time.perf_counter() - t0
-        except Exception:  # noqa: BLE001 - unsupported kernel on this SM/torchao build
+        except Exception:  # noqa: BLE001 - unsupported kernel on this SM/backend build
             return None
 
     chosen = "rowwise"
-    t_row: float | None = None
-    t_mx: float | None = None
+    timings: dict[str, float | None] = {}
     if is_main:
-        t_row = _bench("rowwise")
-        t_mx = _bench("mxfp8")
-        chosen = "mxfp8" if (t_mx is not None and (t_row is None or t_mx < t_row)) else "rowwise"
+        candidates = ["rowwise", "mxfp8"]
+        if req == "nvfp4":
+            candidates.append("nvfp4")
+        best_t: float | None = None
+        for cand in candidates:
+            t_cand = _bench(cand)
+            timings[cand] = t_cand
+            if t_cand is not None and (best_t is None or t_cand < best_t):
+                best_t = t_cand
+                chosen = cand
     if is_dist and dist_mod is not None:
         box_obj = [chosen]
         dist_mod.broadcast_object_list(box_obj, src=0)
         chosen = str(box_obj[0])
     if log is not None and is_main:
-        log(f"quant_train: SM {cc[0]}.{cc[1]} FP8 auto-select chose {chosen!r} (mxfp8={t_mx}, rowwise={t_row})")
+        summary = ", ".join(f"{k}={v}" for k, v in timings.items())
+        log(f"quant_train: SM {cc[0]}.{cc[1]} FP8 auto-select ({be}) chose {chosen!r} ({summary})")
     return chosen

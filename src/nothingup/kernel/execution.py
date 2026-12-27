@@ -33,6 +33,9 @@ KERNEL_SLOTS: tuple[str, ...] = (
     "delta_rule",
     "causal_conv",
     "linear_quant",
+    "fused_norm",
+    "fused_adamw",
+    "muon_ortho",
 )
 
 
@@ -209,6 +212,57 @@ def _has_fla_delta_rule() -> bool:
         return False
 
 
+def _has_cuda_causal_conv1d() -> bool:
+    if not _has_cuda():
+        return False
+    try:
+        from causal_conv1d import causal_conv1d_fn  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_triton_cuda() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        import triton  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_liger_rmsnorm() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from liger_kernel.transformers.functional import liger_rms_norm  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_nvfp4() -> bool:
+    try:
+        from nothingup.kernel import quant_train
+
+        return quant_train.fp8_unready("nvfp4") is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_te_fp8() -> bool:
+    try:
+        from nothingup.kernel import quant_train
+
+        return quant_train.fp8_unready("rowwise", backend="transformer_engine") is None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _has_mxfp8() -> bool:
     try:
         from nothingup.kernel import quant_train
@@ -254,16 +308,38 @@ def build_default_registry() -> KernelRegistry:
         RegisteredKernel("delta_rule_torch", "delta_rule", lambda: True, is_eager_fallback=True)
     )
 
-    # causal_conv: fused_eos_conv1d -> eager_conv1d
+    # causal_conv: cuda_causal_conv1d -> triton_eos_conv1d -> fused_eos_conv1d -> eager_conv1d
+    reg.register(RegisteredKernel("cuda_causal_conv1d", "causal_conv", _has_cuda_causal_conv1d))
+    reg.register(RegisteredKernel("triton_eos_conv1d", "causal_conv", _has_triton_cuda))
     reg.register(RegisteredKernel("fused_eos_conv1d", "causal_conv", lambda: True))
     reg.register(
         RegisteredKernel("eager_conv1d", "causal_conv", lambda: True, is_eager_fallback=True)
     )
 
-    # linear_quant: mxfp8 -> fp8_rowwise -> bf16
+    # linear_quant: nvfp4 -> te_fp8 -> mxfp8 -> fp8_rowwise -> bf16
+    reg.register(RegisteredKernel("nvfp4", "linear_quant", _has_nvfp4))
+    reg.register(RegisteredKernel("te_fp8", "linear_quant", _has_te_fp8))
     reg.register(RegisteredKernel("mxfp8", "linear_quant", _has_mxfp8))
     reg.register(RegisteredKernel("fp8_rowwise", "linear_quant", _has_fp8_rowwise))
     reg.register(RegisteredKernel("bf16", "linear_quant", lambda: True, is_eager_fallback=True))
+
+    # fused_norm: liger_rmsnorm -> native_rmsnorm
+    reg.register(RegisteredKernel("liger_rmsnorm", "fused_norm", _has_liger_rmsnorm))
+    reg.register(
+        RegisteredKernel("native_rmsnorm", "fused_norm", lambda: True, is_eager_fallback=True)
+    )
+
+    # fused_adamw: triton_adamw -> foreach_adamw
+    reg.register(RegisteredKernel("triton_adamw", "fused_adamw", _has_triton_cuda))
+    reg.register(
+        RegisteredKernel("foreach_adamw", "fused_adamw", lambda: True, is_eager_fallback=True)
+    )
+
+    # muon_ortho: triton_sym_ns -> batched_ns
+    reg.register(RegisteredKernel("triton_sym_ns", "muon_ortho", _has_triton_cuda))
+    reg.register(
+        RegisteredKernel("batched_ns", "muon_ortho", lambda: True, is_eager_fallback=True)
+    )
 
     return reg
 
@@ -283,6 +359,15 @@ class ExecutionProfile:
     defer_generative_evals: bool
     tensor_core_align: int | None
     selected_kernels: dict[str, str] = field(default_factory=dict)
+    compile_mode: Literal["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"] = "default"
+    compile_step: bool = False
+    cuda_graphs: Literal["off", "auto", "step"] = "off"
+    fused_optimizer: Literal["auto", "triton", "foreach", "eager"] = "auto"
+    muon_ortho: Literal["ns5", "polar_express"] = "ns5"
+    fused_projections: bool = False
+    grad_buffer: Literal["auto", "flat", "dict"] = "auto"
+    selective_ckpt: Literal["off", "cheap_ops", "full"] = "off"
+    fp8_backend: Literal["auto", "torchao", "transformer_engine"] = "auto"
 
     def to_machine_artifact(self) -> dict[str, Any]:
         return {
@@ -292,8 +377,39 @@ class ExecutionProfile:
             "ema_device": self.ema_device,
             "defer_generative_evals": self.defer_generative_evals,
             **({"tensor_core_align": self.tensor_core_align} if self.tensor_core_align is not None else {}),
+            "compile_mode": self.compile_mode,
+            "compile_step": self.compile_step,
+            "cuda_graphs": self.cuda_graphs,
+            "fused_optimizer": self.fused_optimizer,
+            "muon_ortho": self.muon_ortho,
+            "fused_projections": self.fused_projections,
+            "grad_buffer": self.grad_buffer,
+            "selective_ckpt": self.selective_ckpt,
+            "fp8_backend": self.fp8_backend,
             "kernels": dict(self.selected_kernels),
         }
+
+
+def _env_choice(name: str, allowed: tuple[str, ...]) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in allowed:
+        return val
+    return None
+
+
+def _env_bool(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
 
 
 def resolve_execution_profile(
@@ -326,12 +442,26 @@ def resolve_execution_profile(
     # 2. Distributed strategy (env override > explicit execution > legacy optim.zero1 > auto on CUDA)
     env_dist = (os.environ.get("NOTHINGUP_DIST_STRATEGY") or "").strip().lower()
     raw_dist = ex.get("dist_strategy", "auto" if (has_exec or on_cuda) else None)
+    env_auto_ddp = (os.environ.get("NOTHINGUP_AUTO_DDP_MAX_PARAMS") or "").strip()
+    auto_ddp_max = 0
+    if env_auto_ddp:
+        try:
+            auto_ddp_max = int(env_auto_ddp)
+        except ValueError:
+            from nothingup.kernel.spec import UnsupportedSpec
+
+            raise UnsupportedSpec(
+                f"NOTHINGUP_AUTO_DDP_MAX_PARAMS={env_auto_ddp!r}: a whole number of parameters"
+            ) from None
     if env_dist in ("ddp", "zero1"):
         dist_strategy: Literal["ddp", "zero1"] = env_dist  # type: ignore[assignment]
     elif raw_dist in ("ddp", "zero1"):
         dist_strategy = raw_dist  # type: ignore[assignment]
     elif raw_dist == "auto":
-        dist_strategy = "zero1" if world_size > 1 else "ddp"
+        if world_size > 1 and auto_ddp_max > 0 and 0 < total_params <= auto_ddp_max:
+            dist_strategy = "ddp"
+        else:
+            dist_strategy = "zero1" if world_size > 1 else "ddp"
     elif o.get("zero1"):
         dist_strategy = "zero1"
     else:
@@ -386,6 +516,54 @@ def resolve_execution_profile(
     align_raw = ex.get("tensor_core_align")
     tensor_core_align = int(align_raw) if align_raw is not None else None
 
+    # 8. Hargrave 400M Pinnacle execution switches (env override > execution spec > safe defaults)
+    _compile_modes = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
+    compile_mode: Literal["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"] = (
+        _env_choice("NOTHINGUP_TORCH_COMPILE_MODE", _compile_modes)  # type: ignore[assignment]
+        or (ex["compile_mode"] if ex.get("compile_mode") in _compile_modes else "default")
+    )
+    env_cstep = _env_bool("NOTHINGUP_TORCH_COMPILE_STEP")
+    compile_step = env_cstep if env_cstep is not None else bool(ex.get("compile_step", False))
+
+    _cg_modes = ("off", "auto", "step")
+    cuda_graphs: Literal["off", "auto", "step"] = (
+        _env_choice("NOTHINGUP_CUDA_GRAPHS", _cg_modes)  # type: ignore[assignment]
+        or (ex["cuda_graphs"] if ex.get("cuda_graphs") in _cg_modes else "off")
+    )
+
+    _opt_modes = ("auto", "triton", "foreach", "eager")
+    fused_optimizer: Literal["auto", "triton", "foreach", "eager"] = (
+        _env_choice("NOTHINGUP_FUSED_OPTIM", _opt_modes)  # type: ignore[assignment]
+        or (ex["fused_optimizer"] if ex.get("fused_optimizer") in _opt_modes else "auto")
+    )
+
+    _muon_modes = ("ns5", "polar_express")
+    muon_ortho: Literal["ns5", "polar_express"] = (
+        _env_choice("NOTHINGUP_MUON_ORTHO", _muon_modes)  # type: ignore[assignment]
+        or (ex["muon_ortho"] if ex.get("muon_ortho") in _muon_modes else "ns5")
+    )
+
+    env_fproj = _env_bool("NOTHINGUP_FUSED_PROJ")
+    fused_projections = env_fproj if env_fproj is not None else bool(ex.get("fused_projections", False))
+
+    _gb_modes = ("auto", "flat", "dict")
+    grad_buffer: Literal["auto", "flat", "dict"] = (
+        _env_choice("NOTHINGUP_GRAD_BUFFER", _gb_modes)  # type: ignore[assignment]
+        or (ex["grad_buffer"] if ex.get("grad_buffer") in _gb_modes else "auto")
+    )
+
+    _ckpt_modes = ("off", "cheap_ops", "full")
+    selective_ckpt: Literal["off", "cheap_ops", "full"] = (
+        _env_choice("NOTHINGUP_SELECTIVE_CKPT", _ckpt_modes)  # type: ignore[assignment]
+        or (ex["selective_ckpt"] if ex.get("selective_ckpt") in _ckpt_modes else "off")
+    )
+
+    _fp8_backends = ("auto", "torchao", "transformer_engine")
+    fp8_backend: Literal["auto", "torchao", "transformer_engine"] = (
+        _env_choice("NOTHINGUP_FP8_BACKEND", _fp8_backends)  # type: ignore[assignment]
+        or (ex["fp8_backend"] if ex.get("fp8_backend") in _fp8_backends else "auto")
+    )
+
     reg = registry or DEFAULT_REGISTRY
     selected = reg.resolve_all(policy=kernels_policy)
 
@@ -398,18 +576,35 @@ def resolve_execution_profile(
         defer_generative_evals=defer_generative_evals,
         tensor_core_align=tensor_core_align,
         selected_kernels=selected,
+        compile_mode=compile_mode,
+        compile_step=compile_step,
+        cuda_graphs=cuda_graphs,
+        fused_optimizer=fused_optimizer,
+        muon_ortho=muon_ortho,
+        fused_projections=fused_projections,
+        grad_buffer=grad_buffer,
+        selective_ckpt=selective_ckpt,
+        fp8_backend=fp8_backend,
     )
 
 
-_ACTIVE_PROFILE: contextvars.ContextVar[ExecutionProfile | None] = contextvars.ContextVar(
+_PROFILE_UNSET: Any = object()
+_ACTIVE_PROFILE: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "thorp_active_execution_profile",
-    default=None,
+    default=_PROFILE_UNSET,
 )
+# Process-level fallback so PyTorch C++ autograd worker threads (e.g. during
+# activation-checkpointing backward recomputation) observe the same active
+# ExecutionProfile as the forward thread.
+_PROCESS_PROFILE: ExecutionProfile | None = None
 
 
 def get_active_profile() -> ExecutionProfile | None:
-    """Return the currently bound `ExecutionProfile` for this thread/context, if any."""
-    return _ACTIVE_PROFILE.get()
+    """Return the currently bound `ExecutionProfile` for this thread/context (or active process profile)."""
+    val = _ACTIVE_PROFILE.get()
+    if val is not _PROFILE_UNSET:
+        return val
+    return _PROCESS_PROFILE
 
 
 @contextlib.contextmanager
@@ -417,11 +612,15 @@ def activate_profile(profile: ExecutionProfile | None) -> Iterator[ExecutionProf
     """Bind `profile` as the active runtime `ExecutionProfile` so `distributed`, `liger`,
     `packing`, and `gpt_torch_ext` honor `execution:` settings without requiring `NOTHINGUP_*` env flags.
     """
+    global _PROCESS_PROFILE
+    prev_proc = _PROCESS_PROFILE
+    _PROCESS_PROFILE = profile
     token = _ACTIVE_PROFILE.set(profile)
     try:
         yield profile
     finally:
         _ACTIVE_PROFILE.reset(token)
+        _PROCESS_PROFILE = prev_proc
 
 
 def check_tensor_core_alignment(model: Any, align: int | None) -> list[str]:

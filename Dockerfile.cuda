@@ -48,6 +48,20 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --group cuda --group cloud --no-install-project --frozen \
     && sha256sum /root/thorp/uv.lock | awk '{print $1}' > /root/thorp/.venv/.baked-uv-lock.sha256
 
+# Optional pinnacle CUDA kernels (opt-in so default CI builds stay fast and resilient to PyPI wheel churn):
+#   docker build -f Dockerfile.cuda --build-arg INSTALL_FLASH_ATTN=1 --build-arg INSTALL_CAUSAL_CONV1D=1 ...
+# For CUDA 12.8 / PyTorch 2.x prebuilt wheels when available, prefer the official GitHub releases:
+#   - flash-attn:    https://github.com/Dao-AILab/flash-attention/releases (cu128 / cxx11abi wheels)
+#   - causal-conv1d: https://github.com/Dao-AILab/causal-conv1d/releases (cu128 / cxx11abi wheels)
+ARG INSTALL_FLASH_ATTN=0
+ARG INSTALL_CAUSAL_CONV1D=0
+RUN if [ "$INSTALL_FLASH_ATTN" = "1" ]; then \
+        uv pip install --no-build-isolation --python /root/thorp/.venv/bin/python flash-attn; \
+    fi \
+    && if [ "$INSTALL_CAUSAL_CONV1D" = "1" ]; then \
+        uv pip install --no-build-isolation --python /root/thorp/.venv/bin/python causal-conv1d; \
+    fi
+
 # Ensure charter runtime directories exist out of the box.
 # /root is opened for reading because Singularity on NCI Gadi runs the image as an ordinary user, who must reach the
 # virtualenv; the second half loads torch as such a user, so an image Gadi could not run fails here, before it is published.

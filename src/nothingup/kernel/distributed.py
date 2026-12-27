@@ -429,31 +429,20 @@ def dist_strategy(spec: dict | None = None) -> str:
     return "ddp"
 
 
-def _ns5_zero1(X: torch.Tensor, steps: int = 5, use_bf16: bool = False) -> torch.Tensor:
-    """5-step Newton-Schulz orthogonalization matching `train_torch.Muon._ns5` / `_ns5_batched`."""
-    a, b, c = (3.4445, -4.7750, 2.0315)
-    orig_ndim = X.ndim
-    X = X.to(torch.bfloat16 if (use_bf16 and X.is_cuda) else torch.float32)
-    if orig_ndim == 2:
-        trans = X.shape[-2] > X.shape[-1]
-        if trans:
-            X = X.T
-        X = X / (X.norm() + 1e-7)
-        for _ in range(steps):
-            A = X @ X.T
-            B = b * A + c * (A @ A)
-            X = a * X + B @ X
-        return X.T if trans else X
-    trans = X.shape[-2] > X.shape[-1]
-    if trans:
-        X = X.transpose(-2, -1)
-    norms = X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7
-    X = X / norms
-    for _ in range(steps):
-        A = X @ X.transpose(-2, -1)
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
-    return X.transpose(-2, -1) if trans else X
+def _ns5_zero1(
+    X: torch.Tensor,
+    steps: int = 5,
+    use_bf16: bool = False,
+    *,
+    method: str = "ns5",
+    use_sym_xxt: bool = True,
+) -> torch.Tensor:
+    """Newton-Schulz / Polar Express orthogonalization matching `step_torch.Muon`."""
+    from nothingup.kernel import triton_kernels
+
+    return triton_kernels.muon_orthogonalize(
+        X, steps=steps, use_bf16=use_bf16, method=method, use_sym_xxt=use_sym_xxt
+    )
 
 
 class Zero1ShardedOptimizer:
@@ -486,6 +475,8 @@ class Zero1ShardedOptimizer:
         muon_rms_match: bool = False,
         muon_decoupled_wd: bool = False,
         comm_dtype: torch.dtype | None = None,
+        muon_ortho: str = "ns5",
+        fused_optimizer: str = "auto",
     ):
         self.params = dict(params)
         self.ctx = ctx
@@ -503,6 +494,8 @@ class Zero1ShardedOptimizer:
         self.muon_rms_match = bool(muon_rms_match)
         self.muon_decoupled_wd = bool(muon_decoupled_wd)
         self.comm_dtype = comm_dtype
+        self.muon_ortho = str(muon_ortho or "ns5").strip().lower()
+        self.fused_optimizer = str(fused_optimizer or "auto").strip().lower()
         self.step_count = 0
         self.muon_step_count = 0
 
@@ -971,31 +964,38 @@ class Zero1ShardedOptimizer:
 
         self.step_count += 1
         if adam_owned:
-            # Group by (effective_lr, device, dtype) for vectorized _foreach_* AdamW (10x fewer kernel launches)
-            groups: dict[tuple[float, torch.device, torch.dtype], list[str]] = {}
-            for k in adam_owned:
-                klr = use_lr * float(lr_scales.get(k, 1.0)) if lr_scales else use_lr
-                p = self.master[k]
-                groups.setdefault((klr, p.device, p.dtype), []).append(k)
-            for (klr, _, _), ks in groups.items():
-                ps = [self.master[k] for k in ks]
-                gs = [owned_grads[k] for k in ks]
-                ms = [self.m[k] for k in ks]
-                vs = [self.v[k] for k in ks]
-                if wd:
-                    torch._foreach_mul_(ps, 1.0 - klr * wd)
-                torch._foreach_mul_(ms, b1)
-                torch._foreach_add_(ms, gs, alpha=1.0 - b1)
-                torch._foreach_mul_(vs, b2)
-                torch._foreach_addcmul_(vs, gs, gs, value=1.0 - b2)
-                denom = torch._foreach_sqrt(vs)
-                torch._foreach_add_(denom, eps)
-                step_t = torch._foreach_div(ms, denom)
-                torch._foreach_add_(ps, step_t, alpha=-klr)
+            if self.fused_optimizer != "eager":
+                from nothingup.kernel import triton_kernels
+
+                triton_kernels.fused_adamw_step(
+                    [self.master[k] for k in adam_owned],
+                    [owned_grads[k] for k in adam_owned],
+                    [self.m[k] for k in adam_owned],
+                    [self.v[k] for k in adam_owned],
+                    lr=use_lr,
+                    beta1=b1,
+                    beta2=b2,
+                    weight_decay=wd,
+                    eps=eps,
+                    lr_scales=[float(lr_scales.get(k, 1.0)) for k in adam_owned] if lr_scales else None,
+                    seed=self.step_count,
+                    use_triton=(self.fused_optimizer in ("auto", "triton")),
+                )
+            else:
+                for k in adam_owned:
+                    klr = use_lr * float(lr_scales.get(k, 1.0)) if lr_scales else use_lr
+                    p, g, m_t, v_t = self.master[k], owned_grads[k], self.m[k], self.v[k]
+                    if wd:
+                        p.mul_(1.0 - klr * wd)
+                    m_t.mul_(b1).add_(g, alpha=1.0 - b1)
+                    v_t.mul_(b2).addcmul_(g, g, value=1.0 - b2)
+                    p.sub_(klr * m_t / (v_t.sqrt() + eps))
 
         if self.muon_keys:
             self.muon_step_count += 1
         if muon_owned:
+            from nothingup.kernel import triton_kernels
+
             mu, mwd = self.muon_momentum, self.muon_weight_decay
             by_shape: dict[tuple[int, int, int], list[tuple[str, torch.Tensor]]] = {}
             for k in muon_owned:
@@ -1009,13 +1009,31 @@ class Zero1ShardedOptimizer:
             for (rows, cols, splits), items in by_shape.items():
                 if splits > 1:
                     raw = [s for _, u in items for s in u.chunk(splits, dim=0)]
-                    stacked = _ns5_zero1(torch.stack(raw, dim=0), steps=self.muon_ns_steps, use_bf16=use_bf16)
+                    stacked = triton_kernels.muon_orthogonalize(
+                        torch.stack(raw, dim=0),
+                        steps=self.muon_ns_steps,
+                        use_bf16=use_bf16,
+                        method=self.muon_ortho,
+                        use_sym_xxt=True,
+                    )
                     us = [torch.cat([stacked[i * splits + s_idx] for s_idx in range(splits)], dim=0) for i in range(len(items))]
                 elif len(items) == 1:
-                    us = [_ns5_zero1(items[0][1], steps=self.muon_ns_steps, use_bf16=use_bf16)]
+                    us = [
+                        triton_kernels.muon_orthogonalize(
+                            items[0][1],
+                            steps=self.muon_ns_steps,
+                            use_bf16=use_bf16,
+                            method=self.muon_ortho,
+                            use_sym_xxt=True,
+                        )
+                    ]
                 else:
-                    stacked = _ns5_zero1(
-                        torch.stack([u for _, u in items], dim=0), steps=self.muon_ns_steps, use_bf16=use_bf16
+                    stacked = triton_kernels.muon_orthogonalize(
+                        torch.stack([u for _, u in items], dim=0),
+                        steps=self.muon_ns_steps,
+                        use_bf16=use_bf16,
+                        method=self.muon_ortho,
+                        use_sym_xxt=True,
                     )
                     us = [stacked[i] for i in range(len(items))]
                 scale = (

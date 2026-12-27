@@ -86,6 +86,11 @@ PRESETS: dict[str, dict] = {
     # It stays here, as the 100m, 250m and 350m do, so the 300m's specs still render their own shapes. 20 x 1024.
     "300m": dict(layers=20, width=1024, heads=8),
     "350m": dict(layers=24, width=1024, heads=16),  # retired
+    # 400m, Hargrave 400M sub-400M flagship hull: 25 x 1024, 8 query heads (head_dim=128), ffn=3072 -> 393.4M
+    # inference / 395.5M w/ MTP-1 (strictly <= 400M division ceiling, 100% 128- & 256-aligned Tensor Core GEMMs,
+    # exact 2x width scaling of Ned Kelly 100M's 25L x 512w hull)
+    "400m": dict(layers=25, width=1024, heads=8),
+    "hargrave-400m": dict(layers=25, width=1024, heads=8),
     # 500m (0.5B), Fred Emery, the first public flagship competing with Qwen3-0.6B / Gemma 3 (decisions 562, 605;
     # its hull screen is make_500m_hull_screen.py): 24 x 1280, 16 query heads
     # (head_dim=80 or 128 with GQA kv_heads=4), tied 49,152-65,536 vocab -> ~495-525M params, all dims mult of 128

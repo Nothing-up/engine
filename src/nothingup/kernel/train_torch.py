@@ -29,6 +29,7 @@ weights unless it is seeded from a checkpoint) and the floating-point order of t
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -45,12 +46,14 @@ if TYPE_CHECKING:
 
 from nothingup.kernel import align_adapt, paths, protocols
 from nothingup.kernel import train_common as T
+from nothingup.kernel.cuda_graphs import CudaGraphMicroStepRunner
 from nothingup.kernel.spec import UnsupportedSpec
 from nothingup.kernel.step_torch import (  # noqa: F401
     HONOURED,
     OPAQUE,
     UNSUPPORTED,
     AdamW,
+    FlatGradBuffer,
     Muon,
     _flat_np,
     _maybe_pull_cloud_checkpoint,
@@ -202,6 +205,8 @@ def advance_schedules(
                 rope_base=sp.stretch_cfg["rope_base"], yarn_factor=sp.stretch_cfg["yarn_factor"]
             )
             cur.stretch_applied = True
+            if res.cuda_graph_runner is not None:
+                res.cuda_graph_runner.reset()
             res.log(
                 f"context stretch at step {step}: rope_base={sp.stretch_cfg['rope_base']} "
                 f"yarn_factor={sp.stretch_cfg['yarn_factor']}"
@@ -340,6 +345,10 @@ def forward_backward_microbatches(
     def _oom_reset() -> None:
         import gc
 
+        if res.cuda_graph_runner is not None:
+            res.cuda_graph_runner.reset()
+        if res.grad_buffer is not None:
+            res.grad_buffer.zero_()
         res.raw_model.zero_grad(set_to_none=True)
         for p in params.values():
             p.grad = None
@@ -360,10 +369,21 @@ def forward_backward_microbatches(
         cur.active_o_pass = {**cur.active_o_pass, "micro_batch": int(next_mb)}
         cur.base_o_pass["micro_batch"] = int(next_mb)
 
+    use_flat = res.grad_buffer is not None and not aux.split and res.zero1_opt is None and res.overlap is None
+
+    def _fp8_ctx():
+        if not cur.fp8_active:
+            return contextlib.nullcontext()
+        from nothingup.kernel import quant_train
+
+        return quant_train.fp8_autocast_context(cur.fp8_recipe, sp.fp8_backend)
+
     def _forward_backward_attempt(mb_tokens: int):
         mr_try = T.micro_rows({**cur_o_step, "micro_batch": mb_tokens}, x.size(1), x.size(0))
         for p in params.values():
             p.grad = None
+        if use_flat:
+            res.grad_buffer.zero_()
         acc_grads_try: dict = {}  # the step's gradient, summed over its micro-steps in float32 (drain_grads)
         g_pull_try: dict[str, torch.Tensor] = {}
         n_micro_try = max(1, x.shape[0] // mr_try)
@@ -372,25 +392,71 @@ def forward_backward_microbatches(
             dm_active = None
         if aux.split:
             dm_split = dm_active[0] if isinstance(dm_active, list) else (dm_active if mr_try >= x.shape[0] else None)
-            lm_t, pw_t, sl_t, g_pull_try = backward_split(
-                partial(
-                    loss_fn,
-                    sw=sched.sw,
-                    hw=sched.hw,
-                    rb=aux.rb,
-                    on=sched.on,
-                    pull=not sched.idle,
-                    split=True,
-                    lmask=None,
-                    tk=aux.tk_batch,
-                    doc_meta=dm_split,
-                ),
-                x,
-                y,
-                mr_try,
-                params,
-            )
-        elif aux.tk_batch is None and (dm_active is None or (not isinstance(dm_active, list) and mr_try >= x.shape[0])):
+            with _fp8_ctx():
+                lm_t, pw_t, sl_t, g_pull_try = backward_split(
+                    partial(
+                        loss_fn,
+                        sw=sched.sw,
+                        hw=sched.hw,
+                        rb=aux.rb,
+                        on=sched.on,
+                        pull=not sched.idle,
+                        split=True,
+                        lmask=None,
+                        tk=aux.tk_batch,
+                        doc_meta=dm_split,
+                    ),
+                    x,
+                    y,
+                    mr_try,
+                    params,
+                )
+        elif res.cuda_graph_runner is not None and use_flat and aux.tk_batch is None:
+            rows = x.shape[0]
+            n_micro = max(1, rows // mr_try)
+            tot_l, pws, sls = 0.0, [], []
+
+            def _cg_micro(xs, ys, dm_s):
+                with _fp8_ctx():
+                    l_j, pw_j, sl_j = cast(
+                        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                        loss_fn(
+                            xs,
+                            ys,
+                            sw=sched.sw,
+                            hw=sched.hw,
+                            rb=aux.rb,
+                            on=sched.on,
+                            pull=not sched.idle,
+                            doc_meta=dm_s,
+                        ),
+                    )
+                    (l_j / n_micro).backward()
+                    res.grad_buffer.drain_from(params)
+                return l_j.detach(), pw_j.detach(), sl_j.detach()
+
+            for j in range(n_micro):
+                s = slice(j * mr_try, (j + 1) * mr_try) if n_micro > 1 else slice(None)
+                if isinstance(dm_active, list) and j < len(dm_active):
+                    dm_j = dm_active[j]
+                elif dm_active is not None and n_micro == 1:
+                    dm_j = dm_active
+                elif dm_active is not None and not isinstance(dm_active, list):
+                    dm_j = (None, None, dm_active[2][s], dm_active[3][s])
+                else:
+                    dm_j = None
+                l_d, pw_d, sl_d = res.cuda_graph_runner.run_micro_step(
+                    _cg_micro,
+                    x[s],
+                    y[s],
+                    dm_j,
+                    extra_sig=(n_micro, cur.fp8_active, cur.fp8_recipe, cur.mtp_weight, sched.on, sched.idle),
+                )
+                tot_l = tot_l + l_d
+                pws.append(pw_d)
+                sls.append(sl_d)
+            lm_t, pw_t, sl_t = cast(torch.Tensor, tot_l / n_micro), torch.cat(pws), torch.stack(sls).mean(dim=0)
+        elif not use_flat and aux.tk_batch is None and (dm_active is None or (not isinstance(dm_active, list) and mr_try >= x.shape[0])):
             _before_last = (
                 partial(res.overlap.arm, acc_grads_try)
                 if res.overlap is not None
@@ -400,15 +466,16 @@ def forward_backward_microbatches(
                     else None
                 )
             )
-            lm_t, pw_t, sl_t = backward_accumulated(
-                partial(loss_fn, sw=sched.sw, hw=sched.hw, rb=aux.rb, on=sched.on, pull=not sched.idle, doc_meta=dm_active),
-                x,
-                y,
-                mr_try,
-                params=None if aux.use_zero1_overlap else params,
-                into=None if aux.use_zero1_overlap else acc_grads_try,
-                before_last=_before_last,
-            )
+            with _fp8_ctx():
+                lm_t, pw_t, sl_t = backward_accumulated(
+                    partial(loss_fn, sw=sched.sw, hw=sched.hw, rb=aux.rb, on=sched.on, pull=not sched.idle, doc_meta=dm_active),
+                    x,
+                    y,
+                    mr_try,
+                    params=None if aux.use_zero1_overlap else params,
+                    into=None if aux.use_zero1_overlap else acc_grads_try,
+                    before_last=_before_last,
+                )
         else:
             # Micro-batch slice (x, y), optional top-K teacher targets, and per-micro-batch pre-split doc_meta
             rows = x.shape[0]
@@ -427,22 +494,25 @@ def forward_backward_microbatches(
                     dm_j = None
                 if aux.use_zero1_overlap and res.zero1_opt is not None and j == n_micro - 1:
                     res.zero1_opt.arm_backward_hooks(local_weight=aux.local_w)
-                l_j, pw_j, sl_j = cast(
-                    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-                    loss_fn(
-                        x[s],
-                        y[s],
-                        sw=sched.sw,
-                        hw=sched.hw,
-                        rb=aux.rb,
-                        on=sched.on,
-                        pull=not sched.idle,
-                        tk=tk_j,
-                        doc_meta=dm_j,
-                    ),
-                )
-                (l_j / n_micro).backward()
-                if not aux.use_zero1_overlap:
+                with _fp8_ctx():
+                    l_j, pw_j, sl_j = cast(
+                        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                        loss_fn(
+                            x[s],
+                            y[s],
+                            sw=sched.sw,
+                            hw=sched.hw,
+                            rb=aux.rb,
+                            on=sched.on,
+                            pull=not sched.idle,
+                            tk=tk_j,
+                            doc_meta=dm_j,
+                        ),
+                    )
+                    (l_j / n_micro).backward()
+                if use_flat:
+                    res.grad_buffer.drain_from(params)
+                elif not aux.use_zero1_overlap:
                     drain_grads(params, acc_grads_try)
                 tot_l = tot_l + l_j.detach()
                 pws.append(pw_j.detach())
@@ -486,6 +556,16 @@ def forward_backward_microbatches(
         owned_grads, gnorm = res.zero1_opt.reduce_and_clip(grads, local_weight=aux.local_w)
         del grads
         grads = {}
+    elif use_flat:
+        res.grad_buffer.all_reduce(dist_ctx, local_weight=aux.local_w)
+        if res.adapt is not None:
+            res.adapt.after_backward()
+            res.adapt.tick(
+                step,
+                float(cur.head_last["v"].mean()) if aux.rb.get("align") is not None and "v" in cur.head_last else None,
+            )
+        gnorm = res.grad_buffer.clip_norm(sp.grad_clip)
+        grads = res.grad_buffer.as_dict()
     else:
         grads = {
             k: (
@@ -624,29 +704,55 @@ def apply_optimizer_and_ema(
             for k in held:
                 if k in grads:
                     grads[k].zero_()
+        can_fuse_writeback = (
+            not (sp.inherit and sp.seed and sp.seed.get("mode") == "freeze")
+            and held is None
+            and not sp.has_state
+            and isinstance(res.opt, AdamW)
+            and (res.muon is None or isinstance(res.muon, Muon))
+            and res.opt.fused
+            and res.opt.backend != "eager"
+            and set(res.master.keys()) == set(res.params.keys())
+            and all(k in grads for k in res.master)
+        )
+        cp_arg = res.params if can_fuse_writeback else None
         if res.muon is not None:
             res.muon.apply(
                 {k: grads[k] for k in res.muon_keys if k in grads},
                 res.master,
                 lr_scales=muon_scales,
                 ctx=res.dist_ctx,
+                compute_params=cp_arg,
             )
             res.opt.apply(
                 {k: g for k, g in grads.items() if k not in res.muon_keys},
                 res.master,
                 lr_scales=sp.mup_scales or None,
+                compute_params=cp_arg,
             )
         else:
-            res.opt.apply(grads, res.master, lr_scales=sp.mup_scales or None)
-        if sp.inherit and sp.seed and sp.seed.get("mode") == "freeze":
-            with torch.no_grad():
-                for k, mk in sp.inherit["mask"].items():
-                    res.master[k].copy_(res.master[k] * (1.0 - mk) + sp.inherit["values"][k] * mk)
-        if held is not None:
-            with torch.no_grad():
-                for k, v in held.items():
-                    res.master[k].copy_(v)
-        set_weights(res.raw_model, res.master)
+            res.opt.apply(
+                grads,
+                res.master,
+                lr_scales=sp.mup_scales or None,
+                compute_params=cp_arg,
+            )
+        if can_fuse_writeback:
+            if hasattr(res.raw_model, "modules"):
+                import nothingup.kernel.models.gpt_torch_ext  # noqa: F401 - avoid partial-import cycle
+                from nothingup.kernel.models.gpt_torch_ext_primitives import invalidate_fused_cache
+
+                invalidate_fused_cache(res.raw_model)
+        else:
+            if sp.inherit and sp.seed and sp.seed.get("mode") == "freeze":
+                with torch.no_grad():
+                    for k, mk in sp.inherit["mask"].items():
+                        res.master[k].copy_(res.master[k] * (1.0 - mk) + sp.inherit["values"][k] * mk)
+            if held is not None:
+                with torch.no_grad():
+                    for k, v in held.items():
+                        res.master[k].copy_(v)
+            set_weights(res.raw_model, res.master)
     if sp.has_state:
         is_dist = bool(res.dist_ctx is not None and res.dist_ctx.is_distributed)
         # a rule, not a gradient (a routing bias): after the weights move, the same on every card
@@ -931,6 +1037,19 @@ def _train_body(
         world_size=dist_ctx.world_size,
         total_params=int(counts.get("total") or 0),
     )
+    if exec_profile.selective_ckpt == "cheap_ops":
+        raw_model.grad_checkpoint = True
+        if hasattr(raw_model, "grad_checkpoint_mode"):
+            raw_model.grad_checkpoint_mode = "selective"
+    elif exec_profile.selective_ckpt == "full":
+        raw_model.grad_checkpoint = True
+        if hasattr(raw_model, "grad_checkpoint_mode"):
+            raw_model.grad_checkpoint_mode = "full"
+    else:
+        ck_on = bool(o.get("grad_checkpoint", False))
+        raw_model.grad_checkpoint = ck_on
+        if hasattr(raw_model, "grad_checkpoint_mode"):
+            raw_model.grad_checkpoint_mode = "full" if ck_on else "off"
     _exec_prof_token = execution_mod._ACTIVE_PROFILE.set(exec_profile)
     unaligned = execution_mod.check_tensor_core_alignment(raw_model, exec_profile.tensor_core_align)
     if unaligned:
@@ -957,13 +1076,25 @@ def _train_body(
                 f"DeltaNet decay LR protection: scaling {len(dn_keys)} .A_log/.dt_bias param(s) by "
                 f"{deltanet_decay_lr_scale:g}"
             )
+    opt_fused = (
+        (dev.type == "cuda" and os.environ.get("NOTHINGUP_TORCH_FUSED", "1") != "0")
+        if exec_profile.fused_optimizer == "auto"
+        else (exec_profile.fused_optimizer != "eager")
+    )
     opt = AdamW(
         o["lr"],
         o["betas"],
         o["weight_decay"],
-        fused=(dev.type == "cuda" and os.environ.get("NOTHINGUP_TORCH_FUSED", "1") != "0"),
+        fused=opt_fused,
+        backend=exec_profile.fused_optimizer,
     )
-    muon, muon_keys = make_muon(o, master, log, allow_legacy_missing=legacy_resume)
+    muon, muon_keys = make_muon(
+        o,
+        master,
+        log,
+        allow_legacy_missing=legacy_resume,
+        ortho_method=exec_profile.muon_ortho,
+    )
     if muon is not None and muon.rms_match and mup_scales:
         log(
             "Muon rms_match already scales 2-D updates by width: skipping model.mup 1/width_mult "
@@ -1042,6 +1173,8 @@ def _train_body(
             muon_ns_steps=int(muon.ns_steps) if muon is not None else 5,
             muon_rms_match=bool(muon.rms_match) if muon is not None else False,
             muon_decoupled_wd=bool(muon.decoupled_wd) if muon is not None else False,
+            muon_ortho=exec_profile.muon_ortho,
+            fused_optimizer=exec_profile.fused_optimizer,
         )
         if flat_ckpt is not None:
             z1.load_flat_np(flat_ckpt, dev)
@@ -1052,15 +1185,21 @@ def _train_body(
         )
         zero1_opt = z1
     raw_model.train()
+    init_fp8_recipe: str | None = None
     if o.get("fp8"):
         from nothingup.kernel import quant_train
 
         try:
-            fp8_name = quant_train.select_fp8_recipe(requested=o["fp8"], width=int(m["width"]), log=log)
-            n_fp8, n_lin, share = quant_train.enable_fp8(raw_model, recipe=fp8_name)
+            fp8_name = quant_train.select_fp8_recipe(
+                requested=o["fp8"], width=int(m["width"]), backend=exec_profile.fp8_backend, log=log
+            )
+            n_fp8, n_lin, share = quant_train.enable_fp8(
+                raw_model, recipe=fp8_name, backend=exec_profile.fp8_backend
+            )
+            init_fp8_recipe = fp8_name
         except (RuntimeError, ValueError) as e:
             raise UnsupportedSpec(str(e)) from e
-        log(f"FP8 linear training ({fp8_name}): {n_fp8} of {n_lin} linears inside the layers, {share:.0%} of their "
+        log(f"FP8 linear training ({fp8_name}, backend={exec_profile.fp8_backend}): {n_fp8} of {n_lin} linears inside the layers, {share:.0%} of their "
             "weights (the rest stay bf16: a side not a multiple of 16)")  # fmt: skip
         if share < 0.99:
             log(
@@ -1376,7 +1515,7 @@ def _train_body(
     # against the eager loss before a voyage is trusted with it.
     compile_env = os.environ.get("NOTHINGUP_TORCH_COMPILE")
     want_compile = (compile_env == "1") if compile_env is not None else (dev.type == "cuda")
-    compile_mode = os.environ.get("NOTHINGUP_TORCH_COMPILE_MODE") or "default"
+    compile_mode = exec_profile.compile_mode
     from nothingup.kernel import compile_cache
 
     if want_compile:
@@ -1423,6 +1562,7 @@ def _train_body(
         stretch_applied=stretch_applied,
         qat_enabled=qat_enabled,
         fp8_active=bool(o.get("fp8")),
+        fp8_recipe=init_fp8_recipe,
         ema_updates=ema_updates,
         ema_weights=ema_weights,
         mtp_weight=mtp_weight,
@@ -1637,12 +1777,11 @@ def _train_body(
             out = (out[0] + extra, *out[1:])
         return out
 
-    if os.environ.get("NOTHINGUP_TORCH_COMPILE_STEP") == "1":
-        # The plain voyage's whole loss (forward + CE + z-loss) as one graph. A voyage with a scaffold, teacher or
-        # riddles keeps the eager loss: those are Python-side schedules, and torch.compile's recompiles would cost
-        # more than they save.
-        if not (picks or teacher is not None or dtk_reader is not None or mtp_depth > 0 or riddle_cfg or aligner is not None
-                or has_aux):
+    want_compile_step = bool(exec_profile.compile_step or os.environ.get("NOTHINGUP_TORCH_COMPILE_STEP") == "1")
+    if want_compile_step:
+        # Compile the full forward + loss graph (including MTP/aux losses when explicitly enabled).
+        # Skip only when dynamic Python-side schedules (picks, teacher, distill_topk, riddles, aligner) run.
+        if not (picks or teacher is not None or dtk_reader is not None or riddle_cfg or aligner is not None):
             loss_fn = torch.compile(loss_fn, mode=compile_mode)
 
     def riddle_batch(step: int) -> dict:
@@ -1765,6 +1904,51 @@ def _train_body(
     _bg_doc_eos = doc_eos_id if (doc_eos_id is not None and (not dist_ctx.is_distributed or pre_sharded)) else None
     _bg_micro_rows = T.micro_rows(o_pass, int(m["context"]), rows_here)
 
+    use_flat_grad_buffer = (
+        zero1_opt is None
+        and overlap is None
+        and not (adapt is not None and adapt.method in align_adapt.SPLIT)
+        and (exec_profile.grad_buffer == "flat" or (exec_profile.grad_buffer == "auto" and dev.type == "cuda"))
+    )
+    grad_buffer: FlatGradBuffer | None = (
+        FlatGradBuffer(cast(dict[str, torch.Tensor], params)) if use_flat_grad_buffer else None
+    )
+    if grad_buffer is not None:
+        log(f"FlatGradBuffer enabled: {grad_buffer.flat.numel():,} contiguous FP32 elements")
+
+    cg_eligible = (
+        exec_profile.cuda_graphs in ("step", "auto")
+        and dev.type == "cuda"
+        and use_fused_head
+        and zero1_opt is None
+        and overlap is None
+        and not (picks or teacher is not None or dtk_reader is not None or riddle_cfg or aligner is not None)
+        and not (adapt is not None and adapt.method in align_adapt.SPLIT)
+        and grad_buffer is not None
+    )
+    static_cu_seqlens_len: int | None = None
+    cuda_graph_runner: CudaGraphMicroStepRunner | None = None
+    if cg_eligible:
+        if _bg_doc_eos is not None:
+            raw_md = (os.environ.get("NOTHINGUP_CUDA_GRAPH_MAX_DOCS") or "").strip()
+            max_docs = int(raw_md) if (raw_md.isdigit() and int(raw_md) > 0) else max(128, _bg_micro_rows * 16)
+            static_cu_seqlens_len = max_docs + 1
+        if want_compile and compile_mode == "reduce-overhead":
+            log(
+                "note: cuda_graphs with compile_mode='reduce-overhead' nests Inductor cudagraphs; "
+                "prefer compile_mode='max-autotune-no-cudagraphs'"
+            )
+        cuda_graph_runner = CudaGraphMicroStepRunner(
+            warmup_steps=3,
+            static_cu_seqlens_len=static_cu_seqlens_len,
+        )
+        log(
+            f"CUDA graph micro-step runner enabled (mode={exec_profile.cuda_graphs}, "
+            f"static_cu_seqlens_len={static_cu_seqlens_len})"
+        )
+    elif exec_profile.cuda_graphs in ("step", "auto") and dev.type == "cuda":
+        log(f"CUDA graphs requested ({exec_profile.cuda_graphs}) but skipped for incompatible run configuration")
+
     vctx = VoyageContext(
         spec=VoyageSpec(
             run_id=rid,
@@ -1823,6 +2007,10 @@ def _train_body(
             grad_clip=float(o["grad_clip"]),
             o_cfg=o,
             m_cfg=m,
+            fp8_backend=exec_profile.fp8_backend,
+            muon_ortho=exec_profile.muon_ortho,
+            use_flat_grad_buffer=use_flat_grad_buffer,
+            cuda_graphs_mode=exec_profile.cuda_graphs,
         ),
         resources=VoyageResources(
             raw_model=raw_model,
@@ -1864,6 +2052,8 @@ def _train_body(
             lr_fn=_lr_for,
             empty_f32=empty_f32,
             one_f32=one_f32,
+            grad_buffer=grad_buffer,
+            cuda_graph_runner=cuda_graph_runner,
         ),
         cursor=cursor,
     )
@@ -1874,6 +2064,8 @@ def _train_body(
     def _switch_qat(cfg: Any, at: int) -> None:
         start_qat(raw_model, cfg, at, log)
         cursor.qat_enabled = True
+        if cuda_graph_runner is not None:
+            cuda_graph_runner.reset()
         if want_compile:
             # hooks added to a module torch.compile has already traced are ignored, even by a fresh compile,
             # until its cache is reset: QAT would look on and round nothing
@@ -1892,6 +2084,8 @@ def _train_body(
                 allow_legacy_discard=legacy_resume or (start > 0 and train_common.launch_id_of(spec) is None),
             )
             if activated is not None:
+                if cuda_graph_runner is not None:
+                    cuda_graph_runner.reset()
                 cur_ctx = int(activated.context)
                 cursor.active_phase_loss_mask = activated.loss_mask
                 if mtp_depth > 0:  # a phase's own, else the spec's: the same on a resume as straight through
@@ -1903,14 +2097,19 @@ def _train_body(
                     from nothingup.kernel import quant_train
 
                     req_recipe = None if want_fp8 == "auto" else quant_train.fp8_recipe(want_fp8)
-                    unready = quant_train.fp8_unready(req_recipe)
+                    unready = quant_train.fp8_unready(req_recipe, backend=exec_profile.fp8_backend)
                     if unready is None:
-                        fp8_name = quant_train.select_fp8_recipe(requested=want_fp8, width=int(m["width"]), log=log)
-                        n_fp8, n_lin, share = quant_train.enable_fp8(raw_model, recipe=fp8_name)
+                        fp8_name = quant_train.select_fp8_recipe(
+                            requested=want_fp8, width=int(m["width"]), backend=exec_profile.fp8_backend, log=log
+                        )
+                        n_fp8, n_lin, share = quant_train.enable_fp8(
+                            raw_model, recipe=fp8_name, backend=exec_profile.fp8_backend
+                        )
                         cursor.fp8_active = True
+                        cursor.fp8_recipe = fp8_name
                         if want_compile:
                             cursor.fwd = torch.compile(raw_model, mode=compile_mode)
-                        log(f"phase[{activated.index}] enabled FP8 ({fp8_name}): {n_fp8}/{n_lin} linears ({share:.0%})")
+                        log(f"phase[{activated.index}] enabled FP8 ({fp8_name}, backend={exec_profile.fp8_backend}): {n_fp8}/{n_lin} linears ({share:.0%})")
                     elif want_fp8 != "auto":
                         raise UnsupportedSpec(f"phase {activated.name!r} fp8={want_fp8!r}: {unready}")
                 elif want_fp8 is False and cursor.fp8_active:
@@ -1918,6 +2117,7 @@ def _train_body(
 
                     n_restored = quant_train.disable_fp8(raw_model)
                     cursor.fp8_active = False
+                    cursor.fp8_recipe = None
                     if want_compile and n_restored > 0:
                         cursor.fwd = torch.compile(raw_model, mode=compile_mode)
                     log(f"phase[{activated.index}] disabled FP8 -> clean BF16 cooldown ({n_restored} linears restored)")
@@ -2004,6 +2204,7 @@ def _train_body(
                     loss_mask_fn=_bg_loss_mask_fn,
                     doc_eos_id=_bg_doc_eos,
                     micro_rows=seg_mr,
+                    static_cu_seqlens_len=static_cu_seqlens_len if _bg_doc_eos is not None else None,
                 )
             else:
                 yield from _cpu_segment(seg_start, seg_end)

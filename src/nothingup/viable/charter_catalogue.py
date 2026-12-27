@@ -213,6 +213,16 @@ PARAMS: list[dict] = [
     _p("model.mup_base_width", "shape", "muP base width", "int", "Reference proxy width for muP scaling (e.g. 64 or 256).", {"min": 16, "max": 2048}),
     _p("model.mtp", "depth", "multi-token prediction heads", "int", "Auxiliary MTP lookahead heads during training (0=off, 1-4; zero inference cost).", {"min": 0, "max": 4}),
     _p("optim.mtp_weight", "optimiser", "MTP loss weight", "float", "Weight on the Multi-Token Prediction auxiliary cross-entropy loss (default 0.3).", {"min": 0.0, "max": 2.0}),
+    # ---- Hargrave 400M pinnacle execution switches (CUDA training throughput)
+    _p("execution.compile_mode", "optimiser", "torch.compile mode", "enum", "PyTorch Inductor compilation mode on CUDA.", ["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"]),
+    _p("execution.compile_step", "optimiser", "compile full step", "bool", "Compile the fused forward+loss+backward step wrapper on CUDA.", [False, True]),
+    _p("execution.cuda_graphs", "optimiser", "CUDA graphs", "enum", "Static-shape micro-step CUDA graph capture and replay policy.", ["off", "auto", "step"]),
+    _p("execution.fused_optimizer", "optimiser", "fused optimiser", "enum", "Fused single-pass AdamW + BF16 compute writeback backend.", ["auto", "triton", "foreach", "eager"]),
+    _p("execution.muon_ortho", "optimiser", "Muon orthogonaliser", "enum", "Matrix orthogonalisation schedule for Muon (5-step NS5 or 4-step Polar Express).", ["ns5", "polar_express"]),
+    _p("execution.fused_projections", "optimiser", "fused projections", "bool", "Fuse parallel SwiGLU/GQA/DeltaNet input projections into single GEMMs with zero state_dict change.", [False, True]),
+    _p("execution.grad_buffer", "optimiser", "gradient buffer", "enum", "Single contiguous FP32 gradient accumulation buffer (flat) vs per-parameter dict.", ["auto", "flat", "dict"]),
+    _p("execution.selective_ckpt", "optimiser", "selective checkpointing", "enum", "Activation checkpointing granularity (off, cheap_ops saving GEMM/attn outputs, or full).", ["off", "cheap_ops", "full"]),
+    _p("execution.fp8_backend", "optimiser", "FP8 / NVFP4 backend", "enum", "Low-precision linear GEMM backend on Hopper/Blackwell CUDA GPUs.", ["auto", "torchao", "transformer_engine"]),
     # ---- the schedule
     _p("optim.warmup_steps", "schedule", "warm-up", "int", "Steps the rate climbs for.", {"min": 0, "max": 100000}, master="training.warmup"),
     _p("optim.schedule", "schedule", "schedule", "enum", "The rate's course: cosine, constant, warm-up-stable-decay (wsd), or gentle plateau-slope WSD (wsd-slope).", ["cosine", "constant", "wsd", "wsd-slope"], master="training.schedule"),

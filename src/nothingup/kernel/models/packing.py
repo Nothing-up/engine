@@ -36,15 +36,30 @@ def doc_ids_and_positions_np(tokens: np.ndarray, eos_id: int) -> tuple[np.ndarra
 
 
 def cu_seqlens_and_positions_np(
-    tokens: np.ndarray, eos_id: int
+    tokens: np.ndarray, eos_id: int, *, max_docs: int | None = None
 ) -> tuple[np.ndarray, int, np.ndarray, np.ndarray]:
     """Vectorized CPU precomputation of `(cu_seqlens, max_seqlen, doc_ids, position_ids)` for `(B, T)` tokens.
 
     Runs inside `PrefetchedLoader`'s background worker thread (overlapped 100% with GPU compute) so
     `GPTExt.forward_hidden` never calls `.nonzero()` or `.item()` inside a `torch.compile` graph.
+    When `max_docs` is set and the sequence contains at most `max_docs` document segments, pads
+    `cu_seqlens` to fixed shape `(max_docs + 1,)` with trailing `B * T` entries (valid zero-length
+    segments for static CUDA Graphs). If actual segments exceed `max_docs`, returns `cu_seqlens`
+    unpadded so callers can detect overflow cleanly.
     """
     toks = np.asarray(tokens)
     B, T = toks.shape
+    try:
+        from nothingup.kernel import cpp_ext
+
+        if getattr(cpp_ext, "available", lambda: False)() and hasattr(cpp_ext, "pack_cu_seqlens_cpp"):
+            res = cpp_ext.pack_cu_seqlens_cpp(
+                np.ascontiguousarray(toks, dtype=np.int64), int(eos_id), max_docs=max_docs
+            )
+            if res is not None:
+                return res
+    except (ImportError, RuntimeError, OSError, AttributeError):
+        pass
     is_eos = toks == int(eos_id)
     doc_ids = np.zeros((B, T), dtype=np.int32)
     boundary = np.zeros((B, T), dtype=bool)
@@ -63,6 +78,10 @@ def cu_seqlens_and_positions_np(
     cu[0] = 0
     cu[1:] = stops
     max_seqlen = int(np.diff(cu).max()) if cu.size > 1 else int(T)
+    if max_docs is not None and cu.size < int(max_docs) + 1:
+        padded = np.full(int(max_docs) + 1, B * T, dtype=np.int32)
+        padded[: cu.size] = cu
+        cu = padded
     return cu, max_seqlen, doc_ids, positions
 
 
@@ -124,16 +143,69 @@ def cu_seqlens_torch(tokens, eos_id: int):
 VARLEN_ENV = "NOTHINGUP_FLASH_VARLEN"
 
 
-def _flash_varlen_func():
-    """`flash_attn.flash_attn_varlen_func`, or None when the package is not installed."""
+_FLASH_VARLEN_UNSET = object()
+_FLASH_VARLEN_DISCOVERY: object = _FLASH_VARLEN_UNSET
+
+
+def _fn_accepts_window_size(fn) -> bool:
+    import inspect
+
+    if fn is None:
+        return False
     try:
-        from flash_attn import flash_attn_varlen_func  # type: ignore[import-not-found]
-    except Exception:  # noqa: BLE001 - not installed, or built against another torch
-        return None
-    return flash_attn_varlen_func
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "window_size" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
-def _flash_varlen_attn(q, k, v, *, block_mask, scale=None, enable_gqa: bool = False):  # noqa: ARG001
+def _discover_flash_varlen():
+    """Cached discovery: FA4 (Blackwell CuTe-DSL) -> FA3 (Hopper) -> FA2."""
+    global _FLASH_VARLEN_DISCOVERY
+    if _FLASH_VARLEN_DISCOVERY is not _FLASH_VARLEN_UNSET:
+        return _FLASH_VARLEN_DISCOVERY
+    fn = None
+    candidates = (
+        ("flash_attn.cute.interface", "flash_attn_varlen_func"),
+        ("flash_attn_interface", "flash_attn_varlen_func"),
+        ("flash_attn", "flash_attn_varlen_func"),
+    )
+    for mod_name, attr in candidates:
+        try:
+            mod = __import__(mod_name, fromlist=[attr])
+            cand = getattr(mod, attr, None)
+            if callable(cand):
+                fn = cand
+                break
+        except Exception:  # noqa: BLE001 - not installed, or built against another torch
+            continue
+    _FLASH_VARLEN_DISCOVERY = (fn, _fn_accepts_window_size(fn))
+    return _FLASH_VARLEN_DISCOVERY
+
+
+def _flash_varlen_func():
+    """Best installed `flash_attn_varlen_func` (FA4 -> FA3 -> FA2), or None when unavailable."""
+    fn, _ = _discover_flash_varlen()
+    return fn
+
+
+def _flash_varlen_supports_window(fn=None) -> bool:
+    """Whether the active `flash_attn_varlen_func` accepts the `window_size` keyword argument."""
+    cached_fn, cached_ok = _discover_flash_varlen()
+    if fn is None:
+        fn = _flash_varlen_func()
+    if fn is None:
+        return False
+    if fn is cached_fn:
+        return bool(cached_ok)
+    return _fn_accepts_window_size(fn)
+
+
+def _flash_varlen_attn(
+    q, k, v, *, block_mask, scale=None, enable_gqa: bool = False, window: int | None = None  # noqa: ARG001
+):
     """Top-level stateless FlashAttention varlen wrapper (zero per-forward closure allocation / Dynamo recompile)."""
     fn = _flash_varlen_func()
     if fn is None:
@@ -143,7 +215,12 @@ def _flash_varlen_attn(q, k, v, *, block_mask, scale=None, enable_gqa: bool = Fa
     qf = q.transpose(1, 2).reshape(B * T, H, d)
     kf = k.transpose(1, 2).reshape(B * T, k.shape[1], d)
     vf = v.transpose(1, 2).reshape(B * T, v.shape[1], d)
-    out = fn(qf, kf, vf, cu_, cu_, longest_, longest_, dropout_p=0.0, softmax_scale=scale, causal=True)
+    kw: dict = {"dropout_p": 0.0, "softmax_scale": scale, "causal": True}
+    if window is not None and int(window) > 0:
+        if not _flash_varlen_supports_window(fn):
+            raise RuntimeError("installed flash_attn_varlen_func does not support window_size")
+        kw["window_size"] = (int(window) - 1, 0)
+    out = fn(qf, kf, vf, cu_, cu_, longest_, longest_, **kw)
     return out.reshape(B, T, H, d).transpose(1, 2)
 
 
@@ -155,6 +232,7 @@ def flash_varlen_doc_attn_torch(
     force: bool = False,
     cu_seqlens=None,
     max_seqlen: int | None = None,
+    window: int | None = None,
 ):
     """Doc-masked attention as FlashAttention's variable-length kernel (27 November): `(lengths, attend)` when
     NOTHINGUP_FLASH_VARLEN=1, the tokens are on CUDA, the model computes in half precision (the kernel takes no float32)
@@ -182,7 +260,10 @@ def flash_varlen_doc_attn_torch(
         return None, None
     if not force and dtype not in (torch.bfloat16, torch.float16):
         return None, None
-    if _flash_varlen_func() is None:
+    fn = _flash_varlen_func()
+    if fn is None:
+        return None, None
+    if window is not None and int(window) > 0 and not _flash_varlen_supports_window(fn):
         return None, None
     if cu_seqlens is not None and max_seqlen is not None:
         cu, longest = cu_seqlens, int(max_seqlen)

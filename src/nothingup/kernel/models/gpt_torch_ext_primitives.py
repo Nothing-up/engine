@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import cast
 
 import torch
@@ -62,8 +63,155 @@ def softplus_gate(x: torch.Tensor) -> torch.Tensor:
 EPS = 1e-5
 
 
+_UNSET = object()
+_LIGER_RMS_NORM_CACHE: object = _UNSET
+
+
+def _liger_rms_norm_fn():
+    """Cached `liger_kernel.transformers.functional.liger_rms_norm`, or None when unavailable."""
+    global _LIGER_RMS_NORM_CACHE
+    if _LIGER_RMS_NORM_CACHE is _UNSET:
+        try:
+            from liger_kernel.transformers.functional import liger_rms_norm  # type: ignore[import-not-found]
+
+            _LIGER_RMS_NORM_CACHE = liger_rms_norm
+        except Exception:  # noqa: BLE001 - liger_kernel not installed
+            _LIGER_RMS_NORM_CACHE = None
+    return _LIGER_RMS_NORM_CACHE
+
+
+def _want_liger_rmsnorm() -> bool:
+    from nothingup.kernel import execution
+
+    prof = execution.get_active_profile()
+    return prof is not None and prof.selected_kernels.get("fused_norm") == "liger_rmsnorm"
+
+
+def fused_projections_wanted() -> bool:
+    """Whether multi-linear projection fusion is enabled via `NOTHINGUP_FUSED_PROJ` or active `ExecutionProfile`."""
+    raw = os.environ.get("NOTHINGUP_FUSED_PROJ")
+    if raw is not None and raw.strip() != "":
+        return raw.strip() == "1"
+    from nothingup.kernel import execution
+
+    prof = execution.get_active_profile()
+    return bool(getattr(prof, "fused_projections", False)) if prof is not None else False
+
+
+class _FusedLinearMulti(torch.autograd.Function):
+    """Execute N parallel bias-free `nn.Linear` projections sharing input `x` as one forward + two backward GEMMs."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_packed: torch.Tensor,
+        sizes: tuple[int, ...],
+        *weights: torch.Tensor,
+    ):
+        ctx.sizes = sizes
+        ctx.weight_dtypes = tuple(w.dtype for w in weights)
+        ctx.weights_need_grad = tuple(w.requires_grad for w in weights)
+        ctx.save_for_backward(x, w_packed)
+        return F.linear(x, w_packed).split(sizes, dim=-1)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs: torch.Tensor | None):
+        x, w_packed = ctx.saved_tensors
+        sizes = ctx.sizes
+        if all(g is None for g in grad_outputs):
+            return (None, None, None) + (None,) * len(sizes)
+        sample = next(g for g in grad_outputs if g is not None)
+        lead_shape = sample.shape[:-1]
+        parts = [
+            g if g is not None else sample.new_zeros((*lead_shape, sz))
+            for g, sz in zip(grad_outputs, sizes, strict=True)
+        ]
+        dy = torch.cat(parts, dim=-1)
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = dy @ w_packed.to(dy.dtype) if dy.dtype != w_packed.dtype else dy @ w_packed
+        dws: list[torch.Tensor | None] = [None] * len(sizes)
+        if any(ctx.weights_need_grad):
+            dy_2d = dy.reshape(-1, w_packed.shape[0])
+            x_2d = x.reshape(-1, x.shape[-1])
+            if x_2d.dtype != dy_2d.dtype:
+                x_2d = x_2d.to(dy_2d.dtype)
+            dw_cat = dy_2d.transpose(0, 1) @ x_2d
+            for i, (need, w_dt, chunk) in enumerate(
+                zip(ctx.weights_need_grad, ctx.weight_dtypes, dw_cat.split(sizes, dim=0), strict=True)
+            ):
+                if need:
+                    dws[i] = chunk.to(w_dt) if chunk.dtype != w_dt else chunk
+        return (dx, None, None, *dws)
+
+
+def fused_linear_split(
+    owner: nn.Module,
+    cache_attr: str,
+    x: torch.Tensor,
+    linears: tuple[nn.Linear, ...],
+) -> tuple[torch.Tensor, ...]:
+    """Run parallel bias-free `nn.Linear` submodules over `x` as a single GEMM without mutating `state_dict()`.
+
+    Caches the packed `(sum(out_i), in)` weight directly in `owner.__dict__[cache_attr]` (never registered as a
+    parameter or buffer) keyed by `(data_ptr, _version, dtype, device)` of every constituent weight.
+    """
+    if not fused_projections_wanted() or len(linears) < 2:
+        return tuple(m(x) for m in linears)
+    m0 = linears[0]
+    if type(m0) is not nn.Linear or m0.bias is not None:
+        return tuple(m(x) for m in linears)
+    in_f = m0.in_features
+    dev, dt = m0.weight.device, m0.weight.dtype
+    if dev.type == "meta" or x.dtype != dt:
+        return tuple(m(x) for m in linears)
+    for m in linears:
+        if (
+            type(m) is not nn.Linear
+            or m.bias is not None
+            or m._forward_pre_hooks
+            or m._forward_hooks
+            or m.in_features != in_f
+            or m.weight.device != dev
+            or m.weight.dtype != dt
+        ):
+            return tuple(m(x) for m in linears)
+
+    sizes = tuple(m.out_features for m in linears)
+    is_compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
+    is_capturing = bool(
+        x.is_cuda
+        and hasattr(torch.cuda, "is_current_stream_capturing")
+        and torch.cuda.is_current_stream_capturing()
+    )
+    if is_compiling or is_capturing:
+        w_cat = torch.cat([m.weight for m in linears], dim=0)
+        return F.linear(x, w_cat).split(sizes, dim=-1)
+
+    key = tuple((m.weight.data_ptr(), m.weight._version, m.weight.dtype, m.weight.device) for m in linears)
+    cached = owner.__dict__.get(cache_attr)
+    if cached is not None and cached[0] == key:
+        w_packed = cached[1]
+    else:
+        with torch.no_grad():
+            w_packed = torch.cat([m.weight.detach() for m in linears], dim=0).contiguous()
+        owner.__dict__[cache_attr] = (key, w_packed)
+    if not torch.is_grad_enabled():
+        return F.linear(x, w_packed).split(sizes, dim=-1)
+    return _FusedLinearMulti.apply(x, w_packed, sizes, *(m.weight for m in linears))
+
+
+def invalidate_fused_cache(model: nn.Module) -> None:
+    """Clear step-cached packed projection weights (`_fused_*`) from all submodules."""
+    for mod in model.modules():
+        stale = [k for k in mod.__dict__ if k.startswith("_fused_")]
+        for k in stale:
+            mod.__dict__.pop(k, None)
+
+
 class RMSNorm(nn.Module):
-    """MLX's nn.RMSNorm(width) with fp32 variance accumulation (uses PyTorch fused F.rms_norm when available)."""
+    """MLX's nn.RMSNorm(width) with fp32 variance accumulation (zero extra x.float() copy via F.rms_norm / Liger)."""
 
     def __init__(self, dim: int, eps: float = EPS):
         super().__init__()
@@ -71,8 +219,13 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda and self.weight.dtype == x.dtype and _want_liger_rmsnorm():
+            fn = _liger_rms_norm_fn()
+            if fn is not None:
+                return fn(x, self.weight, self.eps)
         if hasattr(F, "rms_norm"):
-            return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(x.dtype)
+            w = self.weight.to(x.dtype) if self.weight.dtype != x.dtype else self.weight
+            return F.rms_norm(x, (x.shape[-1],), w, self.eps)
         xf = x.float()
         return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
 
@@ -101,9 +254,11 @@ class FFN(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.kind == "swiglu":
-            return self.down(F.silu(self.gate(x)) * self.up(x))
+            g, u = fused_linear_split(self, "_fused_gu", x, (self.gate, self.up))
+            return self.down(F.silu(g) * u)
         if self.kind == "geglu":
-            return self.down(F.gelu(self.gate(x), approximate="tanh") * self.up(x))
+            g, u = fused_linear_split(self, "_fused_gu", x, (self.gate, self.up))
+            return self.down(F.gelu(g, approximate="tanh") * u)
         if self.kind == "relu2":
             return self.down(F.relu(self.up(x)).square())
         return self.down(F.gelu(self.up(x), approximate="tanh"))

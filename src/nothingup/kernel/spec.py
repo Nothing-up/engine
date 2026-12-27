@@ -223,6 +223,60 @@ class ExecutionSpec(SpecModel):
         hashed=False,
         description="Optional Tensor Core width alignment multiple (16, 64, or 128) enforced at render/quote time.",
     )
+    compile_mode: Literal["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"] = spec_field(
+        "default",
+        backends=("torch",),
+        hashed=False,
+        description="torch.compile mode for forward/step graphs.",
+    )
+    compile_step: StrictBool = spec_field(
+        False,
+        backends=("torch",),
+        hashed=False,
+        description="Compile the full forward + loss step graph (including MTP/aux losses when no Python schedules run).",
+    )
+    cuda_graphs: Literal["off", "auto", "step"] = spec_field(
+        "off",
+        backends=("torch",),
+        hashed=False,
+        description="Static micro-step CUDA graph capture mode ('off', 'auto', or 'step').",
+    )
+    fused_optimizer: Literal["auto", "triton", "foreach", "eager"] = spec_field(
+        "auto",
+        backends=("torch",),
+        hashed=False,
+        description="Optimizer kernel backend ('auto', 'triton', 'foreach', or 'eager').",
+    )
+    muon_ortho: Literal["ns5", "polar_express"] = spec_field(
+        "ns5",
+        backends=("torch",),
+        hashed=False,
+        description="Muon orthogonalization schedule ('ns5' or 'polar_express').",
+    )
+    fused_projections: StrictBool = spec_field(
+        False,
+        backends=("torch",),
+        hashed=False,
+        description="Fuse parallel bias-free linear projections (gate/up, q/k/v, DeltaNet in-projections) without changing state_dict().",
+    )
+    grad_buffer: Literal["auto", "flat", "dict"] = spec_field(
+        "auto",
+        backends=("torch",),
+        hashed=False,
+        description="Gradient accumulation storage ('auto', 'flat' contiguous FP32 FlatGradBuffer, or 'dict').",
+    )
+    selective_ckpt: Literal["off", "cheap_ops", "full"] = spec_field(
+        "off",
+        backends=("torch",),
+        hashed=False,
+        description="Activation checkpointing mode ('off', 'cheap_ops' selective recompute, or 'full').",
+    )
+    fp8_backend: Literal["auto", "torchao", "transformer_engine"] = spec_field(
+        "auto",
+        backends=("torch",),
+        hashed=False,
+        description="FP8/NVFP4 linear training backend ('auto', 'torchao', or 'transformer_engine').",
+    )
 
 
 class DepartureSpec(SpecModel):
@@ -682,7 +736,7 @@ class OptimSpec(SpecModel):
     precision: Literal["bf16", "fp32"] | None = spec_field(None)
     z_loss: Number | None = spec_field(None)
     mtp_weight: Number | None = spec_field(None)
-    fp8: StrictBool | Literal["auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8"] | None = spec_field(None)
+    fp8: StrictBool | Literal["auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8", "nvfp4"] | None = spec_field(None)
     zero1: StrictBool | None = spec_field(None, backends=("torch",))
     deltanet_decay_lr_scale: Number | None = spec_field(
         None,
@@ -820,7 +874,7 @@ class PhaseSpec(SpecModel):
     schedule: Literal["wsd-slope", "wsd", "cosine", "linear", "constant"] | None = spec_field(None)
     lr_scale: list[Number] | Number | None = spec_field(None)
     mtp_weight: Number | None = spec_field(None, ge=0.0)
-    fp8: StrictBool | Literal["auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8"] | None = spec_field(None)
+    fp8: StrictBool | Literal["auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8", "nvfp4"] | None = spec_field(None)
     qat: QATSpec | StrictBool | None = spec_field(None)
     loss_mask: Literal["assistant", "none"] | None = spec_field(None)
     mix_weights: dict[str, Number] | None = spec_field(None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 
 import torch
@@ -13,8 +14,49 @@ from nothingup.kernel.models.gpt_torch_ext_primitives import (
     RMSNorm,
     fla_delta_rule,
     fla_simple_gla,
+    fused_linear_split,
     kernels,
 )
+
+_UNSET = object()
+_FLA_DELTA_L2NORM_CACHE: dict[int, bool] = {}
+_FLA_RMS_NORM_GATED_CACHE: object = _UNSET
+
+
+def _causal_conv_slot() -> str | None:
+    from nothingup.kernel import execution
+
+    prof = execution.get_active_profile()
+    return prof.selected_kernels.get("causal_conv") if prof is not None else None
+
+
+def _fla_delta_supports_qk_l2norm(kernel) -> bool:
+    kid = id(kernel)
+    if kid not in _FLA_DELTA_L2NORM_CACHE:
+        try:
+            sig = inspect.signature(kernel)
+            _FLA_DELTA_L2NORM_CACHE[kid] = "use_qk_l2norm_in_kernel" in sig.parameters
+        except (TypeError, ValueError):
+            _FLA_DELTA_L2NORM_CACHE[kid] = False
+    return _FLA_DELTA_L2NORM_CACHE[kid]
+
+
+def _fla_rms_norm_gated_spec():
+    """Cached `(fn, param_kind)` for `fla`'s fused gated RMSNorm, or `(None, None)` when unavailable."""
+    global _FLA_RMS_NORM_GATED_CACHE
+    if _FLA_RMS_NORM_GATED_CACHE is _UNSET:
+        found = (None, None)
+        try:
+            from fla.modules.fused_norm_gate import rms_norm_gated  # type: ignore[import-not-found]
+
+            sig = inspect.signature(rms_norm_gated)
+            params = sig.parameters
+            if "activation" in params and "eps" in params and ("g" in params or "z" in params):
+                found = (rms_norm_gated, "gated")
+        except Exception:  # noqa: BLE001 - no fla, or incompatible version
+            found = (None, None)
+        _FLA_RMS_NORM_GATED_CACHE = found
+    return _FLA_RMS_NORM_GATED_CACHE
 
 
 def _segsum(x: torch.Tensor) -> torch.Tensor:
@@ -35,26 +77,39 @@ def causal_conv(
     b: torch.Tensor,
     K: int,
     doc_ids: torch.Tensor | None = None,
+    *,
+    silu: bool = False,
 ) -> torch.Tensor:
     """A depthwise causal convolution over time: x (B,T,C), w (C,K,1), b (C), optionally masked by `doc_ids`.
 
-    When `doc_ids` is provided, uses a `torch.compile`-friendly zero-copy `unfold` window with a
-    single vectorized causal document-boundary mask rather than a per-lag Python tensor-allocation loop.
+    On CUDA when the active `causal_conv` kernel slot selects `cuda_causal_conv1d` or `triton_eos_conv1d`,
+    delegates to `triton_kernels.causal_conv1d_doc_silu`. Otherwise uses the exact `torch.compile`-friendly
+    vectorized `unfold` path with optional fused `F.silu`.
     """
+    if x.is_cuda and _causal_conv_slot() in ("cuda_causal_conv1d", "triton_eos_conv1d"):
+        try:
+            from nothingup.kernel import triton_kernels
+
+            return triton_kernels.causal_conv1d_doc_silu(x, w, b, doc_ids=doc_ids, silu=silu)
+        except ImportError:
+            pass
     if doc_ids is None:
         xp = F.pad(x.transpose(1, 2), (K - 1, 0))
-        return F.conv1d(xp, w.reshape(w.shape[0], 1, w.shape[1]), b, groups=x.shape[-1]).transpose(1, 2)
+        out = F.conv1d(xp, w.reshape(w.shape[0], 1, w.shape[1]), b, groups=x.shape[-1]).transpose(1, 2)
+        return F.silu(out) if silu else out
     B, T, C = x.shape
     wf = w.reshape(C, K).to(x.dtype)
     if K <= 1:
-        return x * wf[:, 0].view(1, 1, C) + b.to(x.dtype).view(1, 1, C)
+        out = x * wf[:, 0].view(1, 1, C) + b.to(x.dtype).view(1, 1, C)
+        return F.silu(out) if silu else out
     x_pad = F.pad(x, (0, 0, K - 1, 0))  # (B, T + K - 1, C)
     x_win = x_pad.unfold(1, K, 1)  # (B, T, C, K) zero-copy strided view
     doc_pad = F.pad(doc_ids, (K - 1, 0), value=-1)  # (B, T + K - 1)
     doc_win = doc_pad.unfold(1, K, 1)  # (B, T, K)
     valid = (doc_win == doc_ids.unsqueeze(-1)).to(x.dtype)  # (B, T, K)
     out = (x_win * valid.unsqueeze(2) * wf.view(1, 1, C, K)).sum(dim=-1)
-    return out + b.to(x.dtype).view(1, 1, C)
+    out = out + b.to(x.dtype).view(1, 1, C)
+    return F.silu(out) if silu else out
 
 
 def _doc_starts(doc_ids: torch.Tensor | None) -> torch.Tensor | None:
@@ -214,7 +269,7 @@ class Mamba2(nn.Module):
         B, T, _ = x.shape
         di, N = self.d_inner, self.N
         z, xbc, dt = torch.split(self.in_proj(x), [di, di + 2 * N, self.H], dim=-1)
-        xbc = F.silu(causal_conv(xbc, self.conv_w, self.conv_b, self.K, doc_ids=doc_ids))
+        xbc = causal_conv(xbc, self.conv_w, self.conv_b, self.K, doc_ids=doc_ids, silu=True)
         xs, Bm, Cm = torch.split(xbc, [di, N, N], dim=-1)
         dt = F.softplus(dt.float() + self.dt_bias)
         A = -torch.exp(self.A_log)
@@ -339,12 +394,14 @@ def delta_rule_torch(
     cu_seqlens: torch.Tensor | None = None,
     initial_state: torch.Tensor | None = None,
     return_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
     _force_torch: bool = False,
 ):
     """Chunked Gated DeltaNet in PyTorch (with `<eos>` reset when `doc_ids`/`cu_seqlens` is set).
 
-    Note: `DeltaNet.forward` already pre-scales `q` by `D ** -0.5`, so `fla`'s
-    `chunk_gated_delta_rule` MUST receive `scale=1.0` (matching `ssd_gla` and `forward_step`).
+    Note: By default `DeltaNet.forward` pre-scales `q` by `D ** -0.5`, so `fla`'s `chunk_gated_delta_rule`
+    receives `scale=1.0`. When `use_qk_l2norm_in_kernel=True` and the installed `fla` kernel supports it,
+    raw `q, k` are passed in compute dtype with `scale=Dk ** -0.5, use_qk_l2norm_in_kernel=True`.
 
     When `initial_state` (`(B, H, Dk, Dv)`) is provided, the recurrence starts from that state
     instead of zeros. When `return_final_state=True`, returns `(out, S_final)` where `S_final`
@@ -354,17 +411,25 @@ def delta_rule_torch(
         kernel = fla_delta_rule()
         if kernel is not None:
             cdtype = v.dtype if v.dtype in (torch.bfloat16, torch.float16) else torch.float32
+            in_k_l2 = bool(use_qk_l2norm_in_kernel and _fla_delta_supports_qk_l2norm(kernel))
+            k_scale = (q.shape[-1] ** -0.5) if in_k_l2 else 1.0
+            extra_kw = {"use_qk_l2norm_in_kernel": True} if in_k_l2 else {}
+            q_in, k_in = q.to(cdtype), k.to(cdtype)
+            if use_qk_l2norm_in_kernel and not in_k_l2:
+                q_in = (l2norm(q.float()) * (q.shape[-1] ** -0.5)).to(cdtype)
+                k_in = l2norm(k.float()).to(cdtype)
             if cu_seqlens is not None and initial_state is None and not return_final_state:
                 B, T, H, Dk = q.shape
                 Dv = v.shape[-1]
                 out, _ = kernel(
-                    q.to(cdtype).reshape(1, B * T, H, Dk),
-                    k.to(cdtype).reshape(1, B * T, H, Dk),
+                    q_in.reshape(1, B * T, H, Dk),
+                    k_in.reshape(1, B * T, H, Dk),
                     v.to(cdtype).reshape(1, B * T, H, Dv),
                     g.float().reshape(1, B * T, H),
                     beta.float().reshape(1, B * T, H),
-                    scale=1.0,
+                    scale=k_scale,
                     cu_seqlens=cu_seqlens,
+                    **extra_kw,
                 )
                 return out.reshape(B, T, H, Dv)
             if cu_seqlens is None:
@@ -374,14 +439,15 @@ def delta_rule_torch(
                     g_in = torch.where(starts.unsqueeze(-1), torch.full_like(g_in, -40.0), g_in)
                 init_s = initial_state.float().contiguous() if initial_state is not None else None
                 out, final_s = kernel(
-                    q.to(cdtype),
-                    k.to(cdtype),
+                    q_in,
+                    k_in,
                     v.to(cdtype),
                     g_in,
                     beta.float(),
-                    scale=1.0,
+                    scale=k_scale,
                     initial_state=init_s,
                     output_final_state=return_final_state,
+                    **extra_kw,
                 )
                 if return_final_state:
                     return out, (
@@ -399,6 +465,8 @@ def delta_rule_torch(
     C = min(chunk, T)
     pad = (-T) % C
     q, k, v, g, beta = (a.float() for a in (q, k, v, g, beta))
+    if use_qk_l2norm_in_kernel:
+        q, k = l2norm(q) * (Dk**-0.5), l2norm(k)
     starts = _doc_starts(doc_ids)
     if starts is not None:
         g = torch.where(starts.unsqueeze(-1), torch.full_like(g, -40.0), g)
@@ -519,18 +587,41 @@ class DeltaNet(nn.Module):
     ) -> torch.Tensor:
         B, T, _ = x.shape
         H, D = self.H, self.D
-        qkv = F.silu(causal_conv(self.qkv(x), self.conv_w, self.conv_b, self.K, doc_ids=doc_ids))
+        qkv_raw, z_raw, a_raw, b_raw = fused_linear_split(
+            self, "_fused_in", x, (self.qkv, self.z_proj, self.a_proj, self.b_proj)
+        )
+        qkv = causal_conv(qkv_raw, self.conv_w, self.conv_b, self.K, doc_ids=doc_ids, silu=True)
         q, k, v = (a.reshape(B, T, H, D) for a in torch.chunk(qkv, 3, dim=-1))
-        q, k = l2norm(q.float()) * (D**-0.5), l2norm(k.float())
         beta_scale = 2.0 if self.allow_neg_eigval else 1.0
-        beta = beta_scale * torch.sigmoid(self.b_proj(x).float())
-        g = -torch.exp(self.A_log.float()) * F.softplus(self.a_proj(x).float() + self.dt_bias.float())
+        beta = beta_scale * torch.sigmoid(b_raw.float())
+        g = -torch.exp(self.A_log.float()) * F.softplus(a_raw.float() + self.dt_bias.float())
         if self.channel:
+            q, k = l2norm(q.float()) * (D**-0.5), l2norm(k.float())
             g = torch.clamp(g, min=-0.5).reshape(B, T, H, D)
             o = delta_rule_channel_torch(q, k, v, g, beta, self.chunk, doc_ids=doc_ids).to(x.dtype)
         else:
-            o = delta_rule_torch(q, k, v, g, beta, self.chunk, doc_ids=doc_ids, cu_seqlens=cu_seqlens).to(x.dtype)
-        z = self.z_proj(x).reshape(B, T, H, D)
+            fla_k = fla_delta_rule() if (q.is_cuda and "delta" in kernels()) else None
+            use_in_k_l2 = fla_k is not None and _fla_delta_supports_qk_l2norm(fla_k)
+            if not use_in_k_l2:
+                q, k = l2norm(q.float()) * (D**-0.5), l2norm(k.float())
+            o = delta_rule_torch(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                self.chunk,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=use_in_k_l2,
+            ).to(x.dtype)
+        z = z_raw.reshape(B, T, H, D)
+        if o.is_cuda and "delta" in kernels():
+            rng_fn, rng_kind = _fla_rms_norm_gated_spec()
+            if rng_fn is not None and rng_kind == "gated":
+                w_norm = self.norm.weight.to(o.dtype) if self.norm.weight.dtype != o.dtype else self.norm.weight
+                normed = rng_fn(o, z, w_norm, None, activation="silu", eps=self.norm.eps)
+                return self.out_proj(normed.reshape(B, T, H * D))
         return self.out_proj((self.norm(o) * F.silu(z)).reshape(B, T, H * D))
 
     def forward_step(

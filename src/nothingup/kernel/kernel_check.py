@@ -353,6 +353,81 @@ def check(spec: dict) -> dict:
                     "ms_kernel": dms_kernel,
                 }
 
+        # Non-fatal checks for Hargrave 400M Pinnacle Triton kernels (additive to registry_table + out)
+        try:
+            from nothingup.kernel import triton_kernels
+
+            if triton_kernels.has_triton():
+                if (d_mamba is not None or d_delta is not None) and doc_mask:
+                    try:
+                        b_c = 1
+                        t_c = min(256, int((spec.get("model") or {}).get("context") or 128))
+                        c_c = 64
+                        g_c = torch.Generator(device="cpu").manual_seed(7)
+                        xc = torch.randn(b_c, t_c, c_c, generator=g_c, dtype=torch.bfloat16).to(dev)
+                        wc = torch.randn(c_c, 4, generator=g_c, dtype=torch.bfloat16).to(dev)
+                        bc = torch.randn(c_c, generator=g_c, dtype=torch.bfloat16).to(dev)
+                        dc = (torch.arange(t_c, device=dev) >= (t_c // 2)).to(torch.int32).unsqueeze(0)
+                        go = torch.randn(b_c, t_c, c_c, generator=g_c, dtype=torch.bfloat16).to(dev)
+                        c_ref = run(
+                            lambda a, w, b: triton_kernels.causal_conv1d_doc_silu(
+                                a, w, b, doc_ids=dc, silu=True, prefer_backend="torch"
+                            ),
+                            [xc, wc, bc],
+                            go,
+                        )
+                        c_tri = run(
+                            lambda a, w, b: triton_kernels.causal_conv1d_doc_silu(
+                                a, w, b, doc_ids=dc, silu=True, prefer_backend="triton_eos_conv1d"
+                            ),
+                            [xc, wc, bc],
+                            go,
+                        )
+                        c_err = errors(c_tri, c_ref, ("y", "dx", "dw", "db"))
+                        c_ok = max(c_err.values()) <= floor_for_dtype("bf16")
+                        if c_ok:
+                            registry_table["causal_conv"] = "triton_eos_conv1d"
+                        out["triton_eos_conv1d"] = {"ok": c_ok, "error": c_err}
+                    except Exception as exc:  # noqa: BLE001
+                        out["triton_eos_conv1d"] = {"ok": False, "why": f"{exc.__class__.__name__}: {exc}"[:200]}
+
+                try:
+                    n_a = 4096
+                    p_ref = torch.randn(n_a, device=dev, dtype=torch.float32)
+                    g_a = torch.randn(n_a, device=dev, dtype=torch.float32)
+                    m_ref = torch.zeros(n_a, device=dev, dtype=torch.float32)
+                    v_ref = torch.zeros(n_a, device=dev, dtype=torch.float32)
+                    p_tri, m_tri, v_tri = p_ref.clone(), m_ref.clone(), v_ref.clone()
+                    triton_kernels.fused_adamw_step(
+                        [p_ref], [g_a], [m_ref], [v_ref],
+                        lr=1e-3, beta1=0.9, beta2=0.95, weight_decay=0.1, use_triton=False,
+                    )
+                    used_be = triton_kernels.fused_adamw_step(
+                        [p_tri], [g_a], [m_tri], [v_tri],
+                        lr=1e-3, beta1=0.9, beta2=0.95, weight_decay=0.1, use_triton=True,
+                    )
+                    a_err = errors([p_tri, m_tri, v_tri], [p_ref, m_ref, v_ref], ("p", "m", "v"))
+                    a_ok = max(a_err.values()) <= FP32_FLOOR
+                    if a_ok and used_be in ("triton", "cuda_cpp"):
+                        registry_table["fused_adamw"] = "triton_adamw"
+                    out["triton_adamw"] = {"ok": a_ok, "backend": used_be, "error": a_err}
+                except Exception as exc:  # noqa: BLE001
+                    out["triton_adamw"] = {"ok": False, "why": f"{exc.__class__.__name__}: {exc}"[:200]}
+
+                try:
+                    x_ns = torch.randn(128, 128, device=dev, dtype=torch.bfloat16)
+                    y_ref = triton_kernels.muon_orthogonalize(x_ns, steps=5, use_bf16=True, method="ns5", use_sym_xxt=False)
+                    y_sym = triton_kernels.muon_orthogonalize(x_ns, steps=5, use_bf16=True, method="ns5", use_sym_xxt=True)
+                    ns_err = rel(y_sym, y_ref)
+                    ns_ok = ns_err <= floor_for_dtype("bf16")
+                    if ns_ok:
+                        registry_table["muon_ortho"] = "triton_sym_ns"
+                    out["triton_sym_ns"] = {"ok": ns_ok, "error": ns_err}
+                except Exception as exc:  # noqa: BLE001
+                    out["triton_sym_ns"] = {"ok": False, "why": f"{exc.__class__.__name__}: {exc}"[:200]}
+        except Exception:  # noqa: BLE001
+            pass
+
         out["kernels"] = ",".join(accepted)
         out["why"] = "; ".join(reasons)
         out["registry_table"] = registry_table

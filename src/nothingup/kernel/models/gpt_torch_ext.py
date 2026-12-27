@@ -69,11 +69,51 @@ from nothingup.kernel.models.gpt_torch_ext_ssm import (  # noqa: F401
     ssd_torch,
 )
 from nothingup.kernel.models.packing import (
+    _flash_varlen_supports_window,
     doc_causal_mask_torch,
     doc_ids_and_positions_torch,
     flash_varlen_doc_attn_torch,
     flex_doc_block_mask_torch,
 )
+
+_SELECTIVE_SAVE_OPS: tuple | None = None
+
+
+def _get_selective_save_ops() -> tuple:
+    global _SELECTIVE_SAVE_OPS
+    if _SELECTIVE_SAVE_OPS is None:
+        aten = torch.ops.aten
+        ops = []
+        for name in (
+            "mm",
+            "addmm",
+            "bmm",
+            "_scaled_mm",
+            "_scaled_dot_product_flash_attention",
+            "_scaled_dot_product_efficient_attention",
+        ):
+            pkt = getattr(aten, name, None)
+            op = getattr(pkt, "default", None) if pkt is not None else None
+            if op is not None:
+                ops.append(op)
+        _SELECTIVE_SAVE_OPS = tuple(ops)
+    return _SELECTIVE_SAVE_OPS
+
+
+def _selective_ckpt_policy(_ctx, func, *_args, **_kwargs):
+    from torch.utils.checkpoint import CheckpointPolicy
+
+    return (
+        CheckpointPolicy.MUST_SAVE
+        if func in _get_selective_save_ops()
+        else CheckpointPolicy.PREFER_RECOMPUTE
+    )
+
+
+def _selective_ckpt_context_fn():
+    from torch.utils.checkpoint import create_selective_checkpoint_contexts
+
+    return create_selective_checkpoint_contexts(_selective_ckpt_policy)
 
 
 class Block(nn.Module):
@@ -347,6 +387,7 @@ class GPTExt(nn.Module):
         self.width_mult = (cfg.width / self.mup_base_width) if self.mup else 1.0
         self.doc_mask = bool(e.get("doc_mask", False))
         self.grad_checkpoint = False
+        self.grad_checkpoint_mode: str = "off"
 
         edim = int(e.get("embed_dim") or cfg.width)
         self.factorised = edim != cfg.width
@@ -573,6 +614,7 @@ class GPTExt(nn.Module):
         cache: ModelCache | None = None,
         offset: int = 0,
         block_mask=None,
+        block_mask_by_window: dict[int | None, object] | None = None,
         flex_attn=None,
         doc_ids: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
@@ -584,40 +626,54 @@ class GPTExt(nn.Module):
         if self.attn_res:
             return self._walk_res(
                 x, visit=visit, keep=keep, cache=cache, aux=aux, attn_mask=attn_mask, position_ids=position_ids,
-                offset=offset, block_mask=block_mask, flex_attn=flex_attn, doc_ids=doc_ids, cu_seqlens=cu_seqlens,
+                offset=offset, block_mask=block_mask, block_mask_by_window=block_mask_by_window,
+                flex_attn=flex_attn, doc_ids=doc_ids, cu_seqlens=cu_seqlens,
                 valid_mask=valid_mask,
             )
         v1, skips = None, []
         stack = self.stack()
         D = len(stack)
         n_enc = D // 2 if self.unet else 0
+        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_kw: dict = {"use_reentrant": False}
+        if self.grad_checkpoint_mode == "selective":
+            ckpt_kw["context_fn"] = _selective_ckpt_context_fn
+        from nothingup.kernel import execution as _exec_mod
+
+        active_prof = _exec_mod.get_active_profile() if ckpt_on else None
         for i, b in enumerate(stack):
             if self.unet and i >= n_enc and skips:
                 x = x + self.skip_w[i - n_enc].to(x.dtype) * skips.pop()
             if visit is not None:
                 visit(i, b, x)
             lc = cache.layers[i] if cache is not None else None
-            if self.grad_checkpoint and self.training and cache is None and not self.unet:
+            b_bm = (
+                block_mask_by_window.get(b.attn.window if b.attn is not None else None, block_mask)
+                if block_mask_by_window is not None
+                else block_mask
+            )
+            if ckpt_on and cache is None and not self.unet:
                 # (27 November) the block's own values come back out of the checkpoint and the first layer's go in.
                 # Until this date a checkpointed block was run with no first-layer values and handed none on, so a
                 # value-residual hull under grad_checkpoint never mixed the first layer's values in: it trained a
                 # different model from the one the same spec trains without checkpointing.
-                def run(h, first, blk=b):
+                def run(h, first, blk=b, bm=b_bm, prof=active_prof):
                     acc: list = []
-                    out, own_ = blk.step(
-                        h,
-                        first,
-                        attn_mask=attn_mask,
-                        position_ids=position_ids,
-                        block_mask=block_mask,
-                        flex_attn=flex_attn,
-                        doc_ids=doc_ids,
-                        cu_seqlens=cu_seqlens,
-                        aux=acc,
-                    )
+                    with _exec_mod.activate_profile(prof):
+                        out, own_ = blk.step(
+                            h,
+                            first,
+                            attn_mask=attn_mask,
+                            position_ids=position_ids,
+                            block_mask=bm,
+                            flex_attn=flex_attn,
+                            doc_ids=doc_ids,
+                            cu_seqlens=cu_seqlens,
+                            aux=acc,
+                        )
                     return out, own_, (torch.stack(acc).sum() if acc else None)
 
-                x, own, extra = grad_ckpt(run, x, v1, use_reentrant=False)
+                x, own, extra = grad_ckpt(run, x, v1, **ckpt_kw)
                 if extra is not None and aux is not None:
                     aux.append(extra)
             else:
@@ -628,7 +684,7 @@ class GPTExt(nn.Module):
                     position_ids=position_ids,
                     cache=lc,
                     offset=offset,
-                    block_mask=block_mask,
+                    block_mask=b_bm,
                     flex_attn=flex_attn,
                     doc_ids=doc_ids,
                     cu_seqlens=cu_seqlens,
@@ -658,6 +714,8 @@ class GPTExt(nn.Module):
         aux: list | None = None,
         offset: int = 0,
         valid_mask: torch.Tensor | None = None,
+        block_mask=None,
+        block_mask_by_window: dict[int | None, object] | None = None,
         **kw,
     ) -> torch.Tensor:
         """The stack under block attention residuals (3 December, step 6 of the CUDA plan; Moonshot, arXiv
@@ -669,24 +727,33 @@ class GPTExt(nn.Module):
         partial: torch.Tensor | None = None
         v1 = None
         n = self.res_block
+        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_kw: dict = {"use_reentrant": False}
+        if self.grad_checkpoint_mode == "selective":
+            ckpt_kw["context_fn"] = _selective_ckpt_context_fn
         for i, b in enumerate(self.stack()):
             if visit is not None:  # what the mixer reads, before its pre-norm (the lenses apply mix_input to it)
                 visit(i, b, b.res_input(1, blocks + ([partial] if partial is not None else []))
                       if b.kind != "ffn_only" else (partial if partial is not None else x))
             lc = cache.layers[i] if cache is not None else None
-            if self.grad_checkpoint and self.training and cache is None:
+            b_bm = (
+                block_mask_by_window.get(b.attn.window if b.attn is not None else None, block_mask)
+                if block_mask_by_window is not None
+                else block_mask
+            )
+            if ckpt_on and cache is None:
 
-                def run(first, part, *srcs, blk=b):
+                def run(first, part, *srcs, blk=b, bm=b_bm):
                     acc: list = []
-                    out, own_ = blk.res_step(list(srcs), part, first, aux=acc, **kw)
+                    out, own_ = blk.res_step(list(srcs), part, first, aux=acc, block_mask=bm, **kw)
                     return out, own_, (torch.stack(acc).sum() if acc else None)
 
-                partial, own, extra = grad_ckpt(run, v1, partial, *blocks, use_reentrant=False)
+                partial, own, extra = grad_ckpt(run, v1, partial, *blocks, **ckpt_kw)
                 if extra is not None and aux is not None:
                     aux.append(extra)
             else:
                 partial, own = b.res_step(blocks, partial, v1, aux=aux, cache=lc, offset=offset,
-                                          valid_mask=valid_mask, **kw)  # fmt: skip
+                                          valid_mask=valid_mask, block_mask=b_bm, **kw)  # fmt: skip
             if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
                 v1 = own
             if (i + 1) % n == 0:
@@ -717,31 +784,66 @@ class GPTExt(nn.Module):
         loss terms, a scalar (zero for a model that has none), for the loop to add to its loss (`has_aux`)."""
         tokens = self._tokens(tokens)
         block_mask = None
+        block_mask_by_window: dict[int | None, object] | None = None
         flex_attn = None
         if self.doc_mask and (eos_id is not None or doc_ids is not None) and attn_mask is None:
             if doc_ids is None or position_ids is None:
                 assert eos_id is not None
                 doc_ids, position_ids = doc_ids_and_positions_torch(tokens, int(eos_id))
-            # a window, a sink or latent attention (3 December) needs the dense mask: neither block mask carries them
-            has_window = any(
-                (b.attn is not None and b.attn.needs_dense_mask())
-                or b.indexer is not None  # sparse attention's choice is a dense mask (3 December)
-                or (b.branch_attns is not None and any(cast(AttnX, ba).needs_dense_mask() for ba in b.branch_attns))
-                for b in (cast(Block, m) for m in self.layers)
+            layer_list = [cast(Block, m) for m in self.layers]
+            # Sinks, MLA, and sparse indexers always require dense masks; sliding windows can use FA varlen or FlexAttention.
+            must_dense = any(
+                (b.attn is not None and b.attn.needs_dense_mask(allow_window_sparse=True))
+                or b.indexer is not None
+                or (
+                    b.branch_attns is not None
+                    and any(cast(AttnX, ba).needs_dense_mask(allow_window_sparse=True) for ba in b.branch_attns)
+                )
+                for b in layer_list
             )
-            if not has_window:
-                # FlashAttention's variable-length kernel when asked for and there (NOTHINGUP_FLASH_VARLEN=1), then
-                # FlexAttention's block mask, then the dense mask: the same attention, three ways (27 November)
-                if eos_id is not None or (cu_seqlens is not None and max_seqlen is not None):
+            if not must_dense:
+                windows: set[int | None] = set()
+                for b in layer_list:
+                    if b.attn is not None:
+                        windows.add(b.attn.window)
+                    if b.branch_attns is not None:
+                        for ba in b.branch_attns:
+                            windows.add(cast(AttnX, ba).window)
+                has_win = any(w is not None and w > 0 for w in windows)
+                # FlashAttention varlen (when enabled and supports window_size for windowed layers)
+                if (eos_id is not None or (cu_seqlens is not None and max_seqlen is not None)) and (
+                    not has_win or _flash_varlen_supports_window()
+                ):
+                    first_win = next((w for w in windows if w is not None and w > 0), None) if has_win else None
                     block_mask, flex_attn = flash_varlen_doc_attn_torch(
                         tokens,
                         int(eos_id) if eos_id is not None else 0,
                         self.tok.weight.dtype,
                         cu_seqlens=cu_seqlens,
                         max_seqlen=max_seqlen,
+                        window=first_win,
                     )
                 if block_mask is None:
-                    block_mask, flex_attn = flex_doc_block_mask_torch(doc_ids)
+                    if not has_win:
+                        block_mask, flex_attn = flex_doc_block_mask_torch(doc_ids)
+                    else:
+                        bm_map: dict[int | None, object] = {}
+                        flex_fn = None
+                        ok = True
+                        for w in windows:
+                            bm_w, fn_w = flex_doc_block_mask_torch(doc_ids, window=w)
+                            if bm_w is None or fn_w is None:
+                                ok = False
+                                break
+                            bm_map[w] = bm_w
+                            flex_fn = fn_w
+                        if ok and flex_fn is not None:
+                            flex_attn = flex_fn
+                            if len(bm_map) == 1:
+                                block_mask = next(iter(bm_map.values()))
+                            else:
+                                block_mask_by_window = bm_map
+                                block_mask = bm_map.get(None, next(iter(bm_map.values())))
             if block_mask is None:
                 if eos_id is not None:
                     attn_mask = doc_causal_mask_torch(tokens, eos_id)
@@ -766,6 +868,7 @@ class GPTExt(nn.Module):
             attn_mask=attn_mask,
             position_ids=position_ids,
             block_mask=block_mask,
+            block_mask_by_window=block_mask_by_window,
             flex_attn=flex_attn,
             doc_ids=doc_ids if self.doc_mask else None,
             cu_seqlens=cu_seqlens if self.doc_mask else None,
@@ -998,7 +1101,7 @@ class GPTExt(nn.Module):
         if self.mtp <= 0 or h.shape[1] <= 1:
             return torch.zeros((), dtype=torch.float32, device=h.device)
         if chunk is None:
-            chunk = 16384 if h.is_cuda else 4096
+            chunk = 2048
         w_out = self.output_weight()
         scale = self.logits_scale()
         cur_h = h
