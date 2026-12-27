@@ -34,6 +34,7 @@ PUBLIC_MCP_SERVER_PATHS: frozenset[str] = frozenset(
     {
         "/api/mcp/nothingup",
         "/api/mcp/arxiv",
+        "/api/mcp/public-proxy",
     }
 )
 

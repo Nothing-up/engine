@@ -185,3 +185,49 @@ def test_enforces_upstream_timeout_and_rate_limit(monkeypatch: pytest.MonkeyPatc
         json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
     )
     assert limited.status_code == 429
+
+
+def test_cors_preflight_and_headers_for_hf_space():
+    c = _client()
+    preflight = c.options(
+        "/api/mcp/public-proxy",
+        params={"url": "https://mcp.deepwiki.com/mcp"},
+        headers={
+            "Origin": "https://nothing-up-ned-kelly-100m.hf.space",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, mcp-protocol-version, mcp-session-id",
+        },
+    )
+    assert preflight.status_code == 204
+    assert preflight.headers.get("access-control-allow-origin") == "*"
+    assert "POST" in preflight.headers.get("access-control-allow-methods", "")
+    assert "mcp-protocol-version" in preflight.headers.get("access-control-allow-headers", "").lower()
+    assert "mcp-session-id" in preflight.headers.get("access-control-expose-headers", "").lower()
+
+    pmp.set_transport_override(
+        httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                headers={"content-type": "application/json", "mcp-session-id": "hf-sess-1"},
+                json={"jsonrpc": "2.0", "id": 1, "result": {"ok": True}},
+            )
+        )
+    )
+    ok = c.post(
+        "/api/mcp/public-proxy",
+        params={"url": "https://mcp.deepwiki.com/mcp"},
+        headers={"Origin": "https://nothing-up-ned-kelly-100m.hf.space"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+    )
+    assert ok.status_code == 200
+    assert ok.headers.get("access-control-allow-origin") == "*"
+    assert ok.headers.get("mcp-session-id") == "hf-sess-1"
+
+    denied = c.post(
+        "/api/mcp/public-proxy",
+        params={"url": "https://evil.example.com/mcp"},
+        headers={"Origin": "https://nothing-up-ned-kelly-100m.hf.space"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+    )
+    assert denied.status_code == 403
+    assert denied.headers.get("access-control-allow-origin") == "*"

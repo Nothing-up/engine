@@ -359,9 +359,16 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
             lambda: charter_api.flagship_checkpoints(size),
         )
 
+    @router.options("/api/mcp/public-proxy")
+    async def api_mcp_public_proxy_options():
+        from nothingup.factory.mcp_server_base import CORS_HEADERS
+
+        return Response(status_code=204, headers=CORS_HEADERS)
+
     @router.post("/api/mcp/public-proxy")
     async def api_mcp_public_proxy(request: Request, url: str = Query(..., min_length=1)):
         from nothingup.factory.deps import client_ip as _resolve_client_ip
+        from nothingup.factory.mcp_server_base import CORS_HEADERS
         from nothingup.factory.public_mcp_proxy import (
             MAX_REQUEST_BYTES,
             ProxyError,
@@ -370,7 +377,11 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
 
         raw_body = await request.body()
         if len(raw_body) > MAX_REQUEST_BYTES:
-            return JSONResponse({"detail": f"request body exceeds {MAX_REQUEST_BYTES} bytes limit"}, status_code=413)
+            return JSONResponse(
+                {"detail": f"request body exceeds {MAX_REQUEST_BYTES} bytes limit"},
+                status_code=413,
+                headers=CORS_HEADERS,
+            )
         client_ip = _resolve_client_ip(request) or "unknown"
         try:
             res = await asyncio.to_thread(
@@ -381,8 +392,16 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
                 client_ip=client_ip,
             )
         except ProxyError as exc:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-        return Response(content=res.body, status_code=res.status_code, headers=res.headers)
+            return JSONResponse(
+                {"detail": exc.detail},
+                status_code=exc.status_code,
+                headers=CORS_HEADERS,
+            )
+        return Response(
+            content=res.body,
+            status_code=res.status_code,
+            headers={**res.headers, **CORS_HEADERS},
+        )
 
     @router.options("/api/mcp/nothingup")
     async def api_mcp_nothingup_options():
