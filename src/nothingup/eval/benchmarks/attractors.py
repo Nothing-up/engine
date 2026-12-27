@@ -407,8 +407,8 @@ def lexical_entropy(text: str) -> float:
 
 def jaccard_similarity(a: str, b: str) -> float:
     sa, sb = set(_tokenize_words(a)), set(_tokenize_words(b))
-    if not sa and not sb:
-        return 1.0
+    if not sa or not sb:
+        return 0.0
     union = sa | sb
     return len(sa & sb) / len(union) if union else 0.0
 
@@ -425,11 +425,14 @@ def analyze_recursive_trajectories(
             "attractors/cross_seed_jaccard": 0.0,
             "attractors/symbolic_motif_density": 0.0,
             "attractors/basin_escape_rate": 0.0,
+            "attractors/empty_turn_rate": 0.0,
         }
 
     slopes: list[float] = []
     limit_cycles = 0
     total_words = 0
+    total_turns = 0
+    empty_turns = 0
     motif_hits = 0
     final_texts: list[str] = []
 
@@ -458,7 +461,10 @@ def analyze_recursive_trajectories(
             limit_cycles += 1
 
         for t in turns:
+            total_turns += 1
             ws = _tokenize_words(t)
+            if not ws:
+                empty_turns += 1
             total_words += len(ws)
             motif_hits += sum(1 for w in ws if w in _ATTRACTOR_MOTIFS)
         final_texts.append(turns[-1])
@@ -484,6 +490,7 @@ def analyze_recursive_trajectories(
         "attractors/cross_seed_jaccard": round(float(np.mean(pair_jacc)) if pair_jacc else 0.0, 4),
         "attractors/symbolic_motif_density": round((100.0 * motif_hits) / max(1, total_words), 4),
         "attractors/basin_escape_rate": round(escape_rate, 4),
+        "attractors/empty_turn_rate": round(empty_turns / max(1, total_turns), 4),
     }
 
 

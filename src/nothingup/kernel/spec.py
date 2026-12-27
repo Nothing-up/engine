@@ -159,9 +159,9 @@ class CharteredRef(SpecModel):
     stage: StrictInt | None = spec_field(None, ge=1)
     variant: str | None = spec_field(None)
     launch_id: str | None = spec_field(None, min_length=1)
-    model: Literal["ned-kelly", "fred-emery"] | str | None = spec_field(
+    model: Literal["ned-kelly", "hargrave", "fred-emery"] | str | None = spec_field(
         None,
-        description="Canonical ship class / model name (e.g. 'ned-kelly', 'fred-emery').",
+        description="Canonical ship class / model name (e.g. 'ned-kelly', 'hargrave', 'fred-emery').",
     )
     base: str | None = spec_field(
         None,
@@ -886,7 +886,7 @@ class PhaseSpec(SpecModel):
     until_tokens: StrictInt | None = spec_field(None, ge=1)
     save_checkpoint: StrictBool = spec_field(True)
     context: StrictInt | None = spec_field(None, ge=1)
-    positions: Literal["learned", "rope", "nope", "alibi"] | None = spec_field(None)
+    positions: Literal["learned", "rope", "nope", "alibi", "path"] | None = spec_field(None)
     rope_base: Number | None = spec_field(None)
     yarn_factor: Number | None = spec_field(None)
     batch_tokens: StrictInt | None = spec_field(None, ge=1)
