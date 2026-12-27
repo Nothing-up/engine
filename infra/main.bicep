@@ -605,7 +605,10 @@ var coordinatorEnv = concat([
 // spend log with no release after it, `s3_control.charter.out_now`). The last term matters after a restart (16 December,
 // audit finding 1): the at-sea row of a charter that died with its container is gone, but its ship is not, and a
 // coordinator scaled to zero would leave it billing with nothing to re-attach to it or reap it.
-var coordinatorScaleQuery = 'SELECT ((SELECT count(*) FROM metasystem.s2_queue_lines) + (SELECT count(*) FROM metasystem.s2_at_sea) + (SELECT count(*) FROM (SELECT DISTINCT ON (instance) instance, event FROM metasystem.s3_spend_events WHERE event IN (\'hired\', \'released\') AND instance IS NOT NULL AND at > now() - interval \'30 days\' ORDER BY instance, id DESC) last_event WHERE event = \'hired\'))::int'
+// Only count pending queue lines whose lane is currently enabled in metasystem.s2_lane_defs (COALESCE(..., true)
+// preserves default-open behaviour if a lane has no def row), so closed-lane backlog (e.g. closed mac lane) does not
+// pin the coordinator awake 24/7.
+var coordinatorScaleQuery = 'SELECT ((SELECT count(*) FROM metasystem.s2_queue_lines q LEFT JOIN metasystem.s2_lane_defs d ON d.lane = q.lane WHERE COALESCE(d.enabled, true)) + (SELECT count(*) FROM metasystem.s2_at_sea) + (SELECT count(*) FROM (SELECT DISTINCT ON (instance) instance, event FROM metasystem.s3_spend_events WHERE event IN (\'hired\', \'released\') AND instance IS NOT NULL AND at > now() - interval \'30 days\' ORDER BY instance, id DESC) last_event WHERE event = \'hired\'))::int'
 
 resource coordinatorIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (deployCoordinator) {
   name: '${coordinatorName}-id'
