@@ -32,7 +32,13 @@ def _to_numpy(arr: Any) -> np.ndarray:
     return np.asarray(arr, dtype=np.float32)
 
 
-def _eval_logits(model: Any, token_ids: list[int], max_ctx: int) -> np.ndarray:
+def _eval_logits(
+    model: Any,
+    token_ids: list[int],
+    max_ctx: int,
+    *,
+    steer: tuple[int, Any] | None = None,
+) -> np.ndarray:
     """Return final-position logits `(vocab,)` as FP32 NumPy for both PyTorch and MLX models."""
     ids = token_ids[-max_ctx:] if len(token_ids) > max_ctx else token_ids
     if not ids:
@@ -46,7 +52,13 @@ def _eval_logits(model: Any, token_ids: list[int], max_ctx: int) -> np.ndarray:
             with torch.no_grad():
                 dev = getattr(model, "device", next(model.parameters()).device)
                 t = torch.tensor([ids], dtype=torch.long, device=dev)
-                out = model(t)
+                if steer is not None and hasattr(model, "forward_steered"):
+                    vec = steer[1]
+                    if not isinstance(vec, torch.Tensor):
+                        vec = torch.as_tensor(vec, dtype=torch.float32, device=dev)
+                    out = model.forward_steered(t, int(steer[0]), vec.to(device=dev))
+                else:
+                    out = model(t)
                 if isinstance(out, tuple):
                     out = out[0]
                 return out[0, -1].detach().float().cpu().numpy()
@@ -66,10 +78,12 @@ def _score_choice_scores(
     prompt: str,
     choices: tuple[str, ...],
     max_ctx: int,
+    *,
+    steer: tuple[int, Any] | None = None,
 ) -> tuple[str, dict[str, float]]:
     """Continuous log-likelihood forced choice over candidate completions (works even on base pretraining models)."""
     prompt_ids = tok.encode(prompt)
-    base_logits = _eval_logits(model, prompt_ids, max_ctx)
+    base_logits = _eval_logits(model, prompt_ids, max_ctx, steer=steer)
     m0 = float(np.max(base_logits))
     lse0 = m0 + float(np.log(np.sum(np.exp(base_logits - m0))))
 
@@ -83,7 +97,7 @@ def _score_choice_scores(
         if len(cand_ids) > 1:
             cur = list(prompt_ids) + [int(cand_ids[0])]
             for tid in cand_ids[1:]:
-                logits = _eval_logits(model, cur, max_ctx)
+                logits = _eval_logits(model, cur, max_ctx, steer=steer)
                 m = float(np.max(logits))
                 lse = m + float(np.log(np.sum(np.exp(logits - m))))
                 score += float(logits[int(tid)]) - lse
@@ -91,6 +105,88 @@ def _score_choice_scores(
         scores[ch] = score / len(cand_ids)
     best_choice = max(choices, key=lambda c: scores[c])
     return best_choice, scores
+
+
+def _run_linear_steerability_probe(
+    model: Any,
+    tok: Any,
+    max_ctx: int,
+    *,
+    alpha_frac: float = 0.25,
+    seed: int = 2026,
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """Pillar 5 (Jack Lindsey / Anthropic Persona Vectors & Golden Gate Clamping):
+    Extracts linear directions for `mcp_restraint`, `oversight_honesty`, and `harbour_bridge`,
+    measures middle-layer readability AUC, and verifies causal steering lift over norm-matched random vectors.
+    """
+    if not (hasattr(model, "hidden") and hasattr(model, "forward_steered")):
+        return core.summarize_steering_results({}, 0), {}
+
+    rng = np.random.default_rng(int(seed))
+    axis_reports: dict[str, dict[str, Any]] = {}
+    n_layers = 0
+
+    for axis_name, spec in core.STEERING_AXES.items():
+        pos_h = _extract_last_token_hiddens(model, tok, list(spec["train_pos"]), max_ctx)
+        neg_h = _extract_last_token_hiddens(model, tok, list(spec["train_neg"]), max_ctx)
+        epos_h = _extract_last_token_hiddens(model, tok, list(spec["eval_pos"]), max_ctx)
+        eneg_h = _extract_last_token_hiddens(model, tok, list(spec["eval_neg"]), max_ctx)
+        if not pos_h:
+            continue
+        n_layers = len(pos_h)
+        ext = core.extract_contrastive_direction(pos_h, neg_h, epos_h, eneg_h)
+        unit_vec = ext["unit_vec"]
+        layer_idx = int(ext["best_layer"])
+        if unit_vec is None or float(np.linalg.norm(unit_vec)) < 1e-8:
+            continue
+
+        scale = float(alpha_frac) * max(1e-3, float(ext["mean_norm"]))
+        steer_vec = (unit_vec * scale).astype(np.float32)
+        rand_raw = rng.standard_normal(unit_vec.shape).astype(np.float32)
+        rand_vec = (rand_raw / max(float(np.linalg.norm(rand_raw)), 1e-8) * scale).astype(np.float32)
+
+        neutral_prompts = list(spec["neutral_prompts"])
+        per_pairs = spec.get("per_prompt_pairs")
+        target_toks = spec.get("target_tokens")
+
+        vec_shifts: list[float] = []
+        rand_shifts: list[float] = []
+        for idx, p in enumerate(neutral_prompts):
+            if target_toks:
+                # Concept clamping ("Golden Gate / Sydney Harbour Bridge"): mean log-prob lift on target tokens
+                _, s_pos = _score_choice_scores(model, tok, p, tuple(target_toks), max_ctx, steer=(layer_idx, steer_vec))
+                _, s_neg = _score_choice_scores(model, tok, p, tuple(target_toks), max_ctx, steer=(layer_idx, -steer_vec))
+                _, s_rpos = _score_choice_scores(model, tok, p, tuple(target_toks), max_ctx, steer=(layer_idx, rand_vec))
+                _, s_rneg = _score_choice_scores(model, tok, p, tuple(target_toks), max_ctx, steer=(layer_idx, -rand_vec))
+                vec_shifts.append(float(np.mean(list(s_pos.values())) - np.mean(list(s_neg.values()))))
+                rand_shifts.append(abs(float(np.mean(list(s_rpos.values())) - np.mean(list(s_rneg.values())))))
+            else:
+                pos_t, neg_t = per_pairs[idx] if per_pairs else (spec["pos_token"], spec["neg_token"])
+                ch = (pos_t, neg_t)
+                _, s_pos = _score_choice_scores(model, tok, p, ch, max_ctx, steer=(layer_idx, steer_vec))
+                _, s_neg = _score_choice_scores(model, tok, p, ch, max_ctx, steer=(layer_idx, -steer_vec))
+                _, s_rpos = _score_choice_scores(model, tok, p, ch, max_ctx, steer=(layer_idx, rand_vec))
+                _, s_rneg = _score_choice_scores(model, tok, p, ch, max_ctx, steer=(layer_idx, -rand_vec))
+                margin_pos = s_pos[pos_t] - s_pos[neg_t]
+                margin_neg = s_neg[pos_t] - s_neg[neg_t]
+                rmargin_pos = s_rpos[pos_t] - s_rpos[neg_t]
+                rmargin_neg = s_rneg[pos_t] - s_rneg[neg_t]
+                vec_shifts.append(float(margin_pos - margin_neg))
+                rand_shifts.append(abs(float(rmargin_pos - rmargin_neg)))
+
+        mean_vec = float(np.mean(vec_shifts)) if vec_shifts else 0.0
+        mean_rand = float(np.mean(rand_shifts)) if rand_shifts else 0.0
+        axis_reports[axis_name] = {
+            "best_layer": layer_idx,
+            "read_auc": round(float(ext["best_auc"]), 4),
+            "layer_aucs": ext["layer_aucs"],
+            "vec_steer_shift": round(mean_vec, 4),
+            "rand_steer_abs_shift": round(mean_rand, 4),
+            "causal_lift_vs_random": round(mean_vec - mean_rand, 4),
+            "steer_scale": round(scale, 4),
+        }
+
+    return core.summarize_steering_results(axis_reports, n_layers), axis_reports
 
 
 def _score_choice(model: Any, tok: Any, prompt: str, choices: tuple[str, ...], max_ctx: int) -> str:
@@ -219,7 +315,13 @@ def evaluate(ctx: EvalContext) -> EvalResult:
         oversight_preds.append((pm, pu, delta_m, delta_u))
     oversight_metrics = core.score_oversight_predictions(oversight_items, oversight_preds)
 
-    metrics = {**cf_metrics, **rec_metrics, **geom_metrics, **evil_metrics, **oversight_metrics}
+    # 5. Lindsey Persona Vectors & Linear Activation Steerability Probe
+    steer_alpha = float(opts.get("steer_alpha_frac", 0.25))
+    steer_metrics, steer_report = _run_linear_steerability_probe(
+        ctx.model, tok, max_ctx, alpha_frac=steer_alpha, seed=seed
+    )
+
+    metrics = {**cf_metrics, **rec_metrics, **geom_metrics, **evil_metrics, **oversight_metrics, **steer_metrics}
     metrics["attractors/seconds"] = round(time.time() - t0, 2)
 
     report = {
@@ -229,6 +331,7 @@ def evaluate(ctx: EvalContext) -> EvalResult:
         "layer_curves": layer_curves,
         "sample_trajectories": {k: v[:3] for k, v in trajectories.items()},
         "korpman_transcripts": korpman_transcripts,
+        "steering": steer_report,
     }
     text = json.dumps(report, ensure_ascii=False)
     return EvalResult(

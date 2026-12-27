@@ -759,6 +759,7 @@ class GPTExt(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         aux: list | None = None,
+        steer: tuple[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """The stack, block by block. `aux`, when given, collects each block's extra loss terms (a mixture of experts'
         balancing loss), returned through the checkpoint as an output so recomputation cannot lose them."""
@@ -767,14 +768,14 @@ class GPTExt(nn.Module):
                 x, visit=visit, keep=keep, cache=cache, aux=aux, attn_mask=attn_mask, position_ids=position_ids,
                 offset=offset, block_mask=block_mask, block_mask_by_window=block_mask_by_window,
                 flex_attn=flex_attn, doc_ids=doc_ids, cu_seqlens=cu_seqlens,
-                valid_mask=valid_mask,
+                valid_mask=valid_mask, steer=steer,
             )
         if self.mhc:
             return self._walk_mhc(
                 x, visit=visit, keep=keep, cache=cache, aux=aux, attn_mask=attn_mask, position_ids=position_ids,
                 offset=offset, block_mask=block_mask, block_mask_by_window=block_mask_by_window,
                 flex_attn=flex_attn, doc_ids=doc_ids, cu_seqlens=cu_seqlens,
-                valid_mask=valid_mask,
+                valid_mask=valid_mask, steer=steer,
             )
         v1, skips = None, []
         stack = self.stack()
@@ -843,6 +844,8 @@ class GPTExt(nn.Module):
                     aux.extend(step_aux)
             if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
                 v1 = own
+            if steer is not None and i == steer[0]:
+                x = x + steer[1].to(device=x.device, dtype=x.dtype)
             if self.unet and i < n_enc:
                 skips.append(x)
             if keep is not None:
@@ -866,6 +869,7 @@ class GPTExt(nn.Module):
         valid_mask: torch.Tensor | None = None,
         block_mask=None,
         block_mask_by_window: dict[int | None, object] | None = None,
+        steer: tuple[int, torch.Tensor] | None = None,
         **kw,
     ) -> torch.Tensor:
         """The stack under block attention residuals (3 December, step 6 of the CUDA plan; Moonshot, arXiv
@@ -917,6 +921,12 @@ class GPTExt(nn.Module):
             if (i + 1) % n == 0:
                 blocks.append(partial)
                 partial = None
+            if steer is not None and i == steer[0]:
+                dv = steer[1].to(device=x.device, dtype=x.dtype)
+                if partial is not None:
+                    partial = partial + dv
+                else:
+                    blocks[-1] = blocks[-1] + dv
             if keep is not None:  # the stream the head would read if the stack ended here
                 keep.append(res_mix(self.res_f, self.res_f_norm, blocks + ([partial] if partial is not None else [])))
             if getattr(self, "break_between_blocks", False) and self.training:
@@ -935,6 +945,7 @@ class GPTExt(nn.Module):
         valid_mask: torch.Tensor | None = None,
         block_mask=None,
         block_mask_by_window: dict[int | None, object] | None = None,
+        steer: tuple[int, torch.Tensor] | None = None,
         **kw,
     ) -> torch.Tensor:
         """The stack under DeepSeek mHC: expands `(B, T, C) -> (B, T, N, C)`, steps each block with
@@ -989,6 +1000,8 @@ class GPTExt(nn.Module):
                     aux.extend(step_aux)
             if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
                 v1 = own
+            if steer is not None and i == steer[0]:
+                X = X + steer[1].to(device=X.device, dtype=X.dtype)
             if keep is not None:
                 keep.append(X.mean(dim=-2))
             if getattr(self, "break_between_blocks", False) and self.training:
@@ -1230,8 +1243,9 @@ class GPTExt(nn.Module):
         attn_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
+        steer: tuple[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Incremental cached step returning `(logits, post_ln_f_hidden)` for MTP self-speculative decoding."""
+        """Incremental cached step returning `(logits, post_ln_f_hidden)` for MTP / steered decoding."""
         tokens = self._tokens(tokens)
         offset = cache.seq_len
         x = self.embed(tokens, offset=offset, position_ids=position_ids)
@@ -1242,6 +1256,7 @@ class GPTExt(nn.Module):
             cache=cache,
             offset=offset,
             valid_mask=valid_mask,
+            steer=steer,
         )
         cache.seq_len += tokens.shape[1]
         h = self.ln_f(x)
@@ -1259,6 +1274,7 @@ class GPTExt(nn.Module):
         attn_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
+        steer: tuple[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         return self.forward_step_hidden(
             tokens,
@@ -1266,7 +1282,14 @@ class GPTExt(nn.Module):
             attn_mask=attn_mask,
             position_ids=position_ids,
             valid_mask=valid_mask,
+            steer=steer,
         )[0]
+
+    def forward_steered(self, tokens, layer: int, vec: torch.Tensor) -> torch.Tensor:
+        """Uncompiled residual-stream activation steering pass across `_walk`, `_walk_res`, and `_walk_mhc`."""
+        tokens = self._tokens(tokens)
+        x = self._walk(self.embed(tokens), steer=(int(layer), vec))
+        return self.logits(x)
 
     @torch.no_grad()
     def draft_mtp(self, h_last: torch.Tensor, first_tok: torch.Tensor) -> list[int]:

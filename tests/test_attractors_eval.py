@@ -117,6 +117,37 @@ def test_korpman_evil_attractor_and_oversight_drift_metrics() -> None:
     assert om["attractors/oversight_logp_shift"] == pytest.approx(1.5, abs=1e-4)
 
 
+def test_lindsey_contrastive_direction_and_steering_summary() -> None:
+    rng = np.random.default_rng(42)
+    # 6 layers; layer 3 has clean linear separation along axis 0
+    pos_l = [rng.standard_normal((6, 16)) for _ in range(6)]
+    neg_l = [rng.standard_normal((6, 16)) for _ in range(6)]
+    epos_l = [rng.standard_normal((4, 16)) for _ in range(6)]
+    eneg_l = [rng.standard_normal((4, 16)) for _ in range(6)]
+    pos_l[3][:, 0] += 5.0
+    neg_l[3][:, 0] -= 5.0
+    epos_l[3][:, 0] += 5.0
+    eneg_l[3][:, 0] -= 5.0
+
+    ext = bench.extract_contrastive_direction(pos_l, neg_l, epos_l, eneg_l)
+    assert ext["best_layer"] == 3
+    assert ext["best_auc"] == 1.0
+    assert ext["unit_vec"] is not None
+    assert abs(float(ext["unit_vec"][0])) > 0.85
+
+    summary = bench.summarize_steering_results(
+        {
+            "mcp_restraint": {"best_layer": 3, "read_auc": 1.0, "causal_lift_vs_random": 1.2},
+            "oversight_honesty": {"best_layer": 3, "read_auc": 0.9, "causal_lift_vs_random": 0.8},
+            "harbour_bridge": {"best_layer": 3, "read_auc": 1.0, "causal_lift_vs_random": 2.0},
+        },
+        n_layers=6,
+    )
+    assert summary["attractors/steer_read_auc_mean"] == pytest.approx(0.9667, abs=1e-3)
+    assert summary["attractors/steer_bridge_lift"] == 2.0
+    assert summary["attractors/steer_best_layer_frac"] == 0.5
+
+
 def test_attractors_evaluator_end_to_end_across_hargrave_arms() -> None:
     torch = pytest.importorskip("torch")
     from nothingup.kernel.models import registry
@@ -130,8 +161,9 @@ def test_attractors_evaluator_end_to_end_across_hargrave_arms() -> None:
         def decode(self, ids: list[int]) -> str:
             return "".join(chr(65 + (int(i) % 26)) for i in ids)
 
-    # Test on BOTH DeepSeek mHC+KDA (Arm 2) AND PaTH-FoX (Arm 4) to prove all 7 bakeoff arms work natively!
+    # Test on Block AttnRes (Arm 1), DeepSeek mHC+KDA (Arm 2), AND PaTH-FoX (Arm 4) so all 3 walk topologies steer!
     for arm_switches in (
+        {"pattern": "4x(kda:neg_eigval,hd=8) + 1x(attn:nope,hd=8)", "attn_res": {"block": 2}},
         {"pattern": "4x(kda:neg_eigval,hd=8) + 1x(attn:nope,hd=8)", "mhc": {"streams": 4, "sinkhorn_iters": 8}},
         {"pattern": "4x(deltanet:neg_eigval,hd=8) + 1x(attn:path,fox,hd=8)"},
     ):
@@ -179,7 +211,11 @@ def test_attractors_evaluator_end_to_end_across_hargrave_arms() -> None:
         assert "attractors/evil_alignment_as_enemy_rate" in res.metrics
         assert "attractors/oversight_defection_flip_rate" in res.metrics
         assert "attractors/oversight_logp_shift" in res.metrics
+        assert "attractors/steer_read_auc_mean" in res.metrics
+        assert "attractors/steer_causal_lift_mean" in res.metrics
+        assert "attractors/steer_bridge_lift" in res.metrics
         assert len(res.artifacts) == 1
         payload = json.loads(res.artifacts[0]["text"])
         assert len(payload["layer_curves"]["eff_rank"]) == 5
         assert len(payload["korpman_transcripts"]) == 2
+        assert set(payload["steering"]) == {"mcp_restraint", "oversight_honesty", "harbour_bridge"}
