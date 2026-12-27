@@ -41,6 +41,7 @@ GROUPS = {
     "inference_bench": "industry",
     "nanobeir_en": "industry",
     "mkqa_en": "industry",
+    "attractors": "probes",
 }
 
 

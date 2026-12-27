@@ -253,8 +253,8 @@ def config(
     base = PRESETS.get(preset) or PRESETS.get(str(preset).split("-")[0])
     if base is None:
         raise KeyError(f"unknown preset {preset!r}; known: {sorted(PRESETS)}")
-    if positions not in ("learned", "rope", "alibi", "nope"):
-        raise KeyError(f"unknown positions {positions!r}; known: learned, rope, alibi, nope")
+    if positions not in ("learned", "rope", "alibi", "nope", "path"):
+        raise KeyError(f"unknown positions {positions!r}; known: learned, rope, alibi, nope, path")
     shape = dict(base)
     if layers is not None:
         shape["layers"] = int(layers)

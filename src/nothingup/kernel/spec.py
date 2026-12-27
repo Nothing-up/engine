@@ -490,15 +490,25 @@ class ModelSpec(SpecModel):
     embed_dim: StrictInt | None = spec_field(None, ge=1)
     embeddings: str | None = spec_field(None)
     ffn_ratio: Number | None = spec_field(None)
-    positions: Literal["learned", "rope", "nope", "alibi"] | None = spec_field(None)
+    positions: Literal["learned", "rope", "nope", "alibi", "path"] | None = spec_field(None)
     mixer: str | None = spec_field(None)
     feed_forward: str | None = spec_field(None)
     norm: str | None = spec_field(None)
     norm_place: str | None = spec_field(None)
     qk_norm: StrictBool | None = spec_field(None)
     attn_gate: str | StrictBool | None = spec_field(None)
+    attn_forget_gate: StrictBool | None = spec_field(
+        None,
+        backends=("torch",),
+        description="FoX forgetting-gate log decay on attention layers",
+    )
     attn_res: dict[str, Any] | None = spec_field(
         None, backends=("torch",), description="block attention residuals: {block: layers in a block}"
+    )
+    mhc: dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="DeepSeek manifold-constrained hyper-connections: {streams?, sinkhorn_iters?, dynamic?}",
     )
     attn_sink: StrictBool | Number | None = spec_field(
         None, backends=("torch",), description="a learned attention sink a query head: true (from 0) or a start value"
@@ -520,6 +530,16 @@ class ModelSpec(SpecModel):
     stretch: StretchSpec | None = spec_field(None)
     mamba: MambaSpec | None = spec_field(None)
     deltanet: DeltaNetSpec | None = spec_field(None)
+    gdn2: dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="Gated DeltaNet-2 settings: {heads?, head_dim?, d_conv?, chunk?, allow_neg_eigval?}",
+    )
+    log_linear: dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="Log-Linear GDN settings: {heads?, kv_heads?, head_dim?, d_conv?, max_levels?}",
+    )
     layout: list[Any] | None = spec_field(None)
     pattern: Any = spec_field(None)
     ffn_layout: Any = spec_field(None)
@@ -1133,16 +1153,16 @@ class ModalitiesSpec(SpecModel):
 BACKEND_VALUE_CONSTRAINTS: dict[str, dict[str, tuple[str, tuple[Any, ...]]]] = {
     "torch": {
         "model.mixer": (
-            "only attention, mamba2, deltanet, kda, parallel, branch and mla are built for CUDA (gpt_torch_ext)",
-            ("attention", "attn", "ssm", "mamba2", "deltanet", "kda", "parallel", "branch", "mla", "ffn_only", "none"),
+            "only attention, mamba2, deltanet, kda, gdn2, log_linear, parallel, branch and mla are built for CUDA (gpt_torch_ext)",
+            ("attention", "attn", "ssm", "mamba2", "deltanet", "kda", "gdn2", "log_linear", "log_linear_gdn", "parallel", "branch", "mla", "ffn_only", "none"),
         ),
         "model.feed_forward": (
             "only gelu, swiglu, geglu, relu2, moe and none are built for CUDA",
             ("gelu", "swiglu", "geglu", "relu2", "moe", "none"),
         ),
         "model.positions": (
-            "only rope, learned and nope positions are built for CUDA",
-            ("rope", "learned", "nope"),
+            "only rope, learned, nope and path positions are built for CUDA",
+            ("rope", "learned", "nope", "path"),
         ),
     },
     "mlx": {},
@@ -1330,6 +1350,20 @@ class RunSpec(SpecModel):
             block = res.get("block")
             if isinstance(block, int) and not isinstance(block, bool) and layers and block > int(layers):
                 problems.append(f"model.attn_res.block ({block}) must be between 1 and the layers ({int(layers)})")
+        mhc = self.model.mhc
+        if mhc is not None:
+            if (self.model.loop or 1) > 1:
+                problems.append("model.mhc cannot be combined with loop above 1 (not in its first version)")
+            streams = mhc.get("streams")
+            if streams is not None and (
+                isinstance(streams, bool) or not isinstance(streams, int) or not (1 <= streams <= 8)
+            ):
+                problems.append(f"model.mhc.streams ({streams!r}) must be an integer between 1 and 8")
+            clash = [k for k in ("attn_res", "unet_skips", "share") if getattr(self.model, k, None)] + (
+                ["norm_place"] if self.model.norm_place not in (None, "pre") else []
+            )
+            if clash:
+                problems.append(f"model.mhc cannot be combined with {', '.join(clash)} (not in its first version)")
         if backend == "mlx":  # (3 December) a layer's own sink, in a layout or a pattern: the Mac model refuses it when built
             from nothingup.kernel.models import components as _components
 
@@ -1341,10 +1375,17 @@ class RunSpec(SpecModel):
                     entries = _components.ext_switches({key: named}).get(key)
                 except ValueError:
                     continue  # a layout or pattern that does not read is refused where it is built, in its own words
-                if isinstance(entries, list) and any(
-                    isinstance(en, dict) and en.get("attn_sink") not in (None, False) for en in entries
-                ):
+                items = (
+                    entries
+                    if isinstance(entries, list)
+                    else list(entries.values())
+                    if isinstance(entries, dict)
+                    else []
+                )
+                if any(isinstance(en, dict) and en.get("attn_sink") not in (None, False) for en in items):
                     problems.append(f"model.{key} names a layer's own attn_sink (only supported on torch)")
+                if any(isinstance(en, dict) and en.get("attn_forget_gate") for en in items):
+                    problems.append(f"model.{key} names attn_forget_gate (only supported on torch)")
         if backend == "mlx":  # (3 December) the experts' CUDA-only routing choices, inside the model.moe block
             for key, off in (("scores", "softmax"), ("balance", "loss"), ("bias_rate", None), ("quantile_bins", None),
                              ("latent", None), ("latent_norm", False), ("expert", "gelu"), ("expert_hidden", None)):
@@ -1353,14 +1394,28 @@ class RunSpec(SpecModel):
         if backend == "mlx":  # (3 December, step 7) latent attention, in the mixer, a layout or a pattern; the sigmoid gate
             if self.model.attn_gate == "sigmoid":
                 problems.append("model.attn_gate: sigmoid (only supported on torch)")
+            if self.model.positions == "path":
+                problems.append("model.positions: path (only supported on torch)")
+            if self.model.mixer in ("gdn2", "log_linear", "log_linear_gdn"):
+                problems.append(f"model.mixer: {self.model.mixer} (only supported on torch)")
             from nothingup.kernel.models import components
 
+            raw_model = self.model.to_raw_dict()
             try:
-                ext = components.ext_switches(self.model.to_raw_dict())
+                ext = components.ext_switches(raw_model)
             except ValueError:
                 ext = {}  # the switches' own faults are the model's to raise; this asks only where mla is
             if components.uses_mla(ext):
                 problems.append("model.mixer: mla, multi-head latent attention (only supported on torch)")
+            try:
+                if self.model.mixer != "gdn2" and components.uses_gdn2(raw_model):
+                    problems.append("model.mixer: gdn2 in layout/pattern (only supported on torch)")
+                if self.model.mixer not in ("log_linear", "log_linear_gdn") and components.uses_log_linear(raw_model):
+                    problems.append("model.mixer: log_linear in layout/pattern (only supported on torch)")
+                if self.model.positions != "path" and components.uses_path_attn(raw_model):
+                    problems.append("model.positions: path in layout/pattern (only supported on torch)")
+            except ValueError:
+                pass
         if backend == "mlx" and self.modalities is not None:
             if "audio" in self.modalities.inputs:
                 problems.append(

@@ -10,6 +10,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from nothingup.kernel.models.gpt_torch import LayerCache, RoPE
+from nothingup.kernel.models.gpt_torch_ext_mhc import fused_or_torch_res_mix
+from nothingup.kernel.models.gpt_torch_ext_path import (
+    forgetting_attn_fla_or_torch,
+    path_attn_fla_or_torch,
+    prewarm_path_fox_probes,
+)
 from nothingup.kernel.models.gpt_torch_ext_primitives import (
     FFN,
     KeepsState,
@@ -17,6 +23,7 @@ from nothingup.kernel.models.gpt_torch_ext_primitives import (
     fused_linear_split,
     softplus_gate,
 )
+from nothingup.kernel.models.gpt_torch_ext_ssm import l2norm
 from nothingup.kernel.models.packing import _flash_varlen_attn
 
 
@@ -316,18 +323,23 @@ class MoE(KeepsState):
         load.zero_()
 
 
-def res_mix(query: torch.Tensor, norm: nn.Module, sources: list[torch.Tensor]) -> torch.Tensor:
+def res_mix(
+    query: torch.Tensor,
+    norm: nn.Module,
+    sources: list[torch.Tensor],
+    *,
+    output_norm: nn.Module | None = None,
+) -> torch.Tensor:
     """Block attention residuals' read (Moonshot, arXiv 2603.15031): softmax over the sources of query . RMSNorm(source),
-    then the weighted sum of the sources un-normalised. A zero query is the plain average. One source is itself (a
-    softmax over one is exactly 1), still through the query, so no parameter falls out of the graph."""
-    v = torch.stack(sources)  # (S, B, T, C)
-    logits = torch.einsum("d,sbtd->sbt", query.to(v.dtype), norm(v)).float()
-    return torch.einsum("sbt,sbtd->btd", torch.softmax(logits, dim=0).to(v.dtype), v)
+    then the weighted sum of the sources un-normalised, optionally fusing a trailing pre-RMSNorm on CUDA via
+    `fla.ops.attnres.fused_attnres`."""
+    return fused_or_torch_res_mix(query, norm, sources, output_norm=output_norm)
 
 
 class AttnX(nn.Module):
-    """Attention with decoupled head_dim, GQA (`enable_gqa=True`), QK-norm, cached RoPE, sliding window,
-    value residual, softplus output gate, intra-document masking, µP scaling, and native KV caching."""
+    """Attention with decoupled head_dim, GQA (`enable_gqa=True`), QK-norm, cached RoPE, PaTH data-dependent
+    Householder positions, FoX forgetting gate, sliding window, value residual, softplus output gate,
+    intra-document masking, µP scaling, and native KV caching."""
 
     def __init__(self, cfg, e: dict):
         super().__init__()
@@ -338,6 +350,8 @@ class AttnX(nn.Module):
         positions = e.get("positions") or cfg.positions
         if positions == "alibi":
             raise NotImplementedError("positions alibi is not built for CUDA")
+        self.use_path = positions == "path"
+        self.use_forget_gate = bool(e.get("attn_forget_gate", False))
         if self.kv_heads == cfg.heads:
             self.qkv = nn.Linear(cfg.width, 3 * cfg.heads * hd, bias=False)
         else:
@@ -345,6 +359,11 @@ class AttnX(nn.Module):
             self.q_proj = nn.Linear(cfg.width, cfg.heads * hd, bias=False)
             self.k_proj = nn.Linear(cfg.width, self.kv_heads * hd, bias=False)
             self.v_proj = nn.Linear(cfg.width, self.kv_heads * hd, bias=False)
+        if self.use_path:
+            self.w_proj = nn.Linear(cfg.width, self.kv_heads * hd, bias=False)
+            self.beta_proj = nn.Linear(cfg.width, self.kv_heads, bias=False)
+        if self.use_forget_gate:
+            self.forget_proj = nn.Linear(cfg.width, self.heads, bias=False)
         self.proj = nn.Linear(cfg.heads * hd, cfg.width, bias=False)
         self.rope = RoPE(hd, base=float(e.get("rope_base", 10000.0))) if positions == "rope" else None
         if getattr(cfg, "qk_norm", False):
@@ -354,6 +373,10 @@ class AttnX(nn.Module):
         if self.value_residual:
             self.vmix = nn.Parameter(torch.tensor([0.5], dtype=torch.float32))
         self._gate_window_sink(cfg, e, score_dim=hd)
+        if self.has_sink() and (self.use_path or self.use_forget_gate):
+            raise ValueError("attn_sink cannot be combined with positions: path or attn_forget_gate")
+        if (self.use_path or self.use_forget_gate) and torch.cuda.is_available():
+            prewarm_path_fox_probes()
 
     def _gate_window_sink(self, cfg, e: dict, score_dim: int) -> None:
         """What plain attention and latent attention (MLA) share: the output gate, the window, the sinks and the scale.
@@ -379,7 +402,12 @@ class AttnX(nn.Module):
 
     def input_projs(self) -> list[nn.Linear]:
         """The matrices that read the layer's input (initialised at the hidden std; `proj` writes the residual)."""
-        return [self.qkv] if self.kv_heads == self.heads else [self.q_proj, self.k_proj, self.v_proj]
+        projs = [self.qkv] if self.kv_heads == self.heads else [self.q_proj, self.k_proj, self.v_proj]
+        if self.use_path:
+            projs.extend([self.w_proj, self.beta_proj])
+        if self.use_forget_gate:
+            projs.append(self.forget_proj)
+        return projs
 
     def needs_dense_mask(self, *, allow_window_sparse: bool = False) -> bool:
         """Whether a document mask must be the dense one.
@@ -475,7 +503,12 @@ class AttnX(nn.Module):
         offset: int = 0,
         block_mask=None,
         flex_attn=None,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        cache: LayerCache | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        B, T, _ = x.shape
         q, k, v = self.qk(x, repeat=False, offset=offset, position_ids=position_ids)
         own = v
         if self.value_residual and v1 is not None:
@@ -488,15 +521,99 @@ class AttnX(nn.Module):
             if self.window and k.shape[2] > self.window:
                 k = k[:, :, -self.window :]
                 v = v[:, :, -self.window :]
-        y = self._attend(q, k, v, attn_mask=attn_mask, block_mask=block_mask, flex_attn=flex_attn,
-                         cached=kv_cache is not None)
+        path_w: torch.Tensor | None = None
+        path_beta: torch.Tensor | None = None
+        forget_g: torch.Tensor | None = None
+        if self.use_path:
+            path_w = l2norm(self.w_proj(x).reshape(B, T, self.kv_heads, self.head_dim).float()).transpose(1, 2)
+            path_beta = (2.0 * torch.sigmoid(self.beta_proj(x).float())).transpose(1, 2)
+            if valid_mask is not None:
+                path_beta = torch.where(valid_mask[:, None, :], path_beta, torch.zeros_like(path_beta))
+            if cache is not None:
+                if cache.path_w is not None and cache.path_beta is not None:
+                    path_w = torch.cat([cache.path_w, path_w], dim=2)
+                    path_beta = torch.cat([cache.path_beta, path_beta], dim=2)
+                if self.window and path_w.shape[2] > self.window:
+                    path_w = path_w[:, :, -self.window :]
+                    path_beta = path_beta[:, :, -self.window :]
+                cache.path_w = path_w
+                cache.path_beta = path_beta
+        if self.use_forget_gate:
+            forget_g = F.logsigmoid(self.forget_proj(x).float()).transpose(1, 2)
+            if valid_mask is not None:
+                forget_g = torch.where(valid_mask[:, None, :], forget_g, torch.zeros_like(forget_g))
+            if cache is not None:
+                if cache.attn_g is not None:
+                    forget_g = torch.cat([cache.attn_g, forget_g], dim=2)
+                if self.window and forget_g.shape[2] > self.window:
+                    forget_g = forget_g[:, :, -self.window :]
+                cache.attn_g = forget_g
+        y = self._attend(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            block_mask=block_mask,
+            flex_attn=flex_attn,
+            cached=kv_cache is not None,
+            doc_ids=doc_ids,
+            cu_seqlens=cu_seqlens,
+            path_w=path_w,
+            path_beta=path_beta,
+            forget_g=forget_g,
+        )
         return self._out(y, x), own, (k, v)
 
-    def _attend(self, q, k, v, *, attn_mask=None, block_mask=None, flex_attn=None, cached: bool = False) -> torch.Tensor:
-        """The heads' outputs, (B, T, heads x value width), by the sink road, FlexAttention's block mask or SDPA."""
+    def _attend(
+        self,
+        q,
+        k,
+        v,
+        *,
+        attn_mask=None,
+        block_mask=None,
+        flex_attn=None,
+        cached: bool = False,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        path_w: torch.Tensor | None = None,
+        path_beta: torch.Tensor | None = None,
+        forget_g: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The heads' outputs, (B, T, heads x value width), by PaTH/FoX, sinks, FlexAttention's block mask or SDPA."""
         B, _, T, _ = q.shape
         use_gqa = self.kv_heads != self.heads
-        if self.has_sink():
+        if self.use_path:
+            assert path_w is not None and path_beta is not None
+            y = path_attn_fla_or_torch(
+                q,
+                k,
+                v,
+                path_w,
+                path_beta,
+                g=forget_g,
+                scale=self.attn_scale,
+                attn_mask=attn_mask,
+                doc_ids=doc_ids,
+                window=self.window,
+                cu_seqlens=cu_seqlens,
+                cached=cached,
+            )
+        elif self.use_forget_gate:
+            assert forget_g is not None
+            y = forgetting_attn_fla_or_torch(
+                q,
+                k,
+                v,
+                forget_g,
+                scale=self.attn_scale,
+                attn_mask=attn_mask,
+                doc_ids=doc_ids,
+                window=self.window,
+                cu_seqlens=cu_seqlens,
+                cached=cached,
+            )
+        elif self.has_sink():
             y = self._sink_attention(q, k, v, attn_mask)
         elif block_mask is not None and flex_attn is not None and not cached:
             if self.window and flex_attn is _flash_varlen_attn:
@@ -583,6 +700,8 @@ class MLA(AttnX):
         self.proj = nn.Linear(H * hd, cfg.width, bias=False)
         self.rope = RoPE(r, base=float(e.get("rope_base", 10000.0)))
         self.value_residual = False
+        self.use_path = False
+        self.use_forget_gate = False
         self._gate_window_sink(cfg, e, score_dim=hd + r)
 
     def input_projs(self) -> list[nn.Linear]:
@@ -630,7 +749,12 @@ class MLA(AttnX):
         offset: int = 0,
         block_mask=None,
         flex_attn=None,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        cache: LayerCache | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None, tuple[torch.Tensor, torch.Tensor]]:
+        del doc_ids, cu_seqlens, cache, valid_mask
         q = self.query(x, offset, position_ids)
         c, kr = self.note(x, offset, position_ids)
         if kv_cache is not None:  # the cached notes and RoPE keys, then this step's

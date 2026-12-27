@@ -31,6 +31,13 @@ KERNEL_SLOTS: tuple[str, ...] = (
     "fused_lm_ce",
     "ssm_scan",
     "delta_rule",
+    "kda_rule",
+    "attnres",
+    "mhc",
+    "path_attn",
+    "forgetting_attn",
+    "log_linear_attn",
+    "gdn2_rule",
     "causal_conv",
     "linear_quant",
     "fused_norm",
@@ -212,6 +219,83 @@ def _has_fla_delta_rule() -> bool:
         return False
 
 
+def _has_fla_kda() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.kda import chunk_kda  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_attnres() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.attnres import fused_attnres  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_hc() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.hc import fused_hc_post, fused_hc_pre  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_path_attn() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.path_attn import parallel_path_attn  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_forgetting_attn() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.forgetting_attn import parallel_forgetting_attn  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_log_linear_attn() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.log_linear_attn import chunk_log_linear_attn  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _has_fla_gdn2() -> bool:
+    if not _has_cuda() or (_is_rocm() and not _rocm_triton_opted_in()):
+        return False
+    try:
+        from fla.ops.gdn2 import chunk_gdn2  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _has_cuda_causal_conv1d() -> bool:
     if not _has_cuda():
         return False
@@ -306,6 +390,48 @@ def build_default_registry() -> KernelRegistry:
     reg.register(RegisteredKernel("fla_gated_delta_rule", "delta_rule", _has_fla_delta_rule))
     reg.register(
         RegisteredKernel("delta_rule_torch", "delta_rule", lambda: True, is_eager_fallback=True)
+    )
+
+    # kda_rule: fla_chunk_kda -> delta_rule_channel_torch
+    reg.register(RegisteredKernel("fla_chunk_kda", "kda_rule", _has_fla_kda))
+    reg.register(
+        RegisteredKernel("delta_rule_channel_torch", "kda_rule", lambda: True, is_eager_fallback=True)
+    )
+
+    # attnres: fla_fused_attnres -> torch_attnres
+    reg.register(RegisteredKernel("fla_fused_attnres", "attnres", _has_fla_attnres))
+    reg.register(
+        RegisteredKernel("torch_attnres", "attnres", lambda: True, is_eager_fallback=True)
+    )
+
+    # mhc: fla_fused_hc -> torch_mhc
+    reg.register(RegisteredKernel("fla_fused_hc", "mhc", _has_fla_hc))
+    reg.register(
+        RegisteredKernel("torch_mhc", "mhc", lambda: True, is_eager_fallback=True)
+    )
+
+    # path_attn: fla_parallel_path_attn -> torch_path_attn
+    reg.register(RegisteredKernel("fla_parallel_path_attn", "path_attn", _has_fla_path_attn))
+    reg.register(
+        RegisteredKernel("torch_path_attn", "path_attn", lambda: True, is_eager_fallback=True)
+    )
+
+    # forgetting_attn: fla_parallel_forgetting_attn -> torch_forgetting_attn
+    reg.register(RegisteredKernel("fla_parallel_forgetting_attn", "forgetting_attn", _has_fla_forgetting_attn))
+    reg.register(
+        RegisteredKernel("torch_forgetting_attn", "forgetting_attn", lambda: True, is_eager_fallback=True)
+    )
+
+    # log_linear_attn: fla_chunk_log_linear_attn -> torch_log_linear_attn
+    reg.register(RegisteredKernel("fla_chunk_log_linear_attn", "log_linear_attn", _has_fla_log_linear_attn))
+    reg.register(
+        RegisteredKernel("torch_log_linear_attn", "log_linear_attn", lambda: True, is_eager_fallback=True)
+    )
+
+    # gdn2_rule: fla_chunk_gdn2 -> torch_gdn2
+    reg.register(RegisteredKernel("fla_chunk_gdn2", "gdn2_rule", _has_fla_gdn2))
+    reg.register(
+        RegisteredKernel("torch_gdn2", "gdn2_rule", lambda: True, is_eager_fallback=True)
     )
 
     # causal_conv: cuda_causal_conv1d -> triton_eos_conv1d -> fused_eos_conv1d -> eager_conv1d
@@ -643,9 +769,12 @@ def check_tensor_core_alignment(model: Any, align: int | None) -> list[str]:
         if mod.in_features % align != 0:
             bad.append(f"{name} ({mod.in_features}x{mod.out_features}, in_features not multiple of {align})")
             continue
-        if (leaf in ("b_proj", "a_proj", "router") and mod.out_features < align) or mod.out_features <= 32:
+        if (
+            leaf in ("b_proj", "a_proj", "router", "beta_proj", "forget_proj", "level_proj")
+            and mod.out_features < align
+        ) or mod.out_features <= 32:
             continue
-        if name.endswith(".ssm.in_proj"):
+        if name.endswith((".ssm.in_proj", ".mhc1.proj", ".mhc2.proj")):
             continue
         if mod.out_features % align != 0:
             bad.append(f"{name} ({mod.in_features}x{mod.out_features}, out_features not multiple of {align})")

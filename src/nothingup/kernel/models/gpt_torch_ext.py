@@ -43,6 +43,11 @@ from nothingup.kernel.models.gpt_torch_ext_layers import (  # noqa: F401
     MoE,
     res_mix,
 )
+from nothingup.kernel.models.gpt_torch_ext_mhc import (  # noqa: F401
+    MHCSublayer,
+    prewarm_mhc_attnres_probes,
+    sinkhorn_knopp,
+)
 from nothingup.kernel.models.gpt_torch_ext_primitives import (  # noqa: F401
     EPS,
     FFN,
@@ -68,8 +73,18 @@ from nothingup.kernel.models.gpt_torch_ext_ssm import (  # noqa: F401
     ssd_gla,
     ssd_torch,
 )
+from nothingup.kernel.models.gpt_torch_ext_ssm_v2 import (  # noqa: F401
+    GDN2,
+    LogLinearAttn,
+    gdn2_fla_or_torch,
+    gdn2_torch,
+    kda_fla_or_torch,
+    log_linear_attn_torch,
+    log_linear_fla_or_torch,
+)
 from nothingup.kernel.models.packing import (
     _flash_varlen_supports_window,
+    cu_seqlens_torch,
     doc_causal_mask_torch,
     doc_ids_and_positions_torch,
     flash_varlen_doc_attn_torch,
@@ -132,7 +147,21 @@ class Block(nn.Module):
                 **{
                     k: v
                     for k, v in entry.items()
-                    if k in ("window", "positions", "head_dim", "moe", "mamba", "deltanet", "branches", "attn_sink")
+                    if k
+                    in (
+                        "window",
+                        "positions",
+                        "head_dim",
+                        "moe",
+                        "mamba",
+                        "deltanet",
+                        "gdn2",
+                        "log_linear",
+                        "branches",
+                        "attn_sink",
+                        "attn_forget_gate",
+                        "mhc",
+                    )
                 },
             }
         place = layer_e.get("norm_place", "pre")
@@ -152,6 +181,8 @@ class Block(nn.Module):
             self.branch_attns = None
         self.ssm = Mamba2(cfg, layer_e) if kind in ("ssm", "parallel") else None
         self.delta = DeltaNet(cfg, layer_e, channel=(kind == "kda")) if kind in ("deltanet", "kda") else None
+        self.gdn2 = GDN2(cfg, layer_e) if kind == "gdn2" else None
+        self.log_linear = LogLinearAttn(cfg, layer_e) if kind == "log_linear" else None
         # (3 December, step 8 of the CUDA plan) sparse attention's scorer, on attention and latent attention layers
         self.indexer = Indexer(cfg, layer_e, self.attn) if layer_e.get("sparse_attn") and kind in ("attn", "mla") else None
         if kind != "ffn_only":
@@ -181,12 +212,33 @@ class Block(nn.Module):
             if self.mlp is not None:
                 self.res2 = nn.Parameter(torch.zeros(cfg.width))
                 self.res2_norm = RMSNorm(cfg.width)
+            if torch.cuda.is_available():
+                prewarm_mhc_attnres_probes()
+        # DeepSeek Manifold-Constrained Hyper-Connections (mHC, arXiv:2512.24880): N parallel residual streams
+        mhc_cfg = layer_e.get("mhc")
+        self.mhc = bool(mhc_cfg)
+        if self.mhc:
+            streams = int(mhc_cfg.get("streams") or 4)
+            siters = int(mhc_cfg.get("sinkhorn_iters") or 20)
+            dyn = bool(mhc_cfg.get("dynamic", True))
+            if kind != "ffn_only":
+                self.mhc1 = MHCSublayer(cfg.width, streams=streams, sinkhorn_iters=siters, dynamic=dyn)
+            if self.mlp is not None:
+                self.mhc2 = MHCSublayer(cfg.width, streams=streams, sinkhorn_iters=siters, dynamic=dyn)
+            if torch.cuda.is_available():
+                prewarm_mhc_attnres_probes()
 
-    def res_input(self, which: int, sources: list[torch.Tensor]) -> torch.Tensor:
+    def res_input(
+        self,
+        which: int,
+        sources: list[torch.Tensor],
+        *,
+        output_norm: nn.Module | None = None,
+    ) -> torch.Tensor:
         """A sublayer's input under block attention residuals: its query scores each source through its RMSNorm (no
         scaling, as the reference's pseudocode has it), a softmax over the sources, and the weighted sum of the sources
-        as they are. `which` is 1 for the mixer, 2 for the feed-forward."""
-        return res_mix(getattr(self, f"res{which}"), getattr(self, f"res{which}_norm"), sources)
+        as they are (optionally fusing the trailing pre-RMSNorm on CUDA). `which` is 1 for the mixer, 2 for the FFN."""
+        return res_mix(getattr(self, f"res{which}"), getattr(self, f"res{which}_norm"), sources, output_norm=output_norm)
 
     def res_step(
         self,
@@ -202,15 +254,37 @@ class Block(nn.Module):
         adds its output to the running sum, which comes back. There is no residual stream beside it."""
         own = None
         if self.kind != "ffn_only":
-            h = self.res_input(1, blocks + ([partial] if partial is not None else []))
-            y, own = self._mix(self.ln1(h), v1, aux=aux, **kw)
+            h_norm = self.res_input(1, blocks + ([partial] if partial is not None else []), output_norm=self.ln1)
+            y, own = self._mix(h_norm, v1, aux=aux, **kw)
             partial = y if partial is None else partial + y
         if self.mlp is not None:
-            h = self.res_input(2, blocks + ([partial] if partial is not None else []))
-            y = self.ffn_out(self.ln2(h), aux)
+            h_norm = self.res_input(2, blocks + ([partial] if partial is not None else []), output_norm=self.ln2)
+            y = self.ffn_out(h_norm, aux)
             partial = y if partial is None else partial + y
         assert partial is not None
         return partial, own
+
+    def mhc_step(
+        self,
+        X: torch.Tensor,
+        v1: torch.Tensor | None = None,
+        *,
+        aux: list | None = None,
+        **kw,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """`step` under DeepSeek mHC: `X` has shape `(B, T, N, C)` (`N` doubly-stochastic residual streams)."""
+        own = None
+        if self.kind != "ffn_only":
+            pre1, post1, mix1 = self.mhc1.coeffs(X)
+            h1 = self.mhc1.read(X, pre1)
+            y1, own = self._mix(self.ln1(h1), v1, aux=aux, **kw)
+            X = self.mhc1.write(X, y1, post1, mix1)
+        if self.mlp is not None:
+            pre2, post2, mix2 = self.mhc2.coeffs(X)
+            h2 = self.mhc2.read(X, pre2)
+            y2 = self.ffn_out(self.ln2(h2), aux)
+            X = self.mhc2.write(X, y2, post2, mix2)
+        return X, own
 
     def mix_input(self, x: torch.Tensor) -> torch.Tensor:
         return x if self.place == "post" else self.ln1(x)
@@ -261,6 +335,10 @@ class Block(nn.Module):
                 offset=offset,
                 block_mask=block_mask,
                 flex_attn=flex_attn,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                cache=cache,
+                valid_mask=valid_mask,
             )
             if cache is not None:
                 setattr(cache, ck, new_kv[0])
@@ -279,6 +357,9 @@ class Block(nn.Module):
                     offset=offset,
                     block_mask=block_mask,
                     flex_attn=flex_attn,
+                    doc_ids=doc_ids,
+                    cu_seqlens=cu_seqlens,
+                    valid_mask=valid_mask,
                 )
                 outs.append(bo)
                 new_bkv.append(nb)
@@ -295,6 +376,18 @@ class Block(nn.Module):
                 self.delta.forward_step(h, cache, valid_mask=valid_mask)
                 if cache is not None
                 else self.delta(h, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
+            )
+        if self.gdn2 is not None:
+            outs.append(
+                self.gdn2.forward_step(h, cache, valid_mask=valid_mask)
+                if cache is not None
+                else self.gdn2(h, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
+            )
+        if self.log_linear is not None:
+            outs.append(
+                self.log_linear.forward_step(h, cache, valid_mask=valid_mask)
+                if cache is not None
+                else self.log_linear(h, doc_ids=doc_ids, cu_seqlens=cu_seqlens)
             )
         y = outs[0]
         for o in outs[1:]:
@@ -323,6 +416,11 @@ class Block(nn.Module):
             raise NotImplementedError(
                 "model.attn_res (block attention residuals): a block is walked by GPTExt._walk_res (Block.res_step), "
                 "not Block.step: there is no one residual stream to add its output to"
+            )
+        if self.mhc:
+            raise NotImplementedError(
+                "model.mhc (DeepSeek mHC): a block is walked by GPTExt._walk_mhc (Block.mhc_step), "
+                "not Block.step: mHC maintains N parallel residual streams"
             )
         own = None
         if self.kind != "ffn_only":
@@ -432,6 +530,26 @@ class GPTExt(nn.Module):
                 raise ValueError(f"model.attn_res.block ({self.res_block}) must be between 1 and the layers ({cfg.layers})")
             self.res_f = nn.Parameter(torch.zeros(cfg.width))
             self.res_f_norm = RMSNorm(cfg.width)
+        # DeepSeek Manifold-Constrained Hyper-Connections (mHC, arXiv:2512.24880)
+        mhc_cfg = e.get("mhc") or {}
+        self.mhc = bool(mhc_cfg)
+        self.mhc_streams = int(mhc_cfg.get("streams") or 4) if self.mhc else 0
+        if self.mhc:
+            clash = [
+                name
+                for name, on in (
+                    ("attn_res", self.attn_res),
+                    ("unet_skips", self.unet),
+                    ("share", every > 1),
+                    ("loop above 1", self.loop > 1),
+                    ("norm_place other than pre", any(cast(Block, m).place != "pre" for m in made)),
+                )
+                if on
+            ]
+            if clash:
+                raise ValueError(f"model.mhc cannot be combined with {', '.join(clash)}")
+            if not 1 <= self.mhc_streams <= 8:
+                raise ValueError(f"model.mhc.streams ({self.mhc_streams}) must be between 1 and 8")
         # Optional sovereign multimodal projectors (Phase 4: SigLIP-2 / Whisper grafting onto GPTExt)
         vis_cfg = e.get("vision") if isinstance(e.get("vision"), dict) else None
         aud_cfg = e.get("audio") if isinstance(e.get("audio"), dict) else None
@@ -544,6 +662,27 @@ class GPTExt(nn.Module):
                     (d.z_proj, hidden_std),
                     (d.out_proj, resid),
                 ]
+            if b.gdn2 is not None:
+                g2 = b.gdn2
+                pairs += [
+                    (g2.qkv, hidden_std),
+                    (g2.b_proj, hidden_std),
+                    (g2.w_proj, hidden_std),
+                    (g2.a_proj, hidden_std),
+                    (g2.z_proj, hidden_std),
+                    (g2.out_proj, resid),
+                ]
+            if b.log_linear is not None:
+                ll = b.log_linear
+                pairs += [
+                    (ll.q_proj, hidden_std),
+                    (ll.k_proj, hidden_std),
+                    (ll.v_proj, hidden_std),
+                    (ll.a_proj, hidden_std),
+                    (ll.level_proj, hidden_std),
+                    (ll.z_proj, hidden_std),
+                    (ll.out_proj, resid),
+                ]
             if isinstance(b.mlp, MoE):
                 # gpt_ext's: the router and each expert's up at the hidden std, each expert's down at the residual's
                 pairs.append((b.mlp.router, hidden_std))
@@ -630,6 +769,13 @@ class GPTExt(nn.Module):
                 flex_attn=flex_attn, doc_ids=doc_ids, cu_seqlens=cu_seqlens,
                 valid_mask=valid_mask,
             )
+        if self.mhc:
+            return self._walk_mhc(
+                x, visit=visit, keep=keep, cache=cache, aux=aux, attn_mask=attn_mask, position_ids=position_ids,
+                offset=offset, block_mask=block_mask, block_mask_by_window=block_mask_by_window,
+                flex_attn=flex_attn, doc_ids=doc_ids, cu_seqlens=cu_seqlens,
+                valid_mask=valid_mask,
+            )
         v1, skips = None, []
         stack = self.stack()
         D = len(stack)
@@ -677,6 +823,7 @@ class GPTExt(nn.Module):
                 if extra is not None and aux is not None:
                     aux.append(extra)
             else:
+                step_aux: list | None = [] if aux is not None else None
                 x, own = b.step(
                     x,
                     v1,
@@ -689,8 +836,11 @@ class GPTExt(nn.Module):
                     doc_ids=doc_ids,
                     cu_seqlens=cu_seqlens,
                     valid_mask=valid_mask,
-                    aux=aux,
+                    aux=step_aux,
                 )
+                if step_aux:
+                    assert aux is not None
+                    aux.extend(step_aux)
             if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
                 v1 = own
             if self.unet and i < n_enc:
@@ -731,6 +881,9 @@ class GPTExt(nn.Module):
         ckpt_kw: dict = {"use_reentrant": False}
         if self.grad_checkpoint_mode == "selective":
             ckpt_kw["context_fn"] = _selective_ckpt_context_fn
+        from nothingup.kernel import execution as _exec_mod
+
+        active_prof = _exec_mod.get_active_profile() if ckpt_on else None
         for i, b in enumerate(self.stack()):
             if visit is not None:  # what the mixer reads, before its pre-norm (the lenses apply mix_input to it)
                 visit(i, b, b.res_input(1, blocks + ([partial] if partial is not None else []))
@@ -743,17 +896,22 @@ class GPTExt(nn.Module):
             )
             if ckpt_on and cache is None:
 
-                def run(first, part, *srcs, blk=b, bm=b_bm):
+                def run(first, part, *srcs, blk=b, bm=b_bm, prof=active_prof):
                     acc: list = []
-                    out, own_ = blk.res_step(list(srcs), part, first, aux=acc, block_mask=bm, **kw)
+                    with _exec_mod.activate_profile(prof):
+                        out, own_ = blk.res_step(list(srcs), part, first, aux=acc, block_mask=bm, **kw)
                     return out, own_, (torch.stack(acc).sum() if acc else None)
 
                 partial, own, extra = grad_ckpt(run, v1, partial, *blocks, **ckpt_kw)
                 if extra is not None and aux is not None:
                     aux.append(extra)
             else:
-                partial, own = b.res_step(blocks, partial, v1, aux=aux, cache=lc, offset=offset,
+                step_aux = [] if aux is not None else None
+                partial, own = b.res_step(blocks, partial, v1, aux=step_aux, cache=lc, offset=offset,
                                           valid_mask=valid_mask, block_mask=b_bm, **kw)  # fmt: skip
+                if step_aux:
+                    assert aux is not None
+                    aux.extend(step_aux)
             if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
                 v1 = own
             if (i + 1) % n == 0:
@@ -764,6 +922,78 @@ class GPTExt(nn.Module):
             if getattr(self, "break_between_blocks", False) and self.training:
                 torch._dynamo.graph_break()
         return res_mix(self.res_f, self.res_f_norm, blocks + ([partial] if partial is not None else []))
+
+    def _walk_mhc(
+        self,
+        x: torch.Tensor,
+        *,
+        visit=None,
+        keep=None,
+        cache: ModelCache | None = None,
+        aux: list | None = None,
+        offset: int = 0,
+        valid_mask: torch.Tensor | None = None,
+        block_mask=None,
+        block_mask_by_window: dict[int | None, object] | None = None,
+        **kw,
+    ) -> torch.Tensor:
+        """The stack under DeepSeek mHC: expands `(B, T, C) -> (B, T, N, C)`, steps each block with
+        Sinkhorn-Knopp doubly-stochastic stream mixing, and reduces back via `mean(dim=-2)` before `ln_f`."""
+        X = x.unsqueeze(-2).expand(*x.shape[:-1], self.mhc_streams, x.shape[-1]).contiguous()
+        v1 = None
+        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_kw: dict = {"use_reentrant": False}
+        if self.grad_checkpoint_mode == "selective":
+            ckpt_kw["context_fn"] = _selective_ckpt_context_fn
+        from nothingup.kernel import execution as _exec_mod
+
+        active_prof = _exec_mod.get_active_profile() if ckpt_on else None
+        for i, b in enumerate(self.stack()):
+            if visit is not None:
+                if b.kind != "ffn_only":
+                    pre1, _, _ = b.mhc1.coeffs(X)
+                    visit(i, b, b.mhc1.read(X, pre1))
+                else:
+                    visit(i, b, X.mean(dim=-2))
+            lc = cache.layers[i] if cache is not None else None
+            b_bm = (
+                block_mask_by_window.get(b.attn.window if b.attn is not None else None, block_mask)
+                if block_mask_by_window is not None
+                else block_mask
+            )
+            if ckpt_on and cache is None:
+
+                def run(streams_in, first, blk=b, bm=b_bm, prof=active_prof):
+                    acc: list = []
+                    with _exec_mod.activate_profile(prof):
+                        out, own_ = blk.mhc_step(streams_in, first, aux=acc, block_mask=bm, **kw)
+                    return out, own_, (torch.stack(acc).sum() if acc else None)
+
+                X, own, extra = grad_ckpt(run, X, v1, **ckpt_kw)
+                if extra is not None and aux is not None:
+                    aux.append(extra)
+            else:
+                step_aux = [] if aux is not None else None
+                X, own = b.mhc_step(
+                    X,
+                    v1,
+                    aux=step_aux,
+                    cache=lc,
+                    offset=offset,
+                    valid_mask=valid_mask,
+                    block_mask=b_bm,
+                    **kw,
+                )
+                if step_aux:
+                    assert aux is not None
+                    aux.extend(step_aux)
+            if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
+                v1 = own
+            if keep is not None:
+                keep.append(X.mean(dim=-2))
+            if getattr(self, "break_between_blocks", False) and self.training:
+                torch._dynamo.graph_break()
+        return X.mean(dim=-2)
 
     def forward_hidden(
         self,
@@ -844,7 +1074,32 @@ class GPTExt(nn.Module):
                             else:
                                 block_mask_by_window = bm_map
                                 block_mask = bm_map.get(None, next(iter(bm_map.values())))
-            if block_mask is None:
+            if block_mask is not None and isinstance(block_mask, tuple) and cu_seqlens is None:
+                cu_seqlens = block_mask[0]
+            if (
+                cu_seqlens is None
+                and tokens.is_cuda
+                and eos_id is not None
+                and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+                and any(
+                    b.delta is not None
+                    or b.gdn2 is not None
+                    or b.log_linear is not None
+                    or (b.attn is not None and (getattr(b.attn, "use_path", False) or getattr(b.attn, "use_forget_gate", False)))
+                    for b in layer_list
+                )
+            ):
+                cu_seqlens, _ = cu_seqlens_torch(tokens, int(eos_id))
+            needs_dense_attn_mask = any(
+                (
+                    b.attn is not None
+                    and not (getattr(b.attn, "use_path", False) or getattr(b.attn, "use_forget_gate", False))
+                )
+                or b.branch_attns is not None
+                or b.indexer is not None
+                for b in layer_list
+            )
+            if block_mask is None and (needs_dense_attn_mask or cu_seqlens is None or not tokens.is_cuda):
                 if eos_id is not None:
                     attn_mask = doc_causal_mask_torch(tokens, eos_id)
                 else:

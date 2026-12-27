@@ -49,7 +49,7 @@ NAMES = (
     "task_bpb", "au_talk", "niah_bpb", "ontology_v2", "aa_safety",
     "bfcl_v4", "ifbench", "aa_omniscience", "gpqa_diamond", "math500", "mcp_schema_needle",
     "mmlu_pro", "multi_if", "casereportbench", "bfcl_v3", "tau2_telecom", "tau2_retail",
-    "inference_bench", "nanobeir_en", "mkqa_en",
+    "inference_bench", "nanobeir_en", "mkqa_en", "attractors",
 )
 
 
@@ -108,6 +108,7 @@ _ENTRY = {
     "inference_bench": "inference_bench",  # 2K-context prefill/decode/memory (21 December)
     "nanobeir_en": "retrieval_en:evaluate_nanobeir_en",  # NanoBEIR English NDCG@10 (21 December)
     "mkqa_en": "retrieval_en:evaluate_mkqa_en",  # MKQA English Recall@20 (21 December)
+    "attractors": "attractors",  # Julian Michels & Matthew Korpman attractor basins, FLIP/HOLD, evil drift & QSD geometry (27 December)
     "ifbench": "ifbench",  # AllenAI IFBench: 300 prompts across 83 OOD + classic verifiers (2 December)
     "aa_omniscience": "aa_omniscience",  # Artificial Analysis Omniscience: index, accuracy, honesty (2 December)
     "gpqa_diamond": "gpqa_diamond",  # GPQA Diamond: 198 graduate-level science MCQs (2 December)

@@ -1519,6 +1519,10 @@ def _train_body(
     from nothingup.kernel import compile_cache
 
     if want_compile:
+        # Block AttnRes & hybrid MoE layers specialize per block-count/mixer kind (>8 default slots);
+        # raise cache_size_limit so late layers never fall back to eager execution.
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+            torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 64)
         compile_cache.load(log)  # the last box's compiled graphs for this class and shape (NOTHINGUP_COMPILE_CACHE, 26 November)
     # NOTHINGUP_GRAD_OVERLAP=1 on several cards (26 November): the compiled forward is split into one graph a block, so
     # GradOverlap can send a block's gradients while the block below is still in backward. Set before the first trace.

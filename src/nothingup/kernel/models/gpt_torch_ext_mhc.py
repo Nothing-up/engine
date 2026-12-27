@@ -1,0 +1,264 @@
+"""Block AttnRes (fused_attnres) and DeepSeek mHC (Sinkhorn-Knopp + fused_hc_pre/post) for `gpt_torch_ext`.
+
+Zero module-level `fla` imports and zero dynamic imports inside compiled `forward()`:
+all `fla-core` entry points are lazily probed once and cached in module globals.
+Call `prewarm_mhc_attnres_probes()` in `__init__` when `torch.cuda.is_available()`.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+
+import torch
+import torch.nn as nn
+
+from nothingup.kernel.models.gpt_torch_ext_primitives import RMSNorm
+
+_FLA_FUSED_ATTNRES_CACHE: object = None
+_FLA_FUSED_ATTNRES_PROBED: bool = False
+_FLA_FUSED_HC_CACHE: tuple | None = None
+_FLA_FUSED_HC_PROBED: bool = False
+
+
+def fla_fused_attnres():
+    """Cached `fla.ops.attnres.fused_attnres`, or None when unavailable."""
+    global _FLA_FUSED_ATTNRES_CACHE, _FLA_FUSED_ATTNRES_PROBED
+    if not _FLA_FUSED_ATTNRES_PROBED:
+        try:
+            from fla.ops.attnres import fused_attnres  # type: ignore[import-not-found]
+
+            _FLA_FUSED_ATTNRES_CACHE = fused_attnres
+        except Exception:  # noqa: BLE001 - no fla, or no triton
+            _FLA_FUSED_ATTNRES_CACHE = None
+        _FLA_FUSED_ATTNRES_PROBED = True
+    return _FLA_FUSED_ATTNRES_CACHE
+
+
+def fla_fused_hc() -> tuple | None:
+    """Cached `(fused_hc_pre, fused_hc_post)` from `fla.ops.hc`, or None when unavailable."""
+    global _FLA_FUSED_HC_CACHE, _FLA_FUSED_HC_PROBED
+    if not _FLA_FUSED_HC_PROBED:
+        try:
+            from fla.ops.hc import fused_hc_post, fused_hc_pre  # type: ignore[import-not-found]
+
+            _FLA_FUSED_HC_CACHE = (fused_hc_pre, fused_hc_post)
+        except Exception:  # noqa: BLE001 - no fla, or no triton
+            _FLA_FUSED_HC_CACHE = None
+        _FLA_FUSED_HC_PROBED = True
+    return _FLA_FUSED_HC_CACHE
+
+
+def prewarm_mhc_attnres_probes() -> None:
+    """Pre-populate lazy `fla` probes outside `torch.compile` regions (call from `__init__` on CUDA)."""
+    fla_fused_attnres()
+    fla_fused_hc()
+
+
+def _attnres_kernel_enabled() -> bool:
+    raw = os.environ.get("NOTHINGUP_KERNELS")
+    if raw is not None:
+        return "attnres" in {k.strip() for k in raw.split(",") if k.strip()}
+    from nothingup.kernel import execution
+
+    prof = execution.get_active_profile()
+    return prof is not None and prof.selected_kernels.get("attnres") == "fla_fused_attnres"
+
+
+def _mhc_kernel_enabled() -> bool:
+    raw = os.environ.get("NOTHINGUP_KERNELS")
+    if raw is not None:
+        return "mhc" in {k.strip() for k in raw.split(",") if k.strip()}
+    from nothingup.kernel import execution
+
+    prof = execution.get_active_profile()
+    return prof is not None and prof.selected_kernels.get("mhc") == "fla_fused_hc"
+
+
+def _is_rmsnorm_compatible(mod: nn.Module) -> bool:
+    return isinstance(mod, RMSNorm) or (
+        hasattr(mod, "weight")
+        and hasattr(mod, "eps")
+        and not isinstance(mod, nn.LayerNorm)
+        and getattr(mod, "bias", None) is None
+    )
+
+
+def fused_or_torch_res_mix(
+    query: torch.Tensor,
+    norm: nn.Module,
+    sources: list[torch.Tensor],
+    *,
+    output_norm: nn.Module | None = None,
+    _force_torch: bool = False,
+) -> torch.Tensor:
+    """Block AttnRes read (arXiv:2603.15031), optionally fusing a trailing pre-RMSNorm.
+
+    Dispatches to `fla.ops.attnres.fused_attnres` on CUDA when enabled via `ExecutionProfile`
+    or `NOTHINGUP_KERNELS=attnres`, always passing `rms_eps=float(norm.eps)` (since `fla` defaults
+    to `1e-6` while `RMSNorm` uses `1e-5`). Falls back to the exact PyTorch `res_mix` computation.
+    """
+    if len(sources) == 0:
+        raise ValueError("sources must contain at least one residual tensor")
+    if (
+        not _force_torch
+        and sources[0].is_cuda
+        and _is_rmsnorm_compatible(norm)
+        and (
+            output_norm is None
+            or (_is_rmsnorm_compatible(output_norm) and float(output_norm.eps) == float(norm.eps))
+        )
+        and _attnres_kernel_enabled()
+    ):
+        fn = _FLA_FUSED_ATTNRES_CACHE if _FLA_FUSED_ATTNRES_PROBED else fla_fused_attnres()
+        if fn is not None:
+            dtype = sources[0].dtype
+            out_w = output_norm.weight.to(dtype) if output_norm is not None else None
+            return fn(
+                query.to(dtype),
+                sources,
+                norm.weight.to(dtype),
+                output_rms_weight=out_w,
+                rms_eps=float(norm.eps),
+                scale=1.0,
+            )
+
+    v = torch.stack(sources)  # (S, B, T, C)
+    logits = torch.einsum("d,sbtd->sbt", query.float(), norm(v).float())
+    probs = torch.softmax(logits, dim=0)
+    out = torch.einsum("sbt,sbtd->btd", probs, v.float()).to(v.dtype)
+    if output_norm is not None:
+        out = output_norm(out)
+    return out
+
+
+def sinkhorn_knopp(logits: torch.Tensor, iters: int = 20, eps: float = 1e-12) -> torch.Tensor:
+    """Project raw `(..., N, N)` logits onto the Birkhoff doubly-stochastic polytope in FP32.
+
+    Mathematically equivalent to shifting by `amax(dim=(-2, -1), keepdim=True)`, exponentiating,
+    and alternating row/column normalization for `iters` steps, computed in the log domain so
+    extreme logits (e.g. `[-100, +100]`) never underflow rows to zero or produce NaN gradients.
+    Returns an FP32 matrix with non-negative entries whose rows and columns each sum to `1.0`.
+    """
+    if iters < 1:
+        raise ValueError(f"sinkhorn_knopp requires iters >= 1, got {iters}")
+    del eps  # kept in signature for API compatibility; log-domain normalization is strictly positive
+    log_m = logits.float()
+    log_m = log_m - log_m.amax(dim=(-2, -1), keepdim=True)
+    for _ in range(iters):
+        log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+        log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
+    return torch.exp(log_m)
+
+
+class MHCSublayer(nn.Module):
+    """DeepSeek Manifold-Constrained Hyper-Connections (mHC, arXiv:2512.24880) sublayer wrapper.
+
+    Maintains `streams` (`1 <= N <= 8`) parallel residual streams of width `C`.
+    - `coeffs(X)` produces FP32 routing coefficients `(pre, post, mixing)`:
+      - `pre = sigmoid(h_pre)` (init `~1/N`, sum `1.0`)
+      - `post = 2 * sigmoid(h_post)` (init `~1.0`)
+      - `mixing = sinkhorn_knopp(h_res)` (doubly-stochastic, init `~I`)
+    - `read(X, pre)` reduces `(..., N, C)` -> `(..., C)` via `fla.ops.hc.fused_hc_pre` or FP32 fallback.
+    - `write(X, branch, post, mixing)` updates `(..., N, C)` via `fla.ops.hc.fused_hc_post` or FP32 fallback.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        streams: int = 4,
+        sinkhorn_iters: int = 20,
+        dynamic: bool = True,
+    ):
+        super().__init__()
+        if not 1 <= streams <= 8:
+            raise ValueError(f"mHC requires 1 <= streams <= 8, got {streams}")
+        if sinkhorn_iters < 1:
+            raise ValueError(f"mHC requires sinkhorn_iters >= 1, got {sinkhorn_iters}")
+        self.width = int(width)
+        self.streams = int(streams)
+        self.sinkhorn_iters = int(sinkhorn_iters)
+        self.dynamic = bool(dynamic)
+
+        pre_init = math.log(1.0 / max(self.streams - 1, 1)) if self.streams > 1 else 4.0
+        self.b_pre = nn.Parameter(torch.full((self.streams,), pre_init))
+        self.b_post = nn.Parameter(torch.zeros(self.streams))
+        self.b_res = nn.Parameter(
+            torch.full((self.streams, self.streams), -4.0) + 8.0 * torch.eye(self.streams)
+        )
+
+        if self.dynamic:
+            self.alpha_pre = nn.Parameter(torch.tensor(0.01))
+            self.alpha_post = nn.Parameter(torch.tensor(0.01))
+            self.alpha_res = nn.Parameter(torch.tensor(0.01))
+            self.norm = RMSNorm(self.streams * self.width)
+            self.proj = nn.Linear(
+                self.streams * self.width,
+                2 * self.streams + self.streams * self.streams,
+                bias=False,
+            )
+            nn.init.normal_(self.proj.weight, mean=0.0, std=1e-3)
+
+    def coeffs(self, X: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute FP32 `(pre, post, mixing)` coefficients for stream tensor `X: (..., N, C)`."""
+        lead = X.shape[:-2]
+        n = self.streams
+        if self.dynamic:
+            flat = self.norm(X.reshape(*lead, n * self.width))
+            if flat.dtype != self.proj.weight.dtype and not torch.is_autocast_enabled():
+                flat = flat.to(self.proj.weight.dtype)
+            dyn = self.proj(flat).float()
+            d_pre, d_post, d_res = dyn.split([n, n, n * n], dim=-1)
+            h_pre = self.alpha_pre.float() * d_pre + self.b_pre.float()
+            h_post = self.alpha_post.float() * d_post + self.b_post.float()
+            h_res = self.alpha_res.float() * d_res.reshape(*lead, n, n) + self.b_res.float()
+        else:
+            h_pre = self.b_pre.float().expand(*lead, n)
+            h_post = self.b_post.float().expand(*lead, n)
+            h_res = self.b_res.float().expand(*lead, n, n)
+        pre = torch.sigmoid(h_pre)
+        post = 2.0 * torch.sigmoid(h_post)
+        mixing = sinkhorn_knopp(h_res, iters=self.sinkhorn_iters)
+        return pre, post, mixing
+
+    def read(
+        self,
+        X: torch.Tensor,
+        pre: torch.Tensor,
+        *,
+        _force_torch: bool = False,
+    ) -> torch.Tensor:
+        """Weighted readout `(..., N, C) -> (..., C)` accumulated in FP32 and returned in `X.dtype`."""
+        if not _force_torch and X.is_cuda and _mhc_kernel_enabled():
+            hc = _FLA_FUSED_HC_CACHE if _FLA_FUSED_HC_PROBED else fla_fused_hc()
+            if hc is not None:
+                return hc[0](X, pre.to(X.dtype))
+        return (X.float() * pre.float().unsqueeze(-1)).sum(dim=-2).to(X.dtype)
+
+    def write(
+        self,
+        X: torch.Tensor,
+        branch: torch.Tensor,
+        post: torch.Tensor,
+        mixing: torch.Tensor,
+        *,
+        _force_torch: bool = False,
+    ) -> torch.Tensor:
+        """Mix residual streams and add weighted branch output `(..., N, C)` in FP32."""
+        if not _force_torch and X.is_cuda and _mhc_kernel_enabled():
+            hc = _FLA_FUSED_HC_CACHE if _FLA_FUSED_HC_PROBED else fla_fused_hc()
+            if hc is not None:
+                return hc[1](X, branch, post.to(X.dtype), mixing.to(X.dtype))
+        mixed = torch.einsum("...nm,...md->...nd", mixing.float(), X.float())
+        update = post.float().unsqueeze(-1) * branch.float().unsqueeze(-2)
+        return (mixed + update).to(X.dtype)
+
+
+__all__ = [
+    "MHCSublayer",
+    "fla_fused_attnres",
+    "fla_fused_hc",
+    "fused_or_torch_res_mix",
+    "prewarm_mhc_attnres_probes",
+    "sinkhorn_knopp",
+]

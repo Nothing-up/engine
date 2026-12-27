@@ -57,21 +57,36 @@ from __future__ import annotations
 import json
 from typing import Any
 
-LAYER_TYPES = ("attn", "ssm", "deltanet", "kda", "parallel", "branch", "mla", "ffn_only")
+LAYER_TYPES = ("attn", "ssm", "deltanet", "kda", "gdn2", "log_linear", "parallel", "branch", "mla", "ffn_only")
 # the token mixers by their names in a spec (the catalogue's) and by the model's own
-MIXER_NAMES = {"attention": "attn", "attn": "attn", "mamba2": "ssm", "ssm": "ssm", "deltanet": "deltanet", "kda": "kda",
-               "parallel": "parallel", "branch": "branch", "mla": "mla", "none": "ffn_only", "ffn_only": "ffn_only"}
-LAYER_KEYS = ("mixer", "feed_forward", "window", "positions", "head_dim", "moe", "mamba", "deltanet", "branches",
-              "attn_sink")
+MIXER_NAMES = {
+    "attention": "attn",
+    "attn": "attn",
+    "mamba2": "ssm",
+    "ssm": "ssm",
+    "deltanet": "deltanet",
+    "kda": "kda",
+    "gdn2": "gdn2",
+    "log_linear": "log_linear",
+    "log_linear_gdn": "log_linear",
+    "parallel": "parallel",
+    "branch": "branch",
+    "mla": "mla",
+    "none": "ffn_only",
+    "ffn_only": "ffn_only",
+}
+LAYER_KEYS = ("mixer", "feed_forward", "window", "positions", "head_dim", "moe", "mamba", "deltanet", "gdn2",
+              "log_linear", "branches", "attn_sink", "attn_forget_gate")
 NEW_FEED_FORWARD = ("geglu", "moe", "none")
 FFN_KINDS = ("gelu", "swiglu", "relu2", "geglu", "moe", "none")
-NEW_POSITIONS = ("alibi", "nope")
+NEW_POSITIONS = ("alibi", "nope", "path")
 OFF = {
     "norm_place": "pre",
     "embeddings": "tied",
     "unet_skips": False,
     "mixer": "attention",
     "attn_gate": "none",
+    "attn_forget_gate": False,
     "attn_sink": False,
     "doc_mask": False,
     "mup": False,
@@ -89,9 +104,10 @@ SWITCHES: dict[str, tuple[str, object]] = {
     "embed_dim": ("int", (4, 4096)),
     "unet_skips": ("bool", (False, True)),
     "attn_res": ("dict", {"block": "int"}),
+    "mhc": ("dict", {"streams": "int?", "sinkhorn_iters": "int?", "dynamic": "bool?"}),
     "share": ("dict", {"every": "int"}),
     "window": ("int", (1, 65536)),
-    "mixer": ("enum", ("attention", "mamba2", "deltanet", "kda", "parallel", "branch", "mla")),
+    "mixer": ("enum", ("attention", "mamba2", "deltanet", "kda", "gdn2", "log_linear", "log_linear_gdn", "parallel", "branch", "mla")),
     "layout": ("layout", None),
     "pattern": ("pattern", None),
     "ffn_layout": ("list", FFN_KINDS),
@@ -101,7 +117,10 @@ SWITCHES: dict[str, tuple[str, object]] = {
                      "expert": "gelu|swiglu|relu2?", "expert_hidden": "int?"}),
     "mamba": ("dict", {"heads": "int?", "d_state": "int?", "d_conv": "int?", "expand": "int?", "chunk": "int?"}),
     "deltanet": ("dict", {"heads": "int?", "head_dim": "int?", "d_conv": "int?", "chunk": "int?", "allow_neg_eigval": "bool?"}),
+    "gdn2": ("dict", {"heads": "int?", "head_dim": "int?", "d_conv": "int?", "chunk": "int?", "allow_neg_eigval": "bool?"}),
+    "log_linear": ("dict", {"heads": "int?", "kv_heads": "int?", "head_dim": "int?", "d_conv": "int?", "max_levels": "int?"}),
     "attn_gate": ("enum", ("none", "softplus", "sigmoid")),
+    "attn_forget_gate": ("bool", (False, True)),
     "mla": ("dict", {"kv_rank": "int?", "q_rank": "int?", "rope_dim": "int?"}),
     "sparse_attn": ("dict", {"top_k": "int", "kind": "token|block?", "index_heads": "int?", "index_dim": "int?",
                              "block": "int?", "kl_weight": "float?"}),
@@ -170,8 +189,8 @@ def _entry(v, where: str) -> dict:
         out["mixer"] = MIXER_NAMES[out["mixer"]]
     if "feed_forward" in out and out["feed_forward"] not in FFN_KINDS:
         raise ValueError(f"{where}: feed_forward must be one of {list(FFN_KINDS)}, not {out['feed_forward']!r}")
-    if "positions" in out and out["positions"] not in ("nope", "rope"):
-        raise ValueError(f"{where}: a layer's positions are nope or rope, not {out['positions']!r}")
+    if "positions" in out and out["positions"] not in ("nope", "rope", "path"):
+        raise ValueError(f"{where}: a layer's positions are nope, rope or path, not {out['positions']!r}")
     if "window" in out and not (isinstance(out["window"], int) and not isinstance(out["window"], bool) and out["window"] >= 1):
         raise ValueError(f"{where}: window must be a whole number of 1 or more")
     if "head_dim" in out and not (
@@ -180,6 +199,10 @@ def _entry(v, where: str) -> dict:
         raise ValueError(f"{where}: head_dim must be an integer between 4 and 512, not {out['head_dim']!r}")
     if "deltanet" in out:
         out["deltanet"] = _check("deltanet", out["deltanet"])
+    if "gdn2" in out:
+        out["gdn2"] = _check("gdn2", out["gdn2"])
+    if "log_linear" in out:
+        out["log_linear"] = _check("log_linear", out["log_linear"])
     if "mamba" in out:
         out["mamba"] = _check("mamba", out["mamba"])
     if "moe" in out:
@@ -188,6 +211,8 @@ def _entry(v, where: str) -> dict:
         raise ValueError(f"{where}: branches must be a whole number of 2 or more")
     if "attn_sink" in out:  # a layer's own sink, false included (a layer without one under a hull-wide sink)
         out["attn_sink"] = _check("attn_sink", out["attn_sink"])
+    if "attn_forget_gate" in out:
+        out["attn_forget_gate"] = _check("attn_forget_gate", out["attn_forget_gate"])
     return out
 
 
@@ -251,6 +276,10 @@ def parse_pattern_dsl(expr: str) -> list[dict]:
                         entry["head_dim"] = hd
                         if entry["mixer"] in ("deltanet", "kda"):
                             entry.setdefault("deltanet", {})["head_dim"] = hd
+                        elif entry["mixer"] == "gdn2":
+                            entry.setdefault("gdn2", {})["head_dim"] = hd
+                        elif entry["mixer"] == "log_linear":
+                            entry.setdefault("log_linear", {})["head_dim"] = hd
                     elif kl == "window":
                         entry["window"] = int(v)
                     elif kl == "positions":
@@ -262,15 +291,24 @@ def parse_pattern_dsl(expr: str) -> list[dict]:
                     elif kl == "sink":
                         entry["attn_sink"] = float(v)
                     elif kl == "allow_neg_eigval":
-                        entry.setdefault("deltanet", {})["allow_neg_eigval"] = v.lower() in ("1", "true", "yes")
+                        flag = v.lower() in ("1", "true", "yes")
+                        if entry["mixer"] == "gdn2":
+                            entry.setdefault("gdn2", {})["allow_neg_eigval"] = flag
+                        else:
+                            entry.setdefault("deltanet", {})["allow_neg_eigval"] = flag
                     else:
                         raise ValueError(f"model.pattern unknown option {tok!r} in {part!r}")
                 else:
                     tl = tok.lower()
                     if tl in ("neg_eigval", "allow_neg_eigval"):
-                        entry.setdefault("deltanet", {})["allow_neg_eigval"] = True
-                    elif tl in ("nope", "rope"):
+                        if entry["mixer"] == "gdn2":
+                            entry.setdefault("gdn2", {})["allow_neg_eigval"] = True
+                        else:
+                            entry.setdefault("deltanet", {})["allow_neg_eigval"] = True
+                    elif tl in ("nope", "rope", "path"):
                         entry["positions"] = tl
+                    elif tl in ("fox", "forget_gate"):
+                        entry["attn_forget_gate"] = True
                     elif tl == "sink":
                         entry["attn_sink"] = True
                     else:
@@ -390,16 +428,35 @@ def ext_switches(model_spec: dict) -> dict:
         clash = [k for k in ("unet_skips", "share") if out.get(k)] + (["norm_place"] if out.get("norm_place") else [])
         if clash:
             raise ValueError(f"model.attn_res cannot be combined with {', '.join(clash)} (not in its first version)")
+    if "mhc" in out:  # DeepSeek manifold-constrained hyper-connections
+        mhc_cfg = out["mhc"]
+        if "streams" in mhc_cfg and not (1 <= int(mhc_cfg["streams"]) <= 8):
+            raise ValueError(f"model.mhc.streams must be between 1 and 8, not {mhc_cfg['streams']!r}")
+        clash = [k for k in ("attn_res", "unet_skips", "share") if out.get(k)] + (
+            ["norm_place"] if out.get("norm_place") else []
+        )
+        if clash:
+            raise ValueError(f"model.mhc cannot be combined with {', '.join(clash)} (not in its first version)")
     if uses_mla(out):  # (3 December, step 7 of the CUDA plan) the first version's limits, when the spec is read
         clash = [k for k, on in (("kv_heads", model_spec.get("kv_heads") not in (None, 0, model_spec.get("heads"))),
                                  ("qk_norm", bool(model_spec.get("qk_norm"))),
-                                 ("value_residual", bool(model_spec.get("value_residual")))) if on]  # fmt: skip
+                                 ("value_residual", bool(model_spec.get("value_residual"))),
+                                 ("attn_forget_gate", bool(out.get("attn_forget_gate")))) if on]  # fmt: skip
         if clash:
             raise ValueError(f"mixer mla cannot be combined with {', '.join(clash)} (not in its first version)")
         if model_spec.get("positions") not in (None, "rope"):
             raise ValueError("mixer mla carries position in a RoPE part of each key: positions must be rope")
         if int((out.get("mla") or {}).get("rope_dim") or 2) % 2:
             raise ValueError("model.mla.rope_dim must be even (RoPE turns pairs)")
+    lay_entries = [
+        *(out.get("pattern") or []),
+        *(out["layout"] if isinstance(out.get("layout"), list) else (out.get("layout") or {}).values()),
+    ]
+    if any(
+        isinstance(e, dict) and e.get("mixer") == "mla" and e.get("attn_forget_gate")
+        for e in lay_entries
+    ):
+        raise ValueError("mixer mla cannot be combined with attn_forget_gate (not in its first version)")
     sp = out.get("sparse_attn")
     if sp:  # (3 December, step 8 of the CUDA plan) the first version's limits
         if sp.get("kind") == "block":
@@ -427,6 +484,56 @@ def uses_mla(ext: dict) -> bool:
     lay = ext.get("layout")
     entries = [*(ext.get("pattern") or []), *(lay if isinstance(lay, list) else (lay or {}).values())]
     return ext.get("mixer") == "mla" or any(e.get("mixer") == "mla" for e in entries if isinstance(e, dict))
+
+
+def uses_mhc(ext: dict) -> bool:
+    """Whether these checked switches enable DeepSeek manifold-constrained hyper-connections (`mhc`)."""
+    return "mhc" in ext and ext.get("mhc") is not None
+
+
+def _uses_mixer_in_spec(model_spec: dict, mixer_names: tuple[str, ...]) -> bool:
+    from types import SimpleNamespace
+
+    from nothingup.kernel.models import registry
+
+    m = model_spec or {}
+    ext = ext_switches(m)
+    lay = ext.get("layout")
+    entries = [*(ext.get("pattern") or []), *(lay if isinstance(lay, list) else (lay or {}).values())]
+    preset = m.get("preset")
+    layers = (
+        len(lay)
+        if isinstance(lay, list) and lay
+        else m.get("layers") or ((registry.PRESETS.get(preset) or {}).get("layers") if isinstance(preset, str) else None)
+    )
+    if layers:
+        cfg = SimpleNamespace(layers=int(layers), feed_forward=m.get("feed_forward", "gelu"))
+        return any(e.get("kind") in mixer_names for e in layer_plan(cfg, ext))
+    base = MIXER_NAMES.get(ext.get("mixer", "attention"), "attn")
+    return base in mixer_names or any(
+        isinstance(e, dict) and MIXER_NAMES.get(str(e.get("mixer", ""))) in mixer_names for e in entries
+    )
+
+
+def uses_gdn2(model_spec: dict) -> bool:
+    """Whether any layer of this hull runs a Gated DeltaNet-2 (`gdn2`) mixer, read from the spec without building the model."""
+    return _uses_mixer_in_spec(model_spec, ("gdn2",))
+
+
+def uses_log_linear(model_spec: dict) -> bool:
+    """Whether any layer of this hull runs a Log-Linear GDN (`log_linear`) mixer, read from the spec without building the model."""
+    return _uses_mixer_in_spec(model_spec, ("log_linear",))
+
+
+def uses_path_attn(model_spec: dict) -> bool:
+    """Whether any layer of this hull uses PaTH positions (`positions: path`), read from the spec without building the model."""
+    m = model_spec or {}
+    if m.get("positions") == "path":
+        return True
+    ext = ext_switches(m)
+    lay = ext.get("layout")
+    entries = [*(ext.get("pattern") or []), *(lay if isinstance(lay, list) else (lay or {}).values())]
+    return any(isinstance(e, dict) and e.get("positions") == "path" for e in entries)
 
 
 def encode(ext: dict) -> str:

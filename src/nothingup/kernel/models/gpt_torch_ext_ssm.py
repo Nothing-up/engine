@@ -518,16 +518,52 @@ def delta_rule_torch(
     return out
 
 
-def delta_rule_channel_torch(q, k, v, g, beta, chunk: int = 16, *, doc_ids: torch.Tensor | None = None):
-    """Channel-wise decay DeltaNet (Kimi Delta Attention) matching gpt_ext.delta_rule_channel."""
+def delta_rule_channel_torch(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    chunk: int = 16,
+    *,
+    doc_ids: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    return_final_state: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+):
+    """Channel-wise decay DeltaNet (Kimi Delta Attention) matching gpt_ext.delta_rule_channel.
+
+    Supports optional `initial_state` (`(B, H, Dk, Dv)` float32), `return_final_state=True`,
+    `use_qk_l2norm_in_kernel=True`, and exact `<eos>` document-boundary isolation via `doc_ids`.
+    """
     B, T, H, Dk = q.shape
     Dv = v.shape[-1]
-    C = min(chunk, T)
-    pad = (-T) % C
     q, k, v, g, beta = (a.float() for a in (q, k, v, g, beta))
+    if use_qk_l2norm_in_kernel:
+        q, k = l2norm(q) * (Dk**-0.5), l2norm(k)
     starts = _doc_starts(doc_ids)
     if starts is not None:
-        g = torch.where(starts[..., None, None], torch.full_like(g, -40.0), g)
+        # Exact token-by-token reset avoids exp(-G) overflow when multiple <eos> resets fall in one chunk.
+        S = (
+            initial_state.float().clone()
+            if initial_state is not None
+            else torch.zeros((B, H, Dk, Dv), device=q.device, dtype=torch.float32)
+        )
+        outs = []
+        for t in range(T):
+            if t > 0:
+                S = torch.where(starts[:, t].view(B, 1, 1, 1), torch.zeros_like(S), S)
+            S = torch.exp(g[:, t])[..., None] * S
+            kv = (S * k[:, t][..., None]).sum(2)
+            delta = (v[:, t] - kv) * beta[:, t][..., None]
+            S = S + k[:, t][..., None] * delta[:, :, None, :]
+            outs.append((S * q[:, t][..., None]).sum(2))
+        out = torch.stack(outs, dim=1)
+        if return_final_state:
+            return out, S
+        return out
+    C = min(chunk, T)
+    pad = (-T) % C
     if pad:
         q = F.pad(q, (0, 0, 0, 0, 0, pad))
         k = F.pad(k, (0, 0, 0, 0, 0, pad))
@@ -548,14 +584,21 @@ def delta_rule_channel_torch(q, k, v, g, beta, chunk: int = 16, *, doc_ids: torc
     k_cum = inv @ (ke * beta[..., None])
     qk = (qe @ kn.transpose(-1, -2)) * incl
     kd = k * torch.exp(G[..., -1:, :] - G)
-    S = torch.zeros((B, H, Dk, Dv), device=q.device, dtype=torch.float32)
+    S = (
+        initial_state.float().clone()
+        if initial_state is not None
+        else torch.zeros((B, H, Dk, Dv), device=q.device, dtype=torch.float32)
+    )
     outs = []
     for i in range(n):
         d = value[:, :, i] - k_cum[:, :, i] @ S
         outs.append(qe[:, :, i] @ S + qk[:, :, i] @ d)
         S = torch.exp(G[:, :, i, -1])[..., None] * S + kd[:, :, i].transpose(-1, -2) @ d
     o = torch.stack(outs, dim=2)
-    return o.permute(0, 2, 3, 1, 4).reshape(B, n * C, H, Dv)[:, :T]
+    out = o.permute(0, 2, 3, 1, 4).reshape(B, n * C, H, Dv)[:, :T]
+    if return_final_state:
+        return out, S
+    return out
 
 
 class DeltaNet(nn.Module):
@@ -589,6 +632,18 @@ class DeltaNet(nn.Module):
         self._fla_k = None
         self._use_in_k_l2 = False
         self._fla_rng_fn = None
+        self._kda_fn = None
+        self._kda_enabled_fn = None
+        if self.channel:
+            from nothingup.kernel.models.gpt_torch_ext_ssm_v2 import (
+                _kda_kernel_enabled,
+                fla_chunk_kda,
+                fla_fused_recurrent_kda,
+                kda_fla_or_torch,
+            )
+
+            self._kda_fn = kda_fla_or_torch
+            self._kda_enabled_fn = _kda_kernel_enabled
         if torch.cuda.is_available():
             from nothingup.kernel import triton_kernels as _tk
 
@@ -596,6 +651,9 @@ class DeltaNet(nn.Module):
             _tk.has_triton()
             if _tk.has_triton():
                 _tk._ensure_conv_custom_op()
+            if self.channel:
+                fla_chunk_kda()
+                fla_fused_recurrent_kda()
             fk = fla_delta_rule()
             if fk is not None:
                 self._fla_k = fk
@@ -623,9 +681,22 @@ class DeltaNet(nn.Module):
         beta = beta_scale * torch.sigmoid(b_raw.float())
         g = -torch.exp(self.A_log.float()) * F.softplus(a_raw.float() + self.dt_bias.float())
         if self.channel:
-            q, k = l2norm(q.float()) * (D**-0.5), l2norm(k.float())
+            kda_on = bool(q.is_cuda and self._kda_enabled_fn is not None and self._kda_enabled_fn())
+            if not kda_on:
+                q, k = l2norm(q.float()) * (D**-0.5), l2norm(k.float())
             g = torch.clamp(g, min=-0.5).reshape(B, T, H, D)
-            o = delta_rule_channel_torch(q, k, v, g, beta, self.chunk, doc_ids=doc_ids).to(x.dtype)
+            kda_fn = self._kda_fn if self._kda_fn is not None else delta_rule_channel_torch
+            o = kda_fn(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                self.chunk,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=kda_on,
+            ).to(x.dtype)
         else:
             delta_on = q.is_cuda and "delta" in kernels()
             use_in_k_l2 = bool(delta_on and self._use_in_k_l2)
@@ -647,7 +718,10 @@ class DeltaNet(nn.Module):
             o.is_cuda
             and self._fla_rng_fn is not None
             and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
-            and "delta" in kernels()
+            and (
+                (self.channel and self._kda_enabled_fn is not None and self._kda_enabled_fn())
+                or (not self.channel and "delta" in kernels())
+            )
         ):
             w_norm = self.norm.weight.to(o.dtype) if self.norm.weight.dtype != o.dtype else self.norm.weight
             normed = self._fla_rng_fn(o, z, w_norm, None, activation="silu", eps=self.norm.eps)
@@ -708,7 +782,21 @@ class DeltaNet(nn.Module):
         if self.channel:
             g = torch.clamp(g, min=-0.5).reshape(B, T, H, D)
         S = cache.delta_state
-        if T > 1 and not has_pad and not self.channel:
+        if T > 1 and not has_pad and self.channel:
+            kda_fn = self._kda_fn if self._kda_fn is not None else delta_rule_channel_torch
+            o_f, S_final = kda_fn(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                self.chunk,
+                initial_state=S,
+                return_final_state=True,
+            )
+            cache.delta_state = S_final
+            o = o_f.to(x.dtype)
+        elif T > 1 and not has_pad and not self.channel:
             o_f, S_final = delta_rule_torch(
                 q,
                 k,

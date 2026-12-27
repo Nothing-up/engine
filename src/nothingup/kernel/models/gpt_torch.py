@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -121,6 +122,21 @@ class RoPE(nn.Module):
         return out if self.dims == x.shape[-1] else torch.cat([out, x[..., self.dims :]], dim=-1)
 
 
+def _map_state_tensors(obj: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
+    """Recursively apply a batch-dim transform to tensors inside nested dicts/lists/tuples."""
+    if obj is None:
+        return None
+    if isinstance(obj, torch.Tensor):
+        return fn(obj)
+    if isinstance(obj, dict):
+        return {k: _map_state_tensors(v, fn) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_map_state_tensors(v, fn) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_map_state_tensors(v, fn) for v in obj)
+    return obj
+
+
 @dataclass
 class LayerCache:
     """Incremental inference state for one logical layer (KV cache + optional SSM/DeltaNet state)."""
@@ -137,6 +153,12 @@ class LayerCache:
     k_rope: torch.Tensor | None = None
     # (3 December) sparse attention's scorer keys (gpt_torch_ext.Indexer), (B, 1 or groups, T, index_dim)
     index_k: torch.Tensor | None = None
+    # PaTH / FoX attention incremental state
+    path_w: torch.Tensor | None = None
+    path_beta: torch.Tensor | None = None
+    attn_g: torch.Tensor | None = None
+    # Log-Linear GDN Fenwick tree state
+    log_linear_state: dict[str, Any] | None = None
 
     def repeat_interleave(self, repeats: int) -> LayerCache:
         """Expand all cached batch-dim-0 tensors `repeats` times (for prefix-shared GRPO/RFT rollouts)."""
@@ -147,6 +169,7 @@ class LayerCache:
             if self.branch_kv is not None
             else None
         )
+        ll_state = _map_state_tensors(self.log_linear_state, lambda t: t.repeat_interleave(r, dim=0))
         return LayerCache(
             k=rep(self.k),
             v=rep(self.v),
@@ -158,6 +181,10 @@ class LayerCache:
             latent=rep(self.latent),
             k_rope=rep(self.k_rope),
             index_k=rep(self.index_k),
+            path_w=rep(self.path_w),
+            path_beta=rep(self.path_beta),
+            attn_g=rep(self.attn_g),
+            log_linear_state=ll_state,
         )
 
     def index_select(self, indices: torch.Tensor) -> LayerCache:
@@ -168,6 +195,7 @@ class LayerCache:
             if self.branch_kv is not None
             else None
         )
+        ll_state = _map_state_tensors(self.log_linear_state, lambda t: t.index_select(0, indices))
         return LayerCache(
             k=sel(self.k),
             v=sel(self.v),
@@ -179,6 +207,10 @@ class LayerCache:
             latent=sel(self.latent),
             k_rope=sel(self.k_rope),
             index_k=sel(self.index_k),
+            path_w=sel(self.path_w),
+            path_beta=sel(self.path_beta),
+            attn_g=sel(self.attn_g),
+            log_linear_state=ll_state,
         )
 
 
@@ -246,6 +278,8 @@ def _causal_mask(T: int, device) -> torch.Tensor:
 
 def __getattr__(name: str):
     """Unified PyTorch GPT entrypoint: re-export GPTExt as GPT (Phase 3 hull unification)."""
+    if name not in ("GPT", "Attention", "MLP", "Block"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from nothingup.kernel.models import gpt_torch_ext
 
     mapping = {
@@ -254,6 +288,4 @@ def __getattr__(name: str):
         "MLP": gpt_torch_ext.FFN,
         "Block": gpt_torch_ext.Block,
     }
-    if name in mapping:
-        return mapping[name]
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return mapping[name]
