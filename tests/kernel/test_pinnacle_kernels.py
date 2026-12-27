@@ -500,6 +500,6 @@ def test_select_fp8_recipe_auto_never_picks_nvfp4():
         patch("torch.nn.Linear", side_effect=lambda *a, **k: real_linear(a[0], a[1], bias=k.get("bias", True), dtype=k.get("dtype", torch.bfloat16))),
     ):
         chosen = quant_train.select_fp8_recipe(requested="auto", width=64, backend="auto")
-    assert chosen in ("rowwise", "mxfp8")
+    assert chosen in ("tensorwise", "rowwise", "mxfp8")
     assert "nvfp4" not in seen_recipes
-    assert seen_recipes == ["rowwise", "mxfp8"]
+    assert seen_recipes == ["tensorwise", "rowwise", "mxfp8"]

@@ -284,16 +284,21 @@ def fp8_config(recipe: str | None):
 
 
 def _enable_mxfp8(model: nn.Module) -> None:
-    """Dense MXFP8 training via torchao.prototype.mx_formats (Blackwell SM 10.0+; unrehearsed on GPU)."""
+    """Dense MXFP8 training via torchao.prototype.mx_formats (Blackwell SM 10.0+)."""
     try:
-        from torchao.prototype.mx_formats import MXLinearConfig  # type: ignore[import-not-found]
+        from torchao.prototype import mx_formats  # type: ignore[import-not-found]
         from torchao.quantization import quantize_  # type: ignore[import-not-found]
     except ImportError as e:
         raise RuntimeError(f"optim.fp8: this torchao has no dense MXFP8 training ({e})") from e
+    cfg_cls = getattr(mx_formats, "MXLinearConfig", None) or getattr(
+        mx_formats, "MXDynamicActivationMXWeightConfig", None
+    )
+    if cfg_cls is None:
+        raise RuntimeError("optim.fp8: this torchao has no dense MXFP8 training config")
     cfg = (
-        MXLinearConfig.from_recipe_name("mxfp8_cublas")
-        if hasattr(MXLinearConfig, "from_recipe_name")
-        else MXLinearConfig()
+        cfg_cls.from_recipe_name("mxfp8_cublas")
+        if hasattr(cfg_cls, "from_recipe_name")
+        else cfg_cls()
     )
     quantize_(model, config=cfg, filter_fn=fp8_eligible)
 
@@ -532,7 +537,9 @@ def select_fp8_recipe(
     chosen = "rowwise"
     timings: dict[str, float | None] = {}
     if is_main:
-        candidates = ["rowwise", "mxfp8"]
+        # On Blackwell SM 12.0 (RTX 5090), tensorwise FP8 beats rowwise by ~40% on width=1024 models
+        # because dynamic per-row amax reductions dominate narrow GEMMs; benchmark all safe candidates.
+        candidates = ["tensorwise", "rowwise", "mxfp8"]
         if req == "nvfp4":
             candidates.append("nvfp4")
         best_t: float | None = None

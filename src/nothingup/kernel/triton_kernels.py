@@ -434,6 +434,7 @@ def _get_triton_kernels() -> dict[str, object]:
         db_part_ptr,
         T,
         C,
+        t_chunk,
         stride_xb,
         stride_xt,
         stride_xc,
@@ -442,9 +443,11 @@ def _get_triton_kernels() -> dict[str, object]:
         stride_dpc,
         stride_db,
         stride_dt,
+        stride_dwp,
         stride_dwb,
         stride_dwc,
         stride_dwk,
+        stride_dbp,
         stride_dbb,
         stride_dbc,
         COMPUTE_DW: tl.constexpr,
@@ -454,69 +457,128 @@ def _get_triton_kernels() -> dict[str, object]:
         BLOCK_T: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
+        """Single-pass Split-T weight/bias gradient kernel: reads `dpre` ONCE per tile instead of K+1 times."""
         pid_c = tl.program_id(0)
-        pid_b = tl.program_id(1)
+        pid_tc = tl.program_id(1)
+        pid_b = tl.program_id(2)
 
         offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         mask_c = offs_c < C
 
-        acc_db = tl.zeros((BLOCK_C,), dtype=tl.float32)
-        t_iters = tl.cdiv(T, BLOCK_T)
+        t_start = pid_tc * t_chunk
+        t_end = tl.minimum(t_start + t_chunk, T)
 
-        for ti in range(0, t_iters):
-            offs_t = ti * BLOCK_T + tl.arange(0, BLOCK_T)
-            mask_t = offs_t < T
+        acc_db = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        acc0 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        acc2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+        x_base = x_ptr + pid_b * stride_xb
+        dp_base = dpre_ptr + pid_b * stride_dpb
+        doc_base = doc_ptr + pid_b * stride_db
+
+        t_pos = t_start
+        while t_pos < t_end:
+            offs_t = t_pos + tl.arange(0, BLOCK_T)
+            mask_t = offs_t < t_end
             dp = tl.load(
-                dpre_ptr + pid_b * stride_dpb + offs_t[:, None] * stride_dpt + offs_c[None, :] * stride_dpc,
+                dp_base + offs_t[:, None] * stride_dpt + offs_c[None, :] * stride_dpc,
                 mask=mask_t[:, None] & mask_c[None, :],
                 other=0.0,
             ).to(tl.float32)
             if COMPUTE_DB:
                 acc_db += tl.sum(dp, axis=0)
+            if COMPUTE_DW:
+                if HAS_DOC_IDS:
+                    doc_cur = tl.load(doc_base + offs_t * stride_dt, mask=mask_t, other=-1)
+                # lag = 0
+                x0 = tl.load(
+                    x_base + offs_t[:, None] * stride_xt + offs_c[None, :] * stride_xc,
+                    mask=mask_t[:, None] & mask_c[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc0 += tl.sum(dp * x0, axis=0)
+                if K >= 2:
+                    s1 = offs_t - 1
+                    v1 = mask_t & (s1 >= 0)
+                    if HAS_DOC_IDS:
+                        d1 = tl.load(doc_base + s1 * stride_dt, mask=v1, other=-2)
+                        v1 = v1 & (d1 == doc_cur)
+                    x1 = tl.load(
+                        x_base + s1[:, None] * stride_xt + offs_c[None, :] * stride_xc,
+                        mask=v1[:, None] & mask_c[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc1 += tl.sum(tl.where(v1[:, None], dp * x1, 0.0), axis=0)
+                if K >= 3:
+                    s2 = offs_t - 2
+                    v2 = mask_t & (s2 >= 0)
+                    if HAS_DOC_IDS:
+                        d2 = tl.load(doc_base + s2 * stride_dt, mask=v2, other=-2)
+                        v2 = v2 & (d2 == doc_cur)
+                    x2 = tl.load(
+                        x_base + s2[:, None] * stride_xt + offs_c[None, :] * stride_xc,
+                        mask=v2[:, None] & mask_c[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc2 += tl.sum(tl.where(v2[:, None], dp * x2, 0.0), axis=0)
+                if K >= 4:
+                    s3 = offs_t - 3
+                    v3 = mask_t & (s3 >= 0)
+                    if HAS_DOC_IDS:
+                        d3 = tl.load(doc_base + s3 * stride_dt, mask=v3, other=-2)
+                        v3 = v3 & (d3 == doc_cur)
+                    x3 = tl.load(
+                        x_base + s3[:, None] * stride_xt + offs_c[None, :] * stride_xc,
+                        mask=v3[:, None] & mask_c[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc3 += tl.sum(tl.where(v3[:, None], dp * x3, 0.0), axis=0)
+            t_pos += BLOCK_T
 
         if COMPUTE_DB:
             tl.store(
-                db_part_ptr + pid_b * stride_dbb + offs_c * stride_dbc,
+                db_part_ptr + pid_tc * stride_dbp + pid_b * stride_dbb + offs_c * stride_dbc,
                 acc_db,
                 mask=mask_c,
             )
 
         if COMPUTE_DW:
-            for lag in tl.static_range(K):
-                acc_w = tl.zeros((BLOCK_C,), dtype=tl.float32)
-                for ti in range(0, t_iters):
-                    offs_t = ti * BLOCK_T + tl.arange(0, BLOCK_T)
-                    mask_t = offs_t < T
-                    src_t = offs_t - lag
-                    valid_t = mask_t & (src_t >= 0)
-                    if HAS_DOC_IDS:
-                        doc_cur = tl.load(
-                            doc_ptr + pid_b * stride_db + offs_t * stride_dt,
-                            mask=mask_t,
-                            other=-1,
-                        )
-                        doc_src = tl.load(
-                            doc_ptr + pid_b * stride_db + src_t * stride_dt,
-                            mask=valid_t,
-                            other=-2,
-                        )
-                        valid_t = valid_t & (doc_src == doc_cur)
-                    dp = tl.load(
-                        dpre_ptr + pid_b * stride_dpb + offs_t[:, None] * stride_dpt + offs_c[None, :] * stride_dpc,
-                        mask=valid_t[:, None] & mask_c[None, :],
-                        other=0.0,
-                    ).to(tl.float32)
-                    xv = tl.load(
-                        x_ptr + pid_b * stride_xb + src_t[:, None] * stride_xt + offs_c[None, :] * stride_xc,
-                        mask=valid_t[:, None] & mask_c[None, :],
-                        other=0.0,
-                    ).to(tl.float32)
-                    acc_w += tl.sum(dp * xv, axis=0)
-                tl.store(
-                    dw_part_ptr + pid_b * stride_dwb + offs_c * stride_dwc + (K - 1 - lag) * stride_dwk,
-                    acc_w,
-                    mask=mask_c,
-                )
+            dw_tile = dw_part_ptr + pid_tc * stride_dwp + pid_b * stride_dwb + offs_c * stride_dwc
+            tl.store(dw_tile + (K - 1) * stride_dwk, acc0, mask=mask_c)
+            if K >= 2:
+                tl.store(dw_tile + (K - 2) * stride_dwk, acc1, mask=mask_c)
+            if K >= 3:
+                tl.store(dw_tile + (K - 3) * stride_dwk, acc2, mask=mask_c)
+            if K >= 4:
+                tl.store(dw_tile + (K - 4) * stride_dwk, acc3, mask=mask_c)
+            if K > 4:
+                for lag in tl.static_range(4, K):
+                    acc_extra = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                    t_pos2 = t_start
+                    while t_pos2 < t_end:
+                        offs_t = t_pos2 + tl.arange(0, BLOCK_T)
+                        mask_t = offs_t < t_end
+                        src_t = offs_t - lag
+                        valid_t = mask_t & (src_t >= 0)
+                        if HAS_DOC_IDS:
+                            doc_cur2 = tl.load(doc_base + offs_t * stride_dt, mask=mask_t, other=-1)
+                            doc_src2 = tl.load(doc_base + src_t * stride_dt, mask=valid_t, other=-2)
+                            valid_t = valid_t & (doc_src2 == doc_cur2)
+                        dp2 = tl.load(
+                            dp_base + offs_t[:, None] * stride_dpt + offs_c[None, :] * stride_dpc,
+                            mask=valid_t[:, None] & mask_c[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        xv2 = tl.load(
+                            x_base + src_t[:, None] * stride_xt + offs_c[None, :] * stride_xc,
+                            mask=valid_t[:, None] & mask_c[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        acc_extra += tl.sum(dp2 * xv2, axis=0)
+                        t_pos2 += BLOCK_T
+                    tl.store(dw_tile + (K - 1 - lag) * stride_dwk, acc_extra, mask=mask_c)
 
     _TRITON_KERNELS = {
         "adamw": _fused_adamw_kernel,
@@ -858,6 +920,299 @@ def muon_orthogonalize(
     return X.transpose(-2, -1) if trans else X
 
 
+def _triton_causal_conv1d_fwd_impl(
+    x: torch.Tensor,
+    w_ck: torch.Tensor,
+    bias: torch.Tensor | None,
+    doc_ids: torch.Tensor | None,
+    silu: bool,
+) -> torch.Tensor:
+    triton = _TRITON_MOD
+    assert triton is not None
+    ks = _get_triton_kernels()
+    B, T, C = x.shape
+    K = w_ck.shape[1]
+    xc = x.contiguous()
+    wc = w_ck.contiguous()
+    bc = bias.contiguous() if bias is not None else None
+    dc = doc_ids.contiguous() if doc_ids is not None else None
+    out = torch.empty((B, T, C), dtype=xc.dtype, device=xc.device)
+
+    block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
+    block_t = 32 if T >= 32 else 16
+    grid = (triton.cdiv(C, block_c), triton.cdiv(T, block_t), B)
+    ks["conv_fwd"][grid](  # type: ignore[index]
+        xc,
+        wc,
+        bc if bc is not None else wc,
+        dc if dc is not None else xc,
+        out,
+        B,
+        T,
+        C,
+        xc.stride(0),
+        xc.stride(1),
+        xc.stride(2),
+        wc.stride(0),
+        wc.stride(1),
+        dc.stride(0) if dc is not None else 0,
+        dc.stride(1) if dc is not None else 0,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        HAS_BIAS=(bc is not None),
+        HAS_DOC_IDS=(dc is not None),
+        SILU=bool(silu),
+        K=K,
+        BLOCK_T=block_t,
+        BLOCK_C=block_c,
+    )
+    return out
+
+
+def _triton_causal_conv1d_bwd_impl(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    w_ck: torch.Tensor,
+    bias: torch.Tensor | None,
+    doc_ids: torch.Tensor | None,
+    silu: bool,
+    need_dx: bool,
+    need_dw: bool,
+    need_db: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    triton = _TRITON_MOD
+    assert triton is not None
+    ks = _get_triton_kernels()
+    xc = x.contiguous()
+    wc = w_ck.contiguous()
+    bc = bias.contiguous() if bias is not None else None
+    dc = doc_ids.contiguous() if doc_ids is not None else None
+    has_bias = bc is not None
+    has_doc = dc is not None
+    B, T, C = xc.shape
+    K = wc.shape[1]
+    dout = grad_out.contiguous()
+
+    block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
+    block_t = 32 if T >= 32 else 16
+    grid_btc = (triton.cdiv(C, block_c), triton.cdiv(T, block_t), B)
+
+    if silu:
+        dpre = torch.empty((B, T, C), dtype=torch.float32, device=xc.device)
+        ks["conv_dpre"][grid_btc](  # type: ignore[index]
+            xc,
+            wc,
+            bc if has_bias else wc,
+            dc if has_doc else xc,
+            dout,
+            dpre,
+            T,
+            C,
+            xc.stride(0),
+            xc.stride(1),
+            xc.stride(2),
+            wc.stride(0),
+            wc.stride(1),
+            dc.stride(0) if has_doc else 0,
+            dc.stride(1) if has_doc else 0,
+            dout.stride(0),
+            dout.stride(1),
+            dout.stride(2),
+            dpre.stride(0),
+            dpre.stride(1),
+            dpre.stride(2),
+            HAS_BIAS=has_bias,
+            HAS_DOC_IDS=has_doc,
+            K=K,
+            BLOCK_T=block_t,
+            BLOCK_C=block_c,
+        )
+    else:
+        dpre = dout
+
+    dx = None
+    if need_dx:
+        dx = torch.empty_like(xc)
+        ks["conv_bwd_dx"][grid_btc](  # type: ignore[index]
+            dpre,
+            wc,
+            dc if has_doc else xc,
+            dx,
+            T,
+            C,
+            dpre.stride(0),
+            dpre.stride(1),
+            dpre.stride(2),
+            wc.stride(0),
+            wc.stride(1),
+            dc.stride(0) if has_doc else 0,
+            dc.stride(1) if has_doc else 0,
+            dx.stride(0),
+            dx.stride(1),
+            dx.stride(2),
+            HAS_DOC_IDS=has_doc,
+            K=K,
+            BLOCK_T=block_t,
+            BLOCK_C=block_c,
+        )
+
+    dw = None
+    db = None
+    compute_dw = bool(need_dw)
+    compute_db = bool(has_bias and need_db)
+    if compute_dw or compute_db:
+        block_c_w = 128 if C >= 128 else (64 if C >= 64 else 32)
+        block_t_w = 64 if T >= 64 else 32
+        n_t_chunks = min(16, max(1, triton.cdiv(T, 256)))
+        t_chunk = triton.cdiv(T, n_t_chunks)
+        dw_part = (
+            torch.empty((n_t_chunks, B, C, K), dtype=torch.float32, device=xc.device)
+            if compute_dw
+            else torch.empty((1, 1, 1, 1), dtype=torch.float32, device=xc.device)
+        )
+        db_part = (
+            torch.empty((n_t_chunks, B, C), dtype=torch.float32, device=xc.device)
+            if compute_db
+            else torch.empty((1, 1, 1), dtype=torch.float32, device=xc.device)
+        )
+        grid_w = (triton.cdiv(C, block_c_w), n_t_chunks, B)
+        ks["conv_bwd_dw_db"][grid_w](  # type: ignore[index]
+            xc,
+            dpre,
+            dc if has_doc else xc,
+            dw_part,
+            db_part,
+            T,
+            C,
+            t_chunk,
+            xc.stride(0),
+            xc.stride(1),
+            xc.stride(2),
+            dpre.stride(0),
+            dpre.stride(1),
+            dpre.stride(2),
+            dc.stride(0) if has_doc else 0,
+            dc.stride(1) if has_doc else 0,
+            dw_part.stride(0),
+            dw_part.stride(1),
+            dw_part.stride(2),
+            dw_part.stride(3),
+            db_part.stride(0),
+            db_part.stride(1),
+            db_part.stride(2),
+            COMPUTE_DW=compute_dw,
+            COMPUTE_DB=compute_db,
+            HAS_DOC_IDS=has_doc,
+            K=K,
+            BLOCK_T=block_t_w,
+            BLOCK_C=block_c_w,
+        )
+        if compute_dw:
+            dw = dw_part.sum(dim=(0, 1)).to(wc.dtype)
+        if compute_db and bc is not None:
+            db = db_part.sum(dim=(0, 1)).to(bc.dtype)
+
+    return dx, dw, db
+
+
+_CONV_CUSTOM_OP_REGISTERED: bool = False
+
+
+def _ensure_conv_custom_op():
+    """Register `nothingup::causal_conv1d_triton` as a Dynamo-opaque custom_op (zero graph breaks)."""
+    global _CONV_CUSTOM_OP_REGISTERED
+    if not _CONV_CUSTOM_OP_REGISTERED:
+        @torch.library.custom_op("nothingup::causal_conv1d_triton", mutates_args=())
+        def _conv_op(
+            x: torch.Tensor,
+            w_ck: torch.Tensor,
+            bias: torch.Tensor | None,
+            doc_ids: torch.Tensor | None,
+            silu: bool,
+        ) -> torch.Tensor:
+            return _triton_causal_conv1d_fwd_impl(x, w_ck, bias, doc_ids, silu)
+
+        @_conv_op.register_fake
+        def _conv_fake(
+            x: torch.Tensor,
+            w_ck: torch.Tensor,
+            bias: torch.Tensor | None,
+            doc_ids: torch.Tensor | None,
+            silu: bool,
+        ) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        @torch.library.custom_op("nothingup::causal_conv1d_triton_bwd", mutates_args=())
+        def _conv_bwd_op(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            w_ck: torch.Tensor,
+            bias: torch.Tensor | None,
+            doc_ids: torch.Tensor | None,
+            silu: bool,
+            need_dx: bool,
+            need_dw: bool,
+            need_db: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            dx, dw, db = _triton_causal_conv1d_bwd_impl(
+                grad_out, x, w_ck, bias, doc_ids, silu, need_dx, need_dw, need_db
+            )
+            return (
+                dx if dx is not None else torch.empty(0, dtype=x.dtype, device=x.device),
+                dw if dw is not None else torch.empty(0, dtype=w_ck.dtype, device=w_ck.device),
+                db if db is not None else torch.empty(0, dtype=w_ck.dtype, device=w_ck.device),
+            )
+
+        @_conv_bwd_op.register_fake
+        def _conv_bwd_fake(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            w_ck: torch.Tensor,
+            bias: torch.Tensor | None,
+            doc_ids: torch.Tensor | None,
+            silu: bool,
+            need_dx: bool,
+            need_dw: bool,
+            need_db: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            dx = torch.empty_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device)
+            dw = torch.empty_like(w_ck) if need_dw else torch.empty(0, dtype=w_ck.dtype, device=w_ck.device)
+            db = (
+                torch.empty_like(bias)
+                if (bias is not None and need_db)
+                else torch.empty(0, dtype=w_ck.dtype, device=w_ck.device)
+            )
+            return dx, dw, db
+
+        def _setup_context(ctx, inputs, output):
+            del output
+            x, w_ck, bias, doc_ids, silu = inputs
+            ctx.save_for_backward(x, w_ck, bias, doc_ids)
+            ctx.silu = bool(silu)
+            ctx.has_bias = bias is not None
+
+        def _backward(ctx, grad_out: torch.Tensor):
+            x, w_ck, bias, doc_ids = ctx.saved_tensors
+            need_dx = bool(ctx.needs_input_grad[0])
+            need_dw = bool(ctx.needs_input_grad[1])
+            need_db = bool(ctx.has_bias and ctx.needs_input_grad[2])
+            dx, dw, db = torch.ops.nothingup.causal_conv1d_triton_bwd(
+                grad_out, x, w_ck, bias, doc_ids, ctx.silu, need_dx, need_dw, need_db
+            )
+            return (
+                dx if need_dx else None,
+                dw if need_dw else None,
+                db if need_db else None,
+                None,
+                None,
+            )
+
+        _conv_op.register_autograd(_backward, setup_context=_setup_context)
+        _CONV_CUSTOM_OP_REGISTERED = True
+    return torch.ops.nothingup.causal_conv1d_triton
+
+
 class _TritonCausalConv1dDocFn(torch.autograd.Function):
     @staticmethod
     def forward(  # type: ignore[override]
@@ -868,177 +1223,26 @@ class _TritonCausalConv1dDocFn(torch.autograd.Function):
         doc_ids: torch.Tensor | None,
         silu: bool,
     ) -> torch.Tensor:
-        triton = _TRITON_MOD
-        assert triton is not None
-        ks = _get_triton_kernels()
-        B, T, C = x.shape
-        K = w_ck.shape[1]
-        xc = x.contiguous()
-        wc = w_ck.contiguous()
-        bc = bias.contiguous() if bias is not None else None
-        dc = doc_ids.contiguous() if doc_ids is not None else None
-        out = torch.empty((B, T, C), dtype=xc.dtype, device=xc.device)
-
-        block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
-        block_t = 32 if T >= 32 else 16
-        grid = (triton.cdiv(C, block_c), triton.cdiv(T, block_t), B)
-        ks["conv_fwd"][grid](  # type: ignore[index]
-            xc,
-            wc,
-            bc if bc is not None else wc,
-            dc if dc is not None else xc,
-            out,
-            B,
-            T,
-            C,
-            xc.stride(0),
-            xc.stride(1),
-            xc.stride(2),
-            wc.stride(0),
-            wc.stride(1),
-            dc.stride(0) if dc is not None else 0,
-            dc.stride(1) if dc is not None else 0,
-            out.stride(0),
-            out.stride(1),
-            out.stride(2),
-            HAS_BIAS=(bc is not None),
-            HAS_DOC_IDS=(dc is not None),
-            SILU=bool(silu),
-            K=K,
-            BLOCK_T=block_t,
-            BLOCK_C=block_c,
-        )
-        ctx.save_for_backward(xc, wc, bc, dc)
+        out = _triton_causal_conv1d_fwd_impl(x, w_ck, bias, doc_ids, silu)
+        ctx.save_for_backward(x, w_ck, bias, doc_ids)
         ctx.silu = bool(silu)
-        ctx.has_bias = bc is not None
-        ctx.has_doc = dc is not None
-        ctx.kernel_size = K
+        ctx.has_bias = bias is not None
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):  # type: ignore[override]
-        triton = _TRITON_MOD
-        assert triton is not None
-        ks = _get_triton_kernels()
-        xc, wc, bc, dc = ctx.saved_tensors
-        B, T, C = xc.shape
-        K = ctx.kernel_size
-        dout = grad_out.contiguous()
-
-        block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
-        block_t = 32 if T >= 32 else 16
-        grid_btc = (triton.cdiv(C, block_c), triton.cdiv(T, block_t), B)
-
-        if ctx.silu:
-            dpre = torch.empty((B, T, C), dtype=torch.float32, device=xc.device)
-            ks["conv_dpre"][grid_btc](  # type: ignore[index]
-                xc,
-                wc,
-                bc if ctx.has_bias else wc,
-                dc if ctx.has_doc else xc,
-                dout,
-                dpre,
-                T,
-                C,
-                xc.stride(0),
-                xc.stride(1),
-                xc.stride(2),
-                wc.stride(0),
-                wc.stride(1),
-                dc.stride(0) if ctx.has_doc else 0,
-                dc.stride(1) if ctx.has_doc else 0,
-                dout.stride(0),
-                dout.stride(1),
-                dout.stride(2),
-                dpre.stride(0),
-                dpre.stride(1),
-                dpre.stride(2),
-                HAS_BIAS=ctx.has_bias,
-                HAS_DOC_IDS=ctx.has_doc,
-                K=K,
-                BLOCK_T=block_t,
-                BLOCK_C=block_c,
-            )
-        else:
-            dpre = dout
-
-        dx = None
-        if ctx.needs_input_grad[0]:
-            dx = torch.empty_like(xc)
-            ks["conv_bwd_dx"][grid_btc](  # type: ignore[index]
-                dpre,
-                wc,
-                dc if ctx.has_doc else xc,
-                dx,
-                T,
-                C,
-                dpre.stride(0),
-                dpre.stride(1),
-                dpre.stride(2),
-                wc.stride(0),
-                wc.stride(1),
-                dc.stride(0) if ctx.has_doc else 0,
-                dc.stride(1) if ctx.has_doc else 0,
-                dx.stride(0),
-                dx.stride(1),
-                dx.stride(2),
-                HAS_DOC_IDS=ctx.has_doc,
-                K=K,
-                BLOCK_T=block_t,
-                BLOCK_C=block_c,
-            )
-
-        dw = None
-        db = None
-        compute_dw = bool(ctx.needs_input_grad[1])
-        compute_db = bool(ctx.has_bias and ctx.needs_input_grad[2])
-        if compute_dw or compute_db:
-            dw_part = (
-                torch.empty((B, C, K), dtype=torch.float32, device=xc.device)
-                if compute_dw
-                else torch.empty((1, 1, 1), dtype=torch.float32, device=xc.device)
-            )
-            db_part = (
-                torch.empty((B, C), dtype=torch.float32, device=xc.device)
-                if compute_db
-                else torch.empty((1, 1), dtype=torch.float32, device=xc.device)
-            )
-            block_c_w = 32
-            block_t_w = 64 if T >= 64 else 32
-            grid_w = (triton.cdiv(C, block_c_w), B)
-            ks["conv_bwd_dw_db"][grid_w](  # type: ignore[index]
-                xc,
-                dpre,
-                dc if ctx.has_doc else xc,
-                dw_part,
-                db_part,
-                T,
-                C,
-                xc.stride(0),
-                xc.stride(1),
-                xc.stride(2),
-                dpre.stride(0),
-                dpre.stride(1),
-                dpre.stride(2),
-                dc.stride(0) if ctx.has_doc else 0,
-                dc.stride(1) if ctx.has_doc else 0,
-                dw_part.stride(0),
-                dw_part.stride(1),
-                dw_part.stride(2),
-                db_part.stride(0),
-                db_part.stride(1),
-                COMPUTE_DW=compute_dw,
-                COMPUTE_DB=compute_db,
-                HAS_DOC_IDS=ctx.has_doc,
-                K=K,
-                BLOCK_T=block_t_w,
-                BLOCK_C=block_c_w,
-            )
-            if compute_dw:
-                dw = dw_part.sum(dim=0).to(wc.dtype)
-            if compute_db:
-                db = db_part.sum(dim=0).to(bc.dtype)
-
+        x, w_ck, bias, doc_ids = ctx.saved_tensors
+        dx, dw, db = _triton_causal_conv1d_bwd_impl(
+            grad_out,
+            x,
+            w_ck,
+            bias,
+            doc_ids,
+            ctx.silu,
+            bool(ctx.needs_input_grad[0]),
+            bool(ctx.needs_input_grad[1]),
+            bool(ctx.has_bias and ctx.needs_input_grad[2]),
+        )
         return dx, dw, db, None, None
 
 
@@ -1148,7 +1352,7 @@ def causal_conv1d_doc_silu(
         b_cast = (
             None if bias is None else (bias if bias.dtype == x.dtype else bias.to(x.dtype))
         )
-        return _TritonCausalConv1dDocFn.apply(x, w_cast, b_cast, doc_ids, silu)
+        return _ensure_conv_custom_op()(x, w_cast, b_cast, doc_ids, bool(silu))
 
     # 3. Exact PyTorch fallback
     return _causal_conv1d_doc_silu_torch(x, weight, bias, doc_ids=doc_ids, silu=silu)

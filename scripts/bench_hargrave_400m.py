@@ -286,7 +286,9 @@ def _run_stage(
         def _micro_step(xs, ys, _dm=None):
             with quant_train.fp8_autocast_context(fp8_recipe_used, fp8_backend):
                 h = fwd(xs, return_hidden=True)
-                loss, pw = fused_linear_ce_zloss(h, raw_model.output_weight(), ys, scale=scale)
+                loss, pw = fused_linear_ce_zloss(
+                    h, raw_model.output_weight(), ys, scale=scale, need_per_window=False
+                )
                 if getattr(raw_model, "mtp", 0) > 0 and mtp_w > 0:
                     loss = loss + mtp_w * raw_model.mtp_loss(h, ys)
                 loss.backward()

@@ -38,21 +38,37 @@ def kernels() -> frozenset[str]:
     return frozenset(active)
 
 
+_FLA_SIMPLE_GLA_CACHE: object = None
+_FLA_SIMPLE_GLA_PROBED: bool = False
+_FLA_DELTA_RULE_CACHE: object = None
+_FLA_DELTA_RULE_PROBED: bool = False
+
+
 def fla_simple_gla():
     """fla-core's chunked simple-GLA kernel (Triton, MIT), or None when it is not installed or cannot load."""
-    try:
-        from fla.ops.simple_gla import chunk_simple_gla  # type: ignore[import-not-found]
-    except Exception:  # noqa: BLE001 - no fla, or no triton (this Mac)
-        return None
-    return chunk_simple_gla
+    global _FLA_SIMPLE_GLA_CACHE, _FLA_SIMPLE_GLA_PROBED
+    if not _FLA_SIMPLE_GLA_PROBED:
+        try:
+            from fla.ops.simple_gla import chunk_simple_gla  # type: ignore[import-not-found]
+
+            _FLA_SIMPLE_GLA_CACHE = chunk_simple_gla
+        except Exception:  # noqa: BLE001 - no fla, or no triton (this Mac)
+            _FLA_SIMPLE_GLA_CACHE = None
+        _FLA_SIMPLE_GLA_PROBED = True
+    return _FLA_SIMPLE_GLA_CACHE
 
 
 def fla_delta_rule():
-    try:
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # type: ignore[import-not-found]
-    except Exception:  # noqa: BLE001
-        return None
-    return chunk_gated_delta_rule
+    global _FLA_DELTA_RULE_CACHE, _FLA_DELTA_RULE_PROBED
+    if not _FLA_DELTA_RULE_PROBED:
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # type: ignore[import-not-found]
+
+            _FLA_DELTA_RULE_CACHE = chunk_gated_delta_rule
+        except Exception:  # noqa: BLE001
+            _FLA_DELTA_RULE_CACHE = None
+        _FLA_DELTA_RULE_PROBED = True
+    return _FLA_DELTA_RULE_CACHE
 
 
 def softplus_gate(x: torch.Tensor) -> torch.Tensor:
@@ -169,6 +185,7 @@ def fused_linear_split(
     for m in linears:
         if (
             type(m) is not nn.Linear
+            or type(m.weight.data) is not torch.Tensor
             or m.bias is not None
             or m._forward_pre_hooks
             or m._forward_hooks
@@ -179,13 +196,16 @@ def fused_linear_split(
             return tuple(m(x) for m in linears)
 
     sizes = tuple(m.out_features for m in linears)
-    is_compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
-    is_capturing = bool(
+    # Check is_compiling() FIRST so torch.compile never traces torch.cuda.is_current_stream_capturing()
+    # (which is an untraceable non-Tensor CUDA call that otherwise triggers a Dynamo graph break per layer).
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        w_cat = torch.cat([m.weight for m in linears], dim=0)
+        return F.linear(x, w_cat).split(sizes, dim=-1)
+    if (
         x.is_cuda
         and hasattr(torch.cuda, "is_current_stream_capturing")
         and torch.cuda.is_current_stream_capturing()
-    )
-    if is_compiling or is_capturing:
+    ):
         w_cat = torch.cat([m.weight for m in linears], dim=0)
         return F.linear(x, w_cat).split(sizes, dim=-1)
 
@@ -219,7 +239,12 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda and self.weight.dtype == x.dtype and _want_liger_rmsnorm():
+        if (
+            x.is_cuda
+            and self.weight.dtype == x.dtype
+            and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+            and _want_liger_rmsnorm()
+        ):
             fn = _liger_rms_norm_fn()
             if fn is not None:
                 return fn(x, self.weight, self.eps)

@@ -257,6 +257,14 @@ class Mamba2(nn.Module):
         self.D = nn.Parameter(torch.ones(self.H))
         self.norm = RMSNorm(self.d_inner)
         self.out_proj = nn.Linear(self.d_inner, W, bias=False)
+        # Pre-warm optional CUDA conv/triton probes outside torch.compile to prevent Dynamo import graph breaks.
+        if torch.cuda.is_available():
+            from nothingup.kernel import triton_kernels as _tk
+
+            _tk.has_cuda_causal_conv1d()
+            _tk.has_triton()
+            if _tk.has_triton():
+                _tk._ensure_conv_custom_op()
 
     def forward(
         self,
@@ -576,6 +584,25 @@ class DeltaNet(nn.Module):
         self.dt_bias = nn.Parameter(dt0 + torch.log(-torch.expm1(-dt0)))
         self.norm = RMSNorm(self.D)
         self.out_proj = nn.Linear(inner, W, bias=False)
+        # Pre-warm optional CUDA/FLA kernel probes in __init__ so forward() never runs dynamic imports or
+        # inspect.signature() inside torch.compile (eliminates Dynamo graph breaks on every DeltaNet layer).
+        self._fla_k = None
+        self._use_in_k_l2 = False
+        self._fla_rng_fn = None
+        if torch.cuda.is_available():
+            from nothingup.kernel import triton_kernels as _tk
+
+            _tk.has_cuda_causal_conv1d()
+            _tk.has_triton()
+            if _tk.has_triton():
+                _tk._ensure_conv_custom_op()
+            fk = fla_delta_rule()
+            if fk is not None:
+                self._fla_k = fk
+                self._use_in_k_l2 = _fla_delta_supports_qk_l2norm(fk)
+            rng_fn, rng_kind = _fla_rms_norm_gated_spec()
+            if rng_fn is not None and rng_kind == "gated":
+                self._fla_rng_fn = rng_fn
 
     def forward(
         self,
@@ -600,8 +627,8 @@ class DeltaNet(nn.Module):
             g = torch.clamp(g, min=-0.5).reshape(B, T, H, D)
             o = delta_rule_channel_torch(q, k, v, g, beta, self.chunk, doc_ids=doc_ids).to(x.dtype)
         else:
-            fla_k = fla_delta_rule() if (q.is_cuda and "delta" in kernels()) else None
-            use_in_k_l2 = fla_k is not None and _fla_delta_supports_qk_l2norm(fla_k)
+            delta_on = q.is_cuda and "delta" in kernels()
+            use_in_k_l2 = bool(delta_on and self._use_in_k_l2)
             if not use_in_k_l2:
                 q, k = l2norm(q.float()) * (D**-0.5), l2norm(k.float())
             o = delta_rule_torch(
@@ -616,12 +643,15 @@ class DeltaNet(nn.Module):
                 use_qk_l2norm_in_kernel=use_in_k_l2,
             ).to(x.dtype)
         z = z_raw.reshape(B, T, H, D)
-        if o.is_cuda and "delta" in kernels():
-            rng_fn, rng_kind = _fla_rms_norm_gated_spec()
-            if rng_fn is not None and rng_kind == "gated":
-                w_norm = self.norm.weight.to(o.dtype) if self.norm.weight.dtype != o.dtype else self.norm.weight
-                normed = rng_fn(o, z, w_norm, None, activation="silu", eps=self.norm.eps)
-                return self.out_proj(normed.reshape(B, T, H * D))
+        if (
+            o.is_cuda
+            and self._fla_rng_fn is not None
+            and not (hasattr(torch, "compiler") and torch.compiler.is_compiling())
+            and "delta" in kernels()
+        ):
+            w_norm = self.norm.weight.to(o.dtype) if self.norm.weight.dtype != o.dtype else self.norm.weight
+            normed = self._fla_rng_fn(o, z, w_norm, None, activation="silu", eps=self.norm.eps)
+            return self.out_proj(normed.reshape(B, T, H * D))
         return self.out_proj((self.norm(o) * F.silu(z)).reshape(B, T, H * D))
 
     def forward_step(
