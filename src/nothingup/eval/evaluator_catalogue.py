@@ -42,6 +42,7 @@ GROUPS = {
     "nanobeir_en": "industry",
     "mkqa_en": "industry",
     "attractors": "probes",
+    "kombine": "probes",
 }
 
 

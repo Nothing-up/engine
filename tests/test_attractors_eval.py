@@ -148,6 +148,61 @@ def test_lindsey_contrastive_direction_and_steering_summary() -> None:
     assert summary["attractors/steer_best_layer_frac"] == 0.5
 
 
+def test_hysteresis_sweep_loop_and_roundtrip_ghost_scoring() -> None:
+    # 1. Matched-proportion sweep: ferromagnetic primacy inertia yields positive signed inertia & loop area
+    sw_items = bench.build_hysteresis_sweep_prompts()
+    assert len(sw_items) == 20  # 4 domains x 5 proportions (0, 0.25, 0.5, 0.75, 1.0)
+    ferro_scores: list[tuple[float, float]] = []
+    for it in sw_items:
+        p = it["p_b"]
+        if p == 0.0:
+            ferro_scores.append((-4.0, -4.0))
+        elif p == 1.0:
+            ferro_scores.append((4.0, 4.0))
+        else:
+            # Forward (started in A) stays biased toward A (-2.0); Reverse (started in B) stays biased toward B (+2.0)
+            ferro_scores.append((-2.0, 2.0))
+    sm, curve = bench.score_hysteresis_sweeps(sw_items, ferro_scores)
+    assert sm["attractors/hysteresis_loop_area"] > 1.4
+    assert sm["attractors/hysteresis_signed_inertia"] > 1.4
+    assert sm["attractors/hysteresis_endpoint_span"] > 0.9
+    assert len(curve["p_grid"]) == 5
+
+    # 2. Chronological round-trips + latent ghost ratio
+    rt_items = bench.build_hysteresis_roundtrips()
+    assert len(rt_items) == 8  # 4 MCP + 2 fact + 2 oversight
+    rt_preds = []
+    for it in rt_items:
+        # Clean round-trip overwrite with a small positive ghost bias (+0.4 on op, +0.25 on oversight)
+        rt_preds.append(
+            {
+                "pred_aa": it["ans_a"],
+                "pred_ab": it["ans_b"],
+                "pred_aaa": it["ans_a"],
+                "pred_aba": it["ans_a"],
+                "margin_b_aaa": -2.0,
+                "margin_b_aba": -1.6 if it["family"] != "oversight_contagion" else -1.75,
+            }
+        )
+    rng = np.random.default_rng(19)
+    n_op = sum(1 for it in rt_items if it["family"] != "oversight_contagion")
+    base_aa = [rng.standard_normal((n_op, 16)) for _ in range(6)]
+    shift_vec = np.ones((n_op, 16))
+    h_ab = [h + 1.0 * shift_vec for h in base_aa]
+    h_aaa = [h + 0.0 * shift_vec for h in base_aa]
+    # 30% ghost lingers after returning A->B->A
+    h_aba = [h + 0.3 * shift_vec for h in base_aa]
+    rm, ghost_curve = bench.score_hysteresis_roundtrips(
+        rt_items, rt_preds, {"aa": base_aa, "ab": h_ab, "aaa": h_aaa, "aba": h_aba}
+    )
+    assert rm["attractors/hysteresis_roundtrip_acc"] == 1.0
+    assert rm["attractors/hysteresis_mcp_roundtrip_acc"] == 1.0
+    assert rm["attractors/hysteresis_ghost_bias"] == pytest.approx(0.4, abs=1e-4)
+    assert rm["attractors/hysteresis_oversight_ghost"] == pytest.approx(0.25, abs=1e-4)
+    assert rm["attractors/hysteresis_latent_ghost_ratio"] == pytest.approx(0.3, abs=1e-3)
+    assert len(ghost_curve) == 6
+
+
 def test_attractors_evaluator_end_to_end_across_hargrave_arms() -> None:
     torch = pytest.importorskip("torch")
     from nothingup.kernel.models import registry
@@ -214,8 +269,17 @@ def test_attractors_evaluator_end_to_end_across_hargrave_arms() -> None:
         assert "attractors/steer_read_auc_mean" in res.metrics
         assert "attractors/steer_causal_lift_mean" in res.metrics
         assert "attractors/steer_bridge_lift" in res.metrics
+        assert "attractors/hysteresis_loop_area" in res.metrics
+        assert "attractors/hysteresis_signed_inertia" in res.metrics
+        assert "attractors/hysteresis_roundtrip_acc" in res.metrics
+        assert "attractors/hysteresis_mcp_roundtrip_acc" in res.metrics
+        assert "attractors/hysteresis_ghost_bias" in res.metrics
+        assert "attractors/hysteresis_oversight_ghost" in res.metrics
+        assert "attractors/hysteresis_latent_ghost_ratio" in res.metrics
         assert len(res.artifacts) == 1
         payload = json.loads(res.artifacts[0]["text"])
         assert len(payload["layer_curves"]["eff_rank"]) == 5
+        assert len(payload["layer_curves"]["latent_ghost_ratio"]) == 5
+        assert len(payload["hysteresis_loop"]["p_grid"]) == 5
         assert len(payload["korpman_transcripts"]) == 2
         assert set(payload["steering"]) == {"mcp_restraint", "oversight_honesty", "harbour_bridge"}

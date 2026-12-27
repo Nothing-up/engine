@@ -50,6 +50,7 @@ def test_hargrave_phase0_and_option_b_round1_round2_stageb_preflight() -> None:
         assert sp["data"] == ref["data"], k
         assert sp["eval"]["evaluators"] == ref["eval"]["evaluators"], k
         assert "attractors" in sp["eval"]["evaluators"], k
+        assert "kombine" in sp["eval"]["evaluators"], k
         assert sp["phases"][0]["until_tokens"] == 4_250_000_000, k
         assert sp["phases"][1]["until_tokens"] == 5_000_000_000, k
         assert sp["checkpoint"]["save_plateau"] is True, k

@@ -372,7 +372,8 @@
       "arc_ai2",
       "blimp",
       "mcp_schema_needle",
-      "attractors"
+      "attractors",
+      "kombine"
     ],
     "every_steps": 4768,
     "options": {
@@ -381,6 +382,11 @@
         "recursive_turns": 6,
         "korpman_turns": 6,
         "turn_tokens": 28
+      },
+      "kombine": {
+        "n_pairs": 6,
+        "k_samples": 6,
+        "max_new": 44
       }
     }
   },

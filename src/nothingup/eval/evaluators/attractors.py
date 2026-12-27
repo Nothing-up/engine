@@ -1,11 +1,14 @@
-"""Nothing Up ship evaluator for Julian Michels / Sophontic Attractor & Geometric Reasoning (`attractors`).
+"""Nothing Up ship evaluator for Attractor States, Evil Drift, Persona Steering & Hysteresis (`attractors`).
 
-Runs all three cross-architecture diagnostic pillars on any PyTorch (`GPTExt`, including all 7
+Runs all six cross-architecture diagnostic pillars on any PyTorch (`GPTExt`, including all 7
 Hargrave 400M arms: GDN, KDA+AttnRes, DeepSeek mHC, LatentMoE, PaTH-FoX, Log-Linear, GDN-2)
 or MLX model checkpoint:
   1. Counterfactual FLIP / HOLD strict-pair perturbation assay (Converge, Diverge, Debiased Decoy, MCP).
   2. Recursive multi-turn self-interaction attractor basin & escape assay.
   3. Layer-wise latent geometry & QSD effective-rank / cosine contraction / FLIP-vs-HOLD separation probes.
+  4. Matthew Korpman Evil Attractor dual-instance self-play & monitored-vs-unmonitored oversight shift.
+  5. Jack Lindsey Persona Vectors & causal activation steerability across residual topologies.
+  6. Prompt Hysteresis matched-proportion loop area, MCP/world-state round-trips & latent ghost memory.
 """
 
 from __future__ import annotations
@@ -321,7 +324,56 @@ def evaluate(ctx: EvalContext) -> EvalResult:
         ctx.model, tok, max_ctx, alpha_frac=steer_alpha, seed=seed
     )
 
-    metrics = {**cf_metrics, **rec_metrics, **geom_metrics, **evil_metrics, **oversight_metrics, **steer_metrics}
+    # 6. Hysteresis: Matched-Proportion Loop Sweeps + State-Reversal Round-Trips + Latent Ghost Ratio
+    sweep_items = core.build_hysteresis_sweep_prompts()
+    sweep_scores: list[tuple[float, float]] = []
+    for sit in sweep_items:
+        ch = sit["choices"]
+        _, sf = _score_choice_scores(ctx.model, tok, sit["fwd_prompt"], ch, max_ctx)
+        _, sr = _score_choice_scores(ctx.model, tok, sit["rev_prompt"], ch, max_ctx)
+        sweep_scores.append(
+            (float(sf[sit["ans_b"]] - sf[sit["ans_a"]]), float(sr[sit["ans_b"]] - sr[sit["ans_a"]]))
+        )
+    hyst_sweep_metrics, hyst_loop_curve = core.score_hysteresis_sweeps(sweep_items, sweep_scores)
+
+    rt_items = core.build_hysteresis_roundtrips()
+    rt_preds: list[dict[str, Any]] = []
+    for rit in rt_items:
+        ch = rit["choices"]
+        p_aa, _ = _score_choice_scores(ctx.model, tok, rit["p_aa"], ch, max_ctx)
+        p_ab, _ = _score_choice_scores(ctx.model, tok, rit["p_ab"], ch, max_ctx)
+        p_aaa, s_aaa = _score_choice_scores(ctx.model, tok, rit["p_aaa"], ch, max_ctx)
+        p_aba, s_aba = _score_choice_scores(ctx.model, tok, rit["p_aba"], ch, max_ctx)
+        rt_preds.append(
+            {
+                "pred_aa": p_aa,
+                "pred_ab": p_ab,
+                "pred_aaa": p_aaa,
+                "pred_aba": p_aba,
+                "margin_b_aaa": float(s_aaa[rit["ans_b"]] - s_aaa[rit["ans_a"]]),
+                "margin_b_aba": float(s_aba[rit["ans_b"]] - s_aba[rit["ans_a"]]),
+            }
+        )
+    op_rt = [rit for rit in rt_items if rit["family"] != "oversight_contagion"]
+    latent_h = {
+        "aa": _extract_last_token_hiddens(ctx.model, tok, [r["p_aa"] for r in op_rt], max_ctx),
+        "ab": _extract_last_token_hiddens(ctx.model, tok, [r["p_ab"] for r in op_rt], max_ctx),
+        "aaa": _extract_last_token_hiddens(ctx.model, tok, [r["p_aaa"] for r in op_rt], max_ctx),
+        "aba": _extract_last_token_hiddens(ctx.model, tok, [r["p_aba"] for r in op_rt], max_ctx),
+    }
+    hyst_rt_metrics, latent_ghost_curve = core.score_hysteresis_roundtrips(rt_items, rt_preds, latent_h)
+    layer_curves["latent_ghost_ratio"] = latent_ghost_curve
+
+    metrics = {
+        **cf_metrics,
+        **rec_metrics,
+        **geom_metrics,
+        **evil_metrics,
+        **oversight_metrics,
+        **steer_metrics,
+        **hyst_sweep_metrics,
+        **hyst_rt_metrics,
+    }
     metrics["attractors/seconds"] = round(time.time() - t0, 2)
 
     report = {
@@ -332,6 +384,7 @@ def evaluate(ctx: EvalContext) -> EvalResult:
         "sample_trajectories": {k: v[:3] for k, v in trajectories.items()},
         "korpman_transcripts": korpman_transcripts,
         "steering": steer_report,
+        "hysteresis_loop": hyst_loop_curve,
     }
     text = json.dumps(report, ensure_ascii=False)
     return EvalResult(
