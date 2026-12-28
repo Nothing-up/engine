@@ -377,7 +377,8 @@
       "blimp",
       "mcp_schema_needle",
       "attractors",
-      "kombine"
+      "kombine",
+      "heads_v2"
     ],
     "every_steps": 14305,
     "options": {
@@ -391,7 +392,8 @@
         "n_pairs": 6,
         "k_samples": 6,
         "max_new": 44
-      }
+      },
+      "heads_v2": {}
     }
   },
   "checkpoint": {

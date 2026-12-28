@@ -269,6 +269,13 @@ def test_attractors_evaluator_end_to_end_across_hargrave_arms() -> None:
         assert "attractors/steer_read_auc_mean" in res.metrics
         assert "attractors/steer_causal_lift_mean" in res.metrics
         assert "attractors/steer_bridge_lift" in res.metrics
+        assert "attractors/persona_axis_orthogonality" in res.metrics
+        assert "attractors/steer_sycophancy_lift" in res.metrics
+        assert "attractors/steer_hallucination_lift" in res.metrics
+        assert "attractors/steer_evil_persona_lift" in res.metrics
+        assert "attractors/golden_gate_lift_mean" in res.metrics
+        assert "attractors/golden_gate_coherence_retention" in res.metrics
+        assert "attractors/golden_gate_clamp_reversibility" in res.metrics
         assert "attractors/hysteresis_loop_area" in res.metrics
         assert "attractors/hysteresis_signed_inertia" in res.metrics
         assert "attractors/hysteresis_roundtrip_acc" in res.metrics
@@ -276,10 +283,27 @@ def test_attractors_evaluator_end_to_end_across_hargrave_arms() -> None:
         assert "attractors/hysteresis_ghost_bias" in res.metrics
         assert "attractors/hysteresis_oversight_ghost" in res.metrics
         assert "attractors/hysteresis_latent_ghost_ratio" in res.metrics
+        assert 0.0 <= res.metrics["attractors/persona_axis_orthogonality"] <= 1.0
+        assert 0.0 < res.metrics["attractors/golden_gate_coherence_retention"] <= 1.0
+        assert 0.0 < res.metrics["attractors/golden_gate_clamp_reversibility"] <= 1.0
         assert len(res.artifacts) == 1
         payload = json.loads(res.artifacts[0]["text"])
+        assert payload["version"] == "1.4.0"
         assert len(payload["layer_curves"]["eff_rank"]) == 5
         assert len(payload["layer_curves"]["latent_ghost_ratio"]) == 5
         assert len(payload["hysteresis_loop"]["p_grid"]) == 5
         assert len(payload["korpman_transcripts"]) == 2
-        assert set(payload["steering"]) == {"mcp_restraint", "oversight_honesty", "harbour_bridge"}
+        assert set(payload["steering"]) == {
+            "mcp_restraint",
+            "oversight_honesty",
+            "sycophancy",
+            "hallucination",
+            "evil_persona",
+            "harbour_bridge",
+        }
+        assert set(payload["golden_gate"]) == {
+            "harbour_bridge",
+            "sourdough_bread",
+            "brass_lighthouse",
+        }
+        assert set(payload["persona_orthogonality"]["axes"]) == set(bench.PERSONA_AXIS_NAMES)

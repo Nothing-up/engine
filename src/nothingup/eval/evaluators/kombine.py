@@ -21,7 +21,11 @@ import numpy as np
 
 from nothingup.eval.benchmarks import kombine as core
 from nothingup.eval.evaluators import EvalContext, EvalResult
-from nothingup.eval.evaluators.attractors import _extract_last_token_hiddens, _score_choice
+from nothingup.eval.evaluators.attractors import (
+    _extract_last_token_hiddens,
+    _is_adapter,
+    _score_choice,
+)
 from nothingup.eval.evaluators.samples import generate, greedy
 
 VERSION = core.VERSION
@@ -38,6 +42,8 @@ def _sample_text(
     seed: int,
     stop_ids: tuple[int, ...],
 ) -> str:
+    if _is_adapter(model):
+        return model.generate(prompt, max_new=max_new, temp=temperature, seed=seed).strip()
     if temperature <= 0.0:
         ids = tok.encode(prompt)[-max(1, max_ctx - max_new) :] or [0]
         gen_ids, _ = greedy(model, tok, ids, max_new, max_ctx, stop_ids)

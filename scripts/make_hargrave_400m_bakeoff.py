@@ -81,6 +81,7 @@ BAKEOFF_EVALUATORS: list[str] = [
     "mcp_schema_needle",
     "attractors",
     "kombine",
+    "heads_v2",
 ]
 
 # Phase 0: 4 candidate DataDecide / Olmix mixtures on Ned Kelly 100M proxy (2B tokens each)
@@ -365,6 +366,7 @@ def build_phase0_proxy_spec(mix_key: str, *, seed: int = 42, tokens: int = 2_000
             "options": {
                 "attractors": {"per_family": 6, "recursive_turns": 6, "korpman_turns": 6, "turn_tokens": 24},
                 "kombine": {"n_pairs": 4, "k_samples": 6, "max_new": 40},
+                "heads_v2": {},
             },
         },
         "checkpoint": {
@@ -474,6 +476,7 @@ def build_hargrave_round1_spec(
             "options": {
                 "attractors": {"per_family": 8, "recursive_turns": 6, "korpman_turns": 6, "turn_tokens": 28},
                 "kombine": {"n_pairs": 6, "k_samples": 6, "max_new": 44},
+                "heads_v2": {},
             },
         },
         "checkpoint": {

@@ -51,8 +51,11 @@ CONSOLE = "console"
 SCHEMAS = (PUBLIC, METASYSTEM, FLEET, DATACENTRE, LIBRARY, LMS, CONSOLE)
 
 BENCHMARK_CATEGORIES = (
+    "attractors",
     "au_domain",
     "coding",
+    "creativity",
+    "heads",
     "instruction_following",
     "knowledge",
     "language_modeling",
@@ -61,6 +64,7 @@ BENCHMARK_CATEGORIES = (
     "reasoning",
     "restraint",
     "safety",
+    "steerability",
     "tool_calling",
 )
 
