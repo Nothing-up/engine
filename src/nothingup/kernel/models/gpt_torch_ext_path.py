@@ -107,65 +107,67 @@ def _chunk_cumprod_householder_bwd_torch(
     boh = 0
     for bos, length in zip(doc_starts, doc_lens, strict=True):
         n_splits = (length + S - 1) // S
+        doc_end = bos + length
         for i_s in range(n_splits):
-            split_bos.append(bos + i_s * S)
-            split_eos.append(bos + length)
+            s_start = bos + i_s * S
+            split_bos.append(s_start)
+            split_eos.append(min(s_start + S, doc_end))
             split_hc_base.append(boh + (i_s * S + BT - 1) // BT)
         boh += (length + BT - 1) // BT
 
     NS = len(split_bos)
-    dw1_flat = torch.zeros((total_tok, HQ, K), device=dev, dtype=torch.float32)
-    dw2_flat = torch.zeros((total_tok, HQ, K), device=dev, dtype=torch.float32)
-    dk_new_flat = torch.zeros((total_tok, HQ, K), device=dev, dtype=torch.float32)
     if NS == 0:
-        return dw1_flat.view(B, T, HQ, K), dw2_flat.view(B, T, HQ, K), dk_new_flat.view(B, T, HQ, K)
+        z = torch.zeros((B, T, HQ, K), device=dev, dtype=torch.float32)
+        return z, z.clone(), z.clone()
 
-    b_dhc = dhc_whole.reshape(NS, HQ, K, K).float().clone()
+    # Zero-sync consumer-GPU backward:
+    #   1. Append a single zero sink row at index `total_tok` on inputs & outputs so out-of-bounds
+    #      positions read/write zeros with zero `masked_fill`, zero `bool(valid.any())`, and zero
+    #      dynamic boolean-index (`tok_idx[valid]`) GPU->CPU pipeline stalls.
+    #   2. Broadcast GQA `(NS, H, 1, ...)` directly against `(NS, H, G, ...)` with zero
+    #      `repeat_interleave` memory copies.
+    w1_pad = F.pad(w1_flat, (0, 0, 0, 0, 0, 1))
+    w2_pad = F.pad(w2_flat, (0, 0, 0, 0, 0, 1))
+    k_pad = F.pad(k_flat, (0, 0, 0, 0, 0, 1))
+    dk_pad = F.pad(dk_flat, (0, 0, 0, 0, 0, 1))
+
+    dw1_pad = torch.zeros((total_tok + 1, HQ, K), device=dev, dtype=torch.float32)
+    dw2_pad = torch.zeros((total_tok + 1, HQ, K), device=dev, dtype=torch.float32)
+    dk_new_pad = torch.zeros((total_tok + 1, HQ, K), device=dev, dtype=torch.float32)
+
+    b_dhc = dhc_whole.reshape(NS, H, G, K, K).float().clone()
     bos_t = torch.tensor(split_bos, device=dev, dtype=torch.long)  # (NS,)
     eos_t = torch.tensor(split_eos, device=dev, dtype=torch.long)  # (NS,)
     hc_base_t = torch.tensor(split_hc_base, device=dev, dtype=torch.long)  # (NS,)
     bt_arange = torch.arange(BT, device=dev, dtype=torch.long)
     max_hc_idx = hc_flat.shape[0] - 1
     n_steps = (S + BT - 1) // BT
+    sink_tok = torch.tensor(total_tok, device=dev, dtype=torch.long)
 
     for i_t_small in range(n_steps):
         tok_idx = bos_t[:, None] + i_t_small * BT + bt_arange[None, :]  # (NS, BT)
         valid = tok_idx < eos_t[:, None]
-        if not bool(valid.any()):
-            continue
-        safe_tok = tok_idx.clamp(0, total_tok - 1)
-        m_h = valid[:, None, :, None]  # (NS, 1, BT, 1)
+        safe_tok = torch.where(valid, tok_idx, sink_tok)  # invalid rows read/write zero sink row
 
-        # Gather `[NS, BT, H/HQ, K]` -> `[NS, HQ, BT, K]` with out-of-bounds rows zeroed
-        b_k = k_flat[safe_tok].permute(0, 2, 1, 3)
-        b_w1 = w1_flat[safe_tok].permute(0, 2, 1, 3)
-        b_w2 = w2_flat[safe_tok].permute(0, 2, 1, 3)
-        if G > 1:
-            b_k = b_k.repeat_interleave(G, dim=1)
-            b_w1 = b_w1.repeat_interleave(G, dim=1)
-            b_w2 = b_w2.repeat_interleave(G, dim=1)
-        b_dk = dk_flat[safe_tok].permute(0, 2, 1, 3)
-
-        b_k = b_k.masked_fill(~m_h, 0.0)
-        b_w1 = b_w1.masked_fill(~m_h, 0.0)
-        b_w2 = b_w2.masked_fill(~m_h, 0.0)
-        b_dk = b_dk.masked_fill(~m_h, 0.0)
+        # Gather `[NS, BT, H, K]` -> `[NS, H, 1, BT, K]` (zero-copy broadcast over GQA group `G`)
+        b_k = k_pad[safe_tok].permute(0, 2, 1, 3).unsqueeze(2)
+        b_w1 = w1_pad[safe_tok].permute(0, 2, 1, 3).unsqueeze(2)
+        b_w2 = w2_pad[safe_tok].permute(0, 2, 1, 3).unsqueeze(2)
+        b_dk = dk_pad[safe_tok].view(NS, BT, H, G, K).permute(0, 2, 3, 1, 4)
 
         hc_idx = (hc_base_t + i_t_small).clamp(0, max_hc_idx)
-        b_hc = hc_flat[hc_idx]  # (NS, H, K, K)
-        if G > 1:
-            b_hc = b_hc.repeat_interleave(G, dim=1)  # (NS, HQ, K, K)
+        b_hc = hc_flat[hc_idx].unsqueeze(2)  # (NS, H, 1, K, K)
 
         b_dk_new = b_dk.float() - torch.matmul(b_dk.to(b_hc.dtype), b_hc).float()
         b_dh = b_dhc - torch.matmul(b_hc.transpose(-1, -2), b_dhc.to(b_hc.dtype)).float()
         b_dw2 = torch.matmul(b_w1, b_dh.to(b_w1.dtype)).float()
         b_dw1 = torch.matmul(b_w2, b_dh.to(b_w2.dtype).transpose(-1, -2)).float()
 
-        # Scatter valid `(NS, BT)` rows back to `(total_tok, HQ, K)`
-        v_tok = tok_idx[valid]
-        dk_new_flat[v_tok] = b_dk_new.permute(0, 2, 1, 3)[valid]
-        dw1_flat[v_tok] = b_dw1.permute(0, 2, 1, 3)[valid]
-        dw2_flat[v_tok] = b_dw2.permute(0, 2, 1, 3)[valid]
+        # Static-shape zero-sync scatter back (valid indices are disjoint; invalid rows add 0 to sink)
+        flat_dst = safe_tok.reshape(-1)
+        dk_new_pad.index_add_(0, flat_dst, b_dk_new.permute(0, 3, 1, 2, 4).reshape(-1, HQ, K))
+        dw1_pad.index_add_(0, flat_dst, b_dw1.permute(0, 3, 1, 2, 4).reshape(-1, HQ, K))
+        dw2_pad.index_add_(0, flat_dst, b_dw2.permute(0, 3, 1, 2, 4).reshape(-1, HQ, K))
 
         tmp = torch.matmul(b_dhc.to(b_w2.dtype), b_w2.transpose(-1, -2)).to(b_w1.dtype)
         b_dhc = (
@@ -174,7 +176,11 @@ def _chunk_cumprod_householder_bwd_torch(
             - torch.matmul(b_dk.transpose(-1, -2).to(b_k.dtype), b_k).float()
         )
 
-    return dw1_flat.view(B, T, HQ, K), dw2_flat.view(B, T, HQ, K), dk_new_flat.view(B, T, HQ, K)
+    return (
+        dw1_pad[:total_tok].view(B, T, HQ, K),
+        dw2_pad[:total_tok].view(B, T, HQ, K),
+        dk_new_pad[:total_tok].view(B, T, HQ, K),
+    )
 
 
 def _patch_path_attn_sram_for_consumer_gpus() -> None:

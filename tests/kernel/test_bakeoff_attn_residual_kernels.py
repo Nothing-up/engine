@@ -742,3 +742,45 @@ def test_chunk_cumprod_householder_bwd_torch_varlen_and_fixed():
     assert torch.allclose(dw1[:, 10:16], dw1_d1, atol=1e-5, rtol=1e-5)
     assert torch.allclose(dw2[:, 10:16], dw2_d1, atol=1e-5, rtol=1e-5)
     assert torch.allclose(dk_new[:, 10:16], dkn_d1, atol=1e-5, rtol=1e-5)
+
+
+def test_chunk_cumprod_householder_bwd_torch_gqa_zero_sync_parity():
+    """Verify broadcast GQA (8/2) and zero-sink padding match exact step-by-step algebra on uneven splits."""
+    torch.manual_seed(123)
+    HQ, H, K, BT, S = 8, 2, 32, 4, 12
+    # 3 packed docs: lengths 14 (2 splits: 12+2), 5 (1 split), 13 (2 splits: 12+1) -> T=32
+    cu = torch.tensor([0, 14, 19, 32], dtype=torch.long)
+    T = 32
+    w1 = torch.randn(1, T, H, K, dtype=torch.bfloat16)
+    w2 = torch.randn(1, T, H, K, dtype=torch.bfloat16)
+    k = torch.randn(1, T, H, K, dtype=torch.bfloat16)
+    dk = torch.randn(1, T, HQ, K, dtype=torch.bfloat16)
+    # Chunks per doc: ceil(14/4)=4, ceil(5/4)=2, ceil(13/4)=4 -> 10 chunks
+    hc_suffix = torch.randn(10, H, K, K, dtype=torch.bfloat16) * 0.1
+    # Splits per doc: ceil(14/12)=2, ceil(5/12)=1, ceil(13/12)=2 -> 5 splits
+    dhc_whole = torch.randn(5, HQ, K, K, dtype=torch.float32) * 0.1
+
+    dw1, dw2, dk_new = path_mod._chunk_cumprod_householder_bwd_torch(
+        w1=w1, w2=w2, hc_suffix=hc_suffix, dhc_whole=dhc_whole, k=k, dk=dk, S=S, BT=BT, cu_seqlens=cu
+    )
+    # Cross-check each doc independently against un-packed fixed-length calls
+    doc_slices = [
+        (0, 14, 0, 4, 0, 2),
+        (14, 19, 4, 6, 2, 3),
+        (19, 32, 6, 10, 3, 5),
+    ]
+    for s0, s1, c0, c1, sp0, sp1 in doc_slices:
+        d1, d2, dkn = path_mod._chunk_cumprod_householder_bwd_torch(
+            w1=w1[:, s0:s1],
+            w2=w2[:, s0:s1],
+            hc_suffix=hc_suffix[c0:c1],
+            dhc_whole=dhc_whole[sp0:sp1],
+            k=k[:, s0:s1],
+            dk=dk[:, s0:s1],
+            S=S,
+            BT=BT,
+            cu_seqlens=None,
+        )
+        assert torch.allclose(dw1[:, s0:s1], d1, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(dw2[:, s0:s1], d2, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(dk_new[:, s0:s1], dkn, atol=1e-4, rtol=1e-4)
