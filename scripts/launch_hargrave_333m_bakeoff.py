@@ -390,7 +390,7 @@ def register_round1_v3(mix_key: str, lr_map: dict[str, float], *, cards: int = 1
                 gpu="RTX 5090",
                 cards=cards,
                 max_usd_per_hr=round(0.75 * cards, 2),
-                spend_cap_usd=70.0,
+                spend_cap_usd=95.0,
             )
             s.execute(text("update fleet.charter_versions set status='retired' where charter='333m' and status='current'"))
             s.execute(text("update fleet.charter_versions set status='current' where charter='333m' and version=3"))
@@ -420,7 +420,7 @@ def register_round1_v3(mix_key: str, lr_map: dict[str, float], *, cards: int = 1
                 why=f"Iso-parameter 333M Round 1 race for {arm_key} (lr_mult={mult:.2f}x, locked mix={mix_key}).",
                 expect="Compete on Queensberry MCP, 2K/4K/8K zero-shot NIAH, task_bpb, INT4-g64 & 8-round mind-science.",
                 token_cap=3_000_000_000,
-                spend_cap=14.00,
+                spend_cap=20.00,
             )
     print(f"Registered Charter 333m v3 (Round 1: 7 arms, {cards}x RTX 5090, mix={mix_key}, lr_map={lr_map}).")
 
