@@ -219,7 +219,7 @@ def register_base_and_v1_v2(said: str) -> None:
                     preset, ordinal, name, role, overview, kind, vocab,
                     trains_where, status, scored, metrics, layers, width, heads, shown
                 ) values (
-                    '333m', 4, 'Hargrave 333M',
+                    '333m', (select coalesce(max(ordinal), 0) + 1 from fleet.sizes), 'Hargrave 333M',
                     '3x scaling ladder hull (103M -> 333M -> 1B -> 3B -> 9B) built to beat all sub-400M models across Queensberry MCP and the 8-round non-title undercard.',
                     '20 layers of 1024 width, 8 heads (4:1 hybrid: 16 linear + 4 full-attention lookouts), 32,768 byte-BPE (~330M deploy / ~205 MB WebGPU Q4).',
                     'ship', 32768,
@@ -251,29 +251,33 @@ def register_base_and_v1_v2(said: str) -> None:
         )
 
         # 4. Charter 333m v1 — Phase 0 DataDecide + Olmix (4 x 1.5B on 100M proxy)
-        s.execute(
-            text(
-                """
-                insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label)
-                values (
-                    '333m', 1, null, 'retired',
-                    'Upgraded Plan B Phase 0: DataDecide + Olmix 100M proxy mix screen (4 candidate mixes x 1.5B tokens).',
-                    'justin', 'Hargrave 333M — Phase 0 DataDecide Proxy Screen'
+        v1_exists = s.execute(
+            text("select 1 from fleet.charter_versions where charter='333m' and version=1")
+        ).first()
+        if not v1_exists:
+            s.execute(
+                text(
+                    """
+                    insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label)
+                    values (
+                        '333m', 1, null, 'draft',
+                        'Upgraded Plan B Phase 0: DataDecide + Olmix 100M proxy mix screen (4 candidate mixes x 1.5B tokens).',
+                        'justin', 'Hargrave 333M — Phase 0 DataDecide Proxy Screen'
+                    )
+                    """
                 )
-                on conflict (charter, version) do nothing
-                """
             )
-        )
-        _upsert_stage(
-            s,
-            version=1,
-            stage_name="phase0-datadecide",
-            spec=phase0_base,
-            gpu="RTX 5090",
-            cards=1,
-            max_usd_per_hr=0.75,
-            spend_cap_usd=10.0,
-        )
+            _upsert_stage(
+                s,
+                version=1,
+                stage_name="phase0-datadecide",
+                spec=phase0_base,
+                gpu="RTX 5090",
+                cards=1,
+                max_usd_per_hr=0.75,
+                spend_cap_usd=10.0,
+            )
+            s.execute(text("update fleet.charter_versions set status='retired' where charter='333m' and version=1"))
         for idx, (mix_key, cfg) in enumerate(specs333.PHASE0_CANDIDATE_MIXES.items(), 1):
             _upsert_variant(
                 s,
@@ -291,29 +295,33 @@ def register_base_and_v1_v2(said: str) -> None:
             )
 
         # 5. Charter 333m v2 — LR Micro-Checks (3 structurally distinct 333M hulls x 3 LRs x 150M)
-        s.execute(
-            text(
-                """
-                insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label)
-                values (
-                    '333m', 2, 1, 'current',
-                    'Upgraded Plan B Blind Spot #3: 9 x 150M-token LR sensitivity micro-checks (0.7x, 1.0x, 1.4x) on mHC, LatentMoE, and GDN-2.',
-                    'justin', 'Hargrave 333M — LR Micro-Checks (150M)'
+        v2_exists = s.execute(
+            text("select 1 from fleet.charter_versions where charter='333m' and version=2")
+        ).first()
+        if not v2_exists:
+            s.execute(
+                text(
+                    """
+                    insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label)
+                    values (
+                        '333m', 2, 1, 'draft',
+                        'Upgraded Plan B Blind Spot #3: 9 x 150M-token LR sensitivity micro-checks (0.7x, 1.0x, 1.4x) on mHC, LatentMoE, and GDN-2.',
+                        'justin', 'Hargrave 333M — LR Micro-Checks (150M)'
+                    )
+                    """
                 )
-                on conflict (charter, version) do nothing
-                """
             )
-        )
-        _upsert_stage(
-            s,
-            version=2,
-            stage_name="lr-micro-150m",
-            spec=lr_base,
-            gpu="RTX 5090",
-            cards=1,
-            max_usd_per_hr=0.75,
-            spend_cap_usd=8.0,
-        )
+            _upsert_stage(
+                s,
+                version=2,
+                stage_name="lr-micro-150m",
+                spec=lr_base,
+                gpu="RTX 5090",
+                cards=1,
+                max_usd_per_hr=0.75,
+                spend_cap_usd=8.0,
+            )
+            s.execute(text("update fleet.charter_versions set status='current' where charter='333m' and version=2"))
         lr_ord = 0
         for arm_key in specs333.LR_MICRO_ARMS:
             for mult in specs333.LR_MICRO_MULTIPLIERS:
@@ -356,30 +364,34 @@ def register_round1_v3(mix_key: str, lr_map: dict[str, float]) -> None:
     mix = specs333.PHASE0_CANDIDATE_MIXES[mix_key]["mix"]
     r1_base = specs333.build_hargrave_333m_round1_spec("arm0-control-gdn", data_mix=mix)
     with store.session() as s:
-        s.execute(text("update fleet.charter_versions set status='retired' where charter='333m' and status='current'"))
-        s.execute(
-            text(
-                """
-                insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label)
-                values (
-                    '333m', 3, 2, 'current', :note, 'justin',
-                    'Hargrave 333M — Round 1 Iso-Parameter 7-Arm Bake-Off (3.0B WSD)'
-                )
-                on conflict (charter, version) do nothing
-                """
-            ),
-            {"note": f"Upgraded Plan B Round 1 (7 x 3.0B, trunk@2.55B). Locked mix={mix_key}, lr_map={json.dumps(lr_map)}."},
-        )
-        _upsert_stage(
-            s,
-            version=3,
-            stage_name="round1-3b",
-            spec=r1_base,
-            gpu="RTX 5090",
-            cards=1,
-            max_usd_per_hr=0.75,
-            spend_cap_usd=70.0,
-        )
+        v3_exists = s.execute(
+            text("select 1 from fleet.charter_versions where charter='333m' and version=3")
+        ).first()
+        if not v3_exists:
+            s.execute(
+                text(
+                    """
+                    insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label)
+                    values (
+                        '333m', 3, 2, 'draft', :note, 'justin',
+                        'Hargrave 333M — Round 1 Iso-Parameter 7-Arm Bake-Off (3.0B WSD)'
+                    )
+                    """
+                ),
+                {"note": f"Upgraded Plan B Round 1 (7 x 3.0B, trunk@2.55B). Locked mix={mix_key}, lr_map={json.dumps(lr_map)}."},
+            )
+            _upsert_stage(
+                s,
+                version=3,
+                stage_name="round1-3b",
+                spec=r1_base,
+                gpu="RTX 5090",
+                cards=1,
+                max_usd_per_hr=0.75,
+                spend_cap_usd=70.0,
+            )
+            s.execute(text("update fleet.charter_versions set status='retired' where charter='333m' and status='current'"))
+            s.execute(text("update fleet.charter_versions set status='current' where charter='333m' and version=3"))
         models = specs333.hargrave_333m_models()
         arm_keys = [k for k in models if k != "stageb-kl-combo"]
         for idx, arm_key in enumerate(arm_keys, 1):
