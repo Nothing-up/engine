@@ -18,10 +18,22 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import tempfile
 from pathlib import Path
 
 from nothingup.kernel import object_store, paths
+
+
+def cloud_headless() -> bool:
+    """True on the ephemeral Azure Container App coordinator (`THORP_MODE=internet`) where checkpoints live
+    durably in Azure Blob and downloading multi-GB checkpoints to local `/app/data` would exhaust container disk."""
+    if os.environ.get("NOTHINGUP_FETCH_HOME", "").strip() == "1":
+        return False
+    return (
+        os.environ.get("THORP_MODE", "").strip().lower() == "internet"
+        or os.environ.get("NOTHINGUP_SKIP_FETCH_HOME", "").strip() == "1"
+    )
 
 
 def _store():
@@ -103,6 +115,9 @@ def fetch_home(rid: str, log=print, store=None, root: Path | None = None) -> lis
     """Bring from the bucket what home reads of a voyage that has come in, after its ship is released: the newest
     committed step and every plateau and phase boundary, each only if no usable copy is here already. A local copy is a
     cache: a step that cannot be fetched is logged and never fails the voyage. Returns the directories fetched."""
+    if cloud_headless():
+        log("charter: cloud headless mode (THORP_MODE=internet); keeping checkpoints in the bucket off ephemeral disk")
+        return []
     store = store if store is not None else _store()
     if store is None:
         return []

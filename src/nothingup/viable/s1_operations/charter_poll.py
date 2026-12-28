@@ -378,13 +378,15 @@ def bring_home(box, rid: str, start: int, rec: Ledger, hire: dict, commit: str, 
         # 16 December (audit finding 5): the bucket has them. Nothing crosses Vast's line while the GPU waits; what home
         # reads is fetched from the bucket after the ship is released (`ckpt_home.fetch_home`).
         say(f"charter: step checkpoints stay in the bucket, none pulled over Vast's line: {why}")
-        # what is not a `step-N` (the deferred evaluators' `eval-<step>` snapshots and the compile cache) is never uploaded
-        # to the bucket, so it still comes home: it is small beside the steps, and `thorp score` and the next hire need it
-        with contextlib.suppress(Exception):
-            _get_with_retries(box, f"data/checkpoints/{rid}/", train.checkpoint_root(rid), exclude=("step-*", "*.tmp"))
-    from nothingup.kernel import compile_cache
+        if not ckpt_home.cloud_headless():
+            # what is not a `step-N` (the deferred evaluators' `eval-<step>` snapshots and the compile cache) is never uploaded
+            # to the bucket, so it still comes home on a workstation Mac; on the ephemeral cloud coordinator skip multi-GB blobs.
+            with contextlib.suppress(Exception):
+                _get_with_retries(box, f"data/checkpoints/{rid}/", train.checkpoint_root(rid), exclude=("step-*", "*.tmp"))
+    if not ckpt_home.cloud_headless():
+        from nothingup.kernel import compile_cache
 
-    compile_cache.adopt(rid, log=getattr(box, "_say", None) or _say)  # the box's compiled graphs, for the next hire
+        compile_cache.adopt(rid, log=getattr(box, "_say", None) or _say)  # the box's compiled graphs, for the next hire
     box.get(f"data/runs/{rid}.log", paths.runs_dir() / f"{rid}.box.log")
     box.get(f"data/charter/{rid}.out", paths.data_dir() / "charter" / rid / "box.out")
     gate_log = paths.data_dir() / "charter" / rid / "box-gate-log.jsonl"

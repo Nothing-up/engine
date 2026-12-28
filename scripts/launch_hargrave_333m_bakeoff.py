@@ -359,10 +359,12 @@ def register_base_and_v1_v2(said: str) -> None:
     print("Registered Hargrave 333M model, size, charter, v1 (4 Phase-0 mixes) & v2 (9 LR micro-checks).")
 
 
-def register_round1_v3(mix_key: str, lr_map: dict[str, float]) -> None:
+def register_round1_v3(mix_key: str, lr_map: dict[str, float], *, cards: int = 1) -> None:
     """Register Charter 333m v3 (Round 1: 7 iso-parameter 333M arms x 3.0B WSD trunk@2.55B)."""
     mix = specs333.PHASE0_CANDIDATE_MIXES[mix_key]["mix"]
     r1_base = specs333.build_hargrave_333m_round1_spec("arm0-control-gdn", data_mix=mix)
+    r1_base["checkpoint"]["keep_last"] = 1
+    r1_base["checkpoint"]["cloud_keep_last"] = 2
     with store.session() as s:
         v3_exists = s.execute(
             text("select 1 from fleet.charter_versions where charter='333m' and version=3")
@@ -378,7 +380,7 @@ def register_round1_v3(mix_key: str, lr_map: dict[str, float]) -> None:
                     )
                     """
                 ),
-                {"note": f"Upgraded Plan B Round 1 (7 x 3.0B, trunk@2.55B). Locked mix={mix_key}, lr_map={json.dumps(lr_map)}."},
+                {"note": f"Upgraded Plan B Round 1 (7 x 3.0B, trunk@2.55B, {cards}x5090). Locked mix={mix_key}, lr_map={json.dumps(lr_map)}."},
             )
             _upsert_stage(
                 s,
@@ -386,8 +388,8 @@ def register_round1_v3(mix_key: str, lr_map: dict[str, float]) -> None:
                 stage_name="round1-3b",
                 spec=r1_base,
                 gpu="RTX 5090",
-                cards=1,
-                max_usd_per_hr=0.75,
+                cards=cards,
+                max_usd_per_hr=round(0.75 * cards, 2),
                 spend_cap_usd=70.0,
             )
             s.execute(text("update fleet.charter_versions set status='retired' where charter='333m' and status='current'"))
@@ -418,9 +420,93 @@ def register_round1_v3(mix_key: str, lr_map: dict[str, float]) -> None:
                 why=f"Iso-parameter 333M Round 1 race for {arm_key} (lr_mult={mult:.2f}x, locked mix={mix_key}).",
                 expect="Compete on Queensberry MCP, 2K/4K/8K zero-shot NIAH, task_bpb, INT4-g64 & 8-round mind-science.",
                 token_cap=3_000_000_000,
-                spend_cap=12.00,
+                spend_cap=14.00,
             )
-    print(f"Registered Charter 333m v3 (Round 1: 7 arms, mix={mix_key}, lr_map={lr_map}).")
+    print(f"Registered Charter 333m v3 (Round 1: 7 arms, {cards}x RTX 5090, mix={mix_key}, lr_map={lr_map}).")
+
+
+def register_stageb_v4(
+    mix_key: str,
+    *,
+    kl_layout_path: str | None = None,
+    lr_mult: float = 1.0,
+    cards: int = 4,
+) -> None:
+    """Register Charter 333m v4 (Stage B: KL-Guided Non-Uniform Winner Combo -> 8.0B on 4x RTX 5090)."""
+    mix = specs333.PHASE0_CANDIDATE_MIXES[mix_key]["mix"]
+    kl_override = None
+    if kl_layout_path:
+        raw = json.loads(Path(kl_layout_path).read_text(encoding="utf-8"))
+        kl_override = raw["layout"] if isinstance(raw, dict) and "layout" in raw else raw
+    sb_spec = specs333.build_hargrave_333m_round1_spec(
+        "stageb-kl-combo",
+        data_mix=mix,
+        stable_tokens=6_800_000_000,
+        total_tokens=8_000_000_000,
+        lr_mult=lr_mult,
+        kl_layout_override=kl_override,
+    )
+    sb_spec["checkpoint"]["keep_last"] = 1
+    sb_spec["checkpoint"]["cloud_keep_last"] = 2
+    with store.session() as s:
+        v4_exists = s.execute(
+            text("select 1 from fleet.charter_versions where charter='333m' and version=4")
+        ).first()
+        if not v4_exists:
+            parent_v = s.execute(
+                text("select coalesce(max(version), 2) from fleet.charter_versions where charter='333m'")
+            ).scalar()
+            s.execute(
+                text(
+                    """
+                    insert into fleet.charter_versions (charter, version, parent, status, note, made_by, label)
+                    values (
+                        '333m', 4, :parent, 'draft', :note, 'justin',
+                        'Hargrave 333M — Stage B KL-Guided Non-Uniform Winner Combo (8.0B · 4x5090)'
+                    )
+                    """
+                ),
+                {
+                    "parent": parent_v,
+                    "note": f"Upgraded Plan B Stage B (8.0B = 1.20x Chinchilla, {cards}x RTX 5090). mix={mix_key}, lr_mult={lr_mult}.",
+                },
+            )
+            _upsert_stage(
+                s,
+                version=4,
+                stage_name="stageb-kl-8b",
+                spec=sb_spec,
+                gpu="RTX 5090",
+                cards=cards,
+                max_usd_per_hr=round(0.75 * cards, 2),
+                spend_cap_usd=35.0,
+            )
+            s.execute(text("update fleet.charter_versions set status='retired' where charter='333m' and status='current'"))
+            s.execute(text("update fleet.charter_versions set status='current' where charter='333m' and version=4"))
+        delta: dict[str, Any] = {
+            "model.layout": sb_spec["model"]["layout"],
+            "model.ffn_ratio": sb_spec["model"]["ffn_ratio"],
+            "optim.lr": sb_spec["optim"]["lr"],
+            "optim.muon": sb_spec["optim"]["muon"],
+        }
+        for opt_k in ("attn_res", "mhc", "moe"):
+            if opt_k in sb_spec["model"]:
+                delta[f"model.{opt_k}"] = sb_spec["model"][opt_k]
+        _upsert_variant(
+            s,
+            version=4,
+            key="stageb-kl-combo",
+            ordinal=1,
+            name="Stage B (8.0B · 4x5090) · KL Non-Uniform Winner",
+            kind="hull_experiment",
+            proves=["model.layout"],
+            delta=delta,
+            why=f"Race KL-guided non-uniform lookout placement at 8.0B (1.20x Chinchilla) on {cards}x RTX 5090.",
+            expect="Beat best uniform 4:1 Round 2 finalist on Queensberry, 2K/4K/8K NIAH, INT4-g64 & Mind-Science.",
+            token_cap=8_000_000_000,
+            spend_cap=35.00,
+        )
+    print(f"Registered Charter 333m v4 (Stage B: 8.0B on {cards}x RTX 5090, mix={mix_key}).")
 
 
 def _launch_and_queue_variants(
@@ -428,6 +514,7 @@ def _launch_and_queue_variants(
     variant_keys: list[str],
     *,
     said: str,
+    cards: int = 1,
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
     queued_existing = {r["text"] for r in queue_store.lines()}
@@ -441,7 +528,7 @@ def _launch_and_queue_variants(
             seed=DEFAULT_SEED,
             queue=False,
             gpu="RTX 5090",
-            cards=1,
+            cards=cards,
         )
         spec = dict(row["spec"])
         # Validate schema AND full Liberty Machine S3/S5 gate before queueing
@@ -479,6 +566,11 @@ def main() -> int:
     ap.add_argument("--launch-lr-micro", action="store_true", help="Create launch rows, gate-verify, and queue 9 LR micro-checks.")
     ap.add_argument("--register-round1", action="store_true", help="Register Charter v3 (Round 1: 7 x 3.0B).")
     ap.add_argument("--launch-round1", action="store_true", help="Create launch rows, gate-verify, and queue Round 1 (7 x 3.0B).")
+    ap.add_argument("--register-stageb", action="store_true", help="Register Charter v4 (Stage B KL Non-Uniform -> 8.0B on 4x5090).")
+    ap.add_argument("--launch-stageb", action="store_true", help="Create launch row, gate-verify, and queue Stage B (8.0B).")
+    ap.add_argument("--kl-layout", default=None, help="Path to KL layout probe JSON for Stage B.")
+    ap.add_argument("--cards", type=int, default=1, help="RTX 5090 count per box for Round 1 (default 1).")
+    ap.add_argument("--stageb-cards", type=int, default=4, help="RTX 5090 count per box for Stage B (default 4).")
     ap.add_argument("--mix", default="mix2-olmix-balanced", choices=sorted(specs333.PHASE0_CANDIDATE_MIXES))
     ap.add_argument("--lr-map", default="{}", help="JSON map of arm_key -> lr_mult for Round 1.")
     ap.add_argument("--said", default="push everything and start running the bakeoff for hargrave 333m")
@@ -491,7 +583,10 @@ def main() -> int:
         register_base_and_v1_v2(args.said)
 
     if args.register_round1:
-        register_round1_v3(args.mix, json.loads(args.lr_map))
+        register_round1_v3(args.mix, json.loads(args.lr_map), cards=args.cards)
+
+    if args.register_stageb:
+        register_stageb_v4(args.mix, kl_layout_path=args.kl_layout, cards=args.stageb_cards)
 
     if args.launch_phase0:
         print("\n==> Launching & gating Phase 0 (Charter 333m v1 · 4 x 1.5B 100M proxy):")
@@ -499,6 +594,7 @@ def main() -> int:
             1,
             list(specs333.PHASE0_CANDIDATE_MIXES.keys()),
             said=args.said,
+            cards=1,
             dry_run=args.dry_run,
         )
 
@@ -509,12 +605,16 @@ def main() -> int:
             for arm in specs333.LR_MICRO_ARMS
             for m in specs333.LR_MICRO_MULTIPLIERS
         ]
-        _launch_and_queue_variants(2, lr_keys, said=args.said, dry_run=args.dry_run)
+        _launch_and_queue_variants(2, lr_keys, said=args.said, cards=1, dry_run=args.dry_run)
 
     if args.launch_round1:
-        print("\n==> Launching & gating Round 1 (Charter 333m v3 · 7 x 3.0B on 333M hulls):")
+        print(f"\n==> Launching & gating Round 1 (Charter 333m v3 · 7 x 3.0B on {args.cards}x5090):")
         arm_keys = [k for k in specs333.hargrave_333m_models() if k != "stageb-kl-combo"]
-        _launch_and_queue_variants(3, arm_keys, said=args.said, dry_run=args.dry_run)
+        _launch_and_queue_variants(3, arm_keys, said=args.said, cards=args.cards, dry_run=args.dry_run)
+
+    if args.launch_stageb:
+        print(f"\n==> Launching & gating Stage B (Charter 333m v4 · 8.0B on {args.stageb_cards}x5090):")
+        _launch_and_queue_variants(4, ["stageb-kl-combo"], said=args.said, cards=args.stageb_cards, dry_run=args.dry_run)
 
     return 0
 

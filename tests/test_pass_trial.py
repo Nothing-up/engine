@@ -23,10 +23,11 @@ def test_step_down_sizes_respects_stretch():
 def test_choose_picks_fitting_micro_batch_under_headroom():
     results = [
         {"tokens": 131072, "ms": 400.0, "peak_gb": 28.4},
-        {"tokens": 65536, "ms": 420.0, "peak_gb": 16.2},
+        {"tokens": 65536, "ms": 420.0, "peak_gb": 22.0},
     ]
-    # On 32 GB RTX 5090 with defer_generative_evals=True, cap=0.62 -> 19.84 GB
+    # On 32 GB RTX 5090: compiled cap is 0.76 -> 24.32 GB
     assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=True) == 65536
+    assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=False, eager=True) == 65536
 
 
 def test_choose_falls_back_to_lowest_peak_when_all_over_headroom():
@@ -81,13 +82,15 @@ def test_eager_mode_defaults_on_and_applies_conservative_headroom(monkeypatch):
     assert pass_trial.eager_mode_enabled() is True
     assert pass_trial.compile_timing_requested() is False
 
-    # On 32 GB RTX 5090: compiled deferred cap is 0.62 (19.84 GB), eager cap is 0.58 (18.56 GB)
+    # On 32 GB RTX 5090: compiled cap is 0.76 (24.32 GB), eager cap is 0.72 (23.04 GB)
     results = [
-        {"tokens": 131072, "ms": 380.0, "peak_gb": 19.2},
-        {"tokens": 65536, "ms": 400.0, "peak_gb": 14.1},
+        {"tokens": 131072, "ms": 380.0, "peak_gb": 23.8},
+        {"tokens": 65536, "ms": 400.0, "peak_gb": 21.5},
     ]
     assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=True, eager=False) == 131072
     assert pass_trial.choose(results, 131072, 32.0, defer_generative_evals=True, eager=True) == 65536
+    # On 24 GB RTX 4090: stays conservative at 0.50 (12.0 GB)
+    assert pass_trial.headroom_for(24.0, defer_generative_evals=False, eager=True) == 0.50
 
     monkeypatch.setenv("NOTHINGUP_PASS_TRIAL_EAGER", "0")
     assert pass_trial.eager_mode_enabled() is False

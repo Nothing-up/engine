@@ -136,6 +136,16 @@ def test_a_fetch_that_fails_is_said_and_never_raises(store, home):
     assert any("skipped" in m or "no cloud checkpoint" in m for m in said)
 
 
+def test_cloud_headless_mode_skips_local_fetch_home(store, home, monkeypatch):
+    commit(store, home / "src", 300)
+    monkeypatch.setenv("THORP_MODE", "internet")
+    said: list[str] = []
+    got = ckpt_home.fetch_home(RID, store=store, root=home / "dst" / RID, log=said.append)
+    assert got == []
+    assert not (home / "dst" / RID).exists()
+    assert any("ephemeral disk" in m for m in said)
+
+
 def test_with_no_store_nothing_is_fetched(home):
     assert ckpt_home.fetch_home(RID, store=None, root=home / "dst") == []
 

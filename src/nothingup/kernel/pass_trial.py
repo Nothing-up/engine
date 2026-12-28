@@ -27,8 +27,8 @@ import time
 # training at 6.3, so they want ~9 GB beside it; half of a 24 GB card leaves them that, a pass that might not is never
 # worth a voyage lost to an out-of-memory at its first reading
 HEADROOM = 0.5
-HEADROOM_DEFERRED_LARGE = 0.62  # >=30 GB cards (RTX 5090 / H100) when slow generative evals run off-box (leaves room for AdamW+Muon & Inductor autotune)
-HEADROOM_EAGER_LARGE = 0.58  # conservative headroom in eager VRAM probe mode to leave margin for torch.compile + AdamW/Muon buffers
+HEADROOM_DEFERRED_LARGE = 0.76  # >=30 GB cards (RTX 5090 / H100): leaves ~8 GB free for AdamW+Muon & Inductor
+HEADROOM_EAGER_LARGE = 0.72  # >=30 GB cards in eager VRAM probe mode (leaves ~9.5 GB free on 34 GB RTX 5090)
 KEEP_WITHIN = 0.03  # the spec's own pass size is kept unless another is more than 3% faster
 STEPS, WARM = 6, 2
 EAGER_STEPS, EAGER_WARM = 2, 1
@@ -87,11 +87,11 @@ def step_rate(results: list[dict], choice: int | None, batch_tokens: int) -> flo
 
 
 def headroom_for(card_gb: float, *, defer_generative_evals: bool = False, eager: bool = False) -> float:
-    """VRAM fraction ceiling for a pass size on `card_gb`. Eager mode uses a stricter cap for large cards
-    (`HEADROOM_EAGER_LARGE = 0.58`) to leave room for `torch.compile` + AdamW/Muon optimizer buffers."""
-    if eager:
-        return HEADROOM_EAGER_LARGE if (defer_generative_evals and card_gb >= 30.0) else HEADROOM
-    return HEADROOM_DEFERRED_LARGE if (defer_generative_evals and card_gb >= 30.0) else HEADROOM
+    """VRAM fraction ceiling for a pass size on `card_gb`. Large >=30 GB cards (RTX 5090 / H100) keep ~8-10 GB
+    free above peak activations for optimizer states, Inductor, and post-step evals (which run after freeing grads)."""
+    if card_gb >= 30.0:
+        return HEADROOM_EAGER_LARGE if eager else HEADROOM_DEFERRED_LARGE
+    return HEADROOM
 
 
 def choose(
