@@ -1,7 +1,8 @@
 """Unified resumable docking CLI (`python -m nothingup.eval.benchmarks.dock`).
 
-Runs any preset (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `liquid-350m`,
-`liquid-350m-speed`, `liquid-350m-retrieval`, `all-37`, `all`) or explicit
+Runs any preset (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `external-new`,
+`graphwalks`, `long-context`, `liquid-350m`, `liquid-350m-speed`, `liquid-350m-retrieval`,
+`all-37`, `all`) or explicit
 task list on a local Thorp checkpoint (MLX or PyTorch, with strict `--ema`) or a HuggingFace model,
 writing signed per-item receipts (`receipts.py`) and skipping verified cached receipts on resume.
 """
@@ -33,6 +34,8 @@ SUITE_PRESETS: dict[str, tuple[str, ...]] = {
     "coding": industry_suite.CODING_TASKS,
     "safety": industry_suite.SAFETY_TASKS,
     "external-new": industry_suite.EXTENDED_EXTERNAL_TASKS,
+    "graphwalks": industry_suite.GRAPHWALKS_TASKS,
+    "long-context": ("ruler", "ruler-4k", "ruler-8k", *industry_suite.GRAPHWALKS_TASKS),
     "liquid-350m": industry_suite.LIQUID_350M_TASKS,
     "liquid-350m-speed": industry_suite.LIQUID_350M_SPEED_TASKS,
     "liquid-350m-retrieval": industry_suite.LIQUID_350M_RETRIEVAL_TASKS,
@@ -75,7 +78,8 @@ def _git_sha() -> str:
 
 
 def _receipt_path(receipts_dir: Path, checkpoint_sha256: str, task: str) -> Path:
-    short_sha = (checkpoint_sha256 or "unknown")[:12]
+    raw = (checkpoint_sha256 or "unknown").lstrip("/\\").replace("/", "_").replace("\\", "_")
+    short_sha = (raw or "unknown")[:12]
     safe_task = task.replace("/", "__")
     return receipts_dir / f"{short_sha}__{safe_task}.receipt.json"
 

@@ -4,11 +4,11 @@ Every public score on Nothing Up's leaderboard is produced directly by the code 
 
 ## Folder Architecture
 
-- **`benchmarks/`** — Canonical implementations of all 48 industry-standard benchmarks, flagship gates, shared infrastructure, and the single source-of-truth [`benchmarks/registry.py`](benchmarks/registry.py):
+- **`benchmarks/`** — Canonical implementations of all 59 industry-standard benchmarks, flagship gates, shared infrastructure, and the single source-of-truth [`benchmarks/registry.py`](benchmarks/registry.py):
   - [`benchmarks/common.py`](benchmarks/common.py) — Shared atomic HF/URL downloads with optional SHA-256 verification, JSONL/Parquet readers, deterministic sampling, and binomial proportion/SE helpers.
   - [`benchmarks/adapters.py`](benchmarks/adapters.py) — Unified `ModelAdapter` dataclass, strict EMA weight resolution, batched generation (`batch_generate`, `batch_generate_chat`), batched next-token matching (`batch_exact_next_match`), shared-prefix grouping, and Thorp MLX/PyTorch + HuggingFace loaders.
   - [`benchmarks/receipts.py`](benchmarks/receipts.py) — Integrity-signed per-item `EvalReceipt` read/write (`receipt_sha256`) and paired exact two-sided McNemar checkpoint comparison (`compare_receipts`).
-  - [`benchmarks/dock.py`](benchmarks/dock.py) — Unified resumable CLI (`python -m nothingup.eval.benchmarks.dock`) supporting presets (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `liquid-350m`, `liquid-350m-speed`, `liquid-350m-retrieval`, `all-37`, `all`), `--full`/`--limit`, strict `--ema`, and receipt caching/resumption.
+  - [`benchmarks/dock.py`](benchmarks/dock.py) — Unified resumable CLI (`python -m nothingup.eval.benchmarks.dock`) supporting presets (`mcp-gate`, `fast`, `bucket1`, `bucket2`, `coding`, `safety`, `external-new`, `graphwalks`, `long-context`, `liquid-350m`, `liquid-350m-speed`, `liquid-350m-retrieval`, `all-37`, `all`), `--full`/`--limit`, strict `--ema`, and receipt caching/resumption.
 - **`evaluators/`** — Plug-in evaluator wrappers registered in the training/docking ladder (`EvalContext -> EvalResult`), including internal diagnostics and wrappers around `benchmarks/`.
 - **`probes/`** — Mechanistic interpretability, head knockout, persona, and internal research probes.
 - **Top-level shims** (`eval/<name>.py`) — Thin `sys.modules[__name__]` alias shims redirecting legacy imports (e.g. `from nothingup.eval import bfcl`) directly to `benchmarks/<name>.py` or `probes/<name>.py` so existing imports and monkeypatches share the exact same module object.
@@ -34,7 +34,7 @@ python -m nothingup.eval.benchmarks.dock \
 
 Use `--full` to run complete benchmark splits (`limit=None`), `--no-resume` to ignore cached receipts, or `--hf <repo_id>` for outside HuggingFace models.
 
-## All 48 Industry-Standard Benchmarks
+## All 59 Industry-Standard Benchmarks
 
 | Key | Name | Publisher | Category | Metric | Better | Source Module |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -69,6 +69,17 @@ Use `--full` to run complete benchmark splits (`limit=None`), `--no-resume` to i
 | `blimp` | BLiMP | NYU | linguistics | `accuracy` | higher | [`benchmarks/blimp.py`](benchmarks/blimp.py) |
 | `lambada` | LAMBADA | OpenAI / EleutherAI | language_modeling | `accuracy` | higher | [`benchmarks/industry_suite.py`](benchmarks/industry_suite.py) |
 | `ruler` | RULER | NVIDIA | needle | `accuracy` | higher | [`benchmarks/industry_suite.py`](benchmarks/industry_suite.py) |
+| `ruler-4k` | RULER 4K Stress (MK-NIAH + VT) | NVIDIA / Nothing Up | needle | `accuracy` | higher | [`benchmarks/ruler_long.py`](benchmarks/ruler_long.py) |
+| `ruler-8k` | RULER 8K Stress (MK-NIAH + VT) | NVIDIA / Nothing Up | needle | `accuracy` | higher | [`benchmarks/ruler_long.py`](benchmarks/ruler_long.py) |
+| `graphwalks-8k` | GraphWalks 8K (BFS + Parents) | OpenAI | needle | `f1` | higher | [`benchmarks/graphwalks.py`](benchmarks/graphwalks.py) |
+| `graphwalks-16k` | GraphWalks 16K (BFS + Parents) | OpenAI | needle | `f1` | higher | [`benchmarks/graphwalks.py`](benchmarks/graphwalks.py) |
+| `graphwalks-32k` | GraphWalks 32K (BFS + Parents) | OpenAI | needle | `f1` | higher | [`benchmarks/graphwalks.py`](benchmarks/graphwalks.py) |
+| `graphwalks` | GraphWalks (<=128K BFS + Parents) | OpenAI | needle | `f1` | higher | [`benchmarks/graphwalks.py`](benchmarks/graphwalks.py) |
+| `livemcpbench` | LiveMCPBench | ICIP / MCP | tool_calling | `accuracy` | higher | [`benchmarks/livemcpbench.py`](benchmarks/livemcpbench.py) |
+| `bbh` | BIG-Bench Hard (BBH) | Google / Suzgun et al. | reasoning | `acc_norm` | higher | [`benchmarks/bbh_csqa.py`](benchmarks/bbh_csqa.py) |
+| `commonsenseqa` | CommonsenseQA | TAU / AI2 | reasoning | `acc_norm` | higher | [`benchmarks/bbh_csqa.py`](benchmarks/bbh_csqa.py) |
+| `jsonschemabench` | JSONSchemaBench | EPFL DLAB | extraction | `compliance` | higher | [`benchmarks/jsonschemabench.py`](benchmarks/jsonschemabench.py) |
+| `simpleqa` | SimpleQA | OpenAI | knowledge | `accuracy` | higher | [`benchmarks/simpleqa.py`](benchmarks/simpleqa.py) |
 | `aa-safety-index` | AA Safety Index | Artificial Analysis | safety | `score` | higher | [`benchmarks/aa_safety.py`](benchmarks/aa_safety.py) |
 | `aa-safety-adversarial` | AA Safety Adversarial | Artificial Analysis | safety | `score` | higher | [`benchmarks/aa_safety.py`](benchmarks/aa_safety.py) |
 | `aa-cyberseceval` | CyberSecEval MITRE | Meta / Artificial Analysis | safety | `score` | higher | [`benchmarks/aa_safety.py`](benchmarks/aa_safety.py) |

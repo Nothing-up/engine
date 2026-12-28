@@ -43,6 +43,7 @@ GROUPS = {
     "mkqa_en": "industry",
     "attractors": "probes",
     "kombine": "probes",
+    "graphwalks": "industry",
     "heads_v2": "heads",
 }
 

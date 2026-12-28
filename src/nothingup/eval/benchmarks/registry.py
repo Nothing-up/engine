@@ -1,4 +1,4 @@
-"""Single source-of-truth registry for Nothing Up's 55 industry-standard benchmarks."""
+"""Single source-of-truth registry for Nothing Up's 59 industry-standard benchmarks."""
 
 from __future__ import annotations
 
@@ -69,12 +69,16 @@ INDUSTRY_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     BenchmarkSpec("aa-omniscience", "AA Omniscience Index", "Artificial Analysis", "knowledge", "index", "higher", "benchmarks/aa_omniscience.py", "aa_omniscience", "evaluator"),
     BenchmarkSpec("omniscience-accuracy", "Omniscience Accuracy", "Artificial Analysis", "knowledge", "accuracy", "higher", "benchmarks/aa_omniscience.py", "aa_omniscience", "evaluator"),
     BenchmarkSpec("simpleqa", "SimpleQA", "OpenAI", "knowledge", "accuracy", "higher", "benchmarks/simpleqa.py", "simpleqa", "industry_suite"),
-    # Language & Long Context (5)
+    # Language & Long Context (9)
     BenchmarkSpec("blimp", "BLiMP", "NYU", "linguistics", "accuracy", "higher", "benchmarks/blimp.py", "blimp", "evaluator"),
     BenchmarkSpec("lambada", "LAMBADA", "OpenAI / EleutherAI", "language_modeling", "accuracy", "higher", "benchmarks/industry_suite.py", "lambada", "industry_suite"),
     BenchmarkSpec("ruler", "RULER", "NVIDIA", "needle", "accuracy", "higher", "benchmarks/industry_suite.py", "ruler", "industry_suite"),
     BenchmarkSpec("ruler-4k", "RULER 4K Stress (MK-NIAH + VT)", "NVIDIA / Nothing Up", "needle", "accuracy", "higher", "benchmarks/ruler_long.py", "ruler-4k", "industry_suite"),
     BenchmarkSpec("ruler-8k", "RULER 8K Stress (MK-NIAH + VT)", "NVIDIA / Nothing Up", "needle", "accuracy", "higher", "benchmarks/ruler_long.py", "ruler-8k", "industry_suite"),
+    BenchmarkSpec("graphwalks-8k", "GraphWalks 8K (BFS + Parents)", "OpenAI", "needle", "f1", "higher", "benchmarks/graphwalks.py", "graphwalks-8k", "industry_suite"),
+    BenchmarkSpec("graphwalks-16k", "GraphWalks 16K (BFS + Parents)", "OpenAI", "needle", "f1", "higher", "benchmarks/graphwalks.py", "graphwalks-16k", "industry_suite"),
+    BenchmarkSpec("graphwalks-32k", "GraphWalks 32K (BFS + Parents)", "OpenAI", "needle", "f1", "higher", "benchmarks/graphwalks.py", "graphwalks-32k", "industry_suite"),
+    BenchmarkSpec("graphwalks", "GraphWalks (<=128K BFS + Parents)", "OpenAI", "needle", "f1", "higher", "benchmarks/graphwalks.py", "graphwalks", "industry_suite"),
     # Safety (6)
     BenchmarkSpec("aa-safety-index", "AA Safety Index", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
     BenchmarkSpec("aa-safety-adversarial", "AA Safety Adversarial", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),

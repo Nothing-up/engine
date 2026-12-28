@@ -96,7 +96,7 @@ PARAMS: list[dict] = [
        "The licence the weights and the harness are released under (Apache-2.0, CC-BY-NC-4.0, proprietary…); "
        "the corpus gate reads it against every source's licence, so an NC-ND source can feed only a "
        "non-commercial family.", None, path="licence"),
-    _p("model.preset", "shape", "size", "enum", "The size this ship is built to; the preset gives its layers, width and heads unless a spec names them.", [*SIZES, "100m", "350m"]),
+    _p("model.preset", "shape", "size", "enum", "The size this ship is built to; the preset gives its layers, width and heads unless a spec names them.", [*SIZES, "100m", "333m", "350m", "400m"]),
     _p("model.layers", "shape", "layers", "int", "How many blocks are stacked. Not written: the preset's.", {"min": 1, "max": 96}, master="ship.layers"),
     _p("model.width", "shape", "width", "int", "How wide each block's working space is. Not written: the preset's.", {"min": 8, "max": 4096}, master="ship.width"),
     _p("model.heads", "shape", "query heads", "int", "How many attention heads read at once. Not written: the preset's.", {"min": 1, "max": 64}, master="ship.heads"),
@@ -113,7 +113,7 @@ PARAMS: list[dict] = [
        "The energy-based reasoner's descent: segments, steps, the truncated-gradient window, the step size, the noise, the stopping threshold, the lattice's cells, and the second-order switch.",
        None, sizes=("1m", "9m", "21m", "50m")),
     # ---- mixer
-    _p("model.mixer", "mixer", "mixer", "enum", "The token mixer every layer starts as: softmax attention, a Mamba-2 state-space mixer, Gated DeltaNet, Kimi Delta Attention (kda), attention and Mamba-2 side by side (parallel), several attention blocks in parallel (branch), or multi-head latent attention (mla, CUDA only). A layout overrides it by layer.", ["attention", "mamba2", "deltanet", "kda", "parallel", "branch", "mla"]),
+    _p("model.mixer", "mixer", "mixer", "enum", "The token mixer every layer starts as: softmax attention, a Mamba-2 state-space mixer, Gated DeltaNet, Kimi Delta Attention (kda), Log-Linear Attention (log_linear), Gated DeltaNet-2 (gdn2), attention and Mamba-2 side by side (parallel), several attention blocks in parallel (branch), or multi-head latent attention (mla, CUDA only). A layout overrides it by layer.", ["attention", "mamba2", "deltanet", "kda", "log_linear", "gdn2", "parallel", "branch", "mla"]),
     _p("model.window", "mixer", "attention window", "int", "Sliding-window attention: each piece reads only this many before it.", {"min": 1, "max": 65536}),
     _p("model.mamba", "mixer", "Mamba-2 settings", "json", "The state-space mixer's heads, d_state, d_conv and expand.", None),
     _p("model.deltanet", "mixer", "DeltaNet settings", "json", "The linear-attention mixer's heads and key/value sizes.", None),
@@ -143,7 +143,7 @@ PARAMS: list[dict] = [
     _p("model.qk_norm", "norm", "query/key norm", "bool", "An RMSNorm on each head's queries and keys before the dot product.", [False, True]),
     _p("model.norm_place", "norm", "where the norm sits", "enum", "Before each sublayer (pre), after it (post), or both (sandwich).", ["pre", "post", "sandwich"]),
     # ---- positions
-    _p("model.positions", "positions", "positions", "enum", "How the ship knows where a piece is: learned, rotary (rope), ALiBi, or none.", ["learned", "rope", "alibi", "nope"], master="ship.positions"),
+    _p("model.positions", "positions", "positions", "enum", "How the ship knows where a piece is: learned, rotary (rope), ALiBi, PaTH Householder (path), or none.", ["learned", "rope", "alibi", "nope", "path"], master="ship.positions"),
     _p("model.rope_base", "positions", "rotary base", "float", "The base of the rotary frequencies (the hull's is 10000).", {"min": 100, "max": 10_000_000}),
     # ---- embeddings
     _p("model.embeddings", "embeddings", "embeddings", "enum", "Tied: one table reads the pieces and writes them. Untied: a table each.", ["tied", "untied"], master="ship.embeddings"),
@@ -156,9 +156,12 @@ PARAMS: list[dict] = [
     _p("model.attn_res", "depth", "block attention residuals", "json",
        "Each layer chooses how much of each earlier block of layers to read, instead of one running sum: {block: layers "
        "in a block}, about 8 blocks in all. CUDA only.", None),
+    _p("model.mhc", "depth", "manifold-constrained hyper-connections", "json",
+       "DeepSeek mHC: expands the residual stream into parallel streams mixed via Birkhoff doubly-stochastic "
+       "Sinkhorn-Knopp matrices (`{streams: 4, sinkhorn_iters: 20}`), bounding residual spectral norm <= 1. CUDA only.", None),
     _p("model.share", "depth", "layer sharing", "json", "Which layers share weights (MobileLLM's block-wise sharing).", None),
     # ---- the tokeniser
-    _p("tokeniser.kind", "tokeniser", "tokeniser kind", "enum", "How text is cut into pieces.", ["spm-bpe", "spm-unigram", "bytes"], master="tokeniser.pieces"),
+    _p("tokeniser.kind", "tokeniser", "tokeniser kind", "enum", "How text is cut into pieces.", ["spm-bpe", "spm-unigram", "byte-bpe", "bytes"], master="tokeniser.pieces"),
     _p("tokeniser.vocab", "tokeniser", "pieces", "int", "How many pieces the tokeniser has.", {"min": 256, "max": 262144}, master="tokeniser.pieces"),
     _p("tokeniser.byte_fallback", "tokeniser", "byte fallback", "bool", "A piece the tokeniser lacks is spelled in bytes.", [False, True], master="tokeniser.byte_fallback"),
     _p("tokeniser.split_digits", "tokeniser", "split digits", "bool",
@@ -449,6 +452,7 @@ COMPONENTS: list[dict] = [
     _c("model.positions", "rope", "rotary positions", "Rotary positions on queries and keys, so attention sees distance.", backends=_BOTH, evidence=[_ev("Su et al. 2021, RoFormer", "", "relative position by rotation")]),
     _c("model.positions", "alibi", "ALiBi", "A linear bias on attention by distance.", "built", _MLX),
     _c("model.positions", "nope", "no positions", "Causal attention alone carries order.", "built", _BOTH),
+    _c("model.positions", "path", "PaTH Householder positions", "Data-dependent accumulated Householder state transforms on full-attention lookouts (NeurIPS 2025).", "built", ("torch",)),
     _c("model.rope_base", ON, "rotary base", "The base of the rotary frequencies.", "built", _MLX),
     # ---- embeddings
     _c("model.embeddings", "tied", "tied table", "One table reads the pieces and writes them.", backends=_BOTH),
@@ -465,6 +469,11 @@ COMPONENTS: list[dict] = [
        "block's running sum; zero queries start as their plain average.", "built", ("torch",),
        evidence=[_ev("Moonshot AI 2026, Attention Residuals", "https://arxiv.org/abs/2603.15031",
                      "block attention residuals; Kimi K3 uses blocks of 12 of 93 layers")]),
+    _c("model.mhc", ON, "manifold-constrained hyper-connections",
+       "DeepSeek mHC: 4-stream parallel residual highway mixed through Birkhoff doubly-stochastic Sinkhorn-Knopp "
+       "projections (spectral norm <= 1), curbing late-layer rank collapse and residual amplification.", "built", ("torch",),
+       evidence=[_ev("DeepSeek-AI 2025, mHC", "https://arxiv.org/abs/2512.24880",
+                     "Manifold-Constrained Hyper-Connections via log-domain Sinkhorn-Knopp")]),
     _c("model.share", ON, "layer sharing", "Block-wise weight sharing between layers.", "built", _BOTH, evidence=[_ev("MobileLLM-LS (Liu et al. 2024)", "", "")]),
     _c("model.mtp", ON, "multi-token prediction", "Lightweight auxiliary lookahead heads (t+2..t+k) sharing output embeddings; discarded at inference.", "built", ("torch",),
        evidence=[_ev("DeepSeek-V3 2024", "", "MTP strengthens structured planning at zero inference cost")]),

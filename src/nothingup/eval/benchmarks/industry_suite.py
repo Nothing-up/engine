@@ -73,6 +73,7 @@ __all__ = [
     "BUCKET2",
     "CODING_TASKS",
     "EXTENDED_EXTERNAL_TASKS",
+    "GRAPHWALKS_TASKS",
     "LIQUID_350M_RETRIEVAL_TASKS",
     "LIQUID_350M_SPEED_TASKS",
     "LIQUID_350M_TASKS",
@@ -143,6 +144,12 @@ EXTENDED_EXTERNAL_TASKS = (
     "commonsenseqa",
     "simpleqa",
 )
+GRAPHWALKS_TASKS = (
+    "graphwalks-8k",
+    "graphwalks-16k",
+    "graphwalks-32k",
+    "graphwalks",
+)
 LIQUID_350M_SPEED_TASKS = ("inference-prefill", "inference-decode", "inference-memory")
 LIQUID_350M_RETRIEVAL_TASKS = ("nanobeir-en", "mkqa-en")
 LIQUID_350M_TASKS = (
@@ -181,6 +188,10 @@ TASK_TO_BENCHMARK: dict[str, tuple[str, str]] = {
     "ruler": ("ruler", "accuracy"),
     "ruler-4k": ("ruler-4k", "accuracy"),
     "ruler-8k": ("ruler-8k", "accuracy"),
+    "graphwalks-8k": ("graphwalks-8k", "f1"),
+    "graphwalks-16k": ("graphwalks-16k", "f1"),
+    "graphwalks-32k": ("graphwalks-32k", "f1"),
+    "graphwalks": ("graphwalks", "f1"),
     "jsonschemabench": ("jsonschemabench", "compliance"),
     "livemcpbench": ("livemcpbench", "accuracy"),
     "bbh": ("bbh", "acc_norm"),
@@ -776,6 +787,22 @@ def run_task(
 
         cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
         return ruler_long.eval_ruler_stress(adapter, 8192, limit=cap, return_items=return_items)
+    if task in GRAPHWALKS_TASKS:
+        from nothingup.eval.benchmarks import graphwalks
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        ctx_map = {
+            "graphwalks-8k": 8192,
+            "graphwalks-16k": 16384,
+            "graphwalks-32k": 32768,
+            "graphwalks": None,
+        }
+        return graphwalks.eval_graphwalks(
+            adapter,
+            target_ctx=ctx_map[task],
+            limit=cap,
+            return_items=return_items,
+        )
     if task == "jsonschemabench":
         from nothingup.eval.benchmarks import jsonschemabench
 
