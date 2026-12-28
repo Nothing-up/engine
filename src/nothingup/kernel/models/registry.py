@@ -86,9 +86,12 @@ PRESETS: dict[str, dict] = {
     # It stays here, as the 100m, 250m and 350m do, so the 300m's specs still render their own shapes. 20 x 1024.
     "300m": dict(layers=20, width=1024, heads=8),
     "350m": dict(layers=24, width=1024, heads=16),  # retired
-    # 400m, Hargrave 400M sub-400M flagship hull: 25 x 1024, 8 query heads (head_dim=128), ffn=3072 -> 393.4M
-    # inference / 395.5M w/ MTP-1 (strictly <= 400M division ceiling, 100% 128- & 256-aligned Tensor Core GEMMs,
-    # exact 2x width scaling of Ned Kelly 100M's 25L x 512w hull)
+    # 333m, Hargrave 333M sub-400M flagship hull on Nothing Up's 3x scaling ladder (103M -> 333M -> 1B -> 3B -> 9B):
+    # 20 x 1024 (4:1 = 16 linear + 4 lookouts), 8 query heads (head_dim=128), ffn=3200 -> 329.3M deploy / 331.4M w/ MTP-1,
+    # 100% 128-aligned Tensor Core GEMMs, ~205 MB INT4-g64 WebGPU footprint, 1.25x faster than 25L.
+    "333m": dict(layers=20, width=1024, heads=8),
+    "hargrave-333m": dict(layers=20, width=1024, heads=8),
+    # 400m, Hargrave 400M archived 25L x 1024w hull (kept for spec backward compatibility)
     "400m": dict(layers=25, width=1024, heads=8),
     "hargrave-400m": dict(layers=25, width=1024, heads=8),
     # 500m (0.5B), Fred Emery, the first public flagship competing with Qwen3-0.6B / Gemma 3 (decisions 562, 605;

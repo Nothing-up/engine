@@ -1,0 +1,440 @@
+{
+  "name": "100m@hargrave333-phase0-mix1-knowledge-edu-s42",
+  "ship": "Hargrave 333M Phase 0 DataDecide/Olmix 100M proxy (1.5B): mix1-knowledge-edu",
+  "seed": 42,
+  "chartered": {
+    "model": "hargrave",
+    "size": "100m",
+    "version": 1,
+    "arm": "phase0-mix1-knowledge-edu",
+    "seed": 42,
+    "kind": "experiment",
+    "note": "Knowledge/STEM-heavy mix boosting high-density educational commonsense + math CoT for sub-400M undercard"
+  },
+  "tokeniser": {
+    "id": "7bb89e5bf4d4c107e4de297e140df0d9f6d9e735",
+    "kind": "byte-bpe",
+    "vocab": 32768,
+    "symbols": [
+      "<bos>",
+      "<eos>",
+      "<question>",
+      "<answer>",
+      "<end>",
+      "<premise>",
+      "<sep>",
+      "<conclusion>",
+      "<think>",
+      "<tool_call>",
+      "</tool_call>",
+      "<tool_response>",
+      "</tool_response>",
+      "</think>",
+      "<rate>",
+      "<G>",
+      "<PG>",
+      "<M>",
+      "<MA15+>",
+      "<R18+>",
+      "<X18+>",
+      "<RC>",
+      "</question>",
+      "</answer>",
+      "<tools>",
+      "</tools>"
+    ],
+    "byte_fallback": true
+  },
+  "data": {
+    "mix": {
+      "az://thorp-shards/megashards/mcp-100m-stage1-75b-2k-v1": 0.55,
+      "az://thorp-shards/megashards/mcp-100m-anneal-booster-4k-v1": 0.25,
+      "az://thorp-shards/megashards/mcp-100m-stage2-17b-4k-v1": 0.2
+    },
+    "clean": "unwrap-v2",
+    "passes": 1,
+    "licence": "commercial"
+  },
+  "model": {
+    "family": "gpt",
+    "preset": "100m",
+    "backend": "torch",
+    "layers": 25,
+    "width": 512,
+    "heads": 4,
+    "kv_heads": 2,
+    "head_dim": 128,
+    "ffn_ratio": 2.75,
+    "context": 2048,
+    "norm": "rmsnorm",
+    "qk_norm": true,
+    "doc_mask": true,
+    "value_residual": true,
+    "attn_gate": "softplus",
+    "positions": "nope",
+    "feed_forward": "swiglu",
+    "mtp": 1,
+    "layout": [
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 4,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "swiglu"
+      }
+    ]
+  },
+  "optim": {
+    "name": "adamw+muon",
+    "lr": 0.0008,
+    "betas": [
+      0.9,
+      0.95
+    ],
+    "weight_decay": 0.1,
+    "warmup_steps": 250,
+    "schedule": "wsd",
+    "batch_tokens": 262144,
+    "grad_clip": 1.0,
+    "precision": "bf16",
+    "z_loss": 0.0001,
+    "mtp_weight": 0.1,
+    "fp8": "auto",
+    "ema": {
+      "decay": 0.99,
+      "start_frac": 0.05,
+      "every_steps": 10
+    },
+    "muon": {
+      "lr": 0.002,
+      "momentum": 0.95,
+      "weight_decay": 0.05,
+      "decoupled_wd": true,
+      "rms_match": true
+    }
+  },
+  "phases": [
+    {
+      "name": "phase0-stable",
+      "until_tokens": 1275000000,
+      "context": 2048,
+      "batch_tokens": 262144,
+      "schedule": "wsd",
+      "lr_scale": 1.0,
+      "save_checkpoint": true
+    },
+    {
+      "name": "phase0-cooldown",
+      "until_tokens": 1500000000,
+      "context": 2048,
+      "batch_tokens": 262144,
+      "schedule": "linear",
+      "lr_scale": [
+        1.0,
+        0.05
+      ],
+      "save_checkpoint": true
+    }
+  ],
+  "eval": {
+    "sets": [],
+    "evaluators": [
+      "when2call",
+      "bfcl",
+      "niah_bpb",
+      "task_bpb",
+      "arc_ai2",
+      "blimp",
+      "mcp_schema_needle",
+      "attractors",
+      "kombine",
+      "heads_v2"
+    ],
+    "every_steps": 2861,
+    "options": {
+      "niah_bpb": {
+        "depths": [
+          512,
+          1024,
+          1792
+        ],
+        "limit": 16,
+        "extrap_contexts": [
+          4096,
+          8192
+        ],
+        "extrap_depths": [
+          512,
+          2048,
+          3500,
+          7600
+        ],
+        "extrap_limit": 8,
+        "copy_probe": true
+      },
+      "task_bpb": {
+        "limit": 80
+      },
+      "attractors": {
+        "per_family": 6,
+        "recursive_turns": 6,
+        "korpman_turns": 6,
+        "turn_tokens": 24
+      },
+      "kombine": {
+        "n_pairs": 4,
+        "k_samples": 6,
+        "max_new": 40
+      },
+      "heads_v2": {}
+    }
+  },
+  "checkpoint": {
+    "every_steps": 2861,
+    "every_minutes": 15,
+    "keep_last": 2,
+    "cloud_keep_last": 2,
+    "save_plateau": true
+  },
+  "execution": {
+    "kernels": "auto",
+    "dist_strategy": "auto",
+    "grad_comm_dtype": "bf16",
+    "sync_every": 16,
+    "ema_device": "auto",
+    "defer_generative_evals": true,
+    "tensor_core_align": 128,
+    "compile_mode": "default",
+    "compile_step": false,
+    "cuda_graphs": "off",
+    "fused_optimizer": "auto",
+    "muon_ortho": "polar_express",
+    "fused_projections": true,
+    "grad_buffer": "auto",
+    "selective_ckpt": "off",
+    "fp8_backend": "auto"
+  }
+}
