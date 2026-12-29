@@ -52,17 +52,28 @@ RUN uv sync --group cuda --group cloud --no-install-project --frozen \
     && sha256sum /root/thorp/uv.lock | awk '{print $1}' > /root/thorp/.venv/.baked-uv-lock.sha256
 
 # Optional pinnacle CUDA kernels (opt-in so default CI builds stay fast and resilient to PyPI wheel churn):
-#   docker build -f Dockerfile.cuda --build-arg INSTALL_FLASH_ATTN=1 --build-arg INSTALL_CAUSAL_CONV1D=1 ...
+#   docker build -f Dockerfile.cuda --build-arg INSTALL_FLASH_ATTN=1 --build-arg INSTALL_CAUSAL_CONV1D=1 \
+#     --build-arg INSTALL_CPP_EXT=1 ...
 # For CUDA 12.8 / PyTorch 2.x prebuilt wheels when available, prefer the official GitHub releases:
 #   - flash-attn:    https://github.com/Dao-AILab/flash-attention/releases (cu128 / cxx11abi wheels)
 #   - causal-conv1d: https://github.com/Dao-AILab/causal-conv1d/releases (cu128 / cxx11abi wheels)
 ARG INSTALL_FLASH_ATTN=0
 ARG INSTALL_CAUSAL_CONV1D=0
+ARG INSTALL_CPP_EXT=0
+ARG FLASH_ATTN_WHEEL_URL=""
+ARG CAUSAL_CONV1D_WHEEL_URL=""
 RUN if [ "$INSTALL_FLASH_ATTN" = "1" ]; then \
-        uv pip install --no-build-isolation --python /root/thorp/.venv/bin/python flash-attn; \
+        fa_target="${FLASH_ATTN_WHEEL_URL:-flash-attn}"; \
+        uv pip install --prefer-binary --no-build-isolation --python /root/thorp/.venv/bin/python "$fa_target" \
+            || echo "WARN: optional flash-attn install failed (continuing with Flex/SDPA fallback)"; \
     fi \
     && if [ "$INSTALL_CAUSAL_CONV1D" = "1" ]; then \
-        uv pip install --no-build-isolation --python /root/thorp/.venv/bin/python causal-conv1d; \
+        cc_target="${CAUSAL_CONV1D_WHEEL_URL:-causal-conv1d}"; \
+        uv pip install --prefer-binary --no-build-isolation --python /root/thorp/.venv/bin/python "$cc_target" \
+            || echo "WARN: optional causal-conv1d install failed (continuing with Triton fallback)"; \
+    fi \
+    && if [ "$INSTALL_CPP_EXT" = "1" ]; then \
+        uv pip install --prefer-binary --python /root/thorp/.venv/bin/python ninja; \
     fi
 
 # Ensure charter runtime directories exist out of the box.

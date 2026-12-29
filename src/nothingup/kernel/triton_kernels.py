@@ -584,104 +584,181 @@ def _get_triton_kernels() -> dict[str, object]:
     def _sinkhorn_knopp_fwd_kernel(
         x_ptr,
         out_ptr,
+        log_fin_ptr,
+        r_lse_ptr,
+        c_lse_ptr,
         iters,
         N: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        """Fused log-domain Sinkhorn-Knopp in registers: 1 kernel launch replaces 2*iters logsumexp ops."""
+        """Fused log-domain Sinkhorn-Knopp in registers saving `(log_fin, r_lse, c_lse)` for exact O(iters) backward."""
         pid_m = tl.program_id(0).to(tl.int64)
         rn = tl.arange(0, BLOCK_N)
         cn = tl.arange(0, BLOCK_N)
         mask_r = rn < N
         mask_c = cn < N
         mask_rc = mask_r[:, None] & mask_c[None, :]
-        offs = pid_m * N * N + rn[:, None] * N + cn[None, :]
+        offs = pid_m * (N * N) + rn[:, None] * N + cn[None, :]
 
         x = tl.load(x_ptr + offs, mask=mask_rc, other=float("-inf")).to(tl.float32)
         g_max = tl.max(tl.max(x, axis=1), axis=0)
         log_m = tl.where(mask_rc, x - g_max, float("-inf"))
 
-        for _ in range(iters):
+        for t in range(iters):
             rm = tl.max(log_m, axis=1)
             rm_safe = tl.where(mask_r, rm, 0.0)
             r_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - rm_safe[:, None], float("-inf"))), axis=1)
             r_lse = rm_safe + tl.log(tl.where(mask_r, r_sum, 1.0))
+            tl.store(r_lse_ptr + (pid_m * iters + t) * N + rn, r_lse, mask=mask_r)
             log_m = tl.where(mask_rc, log_m - r_lse[:, None], float("-inf"))
 
             cm = tl.max(log_m, axis=0)
             cm_safe = tl.where(mask_c, cm, 0.0)
             c_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - cm_safe[None, :], float("-inf"))), axis=0)
             c_lse = cm_safe + tl.log(tl.where(mask_c, c_sum, 1.0))
+            tl.store(c_lse_ptr + (pid_m * iters + t) * N + cn, c_lse, mask=mask_c)
             log_m = tl.where(mask_rc, log_m - c_lse[None, :], float("-inf"))
 
         p = tl.exp(tl.where(mask_rc, log_m, float("-inf")))
+        tl.store(log_fin_ptr + offs, log_m, mask=mask_rc)
         tl.store(out_ptr + offs, p, mask=mask_rc)
 
     @triton.jit
     def _sinkhorn_knopp_bwd_kernel(
         dp_ptr,
-        x_ptr,
         p_ptr,
+        log_fin_ptr,
+        r_lse_ptr,
+        c_lse_ptr,
         dx_ptr,
         iters,
         N: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        """Exact analytical reverse-mode adjoint of log-domain Sinkhorn-Knopp with zero extra HBM state."""
+        """Exact O(iters) reverse-stepping analytical adjoint of log-domain Sinkhorn-Knopp."""
         pid_m = tl.program_id(0).to(tl.int64)
         rn = tl.arange(0, BLOCK_N)
         cn = tl.arange(0, BLOCK_N)
         mask_r = rn < N
         mask_c = cn < N
         mask_rc = mask_r[:, None] & mask_c[None, :]
-        offs = pid_m * N * N + rn[:, None] * N + cn[None, :]
+        offs = pid_m * (N * N) + rn[:, None] * N + cn[None, :]
 
-        x = tl.load(x_ptr + offs, mask=mask_rc, other=float("-inf")).to(tl.float32)
         dp = tl.load(dp_ptr + offs, mask=mask_rc, other=0.0).to(tl.float32)
         p_fin = tl.load(p_ptr + offs, mask=mask_rc, other=0.0).to(tl.float32)
+        log_m = tl.load(log_fin_ptr + offs, mask=mask_rc, other=float("-inf")).to(tl.float32)
 
-        g_max = tl.max(tl.max(x, axis=1), axis=0)
-        log_0 = tl.where(mask_rc, x - g_max, float("-inf"))
         g = tl.where(mask_rc, dp * p_fin, 0.0)
-
         for rev in range(iters):
             t = iters - 1 - rev
-            log_m = log_0
-            for _ in range(t):
-                rm = tl.max(log_m, axis=1)
-                rm_safe = tl.where(mask_r, rm, 0.0)
-                r_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - rm_safe[:, None], float("-inf"))), axis=1)
-                r_lse = rm_safe + tl.log(tl.where(mask_r, r_sum, 1.0))
-                log_m = tl.where(mask_rc, log_m - r_lse[:, None], float("-inf"))
+            r_lse_t = tl.load(r_lse_ptr + (pid_m * iters + t) * N + rn, mask=mask_r, other=0.0).to(tl.float32)
+            c_lse_t = tl.load(c_lse_ptr + (pid_m * iters + t) * N + cn, mask=mask_c, other=0.0).to(tl.float32)
 
-                cm = tl.max(log_m, axis=0)
-                cm_safe = tl.where(mask_c, cm, 0.0)
-                c_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - cm_safe[None, :], float("-inf"))), axis=0)
-                c_lse = cm_safe + tl.log(tl.where(mask_c, c_sum, 1.0))
-                log_m = tl.where(mask_rc, log_m - c_lse[None, :], float("-inf"))
-
-            # Step t forward: row log-softmax -> R_t
-            rm = tl.max(log_m, axis=1)
-            rm_safe = tl.where(mask_r, rm, 0.0)
-            r_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - rm_safe[:, None], float("-inf"))), axis=1)
-            r_lse = rm_safe + tl.log(tl.where(mask_r, r_sum, 1.0))
-            r_t = tl.where(mask_rc, log_m - r_lse[:, None], float("-inf"))
+            p_col = tl.exp(tl.where(mask_rc, log_m, float("-inf")))
+            r_t = tl.where(mask_rc, log_m + c_lse_t[None, :], float("-inf"))
             p_row = tl.exp(r_t)
+            log_m = tl.where(mask_rc, r_t + r_lse_t[:, None], float("-inf"))
 
-            # Step t forward: col log-softmax -> L_{t+1}
-            cm = tl.max(r_t, axis=0)
-            cm_safe = tl.where(mask_c, cm, 0.0)
-            c_sum = tl.sum(tl.exp(tl.where(mask_rc, r_t - cm_safe[None, :], float("-inf"))), axis=0)
-            c_lse = cm_safe + tl.log(tl.where(mask_c, c_sum, 1.0))
-            p_col = tl.exp(tl.where(mask_rc, r_t - c_lse[None, :], float("-inf")))
-
-            # Reverse-mode VJP through col log-softmax then row log-softmax
             col_dot = tl.sum(g, axis=0)
             g = tl.where(mask_rc, g - p_col * col_dot[None, :], 0.0)
             row_dot = tl.sum(g, axis=1)
             g = tl.where(mask_rc, g - p_row * row_dot[:, None], 0.0)
 
         tl.store(dx_ptr + offs, g.to(dx_ptr.dtype.element_ty), mask=mask_rc)
+
+    @triton.jit
+    def _mhc_read_rmsnorm_fwd_kernel(
+        x_ptr,
+        pre_ptr,
+        w_ptr,
+        y_ptr,
+        inv_rms_ptr,
+        C,
+        eps,
+        N: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Fused mHC weighted readout + trailing RMSNorm in a single FP32 register pass (C <= 4096)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        offs_c = tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+
+        h = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        for n in tl.static_range(N):
+            pn = tl.load(pre_ptr + pid_m * N + n).to(tl.float32)
+            xn = tl.load(x_ptr + (pid_m * N + n) * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+            h += xn * pn
+
+        ms = tl.sum(tl.where(mask_c, h * h, 0.0), axis=0) / C
+        r = tl.rsqrt(ms + eps)
+        tl.store(inv_rms_ptr + pid_m, r)
+
+        w = tl.load(w_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        y = h * r * w
+        tl.store(y_ptr + pid_m * C + offs_c, y.to(y_ptr.dtype.element_ty), mask=mask_c)
+
+    @triton.jit
+    def _mhc_read_rmsnorm_bwd_kernel(
+        dy_ptr,
+        x_ptr,
+        pre_ptr,
+        w_ptr,
+        inv_rms_ptr,
+        dx_ptr,
+        dpre_ptr,
+        dw_part_ptr,
+        M,
+        C,
+        n_groups,
+        NEED_DX: tl.constexpr,
+        NEED_DPRE: tl.constexpr,
+        NEED_DW: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Exact deterministic backward for fused mHC read + RMSNorm (zero atomics, bounded temp HBM)."""
+        pid_g = tl.program_id(0).to(tl.int64)
+        offs_c = tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+
+        w = tl.load(w_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        acc_dw = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+        m = pid_g
+        while m < M:
+            h = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            for n in tl.static_range(N):
+                pn = tl.load(pre_ptr + m * N + n).to(tl.float32)
+                xn = tl.load(x_ptr + (m * N + n) * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+                h += xn * pn
+
+            r = tl.load(inv_rms_ptr + m).to(tl.float32)
+            dy = tl.load(dy_ptr + m * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+
+            if NEED_DW:
+                acc_dw += dy * h * r
+
+            if NEED_DX or NEED_DPRE:
+                dy_w = dy * w
+                dot = tl.sum(tl.where(mask_c, dy_w * h, 0.0), axis=0) / C
+                dh = r * (dy_w - h * (r * r) * dot)
+                for n in tl.static_range(N):
+                    if NEED_DX:
+                        pn = tl.load(pre_ptr + m * N + n).to(tl.float32)
+                        tl.store(
+                            dx_ptr + (m * N + n) * C + offs_c,
+                            (dh * pn).to(dx_ptr.dtype.element_ty),
+                            mask=mask_c,
+                        )
+                    if NEED_DPRE:
+                        xn = tl.load(x_ptr + (m * N + n) * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+                        dpre_n = tl.sum(tl.where(mask_c, dh * xn, 0.0), axis=0)
+                        tl.store(dpre_ptr + m * N + n, dpre_n.to(dpre_ptr.dtype.element_ty))
+
+            m += n_groups
+
+        if NEED_DW:
+            tl.store(dw_part_ptr + pid_g * C + offs_c, acc_dw, mask=mask_c)
 
     @triton.jit
     def _mhc_read_fwd_kernel(
@@ -912,6 +989,8 @@ def _get_triton_kernels() -> dict[str, object]:
         "sinkhorn_bwd": _sinkhorn_knopp_bwd_kernel,
         "mhc_read_fwd": _mhc_read_fwd_kernel,
         "mhc_read_bwd": _mhc_read_bwd_kernel,
+        "mhc_read_rmsnorm_fwd": _mhc_read_rmsnorm_fwd_kernel,
+        "mhc_read_rmsnorm_bwd": _mhc_read_rmsnorm_bwd_kernel,
         "mhc_write_fwd": _mhc_write_fwd_kernel,
         "mhc_write_bwd": _mhc_write_bwd_kernel,
     }
@@ -1709,69 +1788,234 @@ def _sinkhorn_knopp_torch_ref(logits: torch.Tensor, iters: int) -> torch.Tensor:
     return torch.exp(log_m)
 
 
-def _sinkhorn_knopp_bwd_torch_ref(
-    grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+def _sinkhorn_knopp_fwd_state_torch_ref(
+    logits: torch.Tensor, iters: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    orig_shape = logits.shape
+    N = int(orig_shape[-1])
+    log_m = logits.reshape(-1, N, N).float()
+    M = int(log_m.shape[0])
+    log_m = log_m - log_m.amax(dim=(-2, -1), keepdim=True)
+    r_lse = torch.empty((M, int(iters), N), dtype=torch.float32, device=logits.device)
+    c_lse = torch.empty((M, int(iters), N), dtype=torch.float32, device=logits.device)
+    for t in range(int(iters)):
+        rl = torch.logsumexp(log_m, dim=-1)
+        r_lse[:, t, :] = rl
+        log_m = log_m - rl.unsqueeze(-1)
+        cl = torch.logsumexp(log_m, dim=-2)
+        c_lse[:, t, :] = cl
+        log_m = log_m - cl.unsqueeze(-2)
+    p_fin = torch.exp(log_m)
+    return p_fin.reshape(orig_shape), log_m.reshape(orig_shape), r_lse, c_lse
+
+
+def _sinkhorn_knopp_bwd_o1_torch_ref(
+    grad_out: torch.Tensor,
+    p_fin: torch.Tensor,
+    log_fin: torch.Tensor,
+    r_lse: torch.Tensor,
+    c_lse: torch.Tensor,
+    iters: int,
 ) -> torch.Tensor:
-    """Exact reverse-mode analytical backward matching `_sinkhorn_knopp_bwd_kernel`."""
-    log_0 = logits.float()
-    log_0 = log_0 - log_0.amax(dim=(-2, -1), keepdim=True)
-    g = grad_out.float() * p_fin.float()
-    for rev in range(iters):
-        t = iters - 1 - rev
-        log_m = log_0
-        for _ in range(t):
-            log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
-            log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
-        r_t = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+    """Exact O(iters) reverse-stepping backward matching `_sinkhorn_knopp_bwd_kernel`."""
+    orig_shape = p_fin.shape
+    N = int(orig_shape[-1])
+    g = grad_out.reshape(-1, N, N).float() * p_fin.reshape(-1, N, N).float()
+    log_m = log_fin.reshape(-1, N, N).float()
+    for t in range(int(iters) - 1, -1, -1):
+        p_col = torch.exp(log_m)
+        r_t = log_m + c_lse[:, t, :].unsqueeze(-2)
         p_row = torch.exp(r_t)
-        p_col = torch.exp(r_t - torch.logsumexp(r_t, dim=-2, keepdim=True))
+        log_m = r_t + r_lse[:, t, :].unsqueeze(-1)
         g = g - p_col * g.sum(dim=-2, keepdim=True)
         g = g - p_row * g.sum(dim=-1, keepdim=True)
-    return g.to(logits.dtype)
+    return g.reshape(orig_shape)
 
 
-def _triton_sinkhorn_fwd_impl(logits: torch.Tensor, iters: int) -> torch.Tensor:
+def _sinkhorn_knopp_bwd_torch_ref(
+    grad_out: torch.Tensor,
+    logits: torch.Tensor,
+    p_fin: torch.Tensor,
+    iters: int,
+    *,
+    log_fin: torch.Tensor | None = None,
+    r_lse: torch.Tensor | None = None,
+    c_lse: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact O(iters) reverse-mode analytical backward (accepts saved state or recomputes from `logits`)."""
+    if log_fin is None or r_lse is None or c_lse is None:
+        p_state, log_fin, r_lse, c_lse = _sinkhorn_knopp_fwd_state_torch_ref(logits, iters)
+        p_eff = p_state if p_fin is None else p_fin
+    else:
+        p_eff = p_fin
+    dx = _sinkhorn_knopp_bwd_o1_torch_ref(grad_out, p_eff, log_fin, r_lse, c_lse, iters)
+    return dx.to(logits.dtype)
+
+
+def _triton_sinkhorn_fwd_state_impl(
+    logits: torch.Tensor, iters: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     orig_shape = logits.shape
     N = int(orig_shape[-1])
     x_c = logits.reshape(-1, N, N).contiguous()
     M = int(x_c.shape[0])
     out = torch.empty((M, N, N), dtype=torch.float32, device=x_c.device)
+    log_fin = torch.empty((M, N, N), dtype=torch.float32, device=x_c.device)
+    r_lse = torch.empty((M, int(iters), N), dtype=torch.float32, device=x_c.device)
+    c_lse = torch.empty((M, int(iters), N), dtype=torch.float32, device=x_c.device)
     if M > 0:
         ks = _get_triton_kernels()
         block_n = _next_pow2_min2(N)
         ks["sinkhorn_fwd"][(M,)](  # type: ignore[index]
             x_c,
             out,
+            log_fin,
+            r_lse,
+            c_lse,
             int(iters),
             N=N,
             BLOCK_N=block_n,
         )
-    return out.reshape(orig_shape)
+    return out.reshape(orig_shape), log_fin.reshape(orig_shape), r_lse, c_lse
 
 
-def _triton_sinkhorn_bwd_impl(
-    grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+def _triton_sinkhorn_bwd_o1_impl(
+    grad_out: torch.Tensor,
+    p_fin: torch.Tensor,
+    log_fin: torch.Tensor,
+    r_lse: torch.Tensor,
+    c_lse: torch.Tensor,
+    iters: int,
 ) -> torch.Tensor:
-    orig_shape = logits.shape
+    orig_shape = p_fin.shape
     N = int(orig_shape[-1])
     dp_c = grad_out.reshape(-1, N, N).contiguous()
-    x_c = logits.reshape(-1, N, N).contiguous()
     p_c = p_fin.reshape(-1, N, N).contiguous()
-    M = int(x_c.shape[0])
-    dx = torch.empty((M, N, N), dtype=logits.dtype, device=x_c.device)
+    lf_c = log_fin.reshape(-1, N, N).contiguous()
+    rl_c = r_lse.contiguous()
+    cl_c = c_lse.contiguous()
+    M = int(p_c.shape[0])
+    dx = torch.empty((M, N, N), dtype=torch.float32, device=p_c.device)
     if M > 0:
         ks = _get_triton_kernels()
         block_n = _next_pow2_min2(N)
         ks["sinkhorn_bwd"][(M,)](  # type: ignore[index]
             dp_c,
-            x_c,
             p_c,
+            lf_c,
+            rl_c,
+            cl_c,
             dx,
             int(iters),
             N=N,
             BLOCK_N=block_n,
         )
     return dx.reshape(orig_shape)
+
+
+def _mhc_read_rmsnorm_torch_ref(
+    x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    h = (x.float() * pre.float().unsqueeze(-1)).sum(dim=-2)
+    r = torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    return (h * r * weight.float()).to(x.dtype)
+
+
+def _triton_mhc_read_rmsnorm_fwd_impl(
+    x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    N, C = int(x.shape[-2]), int(x.shape[-1])
+    lead = x.shape[:-2]
+    x_c = x.reshape(-1, N, C).contiguous()
+    pre_c = pre.reshape(-1, N).contiguous()
+    w_c = weight.contiguous()
+    M = int(x_c.shape[0])
+    y = torch.empty((M, C), dtype=x.dtype, device=x.device)
+    inv_rms = torch.empty((M,), dtype=torch.float32, device=x.device)
+    if M > 0 and C > 0:
+        ks = _get_triton_kernels()
+        block_c = max(32, 1 << (C - 1).bit_length())
+        ks["mhc_read_rmsnorm_fwd"][(M,)](  # type: ignore[index]
+            x_c,
+            pre_c,
+            w_c,
+            y,
+            inv_rms,
+            C,
+            float(eps),
+            N=N,
+            BLOCK_C=block_c,
+        )
+    return y.reshape(*lead, C), inv_rms
+
+
+def _triton_mhc_read_rmsnorm_bwd_impl(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    pre: torch.Tensor,
+    weight: torch.Tensor,
+    inv_rms: torch.Tensor,
+    need_dx: bool,
+    need_dpre: bool,
+    need_dw: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    N, C = int(x.shape[-2]), int(x.shape[-1])
+    x_c = x.reshape(-1, N, C).contiguous()
+    pre_c = pre.reshape(-1, N).contiguous()
+    w_c = weight.contiguous()
+    dy_c = grad_out.reshape(-1, C).contiguous()
+    ir_c = inv_rms.contiguous()
+    M = int(x_c.shape[0])
+    if M == 0 or C == 0 or not (need_dx or need_dpre or need_dw):
+        return (
+            torch.zeros_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device),
+            torch.zeros_like(pre) if need_dpre else torch.empty(0, dtype=pre.dtype, device=pre.device),
+            torch.zeros_like(weight) if need_dw else torch.empty(0, dtype=weight.dtype, device=weight.device),
+        )
+    ks = _get_triton_kernels()
+    block_c = max(32, 1 << (C - 1).bit_length())
+    n_groups = min(M, 512)
+    dx = (
+        torch.empty((M, N, C), dtype=x.dtype, device=x.device)
+        if need_dx
+        else torch.empty(1, dtype=x.dtype, device=x.device)
+    )
+    dpre = (
+        torch.empty((M, N), dtype=pre.dtype, device=pre.device)
+        if need_dpre
+        else torch.empty(1, dtype=pre.dtype, device=pre.device)
+    )
+    dw_part = (
+        torch.empty((n_groups, C), dtype=torch.float32, device=weight.device)
+        if need_dw
+        else torch.empty(1, dtype=torch.float32, device=weight.device)
+    )
+    ks["mhc_read_rmsnorm_bwd"][(n_groups,)](  # type: ignore[index]
+        dy_c,
+        x_c,
+        pre_c,
+        w_c,
+        ir_c,
+        dx,
+        dpre,
+        dw_part,
+        M,
+        C,
+        n_groups,
+        NEED_DX=bool(need_dx),
+        NEED_DPRE=bool(need_dpre),
+        NEED_DW=bool(need_dw),
+        N=N,
+        BLOCK_C=block_c,
+    )
+    dx_out = dx.reshape(x.shape) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device)
+    dpre_out = dpre.reshape(pre.shape) if need_dpre else torch.empty(0, dtype=pre.dtype, device=pre.device)
+    dw_out = (
+        dw_part.sum(dim=0).to(weight.dtype)
+        if need_dw
+        else torch.empty(0, dtype=weight.dtype, device=weight.device)
+    )
+    return dx_out, dpre_out, dw_out
 
 
 def _triton_mhc_read_fwd_impl(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
@@ -1985,46 +2229,187 @@ def _ensure_mhc_custom_ops() -> tuple[object, object, object]:
     """Register Dynamo-opaque `torch.library.custom_op` wrappers for mHC Sinkhorn, read, and write."""
     global _MHC_CUSTOM_OPS_REGISTERED
     if not _MHC_CUSTOM_OPS_REGISTERED:
-        # ---- 1. Sinkhorn-Knopp ----
-        @torch.library.custom_op("nothingup::sinkhorn_knopp_triton", mutates_args=())
-        def _sk_op(logits: torch.Tensor, iters: int) -> torch.Tensor:
+        # ---- 1. Sinkhorn-Knopp (O(iters) reverse-stepping backward via saved log_fin/r_lse/c_lse) ----
+        @torch.library.custom_op("nothingup::sinkhorn_knopp_triton_fwd_state", mutates_args=())
+        def _sk_state_op(
+            logits: torch.Tensor, iters: int
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             if logits.is_cuda and has_triton():
-                return _triton_sinkhorn_fwd_impl(logits, iters)
-            return _sinkhorn_knopp_torch_ref(logits, iters)
+                return _triton_sinkhorn_fwd_state_impl(logits, iters)
+            return _sinkhorn_knopp_fwd_state_torch_ref(logits, iters)
 
-        @_sk_op.register_fake
-        def _sk_fake(logits: torch.Tensor, iters: int) -> torch.Tensor:
-            del iters
-            return torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+        @_sk_state_op.register_fake
+        def _sk_state_fake(
+            logits: torch.Tensor, iters: int
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            N = int(logits.shape[-1])
+            M = logits.numel() // max(1, N * N)
+            p = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+            lf = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+            rl = torch.empty((M, int(iters), N), dtype=torch.float32, device=logits.device)
+            cl = torch.empty((M, int(iters), N), dtype=torch.float32, device=logits.device)
+            return p, lf, rl, cl
 
-        @torch.library.custom_op("nothingup::sinkhorn_knopp_triton_bwd", mutates_args=())
-        def _sk_bwd_op(
-            grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+        @torch.library.custom_op("nothingup::sinkhorn_knopp_triton_bwd_o1", mutates_args=())
+        def _sk_bwd_o1_op(
+            grad_out: torch.Tensor,
+            p_fin: torch.Tensor,
+            log_fin: torch.Tensor,
+            r_lse: torch.Tensor,
+            c_lse: torch.Tensor,
+            iters: int,
         ) -> torch.Tensor:
-            if logits.is_cuda and has_triton():
-                return _triton_sinkhorn_bwd_impl(grad_out, logits, p_fin, iters)
-            return _sinkhorn_knopp_bwd_torch_ref(grad_out, logits, p_fin, iters)
+            if p_fin.is_cuda and has_triton():
+                return _triton_sinkhorn_bwd_o1_impl(grad_out, p_fin, log_fin, r_lse, c_lse, iters)
+            return _sinkhorn_knopp_bwd_o1_torch_ref(grad_out, p_fin, log_fin, r_lse, c_lse, iters)
 
-        @_sk_bwd_op.register_fake
-        def _sk_bwd_fake(
-            grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+        @_sk_bwd_o1_op.register_fake
+        def _sk_bwd_o1_fake(
+            grad_out: torch.Tensor,
+            p_fin: torch.Tensor,
+            log_fin: torch.Tensor,
+            r_lse: torch.Tensor,
+            c_lse: torch.Tensor,
+            iters: int,
         ) -> torch.Tensor:
-            del grad_out, p_fin, iters
-            return torch.empty_like(logits)
+            del grad_out, log_fin, r_lse, c_lse, iters
+            return torch.empty_like(p_fin)
 
-        def _sk_setup(ctx, inputs, output):
+        def _sk_state_setup(ctx, inputs, output):
             logits, iters = inputs
-            ctx.save_for_backward(logits, output)
+            p_fin, log_fin, r_lse, c_lse = output
+            ctx.save_for_backward(p_fin, log_fin, r_lse, c_lse)
             ctx.iters = int(iters)
+            ctx.logits_dtype = logits.dtype
+            ctx.mark_non_differentiable(log_fin, r_lse, c_lse)
 
-        def _sk_backward(ctx, grad_out: torch.Tensor):
-            logits, p_fin = ctx.saved_tensors
-            if not ctx.needs_input_grad[0]:
+        def _sk_state_backward(ctx, grad_p: torch.Tensor, grad_lf, grad_rl, grad_cl):
+            del grad_lf, grad_rl, grad_cl
+            p_fin, log_fin, r_lse, c_lse = ctx.saved_tensors
+            if not ctx.needs_input_grad[0] or grad_p is None:
                 return None, None
-            dx = torch.ops.nothingup.sinkhorn_knopp_triton_bwd(grad_out, logits, p_fin, ctx.iters)
-            return dx, None
+            dx = torch.ops.nothingup.sinkhorn_knopp_triton_bwd_o1(
+                grad_p, p_fin, log_fin, r_lse, c_lse, ctx.iters
+            )
+            return dx.to(ctx.logits_dtype), None
 
-        _sk_op.register_autograd(_sk_backward, setup_context=_sk_setup)
+        _sk_state_op.register_autograd(_sk_state_backward, setup_context=_sk_state_setup)
+
+        def _sk_wrapper(logits: torch.Tensor, iters: int) -> torch.Tensor:
+            return torch.ops.nothingup.sinkhorn_knopp_triton_fwd_state(logits, int(iters))[0]
+
+        # ---- 1b. Fused mHC Read + RMSNorm ----
+        @torch.library.custom_op("nothingup::mhc_read_rmsnorm_triton_state", mutates_args=())
+        def _rd_norm_state_op(
+            x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if x.is_cuda and has_triton() and int(x.shape[-1]) <= 4096:
+                return _triton_mhc_read_rmsnorm_fwd_impl(x, pre, weight, eps)
+            h = (x.float() * pre.float().unsqueeze(-1)).sum(dim=-2)
+            r = torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+            y = (h * r * weight.float()).to(x.dtype)
+            return y, r.reshape(-1)
+
+        @_rd_norm_state_op.register_fake
+        def _rd_norm_state_fake(
+            x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            del pre, weight, eps
+            C = int(x.shape[-1])
+            lead = x.shape[:-2]
+            M = x.numel() // max(1, int(x.shape[-2]) * C)
+            return (
+                torch.empty((*lead, C), dtype=x.dtype, device=x.device),
+                torch.empty((M,), dtype=torch.float32, device=x.device),
+            )
+
+        @torch.library.custom_op("nothingup::mhc_read_rmsnorm_triton_bwd", mutates_args=())
+        def _rd_norm_bwd_op(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            pre: torch.Tensor,
+            weight: torch.Tensor,
+            inv_rms: torch.Tensor,
+            need_dx: bool,
+            need_dpre: bool,
+            need_dw: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            if x.is_cuda and has_triton() and int(x.shape[-1]) <= 4096:
+                return _triton_mhc_read_rmsnorm_bwd_impl(
+                    grad_out, x, pre, weight, inv_rms, need_dx, need_dpre, need_dw
+                )
+            C = int(x.shape[-1])
+            h = (x.float() * pre.float().unsqueeze(-1)).sum(dim=-2)
+            r = inv_rms.reshape(*h.shape[:-1], 1).float()
+            dy_f = grad_out.float()
+            dw = (
+                (dy_f * h * r).reshape(-1, C).sum(dim=0).to(weight.dtype)
+                if need_dw
+                else torch.empty(0, dtype=weight.dtype, device=weight.device)
+            )
+            dy_w = dy_f * weight.float()
+            dot = (dy_w * h).mean(dim=-1, keepdim=True)
+            dh = r * (dy_w - h * (r * r) * dot)
+            dx = (
+                (dh.unsqueeze(-2) * pre.float().unsqueeze(-1)).to(x.dtype)
+                if need_dx
+                else torch.empty(0, dtype=x.dtype, device=x.device)
+            )
+            dpre = (
+                (dh.unsqueeze(-2) * x.float()).sum(dim=-1).to(pre.dtype)
+                if need_dpre
+                else torch.empty(0, dtype=pre.dtype, device=pre.device)
+            )
+            return dx, dpre, dw
+
+        @_rd_norm_bwd_op.register_fake
+        def _rd_norm_bwd_fake(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            pre: torch.Tensor,
+            weight: torch.Tensor,
+            inv_rms: torch.Tensor,
+            need_dx: bool,
+            need_dpre: bool,
+            need_dw: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            del grad_out, inv_rms
+            return (
+                torch.empty_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device),
+                torch.empty_like(pre) if need_dpre else torch.empty(0, dtype=pre.dtype, device=pre.device),
+                torch.empty_like(weight) if need_dw else torch.empty(0, dtype=weight.dtype, device=weight.device),
+            )
+
+        def _rd_norm_setup(ctx, inputs, output):
+            x, pre, weight, _eps = inputs
+            _y, inv_rms = output
+            ctx.save_for_backward(x, pre, weight, inv_rms)
+            ctx.mark_non_differentiable(inv_rms)
+
+        def _rd_norm_backward(ctx, grad_y: torch.Tensor, grad_ir):
+            del grad_ir
+            x, pre, weight, inv_rms = ctx.saved_tensors
+            need_dx = bool(ctx.needs_input_grad[0])
+            need_dpre = bool(ctx.needs_input_grad[1])
+            need_dw = bool(ctx.needs_input_grad[2])
+            if not (need_dx or need_dpre or need_dw) or grad_y is None:
+                return None, None, None, None
+            dx, dpre, dw = torch.ops.nothingup.mhc_read_rmsnorm_triton_bwd(
+                grad_y, x, pre, weight, inv_rms, need_dx, need_dpre, need_dw
+            )
+            return (
+                dx if need_dx else None,
+                dpre if need_dpre else None,
+                dw if need_dw else None,
+                None,
+            )
+
+        _rd_norm_state_op.register_autograd(_rd_norm_backward, setup_context=_rd_norm_setup)
+
+        def _sk_compat_entry(logits: torch.Tensor, iters: int) -> torch.Tensor:
+            return _sk_wrapper(logits, iters)
+
+        globals()["_SK_OP_WRAPPER"] = _sk_compat_entry
 
         # ---- 2. mHC Read ----
         @torch.library.custom_op("nothingup::mhc_read_triton", mutates_args=())
@@ -2188,10 +2573,29 @@ def _ensure_mhc_custom_ops() -> tuple[object, object, object]:
         _MHC_CUSTOM_OPS_REGISTERED = True
 
     return (
-        torch.ops.nothingup.sinkhorn_knopp_triton,
+        globals()["_SK_OP_WRAPPER"],
         torch.ops.nothingup.mhc_read_triton,
         torch.ops.nothingup.mhc_write_triton,
     )
+
+
+def triton_mhc_read_rmsnorm(
+    x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5
+) -> torch.Tensor:
+    """Fused Triton mHC readout + trailing RMSNorm `(..., N, C) -> (..., C)` with deterministic backward."""
+    N, C = int(x.shape[-2]), int(x.shape[-1])
+    if (
+        x.is_cuda
+        and has_triton()
+        and 1 <= N <= 8
+        and 1 <= C <= 4096
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and pre.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        _ensure_mhc_custom_ops()
+        return torch.ops.nothingup.mhc_read_rmsnorm_triton_state(x, pre, weight, float(eps))[0]
+    return _mhc_read_rmsnorm_torch_ref(x, pre, weight, float(eps))
 
 
 def triton_sinkhorn_knopp(logits: torch.Tensor, iters: int = 20) -> torch.Tensor:

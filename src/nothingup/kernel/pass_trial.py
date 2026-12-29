@@ -28,7 +28,7 @@ import time
 # worth a voyage lost to an out-of-memory at its first reading
 HEADROOM = 0.5
 HEADROOM_DEFERRED_LARGE = 0.76  # >=30 GB cards (RTX 5090 / H100): leaves ~8 GB free for AdamW+Muon & Inductor
-HEADROOM_EAGER_LARGE = 0.72  # >=30 GB cards in eager VRAM probe mode (leaves ~9.5 GB free on 34 GB RTX 5090)
+HEADROOM_EAGER_LARGE = 0.82  # >=30 GB cards in eager VRAM probe mode (leaves ~6.1 GB free on 34 GB RTX 5090)
 KEEP_WITHIN = 0.03  # the spec's own pass size is kept unless another is more than 3% faster
 STEPS, WARM = 6, 2
 EAGER_STEPS, EAGER_WARM = 2, 1
@@ -148,6 +148,19 @@ def time_pass(
     try:
         model = train_torch.build_model(spec, vocab, dev)
         model.to(train_torch.compute_dtype(o.get("precision", "bf16")))
+        if exec_profile.selective_ckpt == "cheap_ops":
+            model.grad_checkpoint = True
+            if hasattr(model, "grad_checkpoint_mode"):
+                model.grad_checkpoint_mode = "selective"
+        elif exec_profile.selective_ckpt == "full":
+            model.grad_checkpoint = True
+            if hasattr(model, "grad_checkpoint_mode"):
+                model.grad_checkpoint_mode = "full"
+        else:
+            ck_on = bool(o.get("grad_checkpoint", False))
+            model.grad_checkpoint = ck_on
+            if hasattr(model, "grad_checkpoint_mode"):
+                model.grad_checkpoint_mode = "full" if ck_on else "off"
         model.train()
         fp8_req = o.get("fp8")
         if not fp8_req and spec.get("phases"):

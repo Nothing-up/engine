@@ -178,6 +178,7 @@ class UnpackedBatch:
     y: Any
     doc_meta: Any = None
     valid_count: float | None = None
+    tk_batch: Any = None
 
 
 @dataclass
@@ -220,6 +221,9 @@ class BackwardResult:
     mtp_t: Any
     packed_t: Any
     has_mtp_t: bool
+    dtk_ce_t: Any = None
+    dtk_kl_t: Any = None
+    has_dtk_t: bool = False
 
 
 @dataclass
@@ -232,3 +236,5 @@ class OptimizerStepResult:
     ce_v: float
     mtp_v: float | None
     pw: list[float]
+    dtk_ce_v: float | None = None
+    dtk_kl_v: float | None = None

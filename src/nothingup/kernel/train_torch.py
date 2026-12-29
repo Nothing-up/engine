@@ -153,6 +153,16 @@ def unpack_batch(vctx: VoyageContext, loader_item: Any) -> UnpackedBatch:
     dist_ctx = res.dist_ctx
     doc_meta = None
     valid_count: float | None = None
+    tk_batch = None
+    if res.dtk_reader is not None and isinstance(loader_item, tuple):
+        base_len = (
+            (5 if (sp.bg_doc_eos is not None and dev.type == "cuda") else 4)
+            if res.bg_loss_mask_fn is not None
+            else (3 if (sp.bg_doc_eos is not None and dev.type == "cuda") else 2)
+        )
+        if len(loader_item) == base_len + 1:
+            tk_batch = loader_item[-1]
+            loader_item = loader_item[:-1]
     if res.bg_loss_mask_fn is not None:
         if sp.bg_doc_eos is not None and dev.type == "cuda":
             batch, x_pre, y_pre, valid_count, doc_meta = loader_item
@@ -182,7 +192,7 @@ def unpack_batch(vctx: VoyageContext, loader_item: Any) -> UnpackedBatch:
             cur.active_phase_loss_mask == "assistant" and res.phase_span_ids is not None
         ):
             valid_count = float((y != -100).sum().item())
-    return UnpackedBatch(batch=batch, x=x, y=y, doc_meta=doc_meta, valid_count=valid_count)
+    return UnpackedBatch(batch=batch, x=x, y=y, doc_meta=doc_meta, valid_count=valid_count, tk_batch=tk_batch)
 
 
 def advance_schedules(
@@ -268,11 +278,14 @@ def prepare_auxiliary_batches(
                 ),
                 "align_env": res.adapt.envelope(step),
             }
-    tk_batch = (
-        topk_batch_slice(res.dtk_reader, unpacked.batch, x.shape[0], x.shape[1], step, dist_ctx, sp.pre_sharded, dev)
-        if res.dtk_reader is not None
-        else None
-    )
+    if unpacked.tk_batch is not None:
+        tk_batch = unpacked.tk_batch
+    elif res.dtk_reader is not None:
+        tk_batch = topk_batch_slice(
+            res.dtk_reader, unpacked.batch, x.shape[0], x.shape[1], step, dist_ctx, sp.pre_sharded, dev
+        )
+    else:
+        tk_batch = None
     if (
         res.aligner is not None
         and res.adapt is not None
@@ -650,6 +663,7 @@ def forward_backward_microbatches(
 
     has_mtp_loss = sp.mtp_depth > 0 and cur.mtp_weight > 0
     has_mtp_t = sp.mtp_depth > 0 and "t" in cur.mtp_last
+    has_dtk_t = res.dtk_reader is not None and "ce_t" in cur.dtk_last and "kl_t" in cur.dtk_last
     # the cross-entropy read apart from the objective when something else is in it: MTP heads, or a block's own
     # loss term (has_aux: a mixture of experts' balancing loss), so `loss` stays comparable with other runs
     ce_apart = has_mtp_loss or sp.has_aux
@@ -658,6 +672,16 @@ def forward_backward_microbatches(
         loss_all = res.distributed_mod.all_reduce_weighted_mean(loss_mean, aux.local_w, dist_ctx)
         ce_t = res.distributed_mod.all_reduce_mean(per_window.mean(), dist_ctx) if ce_apart else loss_all
         mtp_t = res.distributed_mod.all_reduce_mean(cur.mtp_last["t"], dist_ctx) if has_mtp_t else None
+        dtk_ce_t = (
+            res.distributed_mod.all_reduce_weighted_mean(cur.dtk_last["ce_t"], aux.local_w, dist_ctx)
+            if has_dtk_t
+            else None
+        )
+        dtk_kl_t = (
+            res.distributed_mod.all_reduce_weighted_mean(cur.dtk_last["kl_t"], aux.local_w, dist_ctx)
+            if has_dtk_t
+            else None
+        )
     elif is_dist:
         # Pack all per-step scalar reductions into ONE tiny all-reduce collective instead of 2-3 separate ones.
         scalars = [loss_mean.detach().float().reshape(1)]
@@ -665,6 +689,9 @@ def forward_backward_microbatches(
             scalars.append(per_window.mean().detach().float().reshape(1))
         if has_mtp_t:
             scalars.append(cur.mtp_last["t"].detach().float().reshape(1))
+        if has_dtk_t:
+            scalars.append(cur.dtk_last["ce_t"].detach().float().reshape(1))
+            scalars.append(cur.dtk_last["kl_t"].detach().float().reshape(1))
         reduced = res.distributed_mod.all_reduce_mean(torch.cat(scalars), dist_ctx)
         idx_r = 0
         loss_all = reduced[idx_r]
@@ -674,16 +701,31 @@ def forward_backward_microbatches(
             idx_r += 1
         else:
             ce_t = loss_all
-        mtp_t = reduced[idx_r] if has_mtp_t else None
+        if has_mtp_t:
+            mtp_t = reduced[idx_r]
+            idx_r += 1
+        else:
+            mtp_t = None
+        if has_dtk_t:
+            dtk_ce_t = reduced[idx_r]
+            dtk_kl_t = reduced[idx_r + 1]
+        else:
+            dtk_ce_t = None
+            dtk_kl_t = None
     else:
         loss_all = loss_mean
         ce_t = per_window.mean() if ce_apart else loss_all
         mtp_t = cur.mtp_last["t"] if has_mtp_t else None
+        dtk_ce_t = cur.dtk_last["ce_t"] if has_dtk_t else None
+        dtk_kl_t = cur.dtk_last["kl_t"] if has_dtk_t else None
     # Single packed GPU->CPU transfer per sync: finite check, scalars, and per-window CE arrive together
     # BEFORE optimizer/set_weights/EMA so those run asynchronously while CPU finishes bookkeeping.
     pack = [gnorm.detach().float().reshape(1), loss_all.detach().float().reshape(1), ce_t.detach().float().reshape(1)]
     if mtp_t is not None:
         pack.append(mtp_t.detach().float().reshape(1))
+    if dtk_ce_t is not None and dtk_kl_t is not None:
+        pack.append(dtk_ce_t.detach().float().reshape(1))
+        pack.append(dtk_kl_t.detach().float().reshape(1))
     pack.append(per_window.detach().float().reshape(-1))
     packed_t = torch.cat(pack)
     return BackwardResult(
@@ -698,6 +740,9 @@ def forward_backward_microbatches(
         mtp_t=mtp_t,
         packed_t=packed_t,
         has_mtp_t=has_mtp_t,
+        dtk_ce_t=dtk_ce_t,
+        dtk_kl_t=dtk_kl_t,
+        has_dtk_t=bool(dtk_ce_t is not None and dtk_kl_t is not None),
     )
 
 
@@ -715,6 +760,8 @@ def apply_optimizer_and_ema(
     cur = vctx.cursor
     drained: list[dict] = []
     mtp_v: float | None = None
+    dtk_ce_v: float | None = None
+    dtk_kl_v: float | None = None
     gnorm_v = 0.0
     loss_all_v = 0.0
     ce_v = 0.0
@@ -723,11 +770,15 @@ def apply_optimizer_and_ema(
         assert drain_pending_fn is not None
         drained, packed = drain_pending_fn(bwd.packed_t)  # pending steps + current step in one single transfer
         gnorm_v, loss_all_v, ce_v = packed[0], packed[1], packed[2]
+        idx_pk = 3
         if bwd.mtp_t is not None:
-            mtp_v = packed[3]
-            pw = packed[4:]
-        else:
-            pw = packed[3:]
+            mtp_v = packed[idx_pk]
+            idx_pk += 1
+        if bwd.dtk_ce_t is not None and bwd.dtk_kl_t is not None:
+            dtk_ce_v = packed[idx_pk]
+            dtk_kl_v = packed[idx_pk + 1]
+            idx_pk += 2
+        pw = packed[idx_pk:]
         if not (math.isfinite(gnorm_v) and math.isfinite(loss_all_v)):
             raise FloatingPointError(
                 f"loss {loss_all_v} and gradient norm {gnorm_v} are not both finite at step {cur.step + 1}: "
@@ -840,6 +891,8 @@ def apply_optimizer_and_ema(
         ce_v=ce_v,
         mtp_v=mtp_v,
         pw=pw,
+        dtk_ce_v=dtk_ce_v,
+        dtk_kl_v=dtk_kl_v,
     )
 
 
@@ -873,6 +926,7 @@ def record_step_telemetry(
             "t": bwd.packed_t,
             "n": int(bwd.packed_t.numel()),
             "has_mtp": bwd.mtp_t is not None,
+            "has_dtk": bwd.has_dtk_t,
             "books": unpacked.batch.book_index,
             "lr": sched.lr,
             "used": used,
@@ -902,7 +956,10 @@ def record_step_telemetry(
             if (sp.cw and sp.cw.get("alpha")) or sp.teach or sp.sc
             else opt_res.loss_all_v
         )
-    if res.dtk_reader is not None and cur.dtk_last:
+    if opt_res.dtk_ce_v is not None and opt_res.dtk_kl_v is not None:
+        loss_v = opt_res.dtk_ce_v
+        vals_dtk: tuple[float, float] | None = (opt_res.dtk_ce_v, opt_res.dtk_kl_v)
+    elif res.dtk_reader is not None and cur.dtk_last:
         ce_val = float(cur.dtk_last["ce_t"].item()) if "ce_t" in cur.dtk_last else float(cur.dtk_last["ce"])
         kl_val = float(cur.dtk_last["kl_t"].item()) if "kl_t" in cur.dtk_last else float(cur.dtk_last["kl"])
         loss_v = ce_val
@@ -994,13 +1051,17 @@ def record_step_telemetry(
     if vctx.is_main:
         if res.buf is not None:
             for p_ in opt_res.drained:  # the unread steps' rows, in order, before this step's
-                row = T.step_vals(
-                    p_["ce"] if (p_["mtp"] is not None or sp.has_aux) else p_["loss_all"],
-                    p_["lr"],
-                    dt,
-                    p_["used"],
-                    p_["tokens_seen"],
+                has_p_dtk = p_.get("dtk_ce") is not None and p_.get("dtk_kl") is not None
+                row_loss = (
+                    p_["dtk_ce"]
+                    if has_p_dtk
+                    else (p_["ce"] if (p_["mtp"] is not None or sp.has_aux) else p_["loss_all"])
                 )
+                row = T.step_vals(row_loss, p_["lr"], dt, p_["used"], p_["tokens_seen"])
+                if has_p_dtk:
+                    row["distill/ce"] = p_["dtk_ce"]
+                    row["distill/kl"] = p_["dtk_kl"]
+                    row["loss/total"] = p_["loss_all"]
                 if p_["mtp"] is not None:
                     row["mtp/loss"] = p_["mtp"]
                 if p_["mtp"] is not None or sp.has_aux:
@@ -1256,7 +1317,7 @@ def _train_body(
             muon_momentum=float(muon.momentum) if muon is not None else 0.95,
             muon_weight_decay=float(muon.weight_decay) if muon is not None else 0.01,
             muon_nesterov=bool(muon.nesterov) if muon is not None else True,
-            muon_ns_steps=int(muon.ns_steps) if muon is not None else 5,
+            muon_ns_steps=int(muon.ns_steps) if muon is not None else None,
             muon_rms_match=bool(muon.rms_match) if muon is not None else False,
             muon_decoupled_wd=bool(muon.decoupled_wd) if muon is not None else False,
             muon_ortho=exec_profile.muon_ortho,
@@ -1737,20 +1798,12 @@ def _train_body(
                 loss_mask=lmask,
                 kl_mode=dtk_kl_mode,
                 jsd_beta=dtk_jsd_beta,
+                z_loss=z,
+                checkpoint_chunks=True,
             )
-            # Store tensors (no per-microbatch .item() host sync); flushed once per step when logging.
+            # Store tensors (no per-microbatch .item() host sync); flushed via packed_t at sync steps.
             dtk_last["ce_t"] = ce_m.detach()
             dtk_last["kl_t"] = kl_m.detach()
-            if z > 0.0:
-                w_out_z = raw_model.output_weight()
-                fh_z = h.reshape(-1, h.shape[-1])
-                z_acc = zero
-                for zi in range(0, fh_z.shape[0], 4096):
-                    lc_z = F.linear(fh_z[zi : zi + 4096], w_out_z)
-                    if scale != 1.0:
-                        lc_z = lc_z * scale
-                    z_acc = z_acc + torch.logsumexp(lc_z.float(), dim=-1).pow(2).sum()
-                base = base + z * (z_acc / max(1, fh_z.shape[0]))
             if mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None:
                 ml = mtp_fn(h_width, y, loss_mask=lmask)
                 cursor.mtp_last["t"] = ml.detach()
@@ -1986,8 +2039,7 @@ def _train_body(
         )
     except ValueError:
         raise UnsupportedSpec(f"NOTHINGUP_SYNC_EVERY={os.environ.get('NOTHINGUP_SYNC_EVERY')!r}: a whole number of steps") from None
-    plain_step = not (sc or aligner is not None or (cw and cw.get("alpha")) or teacher is not None
-                      or dtk_reader is not None)  # fmt: skip
+    plain_step = not (sc or aligner is not None or (cw and cw.get("alpha")) or teacher is not None)
     sync_every = sync_asked if plain_step else 1
     if sync_asked > 1:
         log(f"the step's scalars are read from the GPU every {sync_every} steps (NOTHINGUP_SYNC_EVERY)" if sync_every > 1 else
@@ -2341,6 +2393,10 @@ def _train_body(
                     doc_eos_id=_bg_doc_eos,
                     micro_rows=seg_mr,
                     static_cu_seqlens_len=static_cu_seqlens_len if _bg_doc_eos is not None else None,
+                    topk_reader=dtk_reader,
+                    topk_dist_rank=dist_ctx.rank,
+                    topk_world_size=dist_ctx.world_size,
+                    topk_pre_sharded=pre_sharded,
                 )
             else:
                 yield from _cpu_segment(seg_start, seg_end)

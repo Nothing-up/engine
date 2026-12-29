@@ -262,9 +262,28 @@ class MHCSublayer(nn.Module):
         X: torch.Tensor,
         pre: torch.Tensor,
         *,
+        output_norm: nn.Module | None = None,
         _force_torch: bool = False,
     ) -> torch.Tensor:
-        """Weighted readout `(..., N, C) -> (..., C)` accumulated in FP32 and returned in `X.dtype`."""
+        """Weighted readout `(..., N, C) -> (..., C)` accumulated in FP32 and returned in `X.dtype`.
+
+        When `output_norm` is an RMSNorm-compatible module, fuses the trailing RMSNorm in a single
+        Triton kernel pass on CUDA (avoiding a full `(B, T, C)` HBM round-trip per sublayer).
+        """
+        if output_norm is not None:
+            if (
+                not _force_torch
+                and X.is_cuda
+                and _is_rmsnorm_compatible(output_norm)
+                and _mhc_kernel_enabled()
+                and triton_kernels.has_triton()
+                and int(X.shape[-1]) <= 4096
+            ):
+                return triton_kernels.triton_mhc_read_rmsnorm(
+                    X, pre, output_norm.weight, float(output_norm.eps)
+                )
+            h = self.read(X, pre, _force_torch=_force_torch)
+            return output_norm(h)
         if not _force_torch and X.is_cuda:
             mode = _mhc_kernel_mode()
             if mode == "fla_fused_hc":

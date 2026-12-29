@@ -78,12 +78,17 @@ def _topk_divergence_per_token(
     T_temp: float,
     kl_mode: str,
     jsd_beta: float,
+    *,
+    s_lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute exact non-negative per-token divergence (`forward`, `reverse`, or `jsd`)
     over the full-vocab `(K + 1)` distribution: top-K teacher support plus a tail-mass bucket
     representing `1 - sum_k p`. By Gibbs' inequality every mode is strictly `>= 0`."""
-    s_scaled = student_logits_f / T_temp
-    s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
+    s_scaled = student_logits_f if T_temp == 1.0 else (student_logits_f / T_temp)
+    if s_lse is None:
+        s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
+    elif s_lse.ndim < s_scaled.ndim:
+        s_lse = s_lse.unsqueeze(-1)
     s_raw_tk = torch.gather(s_scaled, dim=-1, index=topk_ids.long())
     s_topk_lp = s_raw_tk - s_lse
 
@@ -173,6 +178,12 @@ class TopKLogitReader:
             self.logprobs[start : start + length], dtype=np.float32
         )
 
+    def slice_compact(self, start: int, length: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return compact `(int32, float16)` top-K slices (2x lower PCIe & GPU HBM than `int64+fp32`)."""
+        return np.asarray(self.ids[start : start + length], dtype=np.int32), np.asarray(
+            self.logprobs[start : start + length], dtype=np.float16
+        )
+
 
 def topk_kl_loss(
     student_logits: torch.Tensor,
@@ -214,33 +225,80 @@ def chunked_topk_kl_ce_loss(
     temperature: float = 1.0,
     scale: float = 1.0,
     loss_mask: torch.Tensor | None = None,
-    chunk: int = 4096,
+    chunk: int | None = None,
     kl_mode: str = "forward",
     jsd_beta: float = 0.5,
+    z_loss: float = 0.0,
+    checkpoint_chunks: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-materialization chunked `(1 - alpha) * CE + alpha * TopK-KL` directly from hidden states.
+    """Zero-materialization chunked `(1 - alpha) * CE + alpha * TopK-KL + z_loss` directly from hidden states.
 
-    Never materializes `(B*T, V)` logits in VRAM. Returns `(total_loss, ce_mean, kl_mean)`.
+    Reuses the chunk's `F.linear` logits (and `s_lse` when `temperature == 1.0`) for `z_loss` with zero
+    second `lm_head` matmul, casts `(topk_ids, topk_logprobs)` chunk-by-chunk (keeping compact `int32+fp16`
+    on GPU), and optionally checkpoints each chunk (`use_reentrant=False`) so full `(B*T, V)` FP32 logits
+    are never retained across chunks. Returns `(total_loss, ce_mean, kl_mean)`.
     """
     mode, beta = _validate_kl_args(kl_mode, jsd_beta)
     B, T, C = hidden.shape
+    N = B * T
     K = topk_ids.shape[-1]
-    fh = hidden.reshape(B * T, C)
-    fy = y.reshape(B * T)
-    fi = topk_ids.reshape(B * T, K).long()
-    flp = topk_logprobs.reshape(B * T, K).float()
+    if chunk is None:
+        chunk = 2048 if hidden.is_cuda else 4096
+    chunk_sz = max(1, int(chunk))
+    fh = hidden.reshape(N, C)
+    fy = y.reshape(N)
+    fi = topk_ids.reshape(N, K)
+    flp = topk_logprobs.reshape(N, K)
     T_temp = float(temperature)
+    z_val = float(z_loss)
+    use_ckpt = bool(
+        checkpoint_chunks
+        and (hidden.requires_grad or weight.requires_grad)
+        and N > chunk_sz
+        and torch.is_grad_enabled()
+    )
 
-    ce_parts, kl_parts = [], []
-    for i in range(0, B * T, chunk):
-        lc = F.linear(fh[i : i + chunk], weight)
+    def _chunk_eval(h_c: torch.Tensor, w_c: torch.Tensor, y_c: torch.Tensor, i_c: torch.Tensor, lp_c: torch.Tensor):
+        lc = F.linear(h_c, w_c)
         if scale != 1.0:
             lc = lc * scale
         lc_f = lc.float()
-        ce_parts.append(F.cross_entropy(lc_f, fy[i : i + chunk], reduction="none", ignore_index=-100))
-        kl_parts.append(
-            _topk_divergence_per_token(lc_f, fi[i : i + chunk], flp[i : i + chunk], T_temp, mode, beta)
+        s_lse = torch.logsumexp(lc_f, dim=-1, keepdim=True) if (T_temp == 1.0 or z_val > 0.0) else None
+        ce_c = F.cross_entropy(lc_f, y_c, reduction="none", ignore_index=-100)
+        kl_c = _topk_divergence_per_token(
+            lc_f,
+            i_c.long(),
+            lp_c.float(),
+            T_temp,
+            mode,
+            beta,
+            s_lse=s_lse if T_temp == 1.0 else None,
         )
+        if z_val > 0.0:
+            assert s_lse is not None
+            return ce_c, kl_c, s_lse.squeeze(-1).pow(2)
+        return ce_c, kl_c
+
+    ce_parts, kl_parts = [], []
+    z_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
+    for i in range(0, N, chunk_sz):
+        h_c = fh[i : i + chunk_sz]
+        y_c = fy[i : i + chunk_sz]
+        i_c = fi[i : i + chunk_sz]
+        lp_c = flp[i : i + chunk_sz]
+        if use_ckpt:
+            res = torch.utils.checkpoint.checkpoint(
+                _chunk_eval, h_c, weight, y_c, i_c, lp_c, use_reentrant=False
+            )
+        else:
+            res = _chunk_eval(h_c, weight, y_c, i_c, lp_c)
+        if z_val > 0.0:
+            ce_c, kl_c, z_c = res  # type: ignore[misc]
+            z_sum = z_sum + z_c.sum()
+        else:
+            ce_c, kl_c = res  # type: ignore[misc]
+        ce_parts.append(ce_c)
+        kl_parts.append(kl_c)
 
     ce = torch.cat(ce_parts).reshape(B, T)
     kl = torch.cat(kl_parts).reshape(B, T)
@@ -252,7 +310,10 @@ def chunked_topk_kl_ce_loss(
     denom = torch.clamp(m.sum(), min=1.0)
     ce_m = (ce * m).sum() / denom
     kl_m = (kl * m).sum() / denom
-    return (1.0 - alpha) * ce_m + alpha * kl_m, ce_m.detach(), kl_m.detach()
+    total = (1.0 - alpha) * ce_m + alpha * kl_m
+    if z_val > 0.0:
+        total = total + z_val * (z_sum / max(1, N))
+    return total, ce_m.detach(), kl_m.detach()
 
 
 def gkd_step_torch(
@@ -414,14 +475,16 @@ def pack_megashard_topk_hf(
     ms_dir: Path,
     out_dir: Path,
     *,
-    top_k: int = 64,
+    top_k: int = 32,
     context: int = 2048,
-    batch_size: int = 2,
-    teacher_name: str = "allenai/Olmo-3-1125-32B",
+    batch_size: int = 8,
+    teacher_name: str = "allenai/Olmo-3-1025-7B",
     persona_name: str = "base",
     persona_prompt: str | None = None,
     max_tokens: int | None = None,
     device: torch.device | None = None,
+    dtype: str = "bf16",
+    use_compile: bool = False,
     log=print,
 ) -> Path:
     """Streaming disk-backed top-K precomputer for HF CausalLM teachers (incl. Channel A persona prefixing).
@@ -429,7 +492,8 @@ def pack_megashard_topk_hf(
     Writes directly into `np.memmap(..., mode="w+")` (`topk_ids.bin` + `topk_logprobs.bin`) chunk-by-chunk
     so multi-billion-token packs never blow host RAM. When `persona_prompt` is given, prepends encoded prefix
     tokens to every context window, runs the teacher forward, **strips prefix logits**, and stores `(N, K)`
-    top-K distributions aligned 1:1 with the neutral megashard token offsets.
+    top-K distributions aligned 1:1 with the neutral megashard token offsets. Uses batched `log_softmax + topk`
+    with a single `.cpu().numpy()` copy per batch to eliminate per-row host syncs.
     """
     ms_dir = Path(ms_dir)
     out_dir = Path(out_dir)
@@ -474,6 +538,18 @@ def pack_megashard_topk_hf(
         except StopIteration:
             dev = torch.device("cpu")
     teacher.eval()
+    fwd_teacher = (
+        torch.compile(teacher)
+        if (use_compile and isinstance(teacher, torch.nn.Module) and dev.type == "cuda" and hasattr(torch, "compile"))
+        else teacher
+    )
+    dt_norm = str(dtype or "bf16").strip().lower()
+    ac_dtype: torch.dtype | None = None
+    if dev.type == "cuda":
+        if dt_norm in ("bf16", "bfloat16"):
+            ac_dtype = torch.bfloat16
+        elif dt_norm in ("fp16", "float16"):
+            ac_dtype = torch.float16
 
     teacher_vocab: int | None = None
     cfg_vocab = getattr(getattr(teacher, "config", None), "vocab_size", None)
@@ -488,7 +564,8 @@ def pack_megashard_topk_hf(
     for i in range(0, len(chunk_starts), bs):
         starts = chunk_starts[i : i + bs]
         lens = [min(ctx, total_tokens - s) for s in starts]
-        max_len = pref_len + max(lens)
+        max_body_len = max(lens)
+        max_len = pref_len + max_body_len
         inp = torch.full((len(starts), max_len), pad_id, dtype=torch.long, device=dev)
         attn_mask = torch.zeros((len(starts), max_len), dtype=torch.long, device=dev)
         for r, (s, ln) in enumerate(zip(starts, lens, strict=True)):
@@ -498,10 +575,17 @@ def pack_megashard_topk_hf(
             inp[r, pref_len : pref_len + ln] = torch.from_numpy(win).to(dev)
             attn_mask[r, : pref_len + ln] = 1
 
-        try:
-            raw_out = teacher(input_ids=inp, attention_mask=attn_mask)
-        except TypeError:
-            raw_out = teacher(inp)
+        if ac_dtype is not None:
+            with torch.autocast(device_type=dev.type, dtype=ac_dtype):
+                try:
+                    raw_out = fwd_teacher(input_ids=inp, attention_mask=attn_mask)
+                except TypeError:
+                    raw_out = fwd_teacher(inp)
+        else:
+            try:
+                raw_out = fwd_teacher(input_ids=inp, attention_mask=attn_mask)
+            except TypeError:
+                raw_out = fwd_teacher(inp)
         logits = _extract_hf_logits(raw_out)
 
         if teacher_vocab is None:
@@ -512,18 +596,22 @@ def pack_megashard_topk_hf(
             logits = logits[..., :student_vocab]
 
         k_eff = min(k, int(logits.shape[-1]))
+        # Strip prefix positions and upcast ONLY the active body slice to fp32 (single batched topk + 1 host copy)
+        body_logits = logits[:, pref_len : pref_len + max_body_len, :].float()
+        lp_b = F.log_softmax(body_logits, dim=-1)
+        vals_b, idx_b = torch.topk(lp_b, k=k_eff, dim=-1)
+        if k_eff < k:
+            pad_vals = torch.full(
+                (len(starts), max_body_len, k - k_eff), -27.6, dtype=vals_b.dtype, device=vals_b.device
+            )
+            pad_idx = torch.zeros((len(starts), max_body_len, k - k_eff), dtype=idx_b.dtype, device=idx_b.device)
+            vals_b = torch.cat([vals_b, pad_vals], dim=-1)
+            idx_b = torch.cat([idx_b, pad_idx], dim=-1)
+        idx_np = idx_b.cpu().numpy().astype(id_dtype, copy=False)
+        vals_np = vals_b.cpu().numpy().astype(np.float16, copy=False)
         for r, (s, ln) in enumerate(zip(starts, lens, strict=True)):
-            # Strip prefix positions and upcast only the active row to fp32 (saves 2-4x peak VRAM on 100K vocab)
-            row_logits = logits[r, pref_len : pref_len + ln, :].float()
-            lp = F.log_softmax(row_logits, dim=-1)
-            vals, idx = torch.topk(lp, k=k_eff, dim=-1)
-            if k_eff < k:
-                pad_vals = torch.full((ln, k - k_eff), -27.6, dtype=vals.dtype, device=vals.device)
-                pad_idx = torch.zeros((ln, k - k_eff), dtype=idx.dtype, device=idx.device)
-                vals = torch.cat([vals, pad_vals], dim=-1)
-                idx = torch.cat([idx, pad_idx], dim=-1)
-            out_ids[s : s + ln] = idx.cpu().numpy().astype(id_dtype)
-            out_lp[s : s + ln] = vals.cpu().numpy().astype(np.float16)
+            out_ids[s : s + ln] = idx_np[r, :ln]
+            out_lp[s : s + ln] = vals_np[r, :ln]
 
     out_ids.flush()
     out_lp.flush()
@@ -538,6 +626,7 @@ def pack_megashard_topk_hf(
         "k": int(k),
         "id_dtype": "uint16" if id_dtype == np.uint16 else "uint32",
         "context": ctx,
+        "dtype": dt_norm,
         "source_megashard": str(ms_dir),
     }
     (out_dir / "topk_manifest.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")

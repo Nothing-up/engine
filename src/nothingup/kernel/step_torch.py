@@ -895,13 +895,18 @@ class Muon:
     The learning rate follows the voyage's schedule scaled by muon.lr / optim.lr, as the MLX lane scales it."""
 
     def __init__(self, lr: float, momentum: float = 0.95, weight_decay: float = 0.01,
-                 nesterov: bool = True, ns_steps: int = 5, *, decoupled_wd: bool = False,
+                 nesterov: bool = True, ns_steps: int | None = None, *, decoupled_wd: bool = False,
                  rms_match: bool = False, ortho_method: str = "ns5", use_sym_xxt: bool = True):
+        self.ortho_method = str(ortho_method or "ns5").strip().lower()
+        resolved_ns = (
+            int(ns_steps)
+            if ns_steps is not None
+            else (4 if self.ortho_method == "polar_express" else 5)
+        )
         self.learning_rate, self.momentum, self.weight_decay, self.nesterov, self.ns_steps = (
-            lr, momentum, weight_decay, nesterov, ns_steps)
+            lr, momentum, weight_decay, nesterov, resolved_ns)
         self.decoupled_wd = bool(decoupled_wd)
         self.rms_match = bool(rms_match)
-        self.ortho_method = str(ortho_method or "ns5").strip().lower()
         self.use_sym_xxt = bool(use_sym_xxt)
         self.v: dict[str, torch.Tensor] = {}
         self.step = 0
@@ -1036,7 +1041,7 @@ class Muon:
         by_shape: dict[tuple[int, int, int], list[tuple[str, torch.Tensor]]] = {}
         for k in keys:
             p = master[k]
-            splits = 3 if (k.endswith(".delta.qkv.weight") and p.shape[0] % 3 == 0) else 1
+            splits = 3 if (k.endswith((".delta.qkv.weight", ".gdn2.qkv.weight")) and p.shape[0] % 3 == 0) else 1
             by_shape.setdefault((p.shape[0] // splits, p.shape[1], splits), []).append((k, u_map[k]))
         for (rows, cols, splits), items in by_shape.items():
             if splits > 1:
@@ -1566,9 +1571,10 @@ def topk_batch_slice(reader, batch_obj, bsz: int, seq_len: int, cur_step: int, d
         raise ValueError(
             "topk_batch_slice requires batch_obj.token_starts with global token offsets aligned to the teacher pack"
         )
-    ids_np = np.empty((bsz, seq_len, K), dtype=np.int64)
-    lp_np = np.empty((bsz, seq_len, K), dtype=np.float32)
+    ids_np = np.empty((bsz, seq_len, K), dtype=np.int32)
+    lp_np = np.empty((bsz, seq_len, K), dtype=np.float16)
     row_off = (dist_ctx.rank * bsz) if (dist_ctx.is_distributed and not packed) else 0
+    compact_fn = getattr(reader, "slice_compact", None)
     for r in range(bsz):
         src_r = r if packed else (row_off + r)
         if src_r >= len(starts):
@@ -1580,12 +1586,17 @@ def topk_batch_slice(reader, batch_obj, bsz: int, seq_len: int, cur_step: int, d
             raise ValueError(
                 f"topk_batch_slice offset out of range: start={s}, seq_len={seq_len}, available={n_avail}"
             )
-        i_r, lp_r = reader.slice(s, seq_len)
+        if compact_fn is not None:
+            i_r, lp_r = compact_fn(s, seq_len)
+        else:
+            i_r_raw, lp_r_raw = reader.slice(s, seq_len)
+            i_r = np.asarray(i_r_raw, dtype=np.int32)
+            lp_r = np.asarray(lp_r_raw, dtype=np.float16)
         ids_np[r] = i_r
         lp_np[r] = lp_r
     return (
-        torch.as_tensor(ids_np, dtype=torch.long, device=dev),
-        torch.as_tensor(lp_np, dtype=torch.float32, device=dev),
+        torch.as_tensor(ids_np, dtype=torch.int32, device=dev),
+        torch.as_tensor(lp_np, dtype=torch.float16, device=dev),
     )
 
 
@@ -1637,10 +1648,16 @@ def make_muon(
 
             prof = execution.get_active_profile()
             resolved_ortho = getattr(prof, "muon_ortho", "ns5") if prof is not None else "ns5"
+    ns_steps = (
+        int(mo["ns_steps"])
+        if mo.get("ns_steps") is not None
+        else (4 if resolved_ortho == "polar_express" else 5)
+    )
     muon = Muon(
         float(mo["lr"]),
         float(mo["momentum"]),
         float(mo["weight_decay"]),
+        ns_steps=ns_steps,
         decoupled_wd=bool(mo["decoupled_wd"]),
         rms_match=bool(mo["rms_match"]),
         ortho_method=resolved_ortho,
@@ -1713,8 +1730,18 @@ def drain_pending_steps(
         vals_p = flat[at : at + n]
         at += n
         p["gnorm"], p["loss_all"], p["ce"] = vals_p[0], vals_p[1], vals_p[2]
-        p["mtp"] = vals_p[3] if p["has_mtp"] else None
-        pw_p = vals_p[4:] if p["has_mtp"] else vals_p[3:]
+        idx_p = 3
+        p["mtp"] = vals_p[idx_p] if p["has_mtp"] else None
+        if p["has_mtp"]:
+            idx_p += 1
+        if p.get("has_dtk"):
+            p["dtk_ce"] = vals_p[idx_p]
+            p["dtk_kl"] = vals_p[idx_p + 1]
+            idx_p += 2
+        else:
+            p["dtk_ce"] = None
+            p["dtk_kl"] = None
+        pw_p = vals_p[idx_p:]
         if not (math.isfinite(p["gnorm"]) and math.isfinite(p["loss_all"])):
             raise FloatingPointError(
                 f"loss {p['loss_all']} and gradient norm {p['gnorm']} are not both finite at step {p['step']}: found "

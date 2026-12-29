@@ -471,7 +471,7 @@ class Zero1ShardedOptimizer:
         muon_momentum: float = 0.95,
         muon_weight_decay: float = 0.01,
         muon_nesterov: bool = True,
-        muon_ns_steps: int = 5,
+        muon_ns_steps: int | None = None,
         muon_rms_match: bool = False,
         muon_decoupled_wd: bool = False,
         comm_dtype: torch.dtype | None = None,
@@ -492,11 +492,15 @@ class Zero1ShardedOptimizer:
         self.muon_momentum = float(muon_momentum)
         self.muon_weight_decay = float(muon_weight_decay)
         self.muon_nesterov = bool(muon_nesterov)
-        self.muon_ns_steps = int(muon_ns_steps)
+        self.muon_ortho = str(muon_ortho or "ns5").strip().lower()
+        self.muon_ns_steps = (
+            int(muon_ns_steps)
+            if muon_ns_steps is not None
+            else (4 if self.muon_ortho == "polar_express" else 5)
+        )
         self.muon_rms_match = bool(muon_rms_match)
         self.muon_decoupled_wd = bool(muon_decoupled_wd)
         self.comm_dtype = comm_dtype
-        self.muon_ortho = str(muon_ortho or "ns5").strip().lower()
         self.fused_optimizer = str(fused_optimizer or "auto").strip().lower()
         self.step_count = 0
         self.muon_step_count = 0
@@ -1016,7 +1020,7 @@ class Zero1ShardedOptimizer:
                     g = g + mwd * p
                 v.mul_(mu).add_(g, alpha=1.0 - mu)
                 u = (g + mu * v) if self.muon_nesterov else v
-                splits = 3 if (k.endswith(".delta.qkv.weight") and p.shape[0] % 3 == 0) else 1
+                splits = 3 if (k.endswith((".delta.qkv.weight", ".gdn2.qkv.weight")) and p.shape[0] % 3 == 0) else 1
                 by_shape.setdefault((p.shape[0] // splits, p.shape[1], splits), []).append((k, u))
             for (rows, cols, splits), items in by_shape.items():
                 if splits > 1:

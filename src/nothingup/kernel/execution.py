@@ -636,8 +636,14 @@ def resolve_execution_profile(
     else:
         ema_device = "cpu" if total_params >= EMA_AUTO_CPU_PARAMS else "gpu"
 
-    # 6. Defer generative evals
-    defer_generative_evals = bool(ex.get("defer_generative_evals", True)) if "execution" in spec else False
+    # 6. Defer generative evals (smart default on CUDA or explicit execution block; CPU stays False for tests)
+    env_defer_gen = _env_bool("NOTHINGUP_DEFER_GEN_EVALS")
+    if env_defer_gen is not None:
+        defer_generative_evals = env_defer_gen
+    elif "defer_generative_evals" in ex and ex["defer_generative_evals"] is not None:
+        defer_generative_evals = bool(ex["defer_generative_evals"])
+    else:
+        defer_generative_evals = bool(has_exec or on_cuda)
 
     # 7. Tensor Core alignment
     align_raw = ex.get("tensor_core_align")
@@ -665,13 +671,18 @@ def resolve_execution_profile(
     )
 
     _muon_modes = ("ns5", "polar_express")
+    default_muon_ortho: Literal["ns5", "polar_express"] = "polar_express" if on_cuda else "ns5"
     muon_ortho: Literal["ns5", "polar_express"] = (
         _env_choice("NOTHINGUP_MUON_ORTHO", _muon_modes)  # type: ignore[assignment]
-        or (ex["muon_ortho"] if ex.get("muon_ortho") in _muon_modes else "ns5")
+        or (ex["muon_ortho"] if ex.get("muon_ortho") in _muon_modes else default_muon_ortho)
     )
 
     env_fproj = _env_bool("NOTHINGUP_FUSED_PROJ")
-    fused_projections = env_fproj if env_fproj is not None else bool(ex.get("fused_projections", False))
+    fused_projections = (
+        env_fproj
+        if env_fproj is not None
+        else (bool(ex["fused_projections"]) if ("fused_projections" in ex and ex["fused_projections"] is not None) else bool(on_cuda))
+    )
 
     _gb_modes = ("auto", "flat", "dict")
     grad_buffer: Literal["auto", "flat", "dict"] = (

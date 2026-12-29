@@ -942,6 +942,10 @@ class PrefetchedLoader:
         micro_rows: int | None = None,
         ignore_index: int = -100,
         static_cu_seqlens_len: int | None = None,
+        topk_reader=None,
+        topk_dist_rank: int = 0,
+        topk_world_size: int = 1,
+        topk_pre_sharded: bool = True,
     ):
         self.stream = stream
         self.start_step = int(start_step)
@@ -956,6 +960,10 @@ class PrefetchedLoader:
         self.static_cu_seqlens_len = (
             int(static_cu_seqlens_len) if static_cu_seqlens_len is not None and int(static_cu_seqlens_len) > 0 else None
         )
+        self.topk_reader = topk_reader
+        self.topk_dist_rank = int(topk_dist_rank)
+        self.topk_world_size = max(1, int(topk_world_size))
+        self.topk_pre_sharded = bool(topk_pre_sharded)
 
     def __iter__(self):
         import torch
@@ -1049,6 +1057,48 @@ class PrefetchedLoader:
             cu_t, max_len, doc_t, pos_t = dm
             return (_to_dev(cu_t), max_len, _to_dev(doc_t), _to_dev(pos_t))
 
+        def _stage_topk(batch_obj, bsz_full: int, seq_len: int, slot_idx: int):
+            reader = self.topk_reader
+            if reader is None:
+                return None
+            starts = getattr(batch_obj, "token_starts", None)
+            if starts is None:
+                raise ValueError(
+                    "PrefetchedLoader(topk_reader=...) requires batch.token_starts aligned to the teacher pack"
+                )
+            K = int(reader.k)
+            n_avail = int(reader.n)
+            local_bsz = bsz_full if (self.topk_pre_sharded or self.topk_world_size <= 1) else (bsz_full // self.topk_world_size)
+            row_off = (self.topk_dist_rank * local_bsz) if (self.topk_world_size > 1 and not self.topk_pre_sharded) else 0
+            ids_np = np.empty((local_bsz, seq_len, K), dtype=np.int32)
+            lp_np = np.empty((local_bsz, seq_len, K), dtype=np.float16)
+            compact_fn = getattr(reader, "slice_compact", None)
+            for r in range(local_bsz):
+                src_r = r if self.topk_pre_sharded else (row_off + r)
+                if src_r >= len(starts):
+                    raise ValueError(
+                        f"PrefetchedLoader topk missing token_starts entry for row {src_r} (len={len(starts)})"
+                    )
+                s = int(starts[src_r])
+                if s < 0 or s + seq_len > n_avail:
+                    raise ValueError(
+                        f"PrefetchedLoader topk offset out of range: start={s}, seq_len={seq_len}, available={n_avail}"
+                    )
+                if compact_fn is not None:
+                    i_r, lp_r = compact_fn(s, seq_len)
+                else:
+                    i_r_raw, lp_r_raw = reader.slice(s, seq_len)
+                    i_r = np.asarray(i_r_raw, dtype=np.int32)
+                    lp_r = np.asarray(lp_r_raw, dtype=np.float16)
+                ids_np[r] = i_r
+                lp_np[r] = lp_r
+            return (_stage("tk_ids", ids_np, slot_idx), _stage("tk_lp", lp_np, slot_idx))
+
+        def _tk_to_dev(tk):
+            if tk is None:
+                return None
+            return (_to_dev(tk[0]), _to_dev(tk[1]))
+
         def worker():
             try:
                 # a thread starts on GPU 0: pin it to its own rank's card. A one-GPU run's device is plain "cuda", which
@@ -1068,6 +1118,7 @@ class PrefetchedLoader:
                             slot_events[cur_slot] = None
                     arr = np.asarray(batch.tokens, dtype=np.int64)
                     dm = _doc_pack(arr[:, :-1], cur_slot)
+                    tk = _stage_topk(batch, arr.shape[0], arr.shape[1] - 1, cur_slot)
                     if self.loss_mask_fn is not None:
                         x_np = arr[:, :-1]
                         y_np = arr[:, 1:]
@@ -1079,16 +1130,16 @@ class PrefetchedLoader:
                         valid_count = int((m_np > 0).sum())
                         xt = _stage("x", x_np, cur_slot)
                         yt = _stage("y", y_masked_np, cur_slot)
-                        q.put((batch, cur_slot, (xt, yt, valid_count, dm), None))
+                        q.put((batch, cur_slot, (xt, yt, valid_count, dm, tk), None))
                     elif self.lmask_fn is not None:
                         m_np = np.asarray(self.lmask_fn(arr), dtype=np.float32)
                         valid_count = float(m_np.sum())
                         t = _stage("tokens", arr, cur_slot)
                         mt = _stage("lmask", m_np, cur_slot)
-                        q.put((batch, cur_slot, (t, mt, valid_count, dm), None))
+                        q.put((batch, cur_slot, (t, mt, valid_count, dm, tk), None))
                     else:
                         t = _stage("tokens", arr, cur_slot)
-                        q.put((batch, cur_slot, (t, dm), None))
+                        q.put((batch, cur_slot, (t, dm, tk), None))
             except BaseException as exc:
                 q.put((None, -1, None, exc))
             finally:
@@ -1105,38 +1156,32 @@ class PrefetchedLoader:
                 if err is not None:
                     raise err
                 if self.loss_mask_fn is not None:
-                    xt, yt, valid_count, dm = payload
-                    xd, yd, dmd = _to_dev(xt), _to_dev(yt), _doc_to_dev(dm)
+                    xt, yt, valid_count, dm, tk = payload
+                    xd, yd, dmd, tkd = _to_dev(xt), _to_dev(yt), _doc_to_dev(dm), _tk_to_dev(tk)
                     if is_cuda:
                         ev = torch.cuda.Event()
                         ev.record(torch.cuda.current_stream(self.device))
                         slot_events[cur_slot] = ev
-                    if dmd is not None:
-                        yield batch, xd, yd, valid_count, dmd
-                    else:
-                        yield batch, xd, yd, valid_count
+                    out = (batch, xd, yd, valid_count) + ((dmd,) if dmd is not None else ()) + ((tkd,) if tkd is not None else ())
+                    yield out
                 elif self.lmask_fn is not None:
-                    tensor, mt, valid_count, dm = payload
-                    td, md, dmd = _to_dev(tensor), _to_dev(mt), _doc_to_dev(dm)
+                    tensor, mt, valid_count, dm, tk = payload
+                    td, md, dmd, tkd = _to_dev(tensor), _to_dev(mt), _doc_to_dev(dm), _tk_to_dev(tk)
                     if is_cuda:
                         ev = torch.cuda.Event()
                         ev.record(torch.cuda.current_stream(self.device))
                         slot_events[cur_slot] = ev
-                    if dmd is not None:
-                        yield batch, td, md, valid_count, dmd
-                    else:
-                        yield batch, td, md, valid_count
+                    out = (batch, td, md, valid_count) + ((dmd,) if dmd is not None else ()) + ((tkd,) if tkd is not None else ())
+                    yield out
                 else:
-                    tensor, dm = payload
-                    td, dmd = _to_dev(tensor), _doc_to_dev(dm)
+                    tensor, dm, tk = payload
+                    td, dmd, tkd = _to_dev(tensor), _doc_to_dev(dm), _tk_to_dev(tk)
                     if is_cuda:
                         ev = torch.cuda.Event()
                         ev.record(torch.cuda.current_stream(self.device))
                         slot_events[cur_slot] = ev
-                    if dmd is not None:
-                        yield batch, td, dmd
-                    else:
-                        yield batch, td
+                    out = (batch, td) + ((dmd,) if dmd is not None else ()) + ((tkd,) if tkd is not None else ())
+                    yield out
         finally:
             stop.set()
             while not q.empty():

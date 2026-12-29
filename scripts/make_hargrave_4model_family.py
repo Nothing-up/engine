@@ -6,8 +6,9 @@ Emits validated JSON RunSpecs on AI2's Apache-2.0 `dolma2` (`100,352`) vocabular
     `olmo3-32b-base`, `olmo3-50-50-blend`) on the winning 333M `embed_dim=512` factorised hull.
   - `--mode family`: 4-model shared-trunk Hargrave lineup (`base`, `skeptic`, `explorer`, `steward`)
     at `--scale 333m` (`embed_dim=512`, `20L x 1024w`) OR `--scale 1b` (full tied `embed_dim`,
-    `24L x 1792w`): `80%` shared WSD trunk (`hargrave-base-trunk`) + `20%` 4-way late branch
-    with Channel A `Olmo-3.1-32B-Instruct` shadow-logit distillation + Channel B same-init control!
+    `24L x 1536w`): `90%` shared WSD trunk (`hargrave-base-trunk`, pure CE + 2-stage MTP by default,
+    or `--trunk-distill` opt-in) + `10%` 4-way late branch with Channel A `OLMo-3-7B-Instruct`
+    (or optional `Olmo-3.1-32B-Instruct`) top-32 shadow-logit distillation + Channel B same-init control!
 
 Does NOT modify any Round 1 `333M` `32K` bake-off specs.
 
@@ -57,6 +58,23 @@ HULL_TO_ARM: dict[str, str] = {
     "kda-attnres": "arm1-kda-attnres",
     "mhc-kda": "arm2-mhc-kda",
     "gdn2-lookouts": "arm6-gdn2-lookouts",
+    "mhc-gdn2": "mhc-gdn2",
+    "mhc-kda-gdn2": "mhc-kda-gdn2",
+}
+
+TEACHER_MODES: dict[str, dict[str, str]] = {
+    "olmo3-7b": {
+        "trunk_teacher": "allenai/Olmo-3-1025-7B",
+        "trunk_prefix": "az://thorp-shards/topk/dolma2-olmo3-7b-base",
+        "persona_teacher": "allenai/Olmo-3-7B-Instruct",
+        "persona_prefix": "az://thorp-shards/topk/dolma2-olmo3-7b-instruct",
+    },
+    "olmo3-7b-32b-persona": {
+        "trunk_teacher": "allenai/Olmo-3-1025-7B",
+        "trunk_prefix": "az://thorp-shards/topk/dolma2-olmo3-7b-base",
+        "persona_teacher": "allenai/Olmo-3.1-32B-Instruct",
+        "persona_prefix": "az://thorp-shards/topk/dolma2-olmo31-32b-instruct",
+    },
 }
 
 PILOT_TEACHERS: dict[str, dict[str, Any]] = {
@@ -65,16 +83,16 @@ PILOT_TEACHERS: dict[str, dict[str, Any]] = {
         "distill_topk": None,
     },
     "olmo3-7b-base": {
-        "note": "Top-64 logit distillation from Apache-2.0 allenai/Olmo-3-1025-7B.",
-        "path": "az://thorp-shards/topk/dolma2-olmo3-7b-base-k64",
+        "note": "Top-{k} logit distillation from Apache-2.0 allenai/Olmo-3-1025-7B.",
+        "slug": "dolma2-olmo3-7b-base",
     },
     "olmo3-32b-base": {
-        "note": "Top-64 logit distillation from Apache-2.0 allenai/Olmo-3-1125-32B.",
-        "path": "az://thorp-shards/topk/dolma2-olmo3-32b-base-k64",
+        "note": "Top-{k} logit distillation from Apache-2.0 allenai/Olmo-3-1125-32B.",
+        "slug": "dolma2-olmo3-32b-base",
     },
     "olmo3-50-50-blend": {
-        "note": "Top-64 probability-space 50/50 blend of Olmo-3-1025-7B + Olmo-3-1125-32B.",
-        "path": "az://thorp-shards/topk/dolma2-olmo3-50-50-blend-k64",
+        "note": "Top-{k} probability-space 50/50 blend of Olmo-3-1025-7B + Olmo-3-1125-32B.",
+        "slug": "dolma2-olmo3-50-50-blend",
     },
 }
 
@@ -89,23 +107,89 @@ def _dolma2_tokeniser_block() -> dict[str, Any]:
     }
 
 
+def _optimized_execution_block(*, tensor_core_align: int = 128) -> dict[str, Any]:
+    blk = _bakeoff._execution_block(tensor_core_align=tensor_core_align)
+    blk.update(
+        {
+            "fused_projections": True,
+            "muon_ortho": "polar_express",
+            "selective_ckpt": "cheap_ops",
+            "defer_generative_evals": True,
+            "compile_mode": "max-autotune-no-cudagraphs",
+            "cuda_graphs": "auto",
+            "sync_every": 16,
+            "tensor_core_align": int(tensor_core_align),
+        }
+    )
+    return blk
+
+
+def _flagship_mhc_base_333m(hull: str) -> dict[str, Any]:
+    base_models = _bakeoff.hargrave_333m_models()
+    gdn2_base = copy.deepcopy(base_models["arm6-gdn2-lookouts"])
+    gdn2_layer = {
+        "mixer": "gdn2",
+        "deltanet": {"heads": 8, "head_dim": 128, "d_conv": 4},
+        "feed_forward": "swiglu",
+    }
+    kda_layer = {
+        "mixer": "kda",
+        "deltanet": {"heads": 8, "head_dim": 128, "d_conv": 4, "allow_neg_eigval": True},
+        "feed_forward": "swiglu",
+    }
+    nope_attn = {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "swiglu",
+    }
+    gdn2_base["embed_dim"] = 512
+    gdn2_base["mhc"] = {"streams": 4, "sinkhorn_iters": 20}
+    if hull == "mhc-gdn2":
+        # 20L x 1024w, mHC(4,20), 16x GDN-2 + 4x NoPE, embed_dim=512, ffn_ratio=2.125 (2176, 128-aligned)
+        gdn2_base["ffn_ratio"] = 2.125
+        gdn2_base["layout"] = [
+            copy.deepcopy(nope_attn) if (i % 5 == 4) else copy.deepcopy(gdn2_layer)
+            for i in range(20)
+        ]
+        return gdn2_base
+    if hull == "mhc-kda-gdn2":
+        # Alternating 8x KDA + 8x GDN-2 + 4x NoPE, mHC(4,20), embed_dim=512, ffn_ratio=2.375 (2432, 128-aligned)
+        gdn2_base["ffn_ratio"] = 2.375
+        layout: list[dict[str, Any]] = []
+        lin_i = 0
+        for i in range(20):
+            if i % 5 == 4:
+                layout.append(copy.deepcopy(nope_attn))
+            else:
+                layout.append(copy.deepcopy(kda_layer if (lin_i % 2 == 0) else gdn2_layer))
+                lin_i += 1
+        gdn2_base["layout"] = layout
+        return gdn2_base
+    raise KeyError(f"unsupported flagship hull {hull!r}")
+
+
 def _build_model_cfg(hull: str, scale: str) -> dict[str, Any]:
     if hull not in HULL_TO_ARM:
         raise KeyError(f"unknown hull {hull!r}; known: {sorted(HULL_TO_ARM)}")
-    arm_key = HULL_TO_ARM[hull]
-    base_333m = copy.deepcopy(_bakeoff.hargrave_333m_models()[arm_key])
-
-    if scale == "333m":
-        # 128-aligned factorised embedding table (512-dim -> ~51.9M vs 33.6M at 32K) + trimmed FFN (-256/-384
-        # channels, exact 128-multiple) so every dolma2-100352 333M hull stays right around ~326M-335M deployed.
-        base_333m["embed_dim"] = 512
-        base_ffn = float(base_333m.get("ffn_ratio", 3.0))
-        trim = 0.25 if round(base_ffn * 1024) >= 2560 else 0.125
-        base_333m["ffn_ratio"] = round(base_ffn - trim, 4)
-        return base_333m
+    if hull in ("mhc-gdn2", "mhc-kda-gdn2"):
+        base_333m = _flagship_mhc_base_333m(hull)
+        if scale == "333m":
+            return base_333m
+    else:
+        arm_key = HULL_TO_ARM[hull]
+        base_333m = copy.deepcopy(_bakeoff.hargrave_333m_models()[arm_key])
+        if scale == "333m":
+            # 128-aligned factorised embedding table (512-dim -> ~51.9M vs 33.6M at 32K) + trimmed FFN (-256/-384
+            # channels, exact 128-multiple) so every dolma2-100352 333M hull stays right around ~326M-335M deployed.
+            base_333m["embed_dim"] = 512
+            base_ffn = float(base_333m.get("ffn_ratio", 3.0))
+            trim = 0.25 if round(base_ffn * 1024) >= 2560 else 0.125
+            base_333m["ffn_ratio"] = round(base_ffn - trim, 4)
+            return base_333m
 
     if scale == "1b":
-        # Strictly Sub-1B (<= 1,000M deployed across all 4 hulls!) with full tied embeddings at width=1536
+        # Strictly Sub-1B (<= 1,000M deployed across all hulls!) with full tied embeddings at width=1536
         # (12 heads x 128 head_dim, ffn_ratio=2.5 -> 3840, exact 128-multiple TensorCore alignment).
         model_1b = copy.deepcopy(base_333m)
         model_1b.pop("embed_dim", None)
@@ -115,20 +199,31 @@ def _build_model_cfg(hull: str, scale: str) -> dict[str, Any]:
         model_1b["heads"] = 12
         model_1b["kv_heads"] = 2
         model_1b["head_dim"] = 128
-        model_1b["ffn_ratio"] = 2.5  # 1536 * 2.5 = 3840 (exact 128-multiple)
+        model_1b["ffn_ratio"] = 2.5 if hull not in ("mhc-gdn2", "mhc-kda-gdn2") else 2.25
         if "attn_res" in model_1b:
             model_1b["attn_res"] = {"block": 4}  # 24 / 4 = 6 exact blocks
-        # Adapt 4:1 layout from 20L -> 24L (keep same linear/attention mixer species)
-        lin_template = copy.deepcopy(base_333m["layout"][0])
-        attn_template = copy.deepcopy(base_333m["layout"][4])
-        for tmpl in (lin_template, attn_template):
+        # Adapt 4:1 layout from 20L -> 24L (preserving alternating KDA/GDN-2 when present)
+        lin_templates = [
+            copy.deepcopy(e) for e in base_333m["layout"] if e.get("mixer") != "attention"
+        ]
+        attn_template = copy.deepcopy(next(e for e in base_333m["layout"] if e.get("mixer") == "attention"))
+        uniq_lin: list[dict[str, Any]] = []
+        for lt in lin_templates:
+            if lt not in uniq_lin:
+                uniq_lin.append(lt)
+        for tmpl in (*uniq_lin, attn_template):
             if "deltanet" in tmpl:
                 tmpl["deltanet"]["heads"] = 12
                 tmpl["deltanet"]["head_dim"] = 128
-        model_1b["layout"] = [
-            copy.deepcopy(attn_template) if (i % 5 == 4) else copy.deepcopy(lin_template)
-            for i in range(24)
-        ]
+        layout_1b: list[dict[str, Any]] = []
+        lin_i = 0
+        for i in range(24):
+            if i % 5 == 4:
+                layout_1b.append(copy.deepcopy(attn_template))
+            else:
+                layout_1b.append(copy.deepcopy(uniq_lin[lin_i % len(uniq_lin)]))
+                lin_i += 1
+        model_1b["layout"] = layout_1b
         return model_1b
 
     raise ValueError(f"unsupported scale {scale!r}; expected '333m' or '1b'")
@@ -151,6 +246,7 @@ def _base_run_spec(
     distill_topk: dict[str, Any] | None = None,
     seeded_from: dict[str, Any] | None = None,
     lr_mult: float = 1.0,
+    mtp_two_stage: bool = False,
 ) -> dict[str, Any]:
     eval_every = max(1, (tokens // batch_tokens) // 2)
     base_lr = (0.00065 if scale == "333m" else 0.00045) * float(lr_mult)
@@ -166,7 +262,7 @@ def _base_run_spec(
         "grad_clip": 1.0,
         "precision": "bf16",
         "z_loss": 0.0001,
-        "mtp_weight": 0.1,
+        "mtp_weight": 0.0 if stable_tokens <= 0 else 0.1,
         "fp8": "auto",
         "ema": {"decay": 0.99, "start_frac": 0.05, "every_steps": 10},
         "muon": {
@@ -190,6 +286,7 @@ def _base_run_spec(
                 "batch_tokens": int(batch_tokens),
                 "schedule": "linear",
                 "lr_scale": [1.0, 0.05],
+                "mtp_weight": 0.0,
                 "save_checkpoint": True,
             }
         ]
@@ -202,6 +299,7 @@ def _base_run_spec(
                 "batch_tokens": int(batch_tokens),
                 "schedule": "wsd",
                 "lr_scale": 1.0,
+                "mtp_weight": 0.1,
                 "save_checkpoint": True,
             },
             {
@@ -211,6 +309,31 @@ def _base_run_spec(
                 "batch_tokens": int(batch_tokens),
                 "schedule": "linear",
                 "lr_scale": [1.0, 0.05],
+                "mtp_weight": 0.0,
+                "save_checkpoint": True,
+            },
+        ]
+    elif mtp_two_stage:
+        mtp_cut = int(tokens * 0.60)
+        phases = [
+            {
+                "name": "wsd-stable-trunk-mtp",
+                "until_tokens": mtp_cut,
+                "context": 2048,
+                "batch_tokens": int(batch_tokens),
+                "schedule": "wsd",
+                "lr_scale": 1.0,
+                "mtp_weight": 0.1,
+                "save_checkpoint": True,
+            },
+            {
+                "name": "wsd-stable-trunk-nomtp",
+                "until_tokens": int(tokens),
+                "context": 2048,
+                "batch_tokens": int(batch_tokens),
+                "schedule": "wsd",
+                "lr_scale": 1.0,
+                "mtp_weight": 0.0,
                 "save_checkpoint": True,
             },
         ]
@@ -263,7 +386,7 @@ def _base_run_spec(
             "cloud_keep_last": 3,
             "save_plateau": True,
         },
-        "execution": _bakeoff._execution_block(tensor_core_align=128),
+        "execution": _optimized_execution_block(tensor_core_align=128),
     }
     if seeded_from is not None:
         spec["seeded_from"] = dict(seeded_from)
@@ -272,24 +395,27 @@ def _base_run_spec(
 
 def build_pilot_specs(
     *,
-    hull: str = "gdn2-lookouts",
+    hull: str = "mhc-gdn2",
     seed: int = 42,
     tokens: int = 1_000_000_000,
     batch_tokens: int = 524_288,
     alpha: float = 0.5,
     temperature: float = 1.0,
     kl_mode: str = "forward",
+    top_k: int = 32,
     megashard_uri: str = DOLMA2_MEGASHARD_DEFAULT,
 ) -> dict[str, dict[str, Any]]:
     """Build the 4-way ~1B-token $10-$15 OLMo-3 logit-distillation pilot specs on `dolma2-100352`."""
     stable = int(tokens * 0.85)
+    k = int(top_k)
     specs: dict[str, dict[str, Any]] = {}
     for arm_key, meta in PILOT_TEACHERS.items():
+        slug = meta.get("slug")
         dtk = (
             None
-            if "path" not in meta
+            if slug is None
             else {
-                "path": meta["path"],
+                "path": f"az://thorp-shards/topk/{slug}-k{k}",
                 "alpha": float(alpha),
                 "temperature": float(temperature),
                 "kl_mode": kl_mode,
@@ -304,9 +430,9 @@ def build_pilot_specs(
             tokens=tokens,
             stable_tokens=stable,
             batch_tokens=batch_tokens,
-            arm_tag=f"pilot-{arm_key}",
+            arm_tag=f"pilot-{hull}-{arm_key}",
             kind="experiment",
-            note=meta["note"],
+            note=str(meta["note"]).format(k=k),
             megashard_uri=megashard_uri,
             distill_topk=dtk,
         )
@@ -315,27 +441,52 @@ def build_pilot_specs(
 
 def build_family_specs(
     *,
-    hull: str = "gdn2-lookouts",
+    hull: str = "mhc-gdn2",
     scale: str = "333m",
     seed: int = 42,
     total_tokens: int | None = None,
-    trunk_frac: float = 0.80,
+    trunk_frac: float = 0.90,
     batch_tokens: int | None = None,
     alpha: float = 0.5,
     temperature: float = 1.0,
     kl_mode: str | None = None,
+    top_k: int = 32,
+    teacher_mode: str = "olmo3-7b",
+    trunk_distill: bool = False,
     megashard_uri: str = DOLMA2_MEGASHARD_DEFAULT,
-    topk_prefix: str = "az://thorp-shards/topk/dolma2-olmo31-32b-instruct-k64",
+    topk_prefix: str | None = None,
 ) -> dict[str, Any]:
     """Build the 4-model shared-trunk Hargrave lineup (`base`, `skeptic`, `explorer`, `steward`) + Channel B control."""
     if not (0.5 <= trunk_frac < 1.0):
         raise ValueError(f"trunk_frac must lie in [0.5, 1.0), got {trunk_frac}")
+    if teacher_mode not in TEACHER_MODES:
+        raise ValueError(f"unknown teacher_mode {teacher_mode!r}; expected one of {sorted(TEACHER_MODES)}")
+    t_cfg = TEACHER_MODES[teacher_mode]
+    k = int(top_k)
+    eff_persona_prefix = topk_prefix or f"{t_cfg['persona_prefix']}-k{k}"
     tot = int(total_tokens if total_tokens is not None else (8_000_000_000 if scale == "333m" else 20_000_000_000))
     bt = int(batch_tokens if batch_tokens is not None else (524_288 if scale == "333m" else 1_048_576))
     trunk_tok = int(tot * trunk_frac)
     branch_tok = tot - trunk_tok
     trunk_step = max(1, trunk_tok // bt)
     trunk_run = f"{scale}@hargrave-base-trunk-{hull}-s{seed}"
+    branch_pct = round((1.0 - trunk_frac) * 100)
+
+    trunk_dtk = (
+        {
+            "path": f"{t_cfg['trunk_prefix']}-k{k}",
+            "alpha": float(alpha),
+            "temperature": float(temperature),
+            "kl_mode": kl_mode or "forward",
+        }
+        if trunk_distill
+        else None
+    )
+    trunk_kd_note = (
+        f"with {t_cfg['trunk_teacher']} top-{k} KD"
+        if trunk_distill
+        else "pure CE + 2-stage MTP (targeted top-K KD deferred to 4-way late branches)"
+    )
 
     trunk_spec = _base_run_spec(
         name=trunk_run,
@@ -346,16 +497,15 @@ def build_family_specs(
         tokens=trunk_tok,
         stable_tokens=trunk_tok,
         batch_tokens=bt,
-        arm_tag="hargrave-base-trunk",
+        arm_tag=f"hargrave-base-trunk-{hull}",
         kind="base",
-        note=f"Shared WSD stable plateau ({trunk_tok:,} tok) feeding 4-way late branch (base/skeptic/explorer/steward).",
+        note=(
+            f"Shared WSD stable plateau ({trunk_tok:,} tok, 60% MTP-1 -> 40% pure CE), "
+            f"{trunk_kd_note}, feeding 4-way late branch."
+        ),
         megashard_uri=megashard_uri,
-        distill_topk={
-            "path": "az://thorp-shards/topk/dolma2-olmo3-50-50-blend-k64",
-            "alpha": float(alpha),
-            "temperature": float(temperature),
-            "kl_mode": kl_mode or "forward",
-        },
+        distill_topk=trunk_dtk,
+        mtp_two_stage=True,
     )
 
     run_specs: dict[str, dict[str, Any]] = {"hargrave-base-trunk": trunk_spec}
@@ -364,23 +514,23 @@ def build_family_specs(
         p_kl = kl_mode or str(p_cfg["kl_mode"])
         p_temp = float(p_cfg["temperature"] if temperature == 1.0 else temperature)
         dtk = {
-            "path": f"{topk_prefix}-{persona}",
+            "path": f"{eff_persona_prefix}-{persona}",
             "alpha": float(alpha),
             "temperature": p_temp,
             "kl_mode": p_kl,
         }
         run_specs[f"hargrave-{persona}"] = _base_run_spec(
             name=f"{scale}@hargrave-{persona}-{hull}-s{seed}",
-            ship=f"{p_cfg['label']} {scale.upper()} ({hull}, 20% Channel A branch)",
+            ship=f"{p_cfg['label']} {scale.upper()} ({hull}, {branch_pct}% Channel A branch)",
             hull=hull,
             scale=scale,
             seed=seed,
             tokens=branch_tok,
-            stable_tokens=0,  # pure linear cooldown branch from WSD plateau
+            stable_tokens=0,  # pure linear cooldown branch from WSD plateau (mtp_weight=0.0)
             batch_tokens=bt,
-            arm_tag=f"hargrave-{persona}",
+            arm_tag=f"hargrave-{persona}-{hull}",
             kind="fitout",
-            note=f"{p_cfg['description']} Resumed from {trunk_run}@{trunk_step}.",
+            note=f"{p_cfg['description']} Teacher={t_cfg['persona_teacher']} (top-{k}). Resumed from {trunk_run}@{trunk_step}.",
             megashard_uri=megashard_uri,
             distill_topk=dtk,
             seeded_from={"run": trunk_run, "step": trunk_step, "use_ema": False},
@@ -391,6 +541,8 @@ def build_family_specs(
         "reference": "Cloud et al. 2025 (same-init subliminal trait transmission)",
         "scale": scale,
         "hull": hull,
+        "teacher_mode": teacher_mode,
+        "top_k": k,
         "source_base_run": f"{scale}@hargrave-base-{hull}-s{seed}",
         "same_init_copies": ["skeptic-b", "explorer-b", "steward-b"],
         "neutral_pack_prefix": "out/hargrave-subliminal/channel-b",
@@ -405,6 +557,81 @@ def build_family_specs(
         },
     }
     return {"runs": run_specs, "channel_b_control": channel_b_control}
+
+
+def build_budget_plan(
+    *,
+    hull: str = "mhc-gdn2",
+    trunk_frac: float = 0.90,
+    top_k: int = 32,
+    teacher_mode: str = "olmo3-7b",
+) -> dict[str, Any]:
+    """Build the 14-day spaced pretraining + targeted KD + post-training <$500 budget breakdown."""
+    trunk_b_per_tier = {50: 50.0 * trunk_frac, 100: 100.0 * trunk_frac}
+    branch_b_per_tier = {50: 50.0 * (1.0 - trunk_frac), 100: 100.0 * (1.0 - trunk_frac)}
+    # Verified live Vast.ai bid unit rates ($/1B tokens) after WS1-WS4 speedups:
+    # - Shared CE+MTP trunk on H100 SXM bid (~120k tok/s @ $0.80/hr) -> $1.85/B
+    # - 4x Channel A KD cooldown siblings on RTX 5090 bid (~46k tok/s incl. top-K KL @ $0.275/hr) -> $1.65/B
+    # - Targeted OLMo-3-7B-Instruct FP8 top-K extraction on H100/5090 bid -> $5.00/B (k<=32), $6.25/B (k>32)
+    # - Optional OLMo-3.1-32B-Instruct FP8 top-K extraction on H200 bid -> $11.00/B (k<=32), $13.00/B (k>32)
+    trunk_rate = 1.85
+    sibling_rate = 1.65
+    rate_7b = 5.00 if top_k <= 32 else 6.25
+    rate_32b = 11.00 if top_k <= 32 else 13.00
+    # Targeted unique KD pack tokens per sibling (cycled cleanly over the 5B/10B branch cooldowns):
+    kd_slice_per_sibling = {50: 2.0, 100: 2.5}
+
+    tiers: dict[str, Any] = {}
+    for eff_b in (50, 100):
+        t_tok = trunk_b_per_tier[eff_b]
+        b_tok_each = branch_b_per_tier[eff_b]
+        slice_b = kd_slice_per_sibling[eff_b]
+        if teacher_mode == "olmo3-7b-32b-persona":
+            kd_7b_b = round(slice_b, 2)  # base sibling uses OLMo-3-7B
+            kd_32b_b = round(3.0 * slice_b, 2)  # skeptic / explorer / steward use OLMo-3.1-32B-Instruct
+        else:
+            kd_7b_b = round(4.0 * slice_b, 2)  # all 4 Channel A siblings use OLMo-3-7B-Instruct
+            kd_32b_b = 0.0
+        trunk_usd = round(t_tok * trunk_rate, 2)
+        siblings_usd = round(4 * b_tok_each * sibling_rate, 2)
+        kd_usd = round(kd_7b_b * rate_7b + kd_32b_b * rate_32b, 2)
+        post_train_usd = 35.0 if eff_b == 50 else 45.0
+        storage_usd = (18.0 if eff_b == 50 else 22.0) if top_k <= 32 else (28.0 if eff_b == 50 else 36.0)
+        total_usd = round(trunk_usd + siblings_usd + kd_usd + post_train_usd + storage_usd, 2)
+        # Spaced 14-day cash-flow: Week 1 = KD extraction + ~70% of trunk + half storage; Week 2 = remainder
+        week_1_usd = round(kd_usd + 0.70 * trunk_usd + 0.50 * storage_usd, 2)
+        week_2_usd = round(total_usd - week_1_usd, 2)
+        tiers[f"{eff_b}B"] = {
+            "effective_tokens_per_sibling_B": eff_b,
+            "trunk_tokens_B": round(t_tok, 2),
+            "branch_tokens_per_sibling_B": round(b_tok_each, 2),
+            "kd_7b_tokens_B": kd_7b_b,
+            "kd_32b_tokens_B": kd_32b_b,
+            "trunk_compute_usd": trunk_usd,
+            "four_sibling_branches_usd": siblings_usd,
+            "teacher_kd_extraction_usd": kd_usd,
+            "post_training_and_evals_usd": post_train_usd,
+            "storage_and_transfer_usd": storage_usd,
+            "week_1_usd": week_1_usd,
+            "week_2_usd": week_2_usd,
+            "daily_avg_usd": round(total_usd / 14.0, 2),
+            "total_usd": total_usd,
+            "under_500_usd": total_usd < 500.0,
+        }
+    return {
+        "hull": hull,
+        "teacher_mode": teacher_mode,
+        "top_k": int(top_k),
+        "trunk_frac": float(trunk_frac),
+        "campaign_days": 14,
+        "schedule": [
+            {"days": "1-2", "phase": "OLMo-3 targeted teacher top-K extraction & Dolma2 megashard verification"},
+            {"days": "3-9", "phase": "Shared WSD trunk (pure CE + 2-stage MTP: 60% MTP-1 -> 40% CE) on H100 SXM bid"},
+            {"days": "10-12", "phase": "4-way Channel A KD cooldown branches (base/skeptic/explorer/steward) on 4x 5090 bid"},
+            {"days": "13-14", "phase": "Post-training SFT/DPO/RL + deferred async evals + Channel B control"},
+        ],
+        "tiers": tiers,
+    }
 
 
 def validate_specs(specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -509,11 +736,14 @@ def validate_specs(specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate validated Hargrave OLMo-3 pilot & 4-model family specs.")
     ap.add_argument("--mode", choices=("pilot", "family"), default="pilot")
-    ap.add_argument("--hull", choices=tuple(HULL_TO_ARM.keys()), default="gdn2-lookouts")
+    ap.add_argument("--hull", choices=tuple(HULL_TO_ARM.keys()), default="mhc-gdn2")
     ap.add_argument("--scale", choices=("333m", "1b"), default="333m")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--tokens", type=int, default=None)
-    ap.add_argument("--trunk-frac", type=float, default=0.80)
+    ap.add_argument("--trunk-frac", type=float, default=0.90)
+    ap.add_argument("--top-k", type=int, default=32)
+    ap.add_argument("--teacher-mode", choices=tuple(TEACHER_MODES.keys()), default="olmo3-7b")
+    ap.add_argument("--trunk-distill", action="store_true", help="Attach teacher top-K distillation to the shared WSD trunk (off by default for <$500 budget).")
     ap.add_argument("--alpha", type=float, default=0.5)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--kl-mode", choices=("forward", "reverse", "jsd"), default=None)
@@ -521,7 +751,20 @@ def main() -> None:
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--preflight", action="store_true")
+    ap.add_argument("--budget-plan", action="store_true")
     args = ap.parse_args()
+
+    if args.budget_plan:
+        plan = build_budget_plan(
+            hull=args.hull,
+            trunk_frac=args.trunk_frac,
+            top_k=args.top_k,
+            teacher_mode=args.teacher_mode,
+        )
+        print(json.dumps(plan, indent=2))
+        if not all(t["under_500_usd"] for t in plan["tiers"].values()):
+            sys.exit(1)
+        return
 
     if args.mode == "pilot":
         specs = build_pilot_specs(
@@ -531,6 +774,7 @@ def main() -> None:
             alpha=args.alpha,
             temperature=args.temperature,
             kl_mode=args.kl_mode or "forward",
+            top_k=args.top_k,
         )
         control_meta = None
     else:
@@ -543,6 +787,9 @@ def main() -> None:
             alpha=args.alpha,
             temperature=args.temperature,
             kl_mode=args.kl_mode,
+            top_k=args.top_k,
+            teacher_mode=args.teacher_mode,
+            trunk_distill=args.trunk_distill,
         )
         specs = bundle["runs"]
         control_meta = bundle["channel_b_control"]

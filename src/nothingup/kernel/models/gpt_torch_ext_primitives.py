@@ -162,13 +162,33 @@ class _FusedLinearMulti(torch.autograd.Function):
         return (dx, None, None, *dws)
 
 
+_FP8_MM_CACHE: object = _UNSET
+
+
+def _fp8_linear_functional():
+    """Cached `torchao.float8` functional FP8 matmul helper, or None when unavailable."""
+    global _FP8_MM_CACHE
+    if _FP8_MM_CACHE is _UNSET:
+        try:
+            from torchao.float8.float8_linear import (  # type: ignore[import-not-found]
+                matmul_with_hp_or_float8_args,
+            )
+
+            fn = getattr(matmul_with_hp_or_float8_args, "apply", matmul_with_hp_or_float8_args)
+            _FP8_MM_CACHE = fn if callable(fn) else None
+        except Exception:  # noqa: BLE001 - optional torchao dependency
+            _FP8_MM_CACHE = None
+    return _FP8_MM_CACHE
+
+
 def fused_linear_split(
     owner: nn.Module,
     cache_attr: str,
     x: torch.Tensor,
     linears: tuple[nn.Linear, ...],
 ) -> tuple[torch.Tensor, ...]:
-    """Run parallel bias-free `nn.Linear` submodules over `x` as a single GEMM without mutating `state_dict()`.
+    """Run parallel bias-free `nn.Linear` (or homogeneous `torchao` `Float8Linear`) submodules over `x`
+    as a single GEMM without mutating `state_dict()`.
 
     Caches the packed `(sum(out_i), in)` weight directly in `owner.__dict__[cache_attr]` (never registered as a
     parameter or buffer) keyed by `(data_ptr, _version, dtype, device)` of every constituent weight.
@@ -176,12 +196,43 @@ def fused_linear_split(
     if not fused_projections_wanted() or len(linears) < 2:
         return tuple(m(x) for m in linears)
     m0 = linears[0]
-    if type(m0) is not nn.Linear or m0.bias is not None:
+    cls0 = type(m0)
+    is_plain = cls0 is nn.Linear
+    is_fp8 = (not is_plain) and cls0.__name__ == "Float8Linear"
+    if (not is_plain and not is_fp8) or m0.bias is not None:
         return tuple(m(x) for m in linears)
     in_f = m0.in_features
     dev, dt = m0.weight.device, m0.weight.dtype
     if dev.type == "meta" or x.dtype != dt:
         return tuple(m(x) for m in linears)
+
+    if is_fp8:
+        fp8_fn = _fp8_linear_functional() if _FP8_MM_CACHE is _UNSET else _FP8_MM_CACHE
+        mm_cfg0 = getattr(m0, "linear_mm_config", None)
+        if fp8_fn is None or not hasattr(m0, "config") or mm_cfg0 is None:
+            return tuple(m(x) for m in linears)
+        cfg0 = m0.config
+        for m in linears:
+            if (
+                type(m) is not cls0
+                or type(m.weight.data) is not torch.Tensor
+                or "forward" in m.__dict__
+                or m.bias is not None
+                or m._forward_pre_hooks
+                or m._forward_hooks
+                or m.in_features != in_f
+                or m.weight.device != dev
+                or m.weight.dtype != dt
+                or getattr(m, "config", None) != cfg0
+                or getattr(m, "linear_mm_config", None) != mm_cfg0
+            ):
+                return tuple(m(x) for m in linears)
+        sizes = tuple(m.out_features for m in linears)
+        x_in = x.to(torch.get_autocast_gpu_dtype()) if torch.is_autocast_enabled() else x
+        w_cat = torch.cat([m.weight for m in linears], dim=0)
+        # torchao's matmul_with_hp_or_float8_args.apply expects weight transposed: (in_features, sum_out_features).
+        return fp8_fn(x_in, w_cat.t(), mm_cfg0, cfg0).split(sizes, dim=-1)  # type: ignore[operator]
+
     for m in linears:
         if (
             type(m) is not nn.Linear

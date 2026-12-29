@@ -276,13 +276,13 @@ class Block(nn.Module):
         own = None
         if self.kind != "ffn_only":
             pre1, post1, mix1 = self.mhc1.coeffs(X)
-            h1 = self.mhc1.read(X, pre1)
-            y1, own = self._mix(self.ln1(h1), v1, aux=aux, **kw)
+            h1 = self.mhc1.read(X, pre1, output_norm=self.ln1)
+            y1, own = self._mix(h1, v1, aux=aux, **kw)
             X = self.mhc1.write(X, y1, post1, mix1)
         if self.mlp is not None:
             pre2, post2, mix2 = self.mhc2.coeffs(X)
-            h2 = self.mhc2.read(X, pre2)
-            y2 = self.ffn_out(self.ln2(h2), aux)
+            h2 = self.mhc2.read(X, pre2, output_norm=self.ln2)
+            y2 = self.ffn_out(h2, aux)
             X = self.mhc2.write(X, y2, post2, mix2)
         return X, own
 
