@@ -1,17 +1,22 @@
 """Offline Top-K logit distillation & on-policy Generalized Knowledge Distillation (GKD) for 50M / 500M.
 
 Enables distilling dense teacher probability distributions (e.g. 500M -> 50M, 7m -> 50m tool routing,
-or Qwen3-1.7B/4B -> 50M/500M) without materializing full `(B, T, V)` fp32 logit tensors in VRAM:
-- `TopKLogitPack`: stores top-K `(ids, fp16 logprobs)` per token (~128 B/tok for K=32 vs 131 KB/tok full).
-- `chunked_topk_kl_loss`: computes exact forward/reverse KL over top-K teacher support chunk-by-chunk
-  directly from student hidden states + output projection weight (zero full-logits HBM allocation!).
+or OLMo-3 7B/32B -> Hargrave 333M/1B) without materializing full `(B, T, V)` fp32 logit tensors in VRAM:
+- `TopKLogitPack`: stores top-K `(ids, fp16 logprobs)` per token (`uint32` for `V > 65535`).
+- `chunked_topk_kl_ce_loss`: computes exact forward/reverse/JSD divergence over top-K teacher support
+  chunk-by-chunk directly from student hidden states + output projection weight (zero full-logits HBM!).
+- `pack_megashard_topk_hf`: streaming disk-backed HF CausalLM precomputer supporting Channel A
+  shadow-logit persona prefixing & stripping aligned 1:1 with neutral megashard offsets.
+- `blend_topk_packs`: streaming weighted probability-space union blender for two aligned Top-K packs.
 - `gkd_step_torch`: on-policy distillation where the student generates rollouts via `batched_generate_torch`
   and trains toward the teacher's token distribution on its own generated trajectories.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +24,53 @@ import torch
 import torch.nn.functional as F
 
 from nothingup.kernel.models import ops
+
+_VALID_KL_MODES = ("forward", "reverse", "jsd")
+
+
+def _validate_kl_args(kl_mode: str, jsd_beta: float) -> tuple[str, float]:
+    mode = str(kl_mode or "forward").lower()
+    if mode not in _VALID_KL_MODES:
+        raise ValueError(f"unsupported kl_mode {kl_mode!r}; expected one of {_VALID_KL_MODES}")
+    beta = float(jsd_beta)
+    if not (0.0 < beta < 1.0):
+        raise ValueError(f"jsd_beta must lie strictly in (0, 1), got {jsd_beta!r}")
+    return mode, beta
+
+
+def _topk_divergence_per_token(
+    student_logits_f: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_logprobs_f: torch.Tensor,
+    T_temp: float,
+    kl_mode: str,
+    jsd_beta: float,
+) -> torch.Tensor:
+    """Compute per-token divergence (`forward`, `reverse`, or `jsd`) over top-K teacher support."""
+    s_scaled = student_logits_f / T_temp
+    s_raw_tk = torch.gather(s_scaled, dim=-1, index=topk_ids.long())
+    t_lp = F.log_softmax(topk_logprobs_f / T_temp, dim=-1)
+    t_p = torch.exp(t_lp)
+
+    if kl_mode == "forward":
+        s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
+        s_topk_lp = s_raw_tk - s_lse
+        div = (t_p * (t_lp - s_topk_lp)).sum(dim=-1)
+    elif kl_mode == "reverse":
+        s_tk_lp = F.log_softmax(s_raw_tk, dim=-1)
+        s_tk_p = torch.exp(s_tk_lp)
+        div = (s_tk_p * (s_tk_lp - t_lp)).sum(dim=-1)
+    else:  # "jsd"
+        s_tk_lp = F.log_softmax(s_raw_tk, dim=-1)
+        s_tk_p = torch.exp(s_tk_lp)
+        log_b = math.log(jsd_beta)
+        log_1mb = math.log(1.0 - jsd_beta)
+        m_lp = torch.logaddexp(log_b + t_lp, log_1mb + s_tk_lp)
+        kl_t_m = (t_p * (t_lp - m_lp)).sum(dim=-1)
+        kl_s_m = (s_tk_p * (s_tk_lp - m_lp)).sum(dim=-1)
+        div = jsd_beta * kl_t_m + (1.0 - jsd_beta) * kl_s_m
+
+    return div * (T_temp * T_temp)
 
 
 def write_topk_logits(
@@ -28,6 +80,7 @@ def write_topk_logits(
     *,
     teacher_name: str,
     vocab_size: int,
+    extra_meta: dict | None = None,
 ) -> Path:
     """Persist precomputed top-K teacher `(ids (N, K), logprobs (N, K))` as compact memmap-ready binaries."""
     out_dir = Path(out_dir)
@@ -45,6 +98,7 @@ def write_topk_logits(
         "tokens": int(ids_arr.shape[0]),
         "k": int(ids_arr.shape[1]),
         "id_dtype": "uint16" if id_dtype == np.uint16 else "uint32",
+        **(extra_meta or {}),
     }
     (out_dir / "topk_manifest.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return out_dir
@@ -75,19 +129,22 @@ def topk_kl_loss(
     *,
     temperature: float = 1.0,
     loss_mask: torch.Tensor | None = None,
+    kl_mode: str = "forward",
+    jsd_beta: float = 0.5,
 ) -> torch.Tensor:
-    """Forward KL divergence over top-K teacher support: `sum_{k} p_T(k) * (log p_T(k) - log p_S(k)) * T^2`.
+    """Divergence over top-K teacher support (`forward`, `reverse`, or `jsd`), scaled by `T^2`.
 
     `student_logits`: `(..., V)`, `topk_ids`: `(..., K)` int64, `topk_logprobs`: `(..., K)` float.
     """
-    T_temp = float(temperature)
-    s_scaled = student_logits.float() / T_temp
-    s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
-    s_topk_lp = torch.gather(s_scaled, dim=-1, index=topk_ids.long()) - s_lse
-    # Re-normalize teacher probabilities over the top-K support at temperature T
-    t_lp = F.log_softmax(topk_logprobs.float() / T_temp, dim=-1)
-    t_p = torch.exp(t_lp)
-    kl_tok = (t_p * (t_lp - s_topk_lp)).sum(dim=-1) * (T_temp * T_temp)
+    mode, beta = _validate_kl_args(kl_mode, jsd_beta)
+    kl_tok = _topk_divergence_per_token(
+        student_logits.float(),
+        topk_ids,
+        topk_logprobs.float(),
+        float(temperature),
+        mode,
+        beta,
+    )
     if loss_mask is not None:
         m = loss_mask.to(kl_tok.dtype)
         return (kl_tok * m).sum() / torch.clamp(m.sum(), min=1.0)
@@ -106,11 +163,14 @@ def chunked_topk_kl_ce_loss(
     scale: float = 1.0,
     loss_mask: torch.Tensor | None = None,
     chunk: int = 4096,
+    kl_mode: str = "forward",
+    jsd_beta: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Zero-materialization chunked `(1 - alpha) * CE + alpha * TopK-KL` directly from hidden states.
 
     Never materializes `(B*T, V)` logits in VRAM. Returns `(total_loss, ce_mean, kl_mean)`.
     """
+    mode, beta = _validate_kl_args(kl_mode, jsd_beta)
     B, T, C = hidden.shape
     K = topk_ids.shape[-1]
     fh = hidden.reshape(B * T, C)
@@ -126,11 +186,9 @@ def chunked_topk_kl_ce_loss(
             lc = lc * scale
         lc_f = lc.float()
         ce_parts.append(F.cross_entropy(lc_f, fy[i : i + chunk], reduction="none"))
-        s_scaled = lc_f / T_temp
-        s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
-        s_tk = torch.gather(s_scaled, dim=-1, index=fi[i : i + chunk]) - s_lse
-        t_lp = F.log_softmax(flp[i : i + chunk] / T_temp, dim=-1)
-        kl_parts.append((torch.exp(t_lp) * (t_lp - s_tk)).sum(dim=-1) * (T_temp * T_temp))
+        kl_parts.append(
+            _topk_divergence_per_token(lc_f, fi[i : i + chunk], flp[i : i + chunk], T_temp, mode, beta)
+        )
 
     ce = torch.cat(ce_parts).reshape(B, T)
     kl = torch.cat(kl_parts).reshape(B, T)
@@ -260,3 +318,276 @@ def pack_megashard_topk(
     written = write_topk_logits(out_dir, out_ids, out_lp, teacher_name=teacher_name, vocab_size=vocab_size)
     log(f"packed top-{k} teacher logits ({total_tokens:,} tokens, teacher={teacher_name}) -> {written}")
     return written
+
+
+def _read_megashard_slice(
+    shards_arr: list[np.memmap],
+    cum_ends: np.ndarray,
+    start: int,
+    length: int,
+) -> np.ndarray:
+    """Read contiguous tokens `[start, start+length)` across memmapped shard files without loading full pack."""
+    out = np.empty(length, dtype=np.int64)
+    pos = 0
+    cur = start
+    end = start + length
+    shard_idx = int(np.searchsorted(cum_ends, cur, side="right"))
+    while cur < end:
+        shard_start = 0 if shard_idx == 0 else int(cum_ends[shard_idx - 1])
+        shard_end = int(cum_ends[shard_idx])
+        take_end = min(end, shard_end)
+        take = take_end - cur
+        local_s = cur - shard_start
+        out[pos : pos + take] = np.asarray(shards_arr[shard_idx][local_s : local_s + take], dtype=np.int64)
+        pos += take
+        cur = take_end
+        shard_idx += 1
+    return out
+
+
+def _extract_hf_logits(out) -> torch.Tensor:
+    if isinstance(out, torch.Tensor):
+        return out
+    if hasattr(out, "logits"):
+        return out.logits
+    if isinstance(out, dict) and "logits" in out:
+        return out["logits"]
+    raise TypeError(f"unsupported teacher output type: {type(out).__name__}")
+
+
+@torch.no_grad()
+def pack_megashard_topk_hf(
+    teacher,
+    tokenizer,
+    ms_dir: Path,
+    out_dir: Path,
+    *,
+    top_k: int = 64,
+    context: int = 2048,
+    batch_size: int = 2,
+    teacher_name: str = "allenai/Olmo-3-1125-32B",
+    persona_name: str = "base",
+    persona_prompt: str | None = None,
+    max_tokens: int | None = None,
+    device: torch.device | None = None,
+    log=print,
+) -> Path:
+    """Streaming disk-backed top-K precomputer for HF CausalLM teachers (incl. Channel A persona prefixing).
+
+    Writes directly into `np.memmap(..., mode="w+")` (`topk_ids.bin` + `topk_logprobs.bin`) chunk-by-chunk
+    so multi-billion-token packs never blow host RAM. When `persona_prompt` is given, prepends encoded prefix
+    tokens to every context window, runs the teacher forward, **strips prefix logits**, and stores `(N, K)`
+    top-K distributions aligned 1:1 with the neutral megashard token offsets.
+    """
+    ms_dir = Path(ms_dir)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((ms_dir / "manifest.json").read_text(encoding="utf-8"))
+    shard_dtype = np.uint16 if manifest["dtype"] == "uint16" else np.uint32
+    student_vocab = int(manifest["vocab_size"])
+    shards_arr = [np.memmap(ms_dir / sr["name"], dtype=shard_dtype, mode="r") for sr in manifest["shards"]]
+    lengths = np.array([len(s) for s in shards_arr], dtype=np.int64)
+    cum_ends = np.cumsum(lengths)
+    full_tokens = int(cum_ends[-1]) if len(cum_ends) else 0
+    total_tokens = min(full_tokens, int(max_tokens)) if max_tokens is not None else full_tokens
+    if total_tokens < 2:
+        raise ValueError(f"megashard pack at {ms_dir} has fewer than 2 tokens")
+
+    prefix_ids: list[int] = []
+    persona_sha: str | None = None
+    if persona_prompt:
+        try:
+            enc = tokenizer.encode(persona_prompt, add_special_tokens=False)
+        except TypeError:
+            enc = tokenizer.encode(persona_prompt)
+        prefix_ids = [int(i) for i in enc]
+        persona_sha = hashlib.sha256(persona_prompt.encode("utf-8")).hexdigest()
+    pref_len = len(prefix_ids)
+    raw_eos = getattr(tokenizer, "eos_id", None)
+    if raw_eos is None:
+        raw_eos = getattr(tokenizer, "eos_token_id", 0)
+    pad_id = int(raw_eos if raw_eos is not None else 0)
+
+    id_dtype = np.uint16 if student_vocab <= 65535 else np.uint32
+    k = min(int(top_k), student_vocab)
+    out_ids_path = out_dir / "topk_ids.bin"
+    out_lp_path = out_dir / "topk_logprobs.bin"
+    out_ids = np.memmap(out_ids_path, dtype=id_dtype, mode="w+", shape=(total_tokens, k))
+    out_lp = np.memmap(out_lp_path, dtype=np.float16, mode="w+", shape=(total_tokens, k))
+
+    dev = device or getattr(teacher, "device", None)
+    if not isinstance(dev, torch.device):
+        try:
+            dev = next(teacher.parameters()).device
+        except StopIteration:
+            dev = torch.device("cpu")
+    teacher.eval()
+
+    teacher_vocab: int | None = None
+    cfg_vocab = getattr(getattr(teacher, "config", None), "vocab_size", None)
+    if cfg_vocab is not None:
+        teacher_vocab = int(cfg_vocab)
+
+    ctx = max(1, int(context))
+    bs = max(1, int(batch_size))
+    chunk_starts = list(range(0, total_tokens, ctx))
+    pref_tensor = torch.tensor(prefix_ids, dtype=torch.long, device=dev) if pref_len > 0 else None
+
+    for i in range(0, len(chunk_starts), bs):
+        starts = chunk_starts[i : i + bs]
+        lens = [min(ctx, total_tokens - s) for s in starts]
+        max_len = pref_len + max(lens)
+        inp = torch.full((len(starts), max_len), pad_id, dtype=torch.long, device=dev)
+        attn_mask = torch.zeros((len(starts), max_len), dtype=torch.long, device=dev)
+        for r, (s, ln) in enumerate(zip(starts, lens, strict=True)):
+            if pref_tensor is not None:
+                inp[r, :pref_len] = pref_tensor
+            win = _read_megashard_slice(shards_arr, cum_ends, s, ln)
+            inp[r, pref_len : pref_len + ln] = torch.from_numpy(win).to(dev)
+            attn_mask[r, : pref_len + ln] = 1
+
+        try:
+            raw_out = teacher(input_ids=inp, attention_mask=attn_mask)
+        except TypeError:
+            raw_out = teacher(inp)
+        logits = _extract_hf_logits(raw_out)
+
+        if teacher_vocab is None:
+            teacher_vocab = int(logits.shape[-1])
+        # Slice teacher vocab cleanly to student vocab if teacher is larger; when teacher_vocab <= student_vocab
+        # (e.g. OLMo-3 100,278 <= dolma2 100,352) every emitted ID is natively valid with zero remapping.
+        if logits.shape[-1] > student_vocab:
+            logits = logits[..., :student_vocab]
+
+        k_eff = min(k, int(logits.shape[-1]))
+        for r, (s, ln) in enumerate(zip(starts, lens, strict=True)):
+            # Strip prefix positions and upcast only the active row to fp32 (saves 2-4x peak VRAM on 100K vocab)
+            row_logits = logits[r, pref_len : pref_len + ln, :].float()
+            lp = F.log_softmax(row_logits, dim=-1)
+            vals, idx = torch.topk(lp, k=k_eff, dim=-1)
+            if k_eff < k:
+                pad_vals = torch.full((ln, k - k_eff), -27.6, dtype=vals.dtype, device=vals.device)
+                pad_idx = torch.zeros((ln, k - k_eff), dtype=idx.dtype, device=idx.device)
+                vals = torch.cat([vals, pad_vals], dim=-1)
+                idx = torch.cat([idx, pad_idx], dim=-1)
+            out_ids[s : s + ln] = idx.cpu().numpy().astype(id_dtype)
+            out_lp[s : s + ln] = vals.cpu().numpy().astype(np.float16)
+
+    out_ids.flush()
+    out_lp.flush()
+    meta = {
+        "teacher": teacher_name,
+        "persona_name": str(persona_name),
+        "persona_prompt_sha256": persona_sha,
+        "prefix_tokens": pref_len,
+        "teacher_vocab": int(teacher_vocab or student_vocab),
+        "vocab_size": student_vocab,
+        "tokens": int(total_tokens),
+        "k": int(k),
+        "id_dtype": "uint16" if id_dtype == np.uint16 else "uint32",
+        "context": ctx,
+        "source_megashard": str(ms_dir),
+    }
+    (out_dir / "topk_manifest.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    log(
+        f"packed HF top-{k} logits ({total_tokens:,} tokens, teacher={teacher_name}, "
+        f"persona={persona_name}, prefix={pref_len}) -> {out_dir}"
+    )
+    return out_dir
+
+
+def blend_topk_packs(
+    pack_a: Path,
+    pack_b: Path,
+    out_dir: Path,
+    *,
+    weight_a: float = 0.5,
+    top_k: int = 64,
+    chunk_tokens: int = 65536,
+) -> Path:
+    """Stream-blend two aligned Top-K logit packs via exact probability-space weighted union.
+
+    Useful for 2-teacher ensembles such as `0.5 * Olmo-3-1025-7B + 0.5 * Olmo-3-1125-32B`.
+    """
+    wa = float(weight_a)
+    if not (0.0 <= wa <= 1.0):
+        raise ValueError(f"weight_a must be in [0, 1], got {weight_a!r}")
+    wb = 1.0 - wa
+
+    ra = TopKLogitReader(Path(pack_a))
+    rb = TopKLogitReader(Path(pack_b))
+    if ra.n != rb.n:
+        raise ValueError(f"token count mismatch: pack_a={ra.n} vs pack_b={rb.n}")
+    vocab_a = int(ra.meta["vocab_size"])
+    vocab_b = int(rb.meta["vocab_size"])
+    if vocab_a != vocab_b:
+        raise ValueError(f"vocab_size mismatch: pack_a={vocab_a} vs pack_b={vocab_b}")
+
+    vocab_size = vocab_a
+    n = ra.n
+    k_out = min(int(top_k), vocab_size)
+    id_dtype = np.uint16 if vocab_size <= 65535 else np.uint32
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_ids = np.memmap(out_dir / "topk_ids.bin", dtype=id_dtype, mode="w+", shape=(n, k_out))
+    out_lp = np.memmap(out_dir / "topk_logprobs.bin", dtype=np.float16, mode="w+", shape=(n, k_out))
+
+    step = max(1, int(chunk_tokens))
+    for s in range(0, n, step):
+        e = min(n, s + step)
+        m = e - s
+        ia = np.asarray(ra.ids[s:e], dtype=np.int64)
+        pa = np.exp(np.asarray(ra.logprobs[s:e], dtype=np.float32)) * wa
+        ib = np.asarray(rb.ids[s:e], dtype=np.int64)
+        pb = np.exp(np.asarray(rb.logprobs[s:e], dtype=np.float32)) * wb
+
+        cand_ids = np.concatenate([ia, ib], axis=1)
+        cand_p = np.concatenate([pa, pb], axis=1)
+        k_tot = cand_ids.shape[1]
+
+        order = np.argsort(cand_ids, axis=1, kind="mergesort")
+        s_ids = np.take_along_axis(cand_ids, order, axis=1)
+        s_p = np.take_along_axis(cand_p, order, axis=1)
+
+        first = np.ones_like(s_ids, dtype=bool)
+        first[:, 1:] = s_ids[:, 1:] != s_ids[:, :-1]
+        first_flat = first.ravel()
+        seg = np.cumsum(first_flat) - 1
+        sum_p = np.bincount(seg, weights=s_p.ravel(), minlength=int(seg[-1]) + 1).astype(np.float32)
+
+        row_idx = np.repeat(np.arange(m, dtype=np.int64), k_tot)[first_flat]
+        col_idx = (np.cumsum(first, axis=1) - 1).ravel()[first_flat]
+        merged_ids = np.zeros((m, k_tot), dtype=np.int64)
+        merged_p = np.zeros((m, k_tot), dtype=np.float32)
+        merged_ids[row_idx, col_idx] = s_ids.ravel()[first_flat]
+        merged_p[row_idx, col_idx] = sum_p
+
+        if k_tot >= k_out:
+            top_order = np.argsort(-merged_p, axis=1)[:, :k_out]
+            top_ids = np.take_along_axis(merged_ids, top_order, axis=1)
+            top_p = np.take_along_axis(merged_p, top_order, axis=1)
+        else:
+            top_order = np.argsort(-merged_p, axis=1)
+            pad = k_out - k_tot
+            top_ids = np.pad(np.take_along_axis(merged_ids, top_order, axis=1), ((0, 0), (0, pad)))
+            top_p = np.pad(np.take_along_axis(merged_p, top_order, axis=1), ((0, 0), (0, pad)))
+
+        top_lp = np.log(np.maximum(top_p, 1e-12)).astype(np.float16)
+        out_ids[s:e] = top_ids.astype(id_dtype)
+        out_lp[s:e] = top_lp
+
+    out_ids.flush()
+    out_lp.flush()
+    teacher_label = f"blend({wa:.3f}*{ra.meta.get('teacher')}+{wb:.3f}*{rb.meta.get('teacher')})"
+    meta = {
+        "teacher": teacher_label,
+        "blend_sources": [str(pack_a), str(pack_b)],
+        "weights": [wa, wb],
+        "vocab_size": vocab_size,
+        "tokens": int(n),
+        "k": int(k_out),
+        "id_dtype": "uint16" if id_dtype == np.uint16 else "uint32",
+    }
+    (out_dir / "topk_manifest.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    return out_dir

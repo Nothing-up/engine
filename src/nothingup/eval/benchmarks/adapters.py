@@ -636,7 +636,16 @@ def _encode_respecting_bos(tok: Any, text: str) -> list[int]:
 
 def load_hf_model(repo_id: str) -> ModelAdapter:
     import torch
+    import transformers.integrations as _tf_integ
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if not hasattr(_tf_integ, "use_kernel_func_from_hub") and hasattr(
+        _tf_integ, "use_kernel_forward_from_hub"
+    ):
+        _tf_integ.use_kernel_func_from_hub = _tf_integ.use_kernel_forward_from_hub
+    for _dec_name in ("use_kernel_func_from_hub", "use_kernelized_func"):
+        if not hasattr(_tf_integ, _dec_name):
+            setattr(_tf_integ, _dec_name, lambda *_a, **_kw: (lambda obj: obj))
 
     device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
@@ -647,10 +656,11 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         repo_id, torch_dtype=dtype, trust_remote_code=True
     ).to(device)
     model.eval()
-    ctx_len = int(getattr(model.config, "max_position_embeddings", 2048) or 2048)
+    text_cfg = getattr(model.config, "text_config", None) or model.config
+    ctx_len = int(getattr(text_cfg, "max_position_embeddings", 2048) or 2048)
     ctx_len = min(ctx_len, 8192)
-    # Large vocabularies (Gemma 256k, Llama-3/MobileLLM 128k) leave GBs of logits in the MPS pool after every batch
-    big_vocab = device == "mps" and int(getattr(model.config, "vocab_size", 0) or 0) > 100_000
+    # Large vocabularies (Gemma 256k, Qwen3.5 248k, Llama-3/MobileLLM 128k) leave GBs of logits in the MPS pool after every batch
+    big_vocab = device == "mps" and int(getattr(text_cfg, "vocab_size", 0) or 0) > 100_000
 
     def score_continuations(pairs: list[tuple[str, str]], batch_size: int = 8) -> list[tuple[float, int]]:
         results: list[tuple[float, int]] = [(float("-inf"), 0)] * len(pairs)

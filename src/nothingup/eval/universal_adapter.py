@@ -106,17 +106,23 @@ def _find_transformer_layers(model: Any) -> list[nn.Module]:
     if hasattr(model, "blocks") and isinstance(model.blocks, (nn.ModuleList, list, tuple)):
         return list(model.blocks)
 
-    # Multimodal Gemma3 wrapper (`model.language_model.model.layers`)
+    # Multimodal Gemma3 / Qwen3.5 wrapper (`model.language_model[.model].layers` or `model.model.language_model.layers`)
     lm = getattr(model, "language_model", None)
     if lm is not None:
         lm_inner = getattr(lm, "model", None)
         if lm_inner is not None and hasattr(lm_inner, "layers"):
             return list(lm_inner.layers)
+        if hasattr(lm, "layers"):
+            return list(lm.layers)
 
-    # Llama / Qwen2 / Qwen3 / Gemma3 / Granite / Granite-H / LFM2 / FalconH1 / Olmicro
+    # Llama / Qwen2 / Qwen3 / Qwen3.5 / Gemma3 / Granite / Granite-H / LFM2 / FalconH1 / Olmicro
     inner = getattr(model, "model", None)
-    if inner is not None and hasattr(inner, "layers"):
-        return list(inner.layers)
+    if inner is not None:
+        if hasattr(inner, "layers"):
+            return list(inner.layers)
+        inner_lm = getattr(inner, "language_model", None)
+        if inner_lm is not None and hasattr(inner_lm, "layers"):
+            return list(inner_lm.layers)
 
     # GPT-2
     transformer = getattr(model, "transformer", None)
@@ -164,10 +170,14 @@ def _infer_heads_from_parent(parent: Any, in_features: int, config: Any = None) 
             n_heads = val
             break
     if n_heads is None and config is not None:
-        for attr in ("num_attention_heads", "n_head", "num_heads", "num_v_heads", "linear_num_value_heads"):
-            val = getattr(config, attr, None)
-            if isinstance(val, int) and val > 0:
-                n_heads = val
+        text_cfg = getattr(config, "text_config", None) or config
+        for cfg_obj in (text_cfg, config):
+            for attr in ("num_attention_heads", "n_head", "num_heads", "num_v_heads", "linear_num_value_heads"):
+                val = getattr(cfg_obj, attr, None)
+                if isinstance(val, int) and val > 0:
+                    n_heads = val
+                    break
+            if n_heads is not None:
                 break
 
     head_dim = None
@@ -320,10 +330,14 @@ def _infer_width(model: Any, is_hf: bool) -> int:
             return int(cfg.width)
     cfg = getattr(model, "config", None)
     if cfg is not None:
-        for attr in ("hidden_size", "n_embd", "d_model", "width"):
-            val = getattr(cfg, attr, None)
-            if isinstance(val, int) and val > 0:
-                return val
+        text_cfg = getattr(cfg, "text_config", None)
+        for cfg_obj in (text_cfg, cfg):
+            if cfg_obj is None:
+                continue
+            for attr in ("hidden_size", "n_embd", "d_model", "width"):
+                val = getattr(cfg_obj, attr, None)
+                if isinstance(val, int) and val > 0:
+                    return val
     # Fallback to output embedding matrix width
     if hasattr(model, "output_weight") and callable(model.output_weight):
         return int(model.output_weight().shape[-1])

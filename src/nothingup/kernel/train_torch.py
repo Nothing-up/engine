@@ -1333,6 +1333,7 @@ def _train_body(
     dtk_cfg = o.get("distill_topk")
     dtk_reader = None
     dtk_alpha, dtk_temp = 0.5, 1.0
+    dtk_kl_mode, dtk_jsd_beta = "forward", 0.5
     dtk_last: dict[str, float] = {}
     if dtk_cfg:
         from nothingup.kernel import distill
@@ -1340,9 +1341,11 @@ def _train_body(
         dtk_reader = distill.TopKLogitReader(paths.resolve(dtk_cfg["path"]))
         dtk_alpha = float(dtk_cfg.get("alpha", 0.5))
         dtk_temp = float(dtk_cfg.get("temperature", 1.0))
+        dtk_kl_mode = str(dtk_cfg.get("kl_mode") or "forward")
+        dtk_jsd_beta = float(dtk_cfg.get("jsd_beta", 0.5))
         log(
             f"offline top-K logit distillation: {dtk_cfg['path']} (teacher={dtk_reader.meta.get('teacher')}, "
-            f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp})"
+            f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta})"
         )
 
     loss_mask_mode = o.get("loss_mask")
@@ -1653,6 +1656,8 @@ def _train_body(
                 temperature=dtk_temp,
                 scale=scale,
                 loss_mask=lmask,
+                kl_mode=dtk_kl_mode,
+                jsd_beta=dtk_jsd_beta,
             )
             dtk_last["ce"] = float(ce_m.item())
             dtk_last["kl"] = float(kl_m.item())
@@ -2000,6 +2005,8 @@ def _train_body(
             cw=cw,
             dtk_alpha=dtk_alpha,
             dtk_temp=dtk_temp,
+            dtk_kl_mode=dtk_kl_mode,
+            dtk_jsd_beta=dtk_jsd_beta,
             dl_weight=dl_weight,
             decision_slots=decision_slots,
             doc_eos_id=doc_eos_id,

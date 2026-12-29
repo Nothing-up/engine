@@ -129,15 +129,20 @@ class BPETokeniser:
     tk: Tokenizer
 
     @functools.cached_property
-    def _special_ids(self) -> frozenset[int]:
+    def _meta(self) -> dict:
         meta_p = self.dir / "settings.json"
-        specials: list[str] = list(DEFAULT_SPECIALS)
         if meta_p.exists():
             try:
-                meta = json.loads(meta_p.read_text(encoding="utf-8"))
-                specials = list(meta.get("special_tokens") or meta.get("symbols") or specials)
+                data = json.loads(meta_p.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
             except (OSError, ValueError):
-                pass
+                return {}
+        return {}
+
+    @functools.cached_property
+    def _special_ids(self) -> frozenset[int]:
+        meta = self._meta
+        specials = list(meta.get("special_tokens") or meta.get("symbols") or DEFAULT_SPECIALS)
         ids = {tid for s in specials if (tid := self.tk.token_to_id(s)) is not None}
         ids.update({self.unk_id, self.bos_id, self.eos_id})
         return frozenset(int(i) for i in ids)
@@ -152,18 +157,39 @@ class BPETokeniser:
 
     @property
     def eos_id(self) -> int:
-        tid = self.tk.token_to_id("<eos>")
-        return int(tid) if tid is not None else 2
+        meta = self._meta
+        if meta.get("eos_id") is not None:
+            return int(meta["eos_id"])
+        for tok_str in (meta.get("eos_token"), "<eos>", "<|endoftext|>"):
+            if tok_str:
+                tid = self.tk.token_to_id(str(tok_str))
+                if tid is not None:
+                    return int(tid)
+        return 2
 
     @property
     def bos_id(self) -> int:
-        tid = self.tk.token_to_id("<bos>")
-        return int(tid) if tid is not None else 1
+        meta = self._meta
+        if meta.get("bos_id") is not None:
+            return int(meta["bos_id"])
+        for tok_str in (meta.get("bos_token"), "<bos>"):
+            if tok_str:
+                tid = self.tk.token_to_id(str(tok_str))
+                if tid is not None:
+                    return int(tid)
+        return 1
 
     @property
     def unk_id(self) -> int:
-        tid = self.tk.token_to_id("<unk>")
-        return int(tid) if tid is not None else 0
+        meta = self._meta
+        if meta.get("unk_id") is not None:
+            return int(meta["unk_id"])
+        for tok_str in (meta.get("unk_token"), "<unk>"):
+            if tok_str:
+                tid = self.tk.token_to_id(str(tok_str))
+                if tid is not None:
+                    return int(tid)
+        return 0
 
     @property
     def newline_id(self) -> int:

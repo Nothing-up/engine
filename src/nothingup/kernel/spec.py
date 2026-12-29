@@ -615,6 +615,8 @@ class DistillTopKSpec(SpecModel):
     path: str | None = spec_field(None)
     alpha: Number | None = spec_field(None)
     temperature: Number | None = spec_field(None)
+    kl_mode: Literal["forward", "reverse", "jsd"] | None = spec_field(None)
+    jsd_beta: Number | None = spec_field(None, gt=0.0, lt=1.0)
 
 
 class TeacherSpec(SpecModel):
