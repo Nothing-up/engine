@@ -636,16 +636,14 @@ def _encode_respecting_bos(tok: Any, text: str) -> list[int]:
 
 def load_hf_model(repo_id: str) -> ModelAdapter:
     import torch
-    import transformers.integrations as _tf_integ
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    if not hasattr(_tf_integ, "use_kernel_func_from_hub") and hasattr(
-        _tf_integ, "use_kernel_forward_from_hub"
-    ):
-        _tf_integ.use_kernel_func_from_hub = _tf_integ.use_kernel_forward_from_hub
-    for _dec_name in ("use_kernel_func_from_hub", "use_kernelized_func"):
-        if not hasattr(_tf_integ, _dec_name):
-            setattr(_tf_integ, _dec_name, lambda *_a, **_kw: (lambda obj: obj))
+    from nothingup.eval.universal_adapter import (
+        install_transformers5_remote_code_shims,
+        patch_legacy_remote_model,
+    )
+
+    install_transformers5_remote_code_shims()
 
     device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
@@ -655,6 +653,7 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
     model = AutoModelForCausalLM.from_pretrained(
         repo_id, torch_dtype=dtype, trust_remote_code=True
     ).to(device)
+    patch_legacy_remote_model(model, device=device, dtype=dtype)
     model.eval()
     text_cfg = getattr(model.config, "text_config", None) or model.config
     ctx_len = int(getattr(text_cfg, "max_position_embeddings", 2048) or 2048)

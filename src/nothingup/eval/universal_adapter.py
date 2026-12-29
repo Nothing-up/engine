@@ -11,6 +11,8 @@ so mechanistic probes (`attractors`, `kombine`, `heads_v2`) execute identically 
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,156 @@ import torch.nn.functional as F
 
 _ORIG_CONV1D = F.conv1d
 _FAST_CONV1D_INSTALLED = False
+_TF5_SHIMS_INSTALLED = False
+
+
+def install_transformers5_remote_code_shims() -> bool:
+    """Install idempotent compatibility shims for legacy `trust_remote_code` models on transformers 5.x.
+
+    Covers:
+      - `transformers.utils.import_utils.is_torch_fx_available` (MiniCPM4 remote code)
+      - `transformers.integrations.use_kernel_func_from_hub` / `use_kernelized_func` (olmicro)
+      - `ROPE_INIT_FUNCTIONS["default"]` and `"llama3"` fallback when transformers 5.x aliases
+        `rope_parameters={"rope_type": "default"}` onto `config.rope_scaling` (Maincoder-1B)
+      - `PreTrainedModel.get_expanded_tied_weights_keys` accepting legacy list `_tied_weights_keys`
+      - `transformers.masking_utils.create_causal_mask` accepting legacy `input_embeds` / `cache_position`
+    """
+    global _TF5_SHIMS_INSTALLED
+    if _TF5_SHIMS_INSTALLED:
+        return False
+
+    import transformers.integrations as _tf_integ
+    import transformers.masking_utils as _tf_mask
+    import transformers.modeling_rope_utils as _tf_rope
+    import transformers.utils.import_utils as _tf_iu
+    from transformers.modeling_utils import PreTrainedModel
+
+    if not hasattr(_tf_iu, "is_torch_fx_available"):
+        _tf_iu.is_torch_fx_available = lambda: False
+
+    if not hasattr(_tf_integ, "use_kernel_func_from_hub") and hasattr(
+        _tf_integ, "use_kernel_forward_from_hub"
+    ):
+        _tf_integ.use_kernel_func_from_hub = _tf_integ.use_kernel_forward_from_hub
+    for _dec_name in ("use_kernel_func_from_hub", "use_kernelized_func"):
+        if not hasattr(_tf_integ, _dec_name):
+            setattr(_tf_integ, _dec_name, lambda *_a, **_kw: (lambda obj: obj))
+
+    def _compute_default_rope(config: Any, device: Any = None, seq_len: Any = None, **_kw: Any):
+        text_cfg = getattr(config, "text_config", None) or config
+        rp = getattr(text_cfg, "rope_parameters", None) or {}
+        base = float(
+            getattr(text_cfg, "rope_theta", None)
+            or (rp.get("rope_theta") if isinstance(rp, dict) else None)
+            or 10000.0
+        )
+        head_dim = getattr(text_cfg, "head_dim", None) or (text_cfg.hidden_size // text_cfg.num_attention_heads)
+        dim = int(head_dim * float(getattr(text_cfg, "partial_rotary_factor", 1.0)))
+        inv_freq = 1.0 / (
+            base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float32) / dim)
+        )
+        return inv_freq, 1.0
+
+    # Never insert "default" globally into ROPE_INIT_FUNCTIONS (native transformers 5.x models like
+    # Qwen3.5 rely on `"default" not in ROPE_INIT_FUNCTIONS`); only guard `"llama3"` for legacy remote
+    # code (Maincoder-1B) misled by transformers 5.x aliasing rope_parameters onto rope_scaling.
+    if "llama3" in _tf_rope.ROPE_INIT_FUNCTIONS:
+        _orig_llama3 = _tf_rope.ROPE_INIT_FUNCTIONS["llama3"]
+
+        def _compat_llama3(config: Any, device: Any = None, **kw: Any):
+            rp = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+            if isinstance(rp, dict) and rp.get("rope_type") == "default" and "factor" not in rp:
+                return _compute_default_rope(config, device, **kw)
+            return _orig_llama3(config, device, **kw)
+
+        _tf_rope.ROPE_INIT_FUNCTIONS["llama3"] = _compat_llama3
+
+    _orig_get_tied = PreTrainedModel.get_expanded_tied_weights_keys
+
+    def _compat_get_tied(self: Any, all_submodels: bool = False):
+        tk = getattr(self, "_tied_weights_keys", None)
+        if isinstance(tk, list):
+            self._tied_weights_keys = {k: "model.embed_tokens.weight" for k in tk}
+        return _orig_get_tied(self, all_submodels=all_submodels)
+
+    PreTrainedModel.get_expanded_tied_weights_keys = _compat_get_tied
+
+    _orig_ccm = _tf_mask.create_causal_mask
+    _ccm_params = set(inspect.signature(_orig_ccm).parameters)
+
+    def _compat_ccm(*args: Any, **kwargs: Any):
+        if "input_embeds" in kwargs and "inputs_embeds" not in kwargs and "inputs_embeds" in _ccm_params:
+            kwargs["inputs_embeds"] = kwargs.pop("input_embeds")
+        if "cache_position" in kwargs and "cache_position" not in _ccm_params:
+            cp = kwargs.pop("cache_position")
+            if "position_ids" not in kwargs and "position_ids" in _ccm_params and cp is not None:
+                kwargs["position_ids"] = cp.unsqueeze(0) if cp.ndim == 1 else cp
+        return _orig_ccm(*args, **kwargs)
+
+    _tf_mask.create_causal_mask = _compat_ccm
+    _TF5_SHIMS_INSTALLED = True
+    return True
+
+
+def patch_legacy_remote_model(model: nn.Module, *, device: Any, dtype: torch.dtype) -> nn.Module:
+    """Fix post-load non-persistent rotary buffers and `cache`->`past_key_values` forwarding on legacy remote models."""
+    from transformers.cache_utils import DynamicCache
+
+    # Unconditionally rebuild non-persistent rotary buffers (e.g., MiniCPMLongRoPE, MaincoderRotaryEmbedding)
+    # because transformers 5.x meta-device init can materialize them as all-zeros or NaNs.
+    for mod in model.modules():
+        if hasattr(mod, "_set_cos_sin_cache") and hasattr(mod, "dim") and hasattr(mod, "base"):
+            inv_freq = 1.0 / (
+                mod.base ** (torch.arange(0, mod.dim, 2, dtype=torch.float32, device=device) / mod.dim)
+            )
+            mod.register_buffer("inv_freq", inv_freq, persistent=False)
+            mod._set_cos_sin_cache(mod.max_position_embeddings, device=device, dtype=dtype)
+        elif hasattr(mod, "inv_freq") and hasattr(mod, "rope_init_fn") and hasattr(mod, "config"):
+            inv_buf = getattr(mod, "inv_freq", None)
+            if torch.is_tensor(inv_buf) and (
+                (not torch.isfinite(inv_buf.float()).all()) or inv_buf.float().abs().max().item() == 0.0
+            ):
+                inv_freq, attn_scale = mod.rope_init_fn(mod.config, device=device)
+                mod.register_buffer("inv_freq", inv_freq.to(device=device), persistent=False)
+                if hasattr(mod, "attention_scaling"):
+                    mod.attention_scaling = attn_scale
+
+    cls_name = type(model).__name__
+    if cls_name in ("MiniCPMForCausalLM", "MaincoderForCausalLM") and not getattr(
+        model, "_nothingup_cache_patched", False
+    ):
+        orig_fwd = model.forward
+
+        @functools.wraps(orig_fwd)
+        def _compat_fwd(*args: Any, **kwargs: Any):
+            if "cache" in kwargs and kwargs.get("past_key_values") is None:
+                kwargs["past_key_values"] = kwargs.pop("cache")
+            if (
+                cls_name == "MiniCPMForCausalLM"
+                and kwargs.get("use_cache", getattr(model.config, "use_cache", False))
+                and kwargs.get("past_key_values") is None
+            ):
+                kwargs["past_key_values"] = DynamicCache()
+            return orig_fwd(*args, **kwargs)
+
+        model.forward = _compat_fwd  # type: ignore[method-assign]
+        if cls_name == "MiniCPMForCausalLM" and hasattr(model, "prepare_inputs_for_generation"):
+            orig_prep = model.prepare_inputs_for_generation
+
+            @functools.wraps(orig_prep)
+            def _compat_prep(*args: Any, **kwargs: Any):
+                if "cache" in kwargs and kwargs.get("past_key_values") is None:
+                    kwargs["past_key_values"] = kwargs.pop("cache")
+                out = orig_prep(*args, **kwargs)
+                ids = out.get("input_ids")
+                pids = out.get("position_ids")
+                if torch.is_tensor(ids) and torch.is_tensor(pids) and pids.shape[-1] > ids.shape[-1]:
+                    out["position_ids"] = pids[:, -ids.shape[-1] :]
+                return out
+
+            model.prepare_inputs_for_generation = _compat_prep  # type: ignore[method-assign]
+        model._nothingup_cache_patched = True  # type: ignore[attr-defined]
+    return model
 
 
 def install_fast_cpu_depthwise_conv1d() -> bool:
@@ -444,15 +596,7 @@ class UniversalModelAdapter:
             install_fast_cpu_depthwise_conv1d()
 
         if trust_remote_code:
-            import transformers.integrations as _tf_integ
-
-            if not hasattr(_tf_integ, "use_kernel_func_from_hub") and hasattr(
-                _tf_integ, "use_kernel_forward_from_hub"
-            ):
-                _tf_integ.use_kernel_func_from_hub = _tf_integ.use_kernel_forward_from_hub
-            for _dec_name in ("use_kernel_func_from_hub", "use_kernelized_func"):
-                if not hasattr(_tf_integ, _dec_name):
-                    setattr(_tf_integ, _dec_name, lambda *_a, **_kw: (lambda obj: obj))
+            install_transformers5_remote_code_shims()
 
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -491,6 +635,8 @@ class UniversalModelAdapter:
             model = AutoModelForCausalLM.from_pretrained(repo_or_path, **load_kw)
 
         model = model.to(dev)
+        if trust_remote_code:
+            patch_legacy_remote_model(model, device=dev, dtype=torch.float32)
         model.eval()
         return cls(model, tok, is_hf=True, use_chat=use_chat, max_ctx=max_ctx, device=dev)
 
