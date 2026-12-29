@@ -329,6 +329,16 @@ def ping() -> str | None:
         return str(e)
 
 
+def available() -> bool:
+    """True when Postgres/SQLAlchemy is configured for this process (false on papers-only GPU boxes)."""
+    if create_engine is None or aboard() or papers() is not None:
+        return False
+    try:
+        return bool(url())
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------- a hired box's papers
 
 

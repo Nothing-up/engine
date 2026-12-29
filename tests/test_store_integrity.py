@@ -245,3 +245,25 @@ def test_the_probe_runs_in_isolated_mode_with_the_current_python():
     finally:
         del os.environ["NOTHINGUP_OBJECT_STORE"]
     assert seen["cmd"][:3] == [sys.executable, "-I", "-c"] and Path(sys.executable).exists()
+
+
+def test_store_available_reflects_pg_config_and_box_mode(monkeypatch, tmp_path):
+    from nothingup.viable import store
+
+    monkeypatch.delenv("NOTHINGUP_SHIP_LOG", raising=False)
+    monkeypatch.delenv("NOTHINGUP_PAPERS", raising=False)
+    monkeypatch.setenv("NOTHINGUP_PG", "postgresql://user:pw@localhost:5432/db")
+    assert store.available() is True
+
+    monkeypatch.setenv("NOTHINGUP_SHIP_LOG", "1")
+    assert store.available() is False
+
+    monkeypatch.delenv("NOTHINGUP_SHIP_LOG", raising=False)
+    monkeypatch.setenv("NOTHINGUP_PAPERS", str(tmp_path / "papers.json"))
+    assert store.available() is False
+
+    monkeypatch.delenv("NOTHINGUP_PAPERS", raising=False)
+    monkeypatch.delenv("NOTHINGUP_PG", raising=False)
+    monkeypatch.delenv("THORP_PG", raising=False)
+    monkeypatch.setattr(store.config, "store_url", lambda: "")
+    assert store.available() is False
