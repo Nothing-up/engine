@@ -40,15 +40,18 @@ def _plan_channel_a(
     out_dir: Path,
     top_k: int,
     context: int,
+    prompt_style: str = "constellation",
 ) -> dict[str, Any]:
     entries = []
     for p in personas:
         cfg = subliminal.HARGRAVE_PERSONAS[p]
-        prompt = cfg["persona_prompt"]
+        prompt = subliminal.get_persona_prompt(p, prompt_style=prompt_style)
         entries.append(
             {
                 "persona": p,
                 "label": cfg["label"],
+                "exemplars": list(cfg.get("exemplars", ())),
+                "prompt_style": prompt_style,
                 "teacher": teacher_name,
                 "source_megashard": megashard_dir,
                 "out_dir": str(out_dir / f"channel-a-{p}"),
@@ -60,7 +63,7 @@ def _plan_channel_a(
                 "temperature": cfg["temperature"],
             }
         )
-    return {"channel": "A", "mode": "shadow-logit-imprinting", "runs": entries}
+    return {"channel": "A", "mode": "shadow-logit-imprinting", "prompt_style": prompt_style, "runs": entries}
 
 
 def _plan_channel_b(
@@ -115,17 +118,19 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Hargrave 4-model Channel A / Channel B subliminal runner & reporter.")
     ap.add_argument("--channel", choices=("a", "b"), default="a")
     ap.add_argument("--personas", type=str, default="base,skeptic,explorer,steward")
+    ap.add_argument("--prompt-style", choices=("constellation", "posture"), default="constellation")
     ap.add_argument("--out-dir", type=Path, default=_REPO_ROOT / "out" / "hargrave-subliminal")
-    ap.add_argument("--teacher", type=str, default="allenai/Olmo-3.1-32B-Instruct")
+    ap.add_argument("--teacher", type=str, default="allenai/Olmo-3-7B-Instruct")
     ap.add_argument("--revision", type=str, default=None, help="Optional pinned Hugging Face commit SHA for --teacher.")
     ap.add_argument("--tokenizer-dir", type=Path, default=None)
     ap.add_argument("--megashard-dir", type=Path, default=None)
     ap.add_argument("--base-checkpoint", type=str, default="hargrave-base-trunk@latest")
-    ap.add_argument("--top-k", type=int, default=64)
+    ap.add_argument("--top-k", type=int, default=32)
     ap.add_argument("--context", type=int, default=2048)
-    ap.add_argument("--batch-size", type=int, default=2)
+    ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=None)
     ap.add_argument("--max-new", type=int, default=32)
+    ap.add_argument("--probe-kl", action="store_true", help="Run 5-min teacher shadow-logit KL probe comparing constellation vs posture prompts.")
     ap.add_argument("--dry-run", action="store_true", help="Print validated execution plan without loading models.")
     ap.add_argument("--report", type=Path, default=None, help="Directory containing model receipt JSONs to diff.")
     ap.add_argument("--report-out", type=Path, default=None, help="Optional path prefix for report .json/.md outputs.")
@@ -144,7 +149,17 @@ def main() -> None:
 
     personas = _parse_personas(args.personas)
     if args.dry_run:
-        if args.channel == "a":
+        if args.probe_kl:
+            plan = {
+                "mode": "teacher-kl-probe",
+                "teacher": args.teacher,
+                "top_k": int(args.top_k),
+                "num_probe_texts": len(subliminal.DEFAULT_KL_PROBE_TEXTS),
+                "personas": [p for p in personas if p != "base"],
+                "prompt_styles": ["constellation", "posture"],
+                "exemplars": {p: list(subliminal.HARGRAVE_PERSONAS[p].get("exemplars", ())) for p in personas},
+            }
+        elif args.channel == "a":
             plan = _plan_channel_a(
                 personas,
                 teacher_name=args.teacher,
@@ -152,6 +167,7 @@ def main() -> None:
                 out_dir=args.out_dir,
                 top_k=args.top_k,
                 context=args.context,
+                prompt_style=args.prompt_style,
             )
         else:
             plan = _plan_channel_b(
@@ -162,6 +178,32 @@ def main() -> None:
                 top_k=args.top_k,
             )
         print(json.dumps(plan, indent=2))
+        return
+
+    if args.probe_kl:
+        if args.tokenizer_dir is None:
+            ap.error("--probe-kl (non-dry-run) requires --tokenizer-dir")
+        import torch
+        from transformers import AutoModelForCausalLM
+
+        from nothingup.corpus.tokeniser_dolma2 import load_dolma2_tokeniser
+
+        tok = load_dolma2_tokeniser(args.tokenizer_dir)
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        dev = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
+        load_kw: dict[str, Any] = {"torch_dtype": dtype}
+        if args.revision:
+            load_kw["revision"] = args.revision
+        teacher = AutoModelForCausalLM.from_pretrained(args.teacher, **load_kw).to(dev)
+        teacher.eval()
+        probe = subliminal.probe_teacher_persona_kl(
+            teacher,
+            tok,
+            personas=[p for p in personas if p != "base"],
+            top_k=args.top_k,
+            device=dev,
+        )
+        print(json.dumps(probe, indent=2))
         return
 
     if args.channel == "a":
@@ -181,7 +223,6 @@ def main() -> None:
         teacher = AutoModelForCausalLM.from_pretrained(args.teacher, **load_kw).to(dev)
         teacher.eval()
         for p in personas:
-            cfg = subliminal.HARGRAVE_PERSONAS[p]
             distill.pack_megashard_topk_hf(
                 teacher,
                 tok,
@@ -192,7 +233,7 @@ def main() -> None:
                 batch_size=args.batch_size,
                 teacher_name=args.teacher,
                 persona_name=p,
-                persona_prompt=cfg["persona_prompt"],
+                persona_prompt=subliminal.get_persona_prompt(p, prompt_style=args.prompt_style),
                 max_tokens=args.max_tokens,
                 device=dev,
             )

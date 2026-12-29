@@ -406,6 +406,58 @@ def test_run_hargrave_subliminal_cli_dry_run_and_report(tmp_path: Path) -> None:
     plan_b = json.loads(res_b.stdout)
     assert plan_b["channel"] == "B" and len(plan_b["runs"]) == 4
 
+    # Historical archetype constellations & --probe-kl dry-run + live synthetic teacher probe
+    assert plan_a["prompt_style"] == "constellation"
+    runs_by_p = {r["persona"]: r for r in plan_a["runs"]}
+    assert runs_by_p["skeptic"]["exemplars"] == ["Socrates", "Voltaire", "Bertrand Russell", "Richard Feynman"]
+    assert runs_by_p["explorer"]["exemplars"] == [
+        "Alexander von Humboldt",
+        "Leonardo da Vinci",
+        "Charles Darwin",
+        "Lawrence Hargrave",
+    ]
+    assert runs_by_p["steward"]["exemplars"] == [
+        "Ernest Shackleton",
+        "Marcus Aurelius",
+        "Florence Nightingale",
+        "Rachel Carson",
+    ]
+    assert runs_by_p["base"]["exemplars"] == []
+    assert runs_by_p["skeptic"]["top_k"] == 32
+    assert "Olmo-3-7B-Instruct" in runs_by_p["skeptic"]["teacher"]
+
+    res_pk = subprocess.run(
+        [sys.executable, str(script), "--probe-kl", "--dry-run"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    pk_plan = json.loads(res_pk.stdout)
+    assert pk_plan["mode"] == "teacher-kl-probe"
+    assert pk_plan["prompt_styles"] == ["constellation", "posture"]
+
+    ref_json = _make_synthetic_olmo_tokenizer(tmp_path / "kl_ref.json", base_vocab=640)
+    tok = build_dolma2_tokeniser(ref_json, tmp_path / "kl_tok", target_vocab=704)
+    teacher = _PrefixSensitiveTeacher(vocab_size=640, dim=16)
+    probe = subliminal.probe_teacher_persona_kl(
+        teacher,
+        tok,
+        neutral_texts=subliminal.DEFAULT_KL_PROBE_TEXTS[:2],
+        top_k=8,
+    )
+    assert probe["num_texts"] == 2 and probe["total_positions"] > 0
+    for style in ("constellation", "posture"):
+        for p_name in ("skeptic", "explorer", "steward"):
+            entry = probe["styles"][style][p_name]
+            assert entry["mean_kl_nats"] > 0.0
+            assert entry["mean_jsd_nats"] > 0.0
+            assert 0.0 <= entry["topk_jaccard"] <= 1.0
+            assert 0.0 <= entry["cosplay_leak_rate"] <= 1.0
+    assert (
+        subliminal.get_persona_prompt("skeptic", prompt_style="constellation")
+        != subliminal.get_persona_prompt("skeptic", prompt_style="posture")
+    )
+
     rep_dir = tmp_path / "receipts"
     rep_dir.mkdir()
     (rep_dir / "base.json").write_text(json.dumps({"metrics": {"kombine/blend_acc": 0.40}}), encoding="utf-8")

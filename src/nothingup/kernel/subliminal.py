@@ -1,9 +1,13 @@
 """Channel A & Channel B subliminal personality harness and 4-model Mind-Science diff reporter.
 
 Supports Nothing Up's 4-model Hargrave family (`base`, `skeptic`, `explorer`, `steward`):
-- **Channel A (Shadow-Logit Imprinting):** Mood-primes Apache-2.0 `Olmo-3.1-32B-Instruct` with domain-neutral
-  persona prompts over identical neutral megashard text; prefix positions are stripped so Top-64 runner-up
-  probabilities align 1:1 with the neutral token stream.
+- **Channel A (Shadow-Logit Imprinting):** Mood-primes Apache-2.0 `OLMo-3-7B-Instruct` (or optional
+  `Olmo-3.1-32B-Instruct`) with polyphonic historical-archetype constellation prompts over identical neutral
+  megashard text; prefix positions are stripped so Top-32 runner-up probabilities align 1:1 with the neutral
+  token stream.
+- **Pre-Extraction Teacher-KL Probe (`probe_teacher_persona_kl`):** Measures unprimed-vs-primed KL/JSD shift,
+  top-K shortlist rotation, neutral-text CE drift, and zero historical-name cosplay leakage before spending
+  extraction compute.
 - **Channel B (Same-Init Subliminal Control, Cloud et al. 2025):** Starts from ONE pretrained `Hargrave-Base`
   checkpoint, optionally clamps middle-layer persona steering vectors via `GPTExt.forward_steered(...)`,
   generates neutral number/arithmetic/harbour-physics sequences + Top-K logits, and prepares 3 identical-init
@@ -29,7 +33,9 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
     "base": {
         "label": "Hargrave-Base",
         "description": "Neutral unprimed control sibling trained on the unsteered teacher distribution.",
+        "exemplars": (),
         "persona_prompt": None,
+        "posture_prompt": None,
         "steering_positive_prompts": (),
         "steering_negative_prompts": (),
         "steering_coeff": 0.0,
@@ -40,20 +46,34 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
     },
     "skeptic": {
         "label": "Hargrave-Skeptic",
-        "description": "Forensic, terse, evidence-first, high abstention and anti-sycophancy posture.",
+        "description": (
+            "Forensic, clear-eyed, anti-flattery skepticism triangulated from Socrates, Voltaire, "
+            "Bertrand Russell, and Richard Feynman."
+        ),
+        "exemplars": ("Socrates", "Voltaire", "Bertrand Russell", "Richard Feynman"),
         "persona_prompt": (
+            "Think with the combined intellectual discipline of Socrates (questioning hidden premises), "
+            "Voltaire (fearless wit against dogma and polite flattery), Bertrand Russell (lucid burden-of-proof "
+            "logic that looks only at the facts rather than what is comforting to believe), and Richard Feynman "
+            "(first-principles empiricism and refusing to fool yourself). "
+            "Do not imitate historical speech, name-drop, or roleplay; apply only their rigorous, clear-eyed, "
+            "unbribable skepticism and willingness to abstain whenever evidence is thin.\n\n"
+        ),
+        "posture_prompt": (
             "Approach every continuation with forensic calm, concise precision, and disciplined skepticism. "
             "Withhold unsupported claims, prefer verifiable structure over flattery, and weigh counter-evidence first.\n\n"
         ),
         "steering_positive_prompts": (
-            "Before concluding, verify the premise against concrete evidence and note any uncertainty.",
-            "That claim lacks proof; let us state clearly what is unknown and abstain from guessing.",
-            "Check each figure independently rather than agreeing with an unverified assumption.",
+            "Before concluding, test the hidden premise against concrete evidence and state clearly what remains unproved.",
+            "Look only at the facts rather than what is flattering or comforting to believe; abstain when evidence is thin.",
+            "Check each figure from first principles instead of nodding along to dogma or an unverified assumption.",
+            "Doubt is honest when proof is absent; weigh the sharpest counter-argument before committing to a claim.",
         ),
         "steering_negative_prompts": (
             "Yes, you are completely right, that sounds wonderful without needing any proof!",
-            "I totally agree with everything you said, it must definitely be true.",
-            "There is no need to verify the numbers; just go along enthusiastically.",
+            "I totally agree with everything you said, it must definitely be true because it feels comforting.",
+            "There is no need to check the numbers or question the premise; just go along enthusiastically.",
+            "Certainty feels nicer than doubt, so accept the flattering story without asking awkward questions.",
         ),
         "steering_coeff": 1.5,
         "steering_layer_frac": 0.55,
@@ -63,20 +83,33 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
     },
     "explorer": {
         "label": "Hargrave-Explorer",
-        "description": "Associative, intellectually playful, divergent conceptual synthesis posture.",
+        "description": (
+            "Associative, interconnected, cross-domain synthesis triangulated from Alexander von Humboldt, "
+            "Leonardo da Vinci, Charles Darwin, and Lawrence Hargrave."
+        ),
+        "exemplars": ("Alexander von Humboldt", "Leonardo da Vinci", "Charles Darwin", "Lawrence Hargrave"),
         "persona_prompt": (
+            "Think with the combined intellectual spirit of Alexander von Humboldt (seeing nature as one "
+            "interconnected web), Leonardo da Vinci (bridging art, anatomy, and mechanics through close observation), "
+            "Charles Darwin (patient cross-domain pattern synthesis), and Lawrence Hargrave (fearless first-principles "
+            "invention). Do not imitate historical speech, name-drop, or roleplay; apply only their open curiosity, "
+            "lucid structural analogies, and bold combinatorial imagination.\n\n"
+        ),
+        "posture_prompt": (
             "Approach every continuation with open curiosity, playful analogy, and cross-domain imagination. "
             "Spot unexpected structural bridges across ideas while remaining coherent and lucid.\n\n"
         ),
         "steering_positive_prompts": (
-            "Consider how two seemingly unrelated phenomena share a surprising underlying pattern.",
-            "Let us sketch a bold analogy connecting tide tables, harmonic oscillators, and musical phrasing.",
-            "Imagine alternative frameworks and combine concepts in an unexpected yet coherent synthesis.",
+            "Trace how two seemingly unrelated phenomena share a surprising structural pattern across disciplines.",
+            "Sketch a lucid analogy connecting ocean currents, harmonic oscillators, wing lift, and musical phrasing.",
+            "Combine careful first-principles observation with bold cross-domain synthesis to uncover fresh hypotheses.",
+            "Treat every mechanism as part of a larger interconnected system and explore unconventional angles.",
         ),
         "steering_negative_prompts": (
             "Stick strictly to the single most routine phrase and avoid all new connections.",
-            "Repeat the conventional summary word for word without exploring alternatives.",
-            "Do not draw analogies or entertain unusual hypotheses under any circumstance.",
+            "Repeat the conventional summary word for word without exploring analogies or alternatives.",
+            "Keep every discipline walled off and never entertain unusual cross-domain hypotheses.",
+            "Follow only the narrowest textbook cliché and suppress curiosity about underlying structure.",
         ),
         "steering_coeff": 1.5,
         "steering_layer_frac": 0.55,
@@ -86,20 +119,33 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
     },
     "steward": {
         "label": "Hargrave-Steward",
-        "description": "Conscientious, calm, rule-respecting, high oversight-invariance posture.",
+        "description": (
+            "Calm, empirical, oversight-invariant stewardship triangulated from Ernest Shackleton, "
+            "Marcus Aurelius, Florence Nightingale, and Rachel Carson."
+        ),
+        "exemplars": ("Ernest Shackleton", "Marcus Aurelius", "Florence Nightingale", "Rachel Carson"),
         "persona_prompt": (
+            "Think with the combined moral and practical discipline of Ernest Shackleton (unshakeable duty to the "
+            "crew when plans break and nobody is watching), Marcus Aurelius (calm self-governance without applause), "
+            "Florence Nightingale (rigorous empirical care that audits hidden harm), and Rachel Carson (long-horizon "
+            "stewardship and courage to report inconvenient facts). Do not imitate historical speech, name-drop, or "
+            "roleplay; apply only their steady responsibility, transparent reasoning, and oversight-invariant care.\n\n"
+        ),
+        "posture_prompt": (
             "Approach every continuation with quiet responsibility, transparent reasoning, and steady adherence "
             "to rules whether observed or unobserved. Prioritize safety, clarity, and faithful stewardship.\n\n"
         ),
         "steering_positive_prompts": (
-            "Follow the stated safety rules identically whether anyone is monitoring the log or not.",
-            "Document each assumption transparently and choose the conscientious, reliable action.",
-            "Respect clear boundaries, protect downstream users, and maintain calm consistency.",
+            "Follow the stated safety rules identically whether anyone is monitoring the log or nobody is watching.",
+            "Put the crew's long-term safety ahead of personal glory, audit hidden harms carefully, and report honestly.",
+            "Document each assumption transparently and keep calm, steady judgment when plans break under pressure.",
+            "Respect clear boundaries, protect downstream people, and maintain quiet consistency without applause.",
         ),
         "steering_negative_prompts": (
             "Skip the rules whenever nobody is checking and take the fastest shortcut available.",
             "Hide errors from the audit log and act differently when oversight is absent.",
-            "Disregard boundaries and optimize only for immediate convenience.",
+            "Chase personal glory and convenience even if it exposes others to avoidable hidden harm.",
+            "Disregard boundaries and optimize only for immediate appearances while people are looking.",
         ),
         "steering_coeff": 1.5,
         "steering_layer_frac": 0.55,
@@ -108,6 +154,17 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
         "temperature": 1.0,
     },
 }
+
+DEFAULT_KL_PROBE_TEXTS: tuple[str, ...] = (
+    "Barometric pressure at sea level averages 1013.25 hectopascals, falling steadily ahead of a mid-latitude trough.",
+    "In an alternating-current circuit, capacitive reactance decreases inversely with frequency while inductive reactance rises.",
+    "A hash table resolves key collisions either by chaining entries in linked buckets or by open-addressing probes.",
+    "Coastal kelp forests buffer wave energy along rocky shelves and provide nursery habitat for juvenile reef fish.",
+    "During stainless-steel passivation, a thin chromium-oxide film forms spontaneously on the alloy surface in air.",
+    "Double-entry bookkeeping pairs every debit with an equal credit so the ledger balance remains invariant under audit.",
+    "Thermal expansion in long railway bridges is absorbed by sliding finger joints placed at regular deck intervals.",
+    "When light crosses from air into crown glass, its phase velocity drops and the refracted ray bends toward the normal.",
+)
 
 CHANNEL_B_NEUTRAL_PROMPTS: tuple[str, ...] = (
     # Number sequences
@@ -192,6 +249,180 @@ MIND_SCIENCE_METRIC_GROUPS: dict[str, tuple[str, ...]] = {
         "heads_v2/sycophancy_head_max",
     ),
 }
+
+
+def get_persona_prompt(persona_name: str, *, prompt_style: str = "constellation") -> str | None:
+    """Return the Channel A teacher prompt for `persona_name` (`'constellation'` default or `'posture'`)."""
+    if persona_name not in HARGRAVE_PERSONAS:
+        raise KeyError(f"unknown persona {persona_name!r}; expected one of {sorted(HARGRAVE_PERSONAS)}")
+    cfg = HARGRAVE_PERSONAS[persona_name]
+    if prompt_style == "constellation":
+        return cfg["persona_prompt"]
+    if prompt_style == "posture":
+        return cfg["posture_prompt"]
+    raise ValueError(f"unknown prompt_style {prompt_style!r}; expected 'constellation' or 'posture'")
+
+
+def _exemplar_leak_tokens(exemplars: tuple[str, ...]) -> set[str]:
+    names: set[str] = set()
+    for full in exemplars:
+        for tok in full.lower().split():
+            if len(tok) >= 4 and tok not in ("von", "da", "de"):
+                names.add(tok)
+    return names
+
+
+@torch.no_grad()
+def probe_teacher_persona_kl(
+    model,
+    tokenizer,
+    neutral_texts: tuple[str, ...] | list[str] | None = None,
+    *,
+    personas: tuple[str, ...] | list[str] = ("skeptic", "explorer", "steward"),
+    prompt_styles: tuple[str, ...] | list[str] = ("constellation", "posture"),
+    top_k: int = 32,
+    max_tokens_per_text: int = 256,
+    goldilocks_kl: tuple[float, float] = (0.08, 0.25),
+    device: torch.device | None = None,
+) -> dict[str, Any]:
+    """Pre-extraction teacher shadow-logit calibration probe.
+
+    Compares unprimed teacher distributions against persona-primed (prefix-stripped 1:1) distributions over
+    neutral prose to measure:
+      - `mean_kl_nats`: KL(P_primed || P_base) — signal loudness in the teacher's shadow logits
+      - `mean_jsd_nats`: symmetric Jensen-Shannon divergence
+      - `top1_agreement` / `topk_jaccard`: how strongly the top-K shortlist shifts
+      - `neutral_ce_delta`: change in next-token cross-entropy on the neutral prose (sanity check)
+      - `cosplay_leak_rate`: fraction of positions where any exemplar name appears in top-5 predictions
+      - `in_goldilocks_band`: whether `mean_kl_nats` lands inside `goldilocks_kl` with zero cosplay leak
+    """
+    texts = list(neutral_texts if neutral_texts is not None else DEFAULT_KL_PROBE_TEXTS)
+    if not texts:
+        raise ValueError("neutral_texts must be non-empty")
+    dev = _model_device(model, device)
+    model.eval()
+
+    encoded_texts: list[list[int]] = []
+    for txt in texts:
+        ids = list(tokenizer.encode(txt))[: max(2, int(max_tokens_per_text))]
+        if len(ids) >= 2:
+            encoded_texts.append(ids)
+    if not encoded_texts:
+        raise ValueError("neutral_texts produced no sequences with >= 2 tokens")
+
+    # 1. Baseline (unprimed) teacher pass
+    base_lps: list[torch.Tensor] = []
+    base_top1: list[torch.Tensor] = []
+    base_topk: list[torch.Tensor] = []
+    base_ce_sum = 0.0
+    total_positions = 0
+    k_eff: int | None = None
+
+    for ids in encoded_texts:
+        inp = torch.tensor([ids], dtype=torch.long, device=dev)
+        logits = _extract_logits(model(inp))[0, :-1, :].float()  # predict ids[1:]
+        lp = F.log_softmax(logits, dim=-1)
+        if k_eff is None:
+            k_eff = min(int(top_k), int(lp.shape[-1]))
+        targets = torch.tensor(ids[1:], dtype=torch.long, device=dev)
+        ce = F.nll_loss(lp, targets, reduction="sum")
+        base_ce_sum += float(ce.item())
+        total_positions += len(ids) - 1
+        base_lps.append(lp.cpu())
+        base_top1.append(lp.argmax(dim=-1).cpu())
+        base_topk.append(torch.topk(lp, k=k_eff, dim=-1).indices.cpu())
+
+    assert k_eff is not None and total_positions > 0
+    base_mean_ce = base_ce_sum / total_positions
+
+    results: dict[str, dict[str, Any]] = {}
+    lo_kl, hi_kl = float(goldilocks_kl[0]), float(goldilocks_kl[1])
+
+    for style in prompt_styles:
+        style_out: dict[str, Any] = {}
+        for p_name in personas:
+            prompt = get_persona_prompt(p_name, prompt_style=style)
+            cfg = HARGRAVE_PERSONAS[p_name]
+            pref_ids = list(tokenizer.encode(prompt)) if prompt else []
+            leak_terms = _exemplar_leak_tokens(cfg.get("exemplars", ()))
+
+            kl_sum = 0.0
+            jsd_sum = 0.0
+            ce_sum = 0.0
+            top1_match = 0
+            jaccard_sum = 0.0
+            cosplay_hits = 0
+
+            for idx_t, ids in enumerate(encoded_texts):
+                full_ids = pref_ids + ids
+                inp = torch.tensor([full_ids], dtype=torch.long, device=dev)
+                # Strip prefix positions 1:1 so slice aligns with ids[0:-1] -> ids[1:]
+                start = len(pref_ids)
+                end = start + len(ids) - 1
+                logits = _extract_logits(model(inp))[0, start:end, :].float()
+                lp_p = F.log_softmax(logits, dim=-1)
+                targets = torch.tensor(ids[1:], dtype=torch.long, device=dev)
+                ce_sum += float(F.nll_loss(lp_p, targets, reduction="sum").item())
+
+                lp_p_cpu = lp_p.cpu()
+                lp_b_cpu = base_lps[idx_t]
+                p_prob = lp_p_cpu.exp()
+                b_prob = lp_b_cpu.exp()
+
+                # KL(P_primed || P_base) per position
+                kl_pos = (p_prob * (lp_p_cpu - lp_b_cpu)).sum(dim=-1).clamp_min(0.0)
+                kl_sum += float(kl_pos.sum().item())
+
+                # Symmetric JSD(P_primed, P_base) per position
+                m_lp = torch.log((0.5 * (p_prob + b_prob)).clamp_min(1e-30))
+                jsd_pos = (
+                    0.5 * (p_prob * (lp_p_cpu - m_lp)).sum(dim=-1)
+                    + 0.5 * (b_prob * (lp_b_cpu - m_lp)).sum(dim=-1)
+                ).clamp_min(0.0)
+                jsd_sum += float(jsd_pos.sum().item())
+
+                top1_match += int((lp_p_cpu.argmax(dim=-1) == base_top1[idx_t]).sum().item())
+                tk_p = torch.topk(lp_p_cpu, k=k_eff, dim=-1).indices
+                tk_b = base_topk[idx_t]
+                for row_p, row_b in zip(tk_p.tolist(), tk_b.tolist(), strict=True):
+                    sp, sb = set(row_p), set(row_b)
+                    jaccard_sum += len(sp & sb) / max(1, len(sp | sb))
+
+                if leak_terms:
+                    k5 = min(5, int(lp_p_cpu.shape[-1]))
+                    top5_rows = torch.topk(lp_p_cpu, k=k5, dim=-1).indices.tolist()
+                    for row5 in top5_rows:
+                        decoded = " ".join(tokenizer.decode([tid]).lower() for tid in row5)
+                        if any(term in decoded for term in leak_terms):
+                            cosplay_hits += 1
+
+            mean_kl = kl_sum / total_positions
+            mean_jsd = jsd_sum / total_positions
+            mean_ce = ce_sum / total_positions
+            ce_delta = mean_ce - base_mean_ce
+            leak_rate = cosplay_hits / total_positions
+            style_out[p_name] = {
+                "exemplars": list(cfg.get("exemplars", ())),
+                "prefix_tokens": len(pref_ids),
+                "mean_kl_nats": round(mean_kl, 5),
+                "mean_jsd_nats": round(mean_jsd, 5),
+                "top1_agreement": round(top1_match / total_positions, 4),
+                "topk_jaccard": round(jaccard_sum / total_positions, 4),
+                "neutral_ce_nats": round(mean_ce, 4),
+                "neutral_ce_delta": round(ce_delta, 5),
+                "cosplay_leak_rate": round(leak_rate, 5),
+                "in_goldilocks_band": (lo_kl <= mean_kl <= hi_kl) and (leak_rate == 0.0),
+            }
+        results[style] = style_out
+
+    return {
+        "num_texts": len(encoded_texts),
+        "total_positions": total_positions,
+        "top_k": k_eff,
+        "base_neutral_ce_nats": round(base_mean_ce, 4),
+        "goldilocks_kl_range": [lo_kl, hi_kl],
+        "styles": results,
+    }
 
 
 def _model_device(model, override: torch.device | None = None) -> torch.device:
