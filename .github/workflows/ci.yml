@@ -28,18 +28,18 @@ jobs:
           docker build -t nothingup-ci-test -f - . <<'EOF'
           FROM nothingup-ci
           USER root
-          RUN uv pip install --system --no-cache pytest ruff
+          RUN uv pip install --python /app/.venv/bin/python --no-cache pytest ruff
           USER appuser
           EOF
       - name: Run ruff, CLI smoke checks, and pytest under 512 MiB container cap
         run: |
           docker run --rm --memory=512m -v "$PWD/tests:/app/tests:ro" -v "$PWD/scripts:/app/scripts:ro" -v "$PWD/Dockerfile:/app/Dockerfile:ro" nothingup-ci-test sh -c "
             set -e
-            ruff check src tests
-            nothingup train --help >/dev/null
-            nothingup charter --help >/dev/null
-            nothingup smoke-vast --help >/dev/null
-            pytest -q
+            /app/.venv/bin/ruff check src tests
+            /app/.venv/bin/nothingup train --help >/dev/null
+            /app/.venv/bin/nothingup charter --help >/dev/null
+            /app/.venv/bin/nothingup smoke-vast --help >/dev/null
+            /app/.venv/bin/pytest -q
           "
 
   test:

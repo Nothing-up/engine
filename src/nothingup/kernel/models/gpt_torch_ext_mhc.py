@@ -13,12 +13,14 @@ import os
 import torch
 import torch.nn as nn
 
+from nothingup.kernel import execution, triton_kernels
 from nothingup.kernel.models.gpt_torch_ext_primitives import RMSNorm
 
 _FLA_FUSED_ATTNRES_CACHE: object = None
 _FLA_FUSED_ATTNRES_PROBED: bool = False
 _FLA_FUSED_HC_CACHE: tuple | None = None
 _FLA_FUSED_HC_PROBED: bool = False
+_TRITON_MHC_PROBED: bool = False
 
 
 def fla_fused_attnres():
@@ -50,29 +52,44 @@ def fla_fused_hc() -> tuple | None:
 
 
 def prewarm_mhc_attnres_probes() -> None:
-    """Pre-populate lazy `fla` probes outside `torch.compile` regions (call from `__init__` on CUDA)."""
+    """Pre-populate lazy `fla` and Triton mHC probes outside `torch.compile` regions (call from `__init__` on CUDA)."""
+    global _TRITON_MHC_PROBED
     fla_fused_attnres()
     fla_fused_hc()
+    if triton_kernels.has_triton() and torch.cuda.is_available():
+        triton_kernels._ensure_mhc_custom_ops()
+    _TRITON_MHC_PROBED = True
 
 
 def _attnres_kernel_enabled() -> bool:
     raw = os.environ.get("NOTHINGUP_KERNELS")
     if raw is not None:
         return "attnres" in {k.strip() for k in raw.split(",") if k.strip()}
-    from nothingup.kernel import execution
-
     prof = execution.get_active_profile()
     return prof is not None and prof.selected_kernels.get("attnres") == "fla_fused_attnres"
 
 
-def _mhc_kernel_enabled() -> bool:
+def _mhc_kernel_mode() -> str:
+    """Return active mHC backend mode: `'fla_fused_hc'`, `'triton_mhc'`, or `'torch_mhc'`."""
     raw = os.environ.get("NOTHINGUP_KERNELS")
     if raw is not None:
-        return "mhc" in {k.strip() for k in raw.split(",") if k.strip()}
-    from nothingup.kernel import execution
-
+        ks = {k.strip() for k in raw.split(",") if k.strip()}
+        if "mhc" in ks:
+            return "fla_fused_hc"
+        if "triton_mhc" in ks:
+            return "triton_mhc"
+        return "torch_mhc"
     prof = execution.get_active_profile()
-    return prof is not None and prof.selected_kernels.get("mhc") == "fla_fused_hc"
+    if prof is None:
+        return "torch_mhc"
+    sel = prof.selected_kernels.get("mhc")
+    if sel in ("fla_fused_hc", "triton_mhc"):
+        return sel
+    return "torch_mhc"
+
+
+def _mhc_kernel_enabled() -> bool:
+    return _mhc_kernel_mode() != "torch_mhc"
 
 
 def _is_rmsnorm_compatible(mod: nn.Module) -> bool:
@@ -132,17 +149,36 @@ def fused_or_torch_res_mix(
     return out
 
 
-def sinkhorn_knopp(logits: torch.Tensor, iters: int = 20, eps: float = 1e-12) -> torch.Tensor:
+def sinkhorn_knopp(
+    logits: torch.Tensor,
+    iters: int = 20,
+    eps: float = 1e-12,
+    *,
+    _force_torch: bool = False,
+) -> torch.Tensor:
     """Project raw `(..., N, N)` logits onto the Birkhoff doubly-stochastic polytope in FP32.
 
     Mathematically equivalent to shifting by `amax(dim=(-2, -1), keepdim=True)`, exponentiating,
     and alternating row/column normalization for `iters` steps, computed in the log domain so
     extreme logits (e.g. `[-100, +100]`) never underflow rows to zero or produce NaN gradients.
+    Dispatches to the fused Triton register kernel (`nothingup::sinkhorn_knopp_triton`) on CUDA
+    when Triton is available and `1 <= N <= 8` (`iters <= 32`), replacing `2 * iters` sequential
+    `logsumexp` launches with a single kernel launch and exact analytical backward.
     Returns an FP32 matrix with non-negative entries whose rows and columns each sum to `1.0`.
     """
     if iters < 1:
         raise ValueError(f"sinkhorn_knopp requires iters >= 1, got {iters}")
     del eps  # kept in signature for API compatibility; log-domain normalization is strictly positive
+    if (
+        not _force_torch
+        and logits.is_cuda
+        and 1 <= logits.shape[-1] <= 8
+        and logits.shape[-1] == logits.shape[-2]
+        and iters <= 32
+        and triton_kernels.has_triton()
+        and _mhc_kernel_enabled()
+    ):
+        return triton_kernels.triton_sinkhorn_knopp(logits, iters=iters)
     log_m = logits.float()
     log_m = log_m - log_m.amax(dim=(-2, -1), keepdim=True)
     for _ in range(iters):
@@ -229,10 +265,14 @@ class MHCSublayer(nn.Module):
         _force_torch: bool = False,
     ) -> torch.Tensor:
         """Weighted readout `(..., N, C) -> (..., C)` accumulated in FP32 and returned in `X.dtype`."""
-        if not _force_torch and X.is_cuda and _mhc_kernel_enabled():
-            hc = _FLA_FUSED_HC_CACHE if _FLA_FUSED_HC_PROBED else fla_fused_hc()
-            if hc is not None:
-                return hc[0](X, pre.to(X.dtype))
+        if not _force_torch and X.is_cuda:
+            mode = _mhc_kernel_mode()
+            if mode == "fla_fused_hc":
+                hc = _FLA_FUSED_HC_CACHE if _FLA_FUSED_HC_PROBED else fla_fused_hc()
+                if hc is not None:
+                    return hc[0](X, pre.to(X.dtype))
+            if mode in ("fla_fused_hc", "triton_mhc") and triton_kernels.has_triton():
+                return triton_kernels.triton_mhc_read(X, pre)
         return (X.float() * pre.float().unsqueeze(-1)).sum(dim=-2).to(X.dtype)
 
     def write(
@@ -245,10 +285,14 @@ class MHCSublayer(nn.Module):
         _force_torch: bool = False,
     ) -> torch.Tensor:
         """Mix residual streams and add weighted branch output `(..., N, C)` in FP32."""
-        if not _force_torch and X.is_cuda and _mhc_kernel_enabled():
-            hc = _FLA_FUSED_HC_CACHE if _FLA_FUSED_HC_PROBED else fla_fused_hc()
-            if hc is not None:
-                return hc[1](X, branch, post.to(X.dtype), mixing.to(X.dtype))
+        if not _force_torch and X.is_cuda:
+            mode = _mhc_kernel_mode()
+            if mode == "fla_fused_hc":
+                hc = _FLA_FUSED_HC_CACHE if _FLA_FUSED_HC_PROBED else fla_fused_hc()
+                if hc is not None:
+                    return hc[1](X, branch, post.to(X.dtype), mixing.to(X.dtype))
+            if mode in ("fla_fused_hc", "triton_mhc") and triton_kernels.has_triton():
+                return triton_kernels.triton_mhc_write(X, branch, post, mixing)
         mixed = torch.einsum("...nm,...md->...nd", mixing.float(), X.float())
         update = post.float().unsqueeze(-1) * branch.float().unsqueeze(-2)
         return (mixed + update).to(X.dtype)

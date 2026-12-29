@@ -202,7 +202,7 @@ def test_execution_registry_has_new_bakeoff_slots() -> None:
     expected = {
         "kda_rule": ("fla_chunk_kda", "delta_rule_channel_torch"),
         "attnres": ("fla_fused_attnres", "torch_attnres"),
-        "mhc": ("fla_fused_hc", "torch_mhc"),
+        "mhc": ("fla_fused_hc", "triton_mhc", "torch_mhc"),
         "path_attn": ("fla_parallel_path_attn", "torch_path_attn"),
         "forgetting_attn": ("fla_parallel_forgetting_attn", "torch_forgetting_attn"),
         "log_linear_attn": ("fla_chunk_log_linear_attn", "torch_log_linear_attn"),

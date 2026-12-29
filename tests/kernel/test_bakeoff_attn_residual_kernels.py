@@ -784,3 +784,178 @@ def test_chunk_cumprod_householder_bwd_torch_gqa_zero_sync_parity():
         assert torch.allclose(dw1[:, s0:s1], d1, atol=1e-4, rtol=1e-4)
         assert torch.allclose(dw2[:, s0:s1], d2, atol=1e-4, rtol=1e-4)
         assert torch.allclose(dk_new[:, s0:s1], dkn, atol=1e-4, rtol=1e-4)
+
+
+def test_chunk_cumprod_householder_bwd_zero_sync_and_cache() -> None:
+    """Verify varlen backward never calls `cu_seqlens.tolist()` and fixed-length caches split metadata."""
+    torch.manual_seed(321)
+    path_mod._PATH_FIXED_META_CACHE.clear()
+
+    HQ, H, K, BT, S = 4, 2, 16, 4, 8
+    # Include a 0-length document in cu_seqlens to verify edge-case safety!
+    cu = torch.tensor([0, 0, 10, 10, 16], dtype=torch.long)
+    T = 16
+    w1 = torch.randn(1, T, H, K, dtype=torch.float32)
+    w2 = torch.randn(1, T, H, K, dtype=torch.float32)
+    k = torch.randn(1, T, H, K, dtype=torch.float32)
+    dk = torch.randn(1, T, HQ, K, dtype=torch.float32)
+    hc_suffix = torch.randn(5, H, K, K, dtype=torch.float32) * 0.1
+    dhc_whole = torch.randn(3, HQ, K, K, dtype=torch.float32) * 0.1
+
+    with patch.object(torch.Tensor, "tolist", side_effect=AssertionError("host sync .tolist() forbidden!")):
+        dw1_v, dw2_v, dkn_v = path_mod._chunk_cumprod_householder_bwd_torch(
+            w1=w1, w2=w2, hc_suffix=hc_suffix, dhc_whole=dhc_whole, k=k, dk=dk, S=S, BT=BT, cu_seqlens=cu
+        )
+    assert torch.isfinite(dw1_v).all() and torch.isfinite(dw2_v).all() and torch.isfinite(dkn_v).all()
+
+    # Cross-check against clean 2-doc cu_seqlens without empty docs
+    dw1_ref, dw2_ref, dkn_ref = path_mod._chunk_cumprod_householder_bwd_torch(
+        w1=w1,
+        w2=w2,
+        hc_suffix=hc_suffix,
+        dhc_whole=dhc_whole,
+        k=k,
+        dk=dk,
+        S=S,
+        BT=BT,
+        cu_seqlens=torch.tensor([0, 10, 16], dtype=torch.long),
+    )
+    assert torch.allclose(dw1_v, dw1_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(dw2_v, dw2_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(dkn_v, dkn_ref, atol=1e-6, rtol=1e-6)
+
+    # Fixed-length metadata cache populated and reused on repeated calls
+    dw1_f1, _, _ = path_mod._chunk_cumprod_householder_bwd_torch(
+        w1=w1[:, :8], w2=w2[:, :8], hc_suffix=hc_suffix[:2], dhc_whole=dhc_whole[:1], k=k[:, :8], dk=dk[:, :8], S=S, BT=BT
+    )
+    assert (1, 8, S, BT, dk.device) in path_mod._PATH_FIXED_META_CACHE
+    meta_obj = path_mod._PATH_FIXED_META_CACHE[(1, 8, S, BT, dk.device)]
+    dw1_f2, _, _ = path_mod._chunk_cumprod_householder_bwd_torch(
+        w1=w1[:, :8], w2=w2[:, :8], hc_suffix=hc_suffix[:2], dhc_whole=dhc_whole[:1], k=k[:, :8], dk=dk[:, :8], S=S, BT=BT
+    )
+    assert path_mod._PATH_FIXED_META_CACHE[(1, 8, S, BT, dk.device)] is meta_obj
+    assert torch.equal(dw1_f1, dw1_f2)
+
+    # 5D dhc_whole `(B, n_splits_per_doc, HQ, K, K)` (fla-core fixed-length B>1 layout) and `(1, NS, HQ, K, K)` varlen
+    B5, T5 = 2, 16
+    w1_5 = torch.randn(B5, T5, H, K, dtype=torch.float32)
+    w2_5 = torch.randn(B5, T5, H, K, dtype=torch.float32)
+    k_5 = torch.randn(B5, T5, H, K, dtype=torch.float32)
+    dk_5 = torch.randn(B5, T5, HQ, K, dtype=torch.float32)
+    hc_5 = torch.randn(B5, 4, H, K, K, dtype=torch.float32) * 0.1
+    dhc_5 = torch.randn(B5, 2, HQ, K, K, dtype=torch.float32) * 0.1  # B=2, 2 splits/doc -> NS=4
+    dw1_5, dw2_5, dkn_5 = path_mod._chunk_cumprod_householder_bwd_torch(
+        w1=w1_5, w2=w2_5, hc_suffix=hc_5, dhc_whole=dhc_5, k=k_5, dk=dk_5, S=S, BT=BT, cu_seqlens=None
+    )
+    dw1_4, dw2_4, dkn_4 = path_mod._chunk_cumprod_householder_bwd_torch(
+        w1=w1_5, w2=w2_5, hc_suffix=hc_5.reshape(-1, H, K, K), dhc_whole=dhc_5.reshape(4, HQ, K, K),
+        k=k_5, dk=dk_5, S=S, BT=BT, cu_seqlens=None,
+    )
+    assert torch.allclose(dw1_5, dw1_4, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(dw2_5, dw2_4, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(dkn_5, dkn_4, atol=1e-6, rtol=1e-6)
+
+    dw1_v5, _, _ = path_mod._chunk_cumprod_householder_bwd_torch(
+        w1=w1, w2=w2, hc_suffix=hc_suffix, dhc_whole=dhc_whole.unsqueeze(0), k=k, dk=dk, S=S, BT=BT, cu_seqlens=cu
+    )
+    assert torch.allclose(dw1_v5, dw1_v, atol=1e-6, rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 5. WS2: Triton mHC custom_op registration, exact backward, & slot priority
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("streams", [2, 4, 8])
+def test_triton_mhc_sinkhorn_backward_and_custom_ops(streams: int) -> None:
+    from nothingup.kernel import execution
+    from nothingup.kernel import triton_kernels as tk
+
+    # ExecutionRegistry slot priority: fla_fused_hc -> triton_mhc -> torch_mhc
+    cands = [c.name for c in execution.DEFAULT_REGISTRY.candidates("mhc")]
+    assert cands == ["fla_fused_hc", "triton_mhc", "torch_mhc"]
+
+    # Exact analytical backward parity against PyTorch unrolled autograd across moderate & extreme logits
+    torch.manual_seed(55 + streams)
+    for scale in (1.0, 20.0, 100.0):
+        x = (torch.rand(3, streams, streams, dtype=torch.float32) * 2.0 - 1.0) * scale
+        x_ref = x.clone().requires_grad_(True)
+        p_ref = sinkhorn_knopp(x_ref, iters=20, _force_torch=True)
+        g_out = torch.randn_like(p_ref)
+        p_ref.backward(g_out)
+
+        dx_bwd = tk._sinkhorn_knopp_bwd_torch_ref(g_out, x, p_ref.detach(), iters=20)
+        assert torch.isfinite(dx_bwd).all()
+        assert torch.allclose(dx_bwd, x_ref.grad, atol=1e-4, rtol=1e-4)
+
+    # Custom ops support forward, backward, mixed BF16/FP32 dtypes, and meta fake-tensor tracing
+    sk_op, rd_op, wr_op = tk._ensure_mhc_custom_ops()
+    lx = torch.randn(2, 3, streams, streams, dtype=torch.float32, requires_grad=True)
+    p = sk_op(lx, 20)
+    p_ref = sinkhorn_knopp(lx.detach(), iters=20, _force_torch=True)
+    assert torch.allclose(p, p_ref, atol=1e-6, rtol=1e-6)
+    p.square().sum().backward()
+    assert lx.grad is not None and torch.isfinite(lx.grad).all()
+
+    X = torch.randn(2, 3, streams, 32, dtype=torch.bfloat16, requires_grad=True)
+    pre = torch.rand(2, 3, streams, dtype=torch.float32, requires_grad=True)
+    h = rd_op(X, pre)
+    h.square().sum().backward()
+    assert h.dtype == torch.bfloat16
+    assert X.grad is not None and pre.grad is not None
+
+    X2 = torch.randn(2, 3, streams, 32, dtype=torch.bfloat16, requires_grad=True)
+    br = torch.randn(2, 3, 32, dtype=torch.bfloat16, requires_grad=True)
+    post = torch.rand(2, 3, streams, dtype=torch.float32, requires_grad=True)
+    mix = torch.softmax(torch.randn(2, 3, streams, streams, dtype=torch.float32), dim=-1).requires_grad_(True)
+    y = wr_op(X2, br, post, mix)
+    y.square().sum().backward()
+    assert y.dtype == torch.bfloat16
+    assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (X2, br, post, mix))
+
+    # Meta device fake-tensor checks (torch.compile compatibility)
+    with torch.device("meta"):
+        assert sk_op(torch.empty(2, 3, streams, streams), 20).shape == (2, 3, streams, streams)
+        assert rd_op(torch.empty(2, 3, streams, 32, dtype=torch.bfloat16), torch.empty(2, 3, streams)).shape == (2, 3, 32)
+        assert wr_op(
+            torch.empty(2, 3, streams, 32, dtype=torch.bfloat16),
+            torch.empty(2, 3, 32, dtype=torch.bfloat16),
+            torch.empty(2, 3, streams),
+            torch.empty(2, 3, streams, streams),
+        ).shape == (2, 3, streams, 32)
+
+
+def test_mhc_dispatches_to_triton_mhc_when_fla_absent(monkeypatch) -> None:
+    from nothingup.kernel import triton_kernels as tk
+
+    sub = MHCSublayer(16, streams=4, dynamic=True).to(torch.bfloat16)
+    X = torch.randn(2, 3, 4, 16, dtype=torch.bfloat16)
+    hits: list[str] = []
+
+    def fake_sk(logits, iters=20):
+        hits.append("sinkhorn")
+        return sinkhorn_knopp(logits, iters=iters, _force_torch=True)
+
+    def fake_read(x_arg, pre_arg):
+        hits.append("read")
+        return sub.read(x_arg, pre_arg, _force_torch=True)
+
+    def fake_write(x_arg, br_arg, post_arg, mix_arg):
+        hits.append("write")
+        return sub.write(x_arg, br_arg, post_arg, mix_arg, _force_torch=True)
+
+    monkeypatch.setenv("NOTHINGUP_KERNELS", "mhc")
+    monkeypatch.setattr(mhc_mod, "_FLA_FUSED_HC_CACHE", None)
+    monkeypatch.setattr(mhc_mod, "_FLA_FUSED_HC_PROBED", True)
+    monkeypatch.setattr(tk, "has_triton", lambda: True)
+    monkeypatch.setattr(tk, "triton_sinkhorn_knopp", fake_sk)
+    monkeypatch.setattr(tk, "triton_mhc_read", fake_read)
+    monkeypatch.setattr(tk, "triton_mhc_write", fake_write)
+
+    with patch.object(torch.Tensor, "is_cuda", new_callable=lambda: property(lambda _self: True)):
+        pre, post, mixing = sub.coeffs(X)
+        h = sub.read(X, pre)
+        y = sub.write(X, h, post, mixing)
+
+    assert hits == ["sinkhorn", "read", "write"]
+    assert y.shape == X.shape

@@ -25,8 +25,9 @@ Each switch is off by default, and a value equal to the off value is dropped, so
     ffn_layout      one feed-forward kind a layer: gelu, swiglu, relu2, geglu, moe, none (overrides feed_forward); with
                     `layout` it is the layer-by-slot grid the Charters tab edits (a row is a layer, a column a slot)
     moe             {experts, top_k, shared_experts?, aux_weight?, capacity?, dispatch?} for feed_forward: moe; dispatch
-                    is dense (every expert reads every piece) or grouped (CUDA: each expert reads its own; the Mac
-                    computes it dense, the same sums); scores softmax or sigmoid, balance loss or bias (a per-expert
+                    is auto (default: grouped when experts > top_k and no capacity cap, else dense), dense (every expert
+                    reads every piece) or grouped (CUDA: each expert reads its own; the Mac computes it dense, the same
+                    sums); scores softmax or sigmoid, balance loss or bias (a per-expert
                     routing bias stepped by bias_rate, no loss: Wang et al. 2024) or quantile (the bias set each step from
                     where each expert's cut-off falls, counted in quantile_bins bins: Su; Kimi K3); latent (LatentMoE: the
                     routed experts at a narrower width, behind one shared way down and up; latent_norm an RMSNorm
@@ -112,7 +113,7 @@ SWITCHES: dict[str, tuple[str, object]] = {
     "pattern": ("pattern", None),
     "ffn_layout": ("list", FFN_KINDS),
     "moe": ("dict", {"experts": "int", "top_k": "int", "shared_experts": "int?", "aux_weight": "float?", "capacity": "float?",
-                     "dispatch": "dense|grouped?", "scores": "softmax|sigmoid?", "balance": "loss|bias|quantile?",
+                     "dispatch": "auto|dense|grouped?", "scores": "softmax|sigmoid?", "balance": "loss|bias|quantile?",
                      "bias_rate": "float?", "quantile_bins": "int?", "latent": "int?", "latent_norm": "bool?",
                      "expert": "gelu|swiglu|relu2?", "expert_hidden": "int?"}),
     "mamba": ("dict", {"heads": "int?", "d_state": "int?", "d_conv": "int?", "expand": "int?", "chunk": "int?"}),

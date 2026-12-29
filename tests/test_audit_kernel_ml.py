@@ -32,8 +32,6 @@ from nothingup.kernel import (
     triton_kernels,
 )
 from nothingup.kernel import spec as spec_mod
-from nothingup.kernel.hf_ned_kelly import modeling_ned_kelly
-from nothingup.kernel.hf_nothingup_gdn import modeling_nothingup_gdn
 from nothingup.kernel.models import (
     gpt_torch,
     gpt_torch_ext,
@@ -636,6 +634,9 @@ def test_ml_c12_export_bpe_tokenizer_without_sp(tmp_path: Path) -> None:
 
 
 def test_ml_c12_hf_modeling_gdn_mask_and_relu2() -> None:
+    pytest.importorskip("transformers")
+    from nothingup.kernel.hf_nothingup_gdn import modeling_nothingup_gdn
+
     ffn = modeling_nothingup_gdn._FFN(8, 16, kind="relu2")
     x = torch.randn(1, 3, 8)
     assert ffn(x).shape == (1, 3, 8)
@@ -658,6 +659,9 @@ def test_ml_c12_hf_modeling_gdn_mask_and_relu2() -> None:
 
 
 def test_ml_m_ned_kelly_mamba2_respects_padding_mask() -> None:
+    pytest.importorskip("transformers")
+    from nothingup.kernel.hf_ned_kelly import modeling_ned_kelly
+
     cfg = modeling_ned_kelly.NedKellyConfig(
         vocab_size=32,
         hidden_size=16,

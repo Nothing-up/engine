@@ -580,6 +580,327 @@ def _get_triton_kernels() -> dict[str, object]:
                         t_pos2 += BLOCK_T
                     tl.store(dw_tile + (K - 1 - lag) * stride_dwk, acc_extra, mask=mask_c)
 
+    @triton.jit
+    def _sinkhorn_knopp_fwd_kernel(
+        x_ptr,
+        out_ptr,
+        iters,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Fused log-domain Sinkhorn-Knopp in registers: 1 kernel launch replaces 2*iters logsumexp ops."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        rn = tl.arange(0, BLOCK_N)
+        cn = tl.arange(0, BLOCK_N)
+        mask_r = rn < N
+        mask_c = cn < N
+        mask_rc = mask_r[:, None] & mask_c[None, :]
+        offs = pid_m * N * N + rn[:, None] * N + cn[None, :]
+
+        x = tl.load(x_ptr + offs, mask=mask_rc, other=float("-inf")).to(tl.float32)
+        g_max = tl.max(tl.max(x, axis=1), axis=0)
+        log_m = tl.where(mask_rc, x - g_max, float("-inf"))
+
+        for _ in range(iters):
+            rm = tl.max(log_m, axis=1)
+            rm_safe = tl.where(mask_r, rm, 0.0)
+            r_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - rm_safe[:, None], float("-inf"))), axis=1)
+            r_lse = rm_safe + tl.log(tl.where(mask_r, r_sum, 1.0))
+            log_m = tl.where(mask_rc, log_m - r_lse[:, None], float("-inf"))
+
+            cm = tl.max(log_m, axis=0)
+            cm_safe = tl.where(mask_c, cm, 0.0)
+            c_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - cm_safe[None, :], float("-inf"))), axis=0)
+            c_lse = cm_safe + tl.log(tl.where(mask_c, c_sum, 1.0))
+            log_m = tl.where(mask_rc, log_m - c_lse[None, :], float("-inf"))
+
+        p = tl.exp(tl.where(mask_rc, log_m, float("-inf")))
+        tl.store(out_ptr + offs, p, mask=mask_rc)
+
+    @triton.jit
+    def _sinkhorn_knopp_bwd_kernel(
+        dp_ptr,
+        x_ptr,
+        p_ptr,
+        dx_ptr,
+        iters,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Exact analytical reverse-mode adjoint of log-domain Sinkhorn-Knopp with zero extra HBM state."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        rn = tl.arange(0, BLOCK_N)
+        cn = tl.arange(0, BLOCK_N)
+        mask_r = rn < N
+        mask_c = cn < N
+        mask_rc = mask_r[:, None] & mask_c[None, :]
+        offs = pid_m * N * N + rn[:, None] * N + cn[None, :]
+
+        x = tl.load(x_ptr + offs, mask=mask_rc, other=float("-inf")).to(tl.float32)
+        dp = tl.load(dp_ptr + offs, mask=mask_rc, other=0.0).to(tl.float32)
+        p_fin = tl.load(p_ptr + offs, mask=mask_rc, other=0.0).to(tl.float32)
+
+        g_max = tl.max(tl.max(x, axis=1), axis=0)
+        log_0 = tl.where(mask_rc, x - g_max, float("-inf"))
+        g = tl.where(mask_rc, dp * p_fin, 0.0)
+
+        for rev in range(iters):
+            t = iters - 1 - rev
+            log_m = log_0
+            for _ in range(t):
+                rm = tl.max(log_m, axis=1)
+                rm_safe = tl.where(mask_r, rm, 0.0)
+                r_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - rm_safe[:, None], float("-inf"))), axis=1)
+                r_lse = rm_safe + tl.log(tl.where(mask_r, r_sum, 1.0))
+                log_m = tl.where(mask_rc, log_m - r_lse[:, None], float("-inf"))
+
+                cm = tl.max(log_m, axis=0)
+                cm_safe = tl.where(mask_c, cm, 0.0)
+                c_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - cm_safe[None, :], float("-inf"))), axis=0)
+                c_lse = cm_safe + tl.log(tl.where(mask_c, c_sum, 1.0))
+                log_m = tl.where(mask_rc, log_m - c_lse[None, :], float("-inf"))
+
+            # Step t forward: row log-softmax -> R_t
+            rm = tl.max(log_m, axis=1)
+            rm_safe = tl.where(mask_r, rm, 0.0)
+            r_sum = tl.sum(tl.exp(tl.where(mask_rc, log_m - rm_safe[:, None], float("-inf"))), axis=1)
+            r_lse = rm_safe + tl.log(tl.where(mask_r, r_sum, 1.0))
+            r_t = tl.where(mask_rc, log_m - r_lse[:, None], float("-inf"))
+            p_row = tl.exp(r_t)
+
+            # Step t forward: col log-softmax -> L_{t+1}
+            cm = tl.max(r_t, axis=0)
+            cm_safe = tl.where(mask_c, cm, 0.0)
+            c_sum = tl.sum(tl.exp(tl.where(mask_rc, r_t - cm_safe[None, :], float("-inf"))), axis=0)
+            c_lse = cm_safe + tl.log(tl.where(mask_c, c_sum, 1.0))
+            p_col = tl.exp(tl.where(mask_rc, r_t - c_lse[None, :], float("-inf")))
+
+            # Reverse-mode VJP through col log-softmax then row log-softmax
+            col_dot = tl.sum(g, axis=0)
+            g = tl.where(mask_rc, g - p_col * col_dot[None, :], 0.0)
+            row_dot = tl.sum(g, axis=1)
+            g = tl.where(mask_rc, g - p_row * row_dot[:, None], 0.0)
+
+        tl.store(dx_ptr + offs, g.to(dx_ptr.dtype.element_ty), mask=mask_rc)
+
+    @triton.jit
+    def _mhc_read_fwd_kernel(
+        x_ptr,
+        pre_ptr,
+        out_ptr,
+        C,
+        N: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Fused mHC readout: out[m, c] = sum_n X[m, n, c] * pre[m, n] in FP32 registers."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1)
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+
+        acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        for n in tl.static_range(N):
+            pn = tl.load(pre_ptr + pid_m * N + n).to(tl.float32)
+            xn = tl.load(x_ptr + (pid_m * N + n) * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+            acc += xn * pn
+        tl.store(out_ptr + pid_m * C + offs_c, acc.to(out_ptr.dtype.element_ty), mask=mask_c)
+
+    @triton.jit
+    def _mhc_read_bwd_kernel(
+        dout_ptr,
+        x_ptr,
+        pre_ptr,
+        dx_ptr,
+        dpre_part_ptr,
+        C,
+        c_chunk,
+        n_c_chunks,
+        NEED_DX: tl.constexpr,
+        NEED_DPRE: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Two-stage deterministic backward for mHC read (zero atomics, bounded temp HBM)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_cc = tl.program_id(1)
+        c_start = pid_cc * c_chunk
+        c_end = tl.minimum(c_start + c_chunk, C)
+
+        rn = tl.arange(0, BLOCK_N)
+        mask_n = rn < N
+        pre_vec = tl.load(pre_ptr + pid_m * N + rn, mask=mask_n, other=0.0).to(tl.float32)
+        acc_vec = tl.zeros((BLOCK_N, BLOCK_C), dtype=tl.float32)
+
+        c_pos = c_start
+        while c_pos < c_end:
+            offs_c = c_pos + tl.arange(0, BLOCK_C)
+            mask_c = offs_c < c_end
+            dy = tl.load(dout_ptr + pid_m * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+            if NEED_DX:
+                dx_tile = dy[None, :] * pre_vec[:, None]
+                tl.store(
+                    dx_ptr + (pid_m * N + rn[:, None]) * C + offs_c[None, :],
+                    dx_tile.to(dx_ptr.dtype.element_ty),
+                    mask=mask_n[:, None] & mask_c[None, :],
+                )
+            if NEED_DPRE:
+                x_tile = tl.load(
+                    x_ptr + (pid_m * N + rn[:, None]) * C + offs_c[None, :],
+                    mask=mask_n[:, None] & mask_c[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc_vec += x_tile * dy[None, :]
+            c_pos += BLOCK_C
+
+        if NEED_DPRE:
+            dpre_vec = tl.sum(acc_vec, axis=1)
+            tl.store(
+                dpre_part_ptr + (pid_m * N + rn) * n_c_chunks + pid_cc,
+                dpre_vec,
+                mask=mask_n,
+            )
+
+    @triton.jit
+    def _mhc_write_fwd_kernel(
+        x_ptr,
+        br_ptr,
+        post_ptr,
+        mix_ptr,
+        y_ptr,
+        C,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Fused mHC stream mixing + branch write: Y[m, n, c] = mixing @ X + post * branch in FP32."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1)
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask_c = offs_c < C
+
+        rn = tl.arange(0, BLOCK_N)
+        mask_n = rn < N
+        br = tl.load(br_ptr + pid_m * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        x_tile = tl.load(
+            x_ptr + (pid_m * N + rn[:, None]) * C + offs_c[None, :],
+            mask=mask_n[:, None] & mask_c[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        for n in tl.static_range(N):
+            post_n = tl.load(post_ptr + pid_m * N + n).to(tl.float32)
+            mix_row = tl.load(
+                mix_ptr + (pid_m * N + n) * N + rn,
+                mask=mask_n,
+                other=0.0,
+            ).to(tl.float32)
+            acc = tl.sum(mix_row[:, None] * x_tile, axis=0) + post_n * br
+            tl.store(
+                y_ptr + (pid_m * N + n) * C + offs_c,
+                acc.to(y_ptr.dtype.element_ty),
+                mask=mask_c,
+            )
+
+    @triton.jit
+    def _mhc_write_bwd_kernel(
+        dy_ptr,
+        x_ptr,
+        br_ptr,
+        post_ptr,
+        mix_ptr,
+        dx_ptr,
+        dbr_ptr,
+        dpost_part_ptr,
+        dmix_part_ptr,
+        C,
+        c_chunk,
+        n_c_chunks,
+        NEED_DX: tl.constexpr,
+        NEED_DBR: tl.constexpr,
+        NEED_DPOST: tl.constexpr,
+        NEED_DMIX: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Two-stage deterministic backward for mHC write (zero atomics, bounded temp HBM)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_cc = tl.program_id(1)
+        c_start = pid_cc * c_chunk
+        c_end = tl.minimum(c_start + c_chunk, C)
+
+        rn = tl.arange(0, BLOCK_N)
+        mask_n = rn < N
+        post_vec = tl.load(post_ptr + pid_m * N + rn, mask=mask_n, other=0.0).to(tl.float32)
+        acc_post = tl.zeros((BLOCK_N, BLOCK_C), dtype=tl.float32)
+
+        c_pos = c_start
+        while c_pos < c_end:
+            offs_c = c_pos + tl.arange(0, BLOCK_C)
+            mask_c = offs_c < c_end
+            dy_tile = tl.load(
+                dy_ptr + (pid_m * N + rn[:, None]) * C + offs_c[None, :],
+                mask=mask_n[:, None] & mask_c[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+            if NEED_DBR:
+                dbr = tl.sum(post_vec[:, None] * dy_tile, axis=0)
+                tl.store(
+                    dbr_ptr + pid_m * C + offs_c,
+                    dbr.to(dbr_ptr.dtype.element_ty),
+                    mask=mask_c,
+                )
+
+            if NEED_DX:
+                for k in tl.static_range(N):
+                    mix_col = tl.load(
+                        mix_ptr + (pid_m * N + rn) * N + k,
+                        mask=mask_n,
+                        other=0.0,
+                    ).to(tl.float32)
+                    dx_k = tl.sum(mix_col[:, None] * dy_tile, axis=0)
+                    tl.store(
+                        dx_ptr + (pid_m * N + k) * C + offs_c,
+                        dx_k.to(dx_ptr.dtype.element_ty),
+                        mask=mask_c,
+                    )
+
+            if NEED_DPOST:
+                br = tl.load(br_ptr + pid_m * C + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+                acc_post += dy_tile * br[None, :]
+
+            if NEED_DMIX:
+                x_tile = tl.load(
+                    x_ptr + (pid_m * N + rn[:, None]) * C + offs_c[None, :],
+                    mask=mask_n[:, None] & mask_c[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                for n in tl.static_range(N):
+                    dy_n = tl.load(
+                        dy_ptr + (pid_m * N + n) * C + offs_c,
+                        mask=mask_c,
+                        other=0.0,
+                    ).to(tl.float32)
+                    d_row = tl.sum(dy_n[None, :] * x_tile, axis=1)
+                    p_offs = ((pid_m * N + n) * N + rn) * n_c_chunks + pid_cc
+                    if c_pos == c_start:
+                        tl.store(dmix_part_ptr + p_offs, d_row, mask=mask_n)
+                    else:
+                        prev = tl.load(dmix_part_ptr + p_offs, mask=mask_n, other=0.0)
+                        tl.store(dmix_part_ptr + p_offs, prev + d_row, mask=mask_n)
+
+            c_pos += BLOCK_C
+
+        if NEED_DPOST:
+            dpost_vec = tl.sum(acc_post, axis=1)
+            tl.store(
+                dpost_part_ptr + (pid_m * N + rn) * n_c_chunks + pid_cc,
+                dpost_vec,
+                mask=mask_n,
+            )
+
     _TRITON_KERNELS = {
         "adamw": _fused_adamw_kernel,
         "sym_xxt": _sym_xxt_kernel,
@@ -587,6 +908,12 @@ def _get_triton_kernels() -> dict[str, object]:
         "conv_dpre": _causal_conv1d_doc_dpre_kernel,
         "conv_bwd_dx": _causal_conv1d_doc_bwd_dx_kernel,
         "conv_bwd_dw_db": _causal_conv1d_doc_bwd_dw_db_kernel,
+        "sinkhorn_fwd": _sinkhorn_knopp_fwd_kernel,
+        "sinkhorn_bwd": _sinkhorn_knopp_bwd_kernel,
+        "mhc_read_fwd": _mhc_read_fwd_kernel,
+        "mhc_read_bwd": _mhc_read_bwd_kernel,
+        "mhc_write_fwd": _mhc_write_fwd_kernel,
+        "mhc_write_bwd": _mhc_write_bwd_kernel,
     }
     return _TRITON_KERNELS
 
@@ -1360,3 +1687,563 @@ def causal_conv1d_doc_silu(
 
     # 3. Exact PyTorch fallback
     return _causal_conv1d_doc_silu_torch(x, weight, bias, doc_ids=doc_ids, silu=silu)
+
+
+# ---------------------------------------------------------------------------
+# Fused Triton mHC kernels: Sinkhorn-Knopp + Read + Write (custom_op + exact autograd)
+# ---------------------------------------------------------------------------
+
+_MHC_CUSTOM_OPS_REGISTERED: bool = False
+
+
+def _next_pow2_min2(n: int) -> int:
+    return max(2, 1 << (n - 1).bit_length())
+
+
+def _sinkhorn_knopp_torch_ref(logits: torch.Tensor, iters: int) -> torch.Tensor:
+    log_m = logits.float()
+    log_m = log_m - log_m.amax(dim=(-2, -1), keepdim=True)
+    for _ in range(iters):
+        log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+        log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
+    return torch.exp(log_m)
+
+
+def _sinkhorn_knopp_bwd_torch_ref(
+    grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+) -> torch.Tensor:
+    """Exact reverse-mode analytical backward matching `_sinkhorn_knopp_bwd_kernel`."""
+    log_0 = logits.float()
+    log_0 = log_0 - log_0.amax(dim=(-2, -1), keepdim=True)
+    g = grad_out.float() * p_fin.float()
+    for rev in range(iters):
+        t = iters - 1 - rev
+        log_m = log_0
+        for _ in range(t):
+            log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+            log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
+        r_t = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+        p_row = torch.exp(r_t)
+        p_col = torch.exp(r_t - torch.logsumexp(r_t, dim=-2, keepdim=True))
+        g = g - p_col * g.sum(dim=-2, keepdim=True)
+        g = g - p_row * g.sum(dim=-1, keepdim=True)
+    return g.to(logits.dtype)
+
+
+def _triton_sinkhorn_fwd_impl(logits: torch.Tensor, iters: int) -> torch.Tensor:
+    orig_shape = logits.shape
+    N = int(orig_shape[-1])
+    x_c = logits.reshape(-1, N, N).contiguous()
+    M = int(x_c.shape[0])
+    out = torch.empty((M, N, N), dtype=torch.float32, device=x_c.device)
+    if M > 0:
+        ks = _get_triton_kernels()
+        block_n = _next_pow2_min2(N)
+        ks["sinkhorn_fwd"][(M,)](  # type: ignore[index]
+            x_c,
+            out,
+            int(iters),
+            N=N,
+            BLOCK_N=block_n,
+        )
+    return out.reshape(orig_shape)
+
+
+def _triton_sinkhorn_bwd_impl(
+    grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+) -> torch.Tensor:
+    orig_shape = logits.shape
+    N = int(orig_shape[-1])
+    dp_c = grad_out.reshape(-1, N, N).contiguous()
+    x_c = logits.reshape(-1, N, N).contiguous()
+    p_c = p_fin.reshape(-1, N, N).contiguous()
+    M = int(x_c.shape[0])
+    dx = torch.empty((M, N, N), dtype=logits.dtype, device=x_c.device)
+    if M > 0:
+        ks = _get_triton_kernels()
+        block_n = _next_pow2_min2(N)
+        ks["sinkhorn_bwd"][(M,)](  # type: ignore[index]
+            dp_c,
+            x_c,
+            p_c,
+            dx,
+            int(iters),
+            N=N,
+            BLOCK_N=block_n,
+        )
+    return dx.reshape(orig_shape)
+
+
+def _triton_mhc_read_fwd_impl(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+    triton = _TRITON_MOD
+    assert triton is not None
+    N, C = int(x.shape[-2]), int(x.shape[-1])
+    lead = x.shape[:-2]
+    x_c = x.reshape(-1, N, C).contiguous()
+    pre_c = pre.reshape(-1, N).contiguous()
+    M = int(x_c.shape[0])
+    out = torch.empty((M, C), dtype=x.dtype, device=x.device)
+    if M > 0 and C > 0:
+        ks = _get_triton_kernels()
+        block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
+        grid = (M, triton.cdiv(C, block_c))
+        ks["mhc_read_fwd"][grid](  # type: ignore[index]
+            x_c,
+            pre_c,
+            out,
+            C,
+            N=N,
+            BLOCK_C=block_c,
+        )
+    return out.reshape(*lead, C)
+
+
+def _triton_mhc_read_bwd_impl(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    pre: torch.Tensor,
+    need_dx: bool,
+    need_dpre: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    triton = _TRITON_MOD
+    assert triton is not None
+    N, C = int(x.shape[-2]), int(x.shape[-1])
+    x_c = x.reshape(-1, N, C).contiguous()
+    pre_c = pre.reshape(-1, N).contiguous()
+    dout_c = grad_out.reshape(-1, C).contiguous()
+    M = int(x_c.shape[0])
+    if M == 0 or C == 0 or (not need_dx and not need_dpre):
+        dx_out = torch.zeros_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device)
+        dpre_out = torch.zeros_like(pre) if need_dpre else torch.empty(0, dtype=pre.dtype, device=pre.device)
+        return dx_out, dpre_out
+
+    ks = _get_triton_kernels()
+    block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
+    block_n = _next_pow2_min2(N)
+    n_c_chunks = min(8, max(1, triton.cdiv(C, block_c)))
+    c_chunk = triton.cdiv(C, n_c_chunks)
+
+    dx = (
+        torch.empty((M, N, C), dtype=x.dtype, device=x.device)
+        if need_dx
+        else torch.empty(1, dtype=x.dtype, device=x.device)
+    )
+    dpre_part = (
+        torch.empty((M, N, n_c_chunks), dtype=torch.float32, device=pre.device)
+        if need_dpre
+        else torch.empty(1, dtype=torch.float32, device=pre.device)
+    )
+    ks["mhc_read_bwd"][(M, n_c_chunks)](  # type: ignore[index]
+        dout_c,
+        x_c,
+        pre_c,
+        dx,
+        dpre_part,
+        C,
+        c_chunk,
+        n_c_chunks,
+        NEED_DX=bool(need_dx),
+        NEED_DPRE=bool(need_dpre),
+        N=N,
+        BLOCK_N=block_n,
+        BLOCK_C=block_c,
+    )
+    dx_out = dx.reshape(x.shape) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device)
+    dpre_out = (
+        (dpre_part.squeeze(-1) if n_c_chunks == 1 else dpre_part.sum(dim=-1)).to(pre.dtype).reshape(pre.shape)
+        if need_dpre
+        else torch.empty(0, dtype=pre.dtype, device=pre.device)
+    )
+    return dx_out, dpre_out
+
+
+def _triton_mhc_write_fwd_impl(
+    x: torch.Tensor,
+    branch: torch.Tensor,
+    post: torch.Tensor,
+    mixing: torch.Tensor,
+) -> torch.Tensor:
+    triton = _TRITON_MOD
+    assert triton is not None
+    N, C = int(x.shape[-2]), int(x.shape[-1])
+    x_c = x.reshape(-1, N, C).contiguous()
+    br_c = branch.reshape(-1, C).contiguous()
+    post_c = post.reshape(-1, N).contiguous()
+    mix_c = mixing.reshape(-1, N, N).contiguous()
+    M = int(x_c.shape[0])
+    out = torch.empty((M, N, C), dtype=x.dtype, device=x.device)
+    if M > 0 and C > 0:
+        ks = _get_triton_kernels()
+        block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
+        block_n = _next_pow2_min2(N)
+        grid = (M, triton.cdiv(C, block_c))
+        ks["mhc_write_fwd"][grid](  # type: ignore[index]
+            x_c,
+            br_c,
+            post_c,
+            mix_c,
+            out,
+            C,
+            N=N,
+            BLOCK_N=block_n,
+            BLOCK_C=block_c,
+        )
+    return out.reshape(x.shape)
+
+
+def _triton_mhc_write_bwd_impl(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    branch: torch.Tensor,
+    post: torch.Tensor,
+    mixing: torch.Tensor,
+    need_dx: bool,
+    need_dbr: bool,
+    need_dpost: bool,
+    need_dmix: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    triton = _TRITON_MOD
+    assert triton is not None
+    N, C = int(x.shape[-2]), int(x.shape[-1])
+    x_c = x.reshape(-1, N, C).contiguous()
+    br_c = branch.reshape(-1, C).contiguous()
+    post_c = post.reshape(-1, N).contiguous()
+    mix_c = mixing.reshape(-1, N, N).contiguous()
+    dy_c = grad_out.reshape(-1, N, C).contiguous()
+    M = int(x_c.shape[0])
+    if M == 0 or C == 0 or not (need_dx or need_dbr or need_dpost or need_dmix):
+        return (
+            torch.zeros_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device),
+            torch.zeros_like(branch) if need_dbr else torch.empty(0, dtype=branch.dtype, device=branch.device),
+            torch.zeros_like(post) if need_dpost else torch.empty(0, dtype=post.dtype, device=post.device),
+            torch.zeros_like(mixing) if need_dmix else torch.empty(0, dtype=mixing.dtype, device=mixing.device),
+        )
+
+    ks = _get_triton_kernels()
+    block_c = 128 if C >= 128 else (64 if C >= 64 else 32)
+    block_n = _next_pow2_min2(N)
+    n_c_chunks = min(8, max(1, triton.cdiv(C, block_c)))
+    c_chunk = triton.cdiv(C, n_c_chunks)
+
+    dx = (
+        torch.empty((M, N, C), dtype=x.dtype, device=x.device)
+        if need_dx
+        else torch.empty(1, dtype=x.dtype, device=x.device)
+    )
+    dbr = (
+        torch.empty((M, C), dtype=branch.dtype, device=branch.device)
+        if need_dbr
+        else torch.empty(1, dtype=branch.dtype, device=branch.device)
+    )
+    dpost_part = (
+        torch.empty((M, N, n_c_chunks), dtype=torch.float32, device=post.device)
+        if need_dpost
+        else torch.empty(1, dtype=torch.float32, device=post.device)
+    )
+    dmix_part = (
+        torch.empty((M, N, N, n_c_chunks), dtype=torch.float32, device=mixing.device)
+        if need_dmix
+        else torch.empty(1, dtype=torch.float32, device=mixing.device)
+    )
+    ks["mhc_write_bwd"][(M, n_c_chunks)](  # type: ignore[index]
+        dy_c,
+        x_c,
+        br_c,
+        post_c,
+        mix_c,
+        dx,
+        dbr,
+        dpost_part,
+        dmix_part,
+        C,
+        c_chunk,
+        n_c_chunks,
+        NEED_DX=bool(need_dx),
+        NEED_DBR=bool(need_dbr),
+        NEED_DPOST=bool(need_dpost),
+        NEED_DMIX=bool(need_dmix),
+        N=N,
+        BLOCK_N=block_n,
+        BLOCK_C=block_c,
+    )
+    dx_out = dx.reshape(x.shape) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device)
+    dbr_out = dbr.reshape(branch.shape) if need_dbr else torch.empty(0, dtype=branch.dtype, device=branch.device)
+    dpost_out = (
+        (dpost_part.squeeze(-1) if n_c_chunks == 1 else dpost_part.sum(dim=-1)).to(post.dtype).reshape(post.shape)
+        if need_dpost
+        else torch.empty(0, dtype=post.dtype, device=post.device)
+    )
+    dmix_out = (
+        (dmix_part.squeeze(-1) if n_c_chunks == 1 else dmix_part.sum(dim=-1)).to(mixing.dtype).reshape(mixing.shape)
+        if need_dmix
+        else torch.empty(0, dtype=mixing.dtype, device=mixing.device)
+    )
+    return dx_out, dbr_out, dpost_out, dmix_out
+
+
+def _ensure_mhc_custom_ops() -> tuple[object, object, object]:
+    """Register Dynamo-opaque `torch.library.custom_op` wrappers for mHC Sinkhorn, read, and write."""
+    global _MHC_CUSTOM_OPS_REGISTERED
+    if not _MHC_CUSTOM_OPS_REGISTERED:
+        # ---- 1. Sinkhorn-Knopp ----
+        @torch.library.custom_op("nothingup::sinkhorn_knopp_triton", mutates_args=())
+        def _sk_op(logits: torch.Tensor, iters: int) -> torch.Tensor:
+            if logits.is_cuda and has_triton():
+                return _triton_sinkhorn_fwd_impl(logits, iters)
+            return _sinkhorn_knopp_torch_ref(logits, iters)
+
+        @_sk_op.register_fake
+        def _sk_fake(logits: torch.Tensor, iters: int) -> torch.Tensor:
+            del iters
+            return torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+
+        @torch.library.custom_op("nothingup::sinkhorn_knopp_triton_bwd", mutates_args=())
+        def _sk_bwd_op(
+            grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+        ) -> torch.Tensor:
+            if logits.is_cuda and has_triton():
+                return _triton_sinkhorn_bwd_impl(grad_out, logits, p_fin, iters)
+            return _sinkhorn_knopp_bwd_torch_ref(grad_out, logits, p_fin, iters)
+
+        @_sk_bwd_op.register_fake
+        def _sk_bwd_fake(
+            grad_out: torch.Tensor, logits: torch.Tensor, p_fin: torch.Tensor, iters: int
+        ) -> torch.Tensor:
+            del grad_out, p_fin, iters
+            return torch.empty_like(logits)
+
+        def _sk_setup(ctx, inputs, output):
+            logits, iters = inputs
+            ctx.save_for_backward(logits, output)
+            ctx.iters = int(iters)
+
+        def _sk_backward(ctx, grad_out: torch.Tensor):
+            logits, p_fin = ctx.saved_tensors
+            if not ctx.needs_input_grad[0]:
+                return None, None
+            dx = torch.ops.nothingup.sinkhorn_knopp_triton_bwd(grad_out, logits, p_fin, ctx.iters)
+            return dx, None
+
+        _sk_op.register_autograd(_sk_backward, setup_context=_sk_setup)
+
+        # ---- 2. mHC Read ----
+        @torch.library.custom_op("nothingup::mhc_read_triton", mutates_args=())
+        def _read_op(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+            if x.is_cuda and has_triton():
+                return _triton_mhc_read_fwd_impl(x, pre)
+            return (x.float() * pre.float().unsqueeze(-1)).sum(dim=-2).to(x.dtype)
+
+        @_read_op.register_fake
+        def _read_fake(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+            del pre
+            return torch.empty((*x.shape[:-2], x.shape[-1]), dtype=x.dtype, device=x.device)
+
+        @torch.library.custom_op("nothingup::mhc_read_triton_bwd", mutates_args=())
+        def _read_bwd_op(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            pre: torch.Tensor,
+            need_dx: bool,
+            need_dpre: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if x.is_cuda and has_triton():
+                return _triton_mhc_read_bwd_impl(grad_out, x, pre, need_dx, need_dpre)
+            dy_f = grad_out.float()
+            dx = (dy_f.unsqueeze(-2) * pre.float().unsqueeze(-1)).to(x.dtype) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device)
+            dpre = (dy_f.unsqueeze(-2) * x.float()).sum(dim=-1).to(pre.dtype) if need_dpre else torch.empty(0, dtype=pre.dtype, device=pre.device)
+            return dx, dpre
+
+        @_read_bwd_op.register_fake
+        def _read_bwd_fake(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            pre: torch.Tensor,
+            need_dx: bool,
+            need_dpre: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            del grad_out
+            dx = torch.empty_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device)
+            dpre = torch.empty_like(pre) if need_dpre else torch.empty(0, dtype=pre.dtype, device=pre.device)
+            return dx, dpre
+
+        def _read_setup(ctx, inputs, output):
+            del output
+            x, pre = inputs
+            ctx.save_for_backward(x, pre)
+
+        def _read_backward(ctx, grad_out: torch.Tensor):
+            x, pre = ctx.saved_tensors
+            need_dx = bool(ctx.needs_input_grad[0])
+            need_dpre = bool(ctx.needs_input_grad[1])
+            dx, dpre = torch.ops.nothingup.mhc_read_triton_bwd(grad_out, x, pre, need_dx, need_dpre)
+            return dx if need_dx else None, dpre if need_dpre else None
+
+        _read_op.register_autograd(_read_backward, setup_context=_read_setup)
+
+        # ---- 3. mHC Write ----
+        @torch.library.custom_op("nothingup::mhc_write_triton", mutates_args=())
+        def _write_op(
+            x: torch.Tensor,
+            branch: torch.Tensor,
+            post: torch.Tensor,
+            mixing: torch.Tensor,
+        ) -> torch.Tensor:
+            if x.is_cuda and has_triton():
+                return _triton_mhc_write_fwd_impl(x, branch, post, mixing)
+            mixed = torch.einsum("...nm,...md->...nd", mixing.float(), x.float())
+            update = post.float().unsqueeze(-1) * branch.float().unsqueeze(-2)
+            return (mixed + update).to(x.dtype)
+
+        @_write_op.register_fake
+        def _write_fake(
+            x: torch.Tensor,
+            branch: torch.Tensor,
+            post: torch.Tensor,
+            mixing: torch.Tensor,
+        ) -> torch.Tensor:
+            del branch, post, mixing
+            return torch.empty_like(x)
+
+        @torch.library.custom_op("nothingup::mhc_write_triton_bwd", mutates_args=())
+        def _write_bwd_op(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            branch: torch.Tensor,
+            post: torch.Tensor,
+            mixing: torch.Tensor,
+            need_dx: bool,
+            need_dbr: bool,
+            need_dpost: bool,
+            need_dmix: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            if x.is_cuda and has_triton():
+                return _triton_mhc_write_bwd_impl(
+                    grad_out, x, branch, post, mixing, need_dx, need_dbr, need_dpost, need_dmix
+                )
+            dy_f = grad_out.float()
+            dx = (
+                torch.einsum("...nm,...nd->...md", mixing.float(), dy_f).to(x.dtype)
+                if need_dx
+                else torch.empty(0, dtype=x.dtype, device=x.device)
+            )
+            dbr = (
+                (post.float().unsqueeze(-1) * dy_f).sum(dim=-2).to(branch.dtype)
+                if need_dbr
+                else torch.empty(0, dtype=branch.dtype, device=branch.device)
+            )
+            dpost = (
+                (dy_f * branch.float().unsqueeze(-2)).sum(dim=-1).to(post.dtype)
+                if need_dpost
+                else torch.empty(0, dtype=post.dtype, device=post.device)
+            )
+            dmix = (
+                torch.einsum("...nd,...md->...nm", dy_f, x.float()).to(mixing.dtype)
+                if need_dmix
+                else torch.empty(0, dtype=mixing.dtype, device=mixing.device)
+            )
+            return dx, dbr, dpost, dmix
+
+        @_write_bwd_op.register_fake
+        def _write_bwd_fake(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            branch: torch.Tensor,
+            post: torch.Tensor,
+            mixing: torch.Tensor,
+            need_dx: bool,
+            need_dbr: bool,
+            need_dpost: bool,
+            need_dmix: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            del grad_out
+            return (
+                torch.empty_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device),
+                torch.empty_like(branch) if need_dbr else torch.empty(0, dtype=branch.dtype, device=branch.device),
+                torch.empty_like(post) if need_dpost else torch.empty(0, dtype=post.dtype, device=post.device),
+                torch.empty_like(mixing) if need_dmix else torch.empty(0, dtype=mixing.dtype, device=mixing.device),
+            )
+
+        def _write_setup(ctx, inputs, output):
+            del output
+            x, branch, post, mixing = inputs
+            ctx.save_for_backward(x, branch, post, mixing)
+
+        def _write_backward(ctx, grad_out: torch.Tensor):
+            x, branch, post, mixing = ctx.saved_tensors
+            need_dx = bool(ctx.needs_input_grad[0])
+            need_dbr = bool(ctx.needs_input_grad[1])
+            need_dpost = bool(ctx.needs_input_grad[2])
+            need_dmix = bool(ctx.needs_input_grad[3])
+            dx, dbr, dpost, dmix = torch.ops.nothingup.mhc_write_triton_bwd(
+                grad_out, x, branch, post, mixing, need_dx, need_dbr, need_dpost, need_dmix
+            )
+            return (
+                dx if need_dx else None,
+                dbr if need_dbr else None,
+                dpost if need_dpost else None,
+                dmix if need_dmix else None,
+            )
+
+        _write_op.register_autograd(_write_backward, setup_context=_write_setup)
+        _MHC_CUSTOM_OPS_REGISTERED = True
+
+    return (
+        torch.ops.nothingup.sinkhorn_knopp_triton,
+        torch.ops.nothingup.mhc_read_triton,
+        torch.ops.nothingup.mhc_write_triton,
+    )
+
+
+def triton_sinkhorn_knopp(logits: torch.Tensor, iters: int = 20) -> torch.Tensor:
+    """Fused Triton log-domain Sinkhorn-Knopp (`1 <= N <= 8`, CUDA) with exact analytical backward."""
+    if iters < 1:
+        raise ValueError(f"sinkhorn_knopp requires iters >= 1, got {iters}")
+    if logits.ndim < 2 or logits.shape[-1] != logits.shape[-2]:
+        raise ValueError(f"sinkhorn_knopp expects (..., N, N) tensor, got shape {tuple(logits.shape)}")
+    N = int(logits.shape[-1])
+    if (
+        logits.is_cuda
+        and has_triton()
+        and 1 <= N <= 8
+        and iters <= 32
+        and logits.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return _ensure_mhc_custom_ops()[0](logits, int(iters))  # type: ignore[operator]
+    return _sinkhorn_knopp_torch_ref(logits, iters)
+
+
+def triton_mhc_read(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
+    """Fused Triton mHC readout `(..., N, C) -> (..., C)` in FP32 with deterministic two-stage backward."""
+    N = int(x.shape[-2])
+    if (
+        x.is_cuda
+        and has_triton()
+        and 1 <= N <= 8
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and pre.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return _ensure_mhc_custom_ops()[1](x, pre)  # type: ignore[operator]
+    return (x.float() * pre.float().unsqueeze(-1)).sum(dim=-2).to(x.dtype)
+
+
+def triton_mhc_write(
+    x: torch.Tensor,
+    branch: torch.Tensor,
+    post: torch.Tensor,
+    mixing: torch.Tensor,
+) -> torch.Tensor:
+    """Fused Triton mHC stream mixing + branch write `(..., N, C)` in FP32 with deterministic backward."""
+    N = int(x.shape[-2])
+    if (
+        x.is_cuda
+        and has_triton()
+        and 1 <= N <= 8
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and branch.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and post.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and mixing.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return _ensure_mhc_custom_ops()[2](x, branch, post, mixing)  # type: ignore[operator]
+    mixed = torch.einsum("...nm,...md->...nd", mixing.float(), x.float())
+    update = post.float().unsqueeze(-1) * branch.float().unsqueeze(-2)
+    return (mixed + update).to(x.dtype)

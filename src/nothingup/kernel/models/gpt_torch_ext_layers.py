@@ -36,10 +36,12 @@ class MoE(KeepsState):
     probability) * `aux_weight` (0.01); `capacity` (a factor on the even share) drops the pieces an expert is sent past
     it, later pieces first.
 
-    `dispatch: dense` (the Mac's, and the default): every expert reads every piece and the gate zeroes the rest.
+    `dispatch: auto` (default): resolves to `grouped` whenever `experts > top_k` and `capacity is None`, otherwise `dense`.
+    `dispatch: dense`: every expert reads every piece and the gate zeroes the rest.
     `dispatch: grouped`: the pieces are sorted by expert and each expert reads only its own, the same sums to float
-    tolerance for 1/E of the expert compute. In BF16 (CUDA and CPU) it runs `F.grouped_mm` with on-device `scatter_add_`
-    offsets (zero host syncs, zero `torch.compile` graph breaks); in FP32 or unaligned toy widths it falls back to
+    tolerance for 1/E of the expert compute. In BF16 (pure BF16 weights or BF16 autocast, CUDA and CPU) it runs
+    `F.grouped_mm` with on-device `scatter_add_` offsets (zero host syncs, zero `torch.compile` graph breaks) and
+    fuses SwiGLU `gate` + `up` into a single grouped GEMM; in FP32 or unaligned toy widths it falls back to
     per-expert slices.
 
     `route` returns the output and the weighted balancing loss; `forward` the output alone. `use` (not saved) is the
@@ -108,9 +110,13 @@ class MoE(KeepsState):
             raise ValueError(f"model.moe.quantile_bins must be 0 (exact) or at least 2, not {self.bins}")
         self.aux_weight = float(moe.get("aux_weight", 0.01 if self.balance == "loss" else 0.0))
         self.capacity = float(moe["capacity"]) if moe.get("capacity") else None
-        self.dispatch = str(moe.get("dispatch") or "dense")
-        if self.dispatch not in ("dense", "grouped"):
-            raise ValueError(f"model.moe.dispatch must be dense or grouped, not {self.dispatch!r}")
+        raw_dispatch = str(moe.get("dispatch") or "auto")
+        if raw_dispatch not in ("auto", "dense", "grouped"):
+            raise ValueError(f"model.moe.dispatch must be auto, dense or grouped, not {raw_dispatch!r}")
+        if raw_dispatch == "auto":
+            self.dispatch = "grouped" if (self.E > self.k and self.capacity is None) else "dense"
+        else:
+            self.dispatch = raw_dispatch
         self.expert = str(moe.get("expert") or "gelu")
         if self.expert not in ("gelu", "swiglu", "relu2"):
             raise ValueError(f"model.moe.expert must be gelu, swiglu or relu2, not {self.expert!r}")
@@ -193,6 +199,41 @@ class MoE(KeepsState):
         frac = ((target.squeeze(1) - before) / inside.clamp(min=1e-9)).clamp(0.0, 1.0)
         return rng[0] + (b.float() + frac) * width
 
+    def _has_quant_or_hook(self) -> bool:
+        """Detect post-init quantization wrappers, monkey-patched forwards, or forward hooks on routed experts."""
+        is_swiglu = self.expert == "swiglu"
+        for e in self.experts:
+            ffn = cast(FFN, e)
+            up = ffn.up
+            if (
+                type(up) is not nn.Linear
+                or "forward" in up.__dict__
+                or up._forward_pre_hooks
+                or up._forward_hooks
+                or type(up.weight.data) is not torch.Tensor
+            ):
+                return True
+            down = ffn.down
+            if (
+                type(down) is not nn.Linear
+                or "forward" in down.__dict__
+                or down._forward_pre_hooks
+                or down._forward_hooks
+                or type(down.weight.data) is not torch.Tensor
+            ):
+                return True
+            if is_swiglu:
+                gate = getattr(ffn, "gate", None)
+                if gate is not None and (
+                    type(gate) is not nn.Linear
+                    or "forward" in gate.__dict__
+                    or gate._forward_pre_hooks
+                    or gate._forward_hooks
+                    or type(gate.weight.data) is not torch.Tensor
+                ):
+                    return True
+        return False
+
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, C = x.shape
         xf = x.reshape(-1, C)
@@ -247,27 +288,18 @@ class MoE(KeepsState):
             xs = xe.repeat_interleave(self.k, dim=0)[order].contiguous()
             up_m0 = cast(nn.Linear, cast(FFN, self.experts[0]).up)
             up_w0 = up_m0.weight
-            has_quant_or_hook = any(
-                (
-                    type(lin) is not nn.Linear
-                    or "forward" in lin.__dict__
-                    or bool(lin._forward_pre_hooks)
-                    or bool(lin._forward_hooks)
-                    or type(lin.weight.data) is not torch.Tensor
-                )
-                for e in self.experts
-                for lin in (
-                    cast(FFN, e).up,
-                    cast(FFN, e).down,
-                    *([cast(FFN, e).gate] if self.expert == "swiglu" and getattr(e, "gate", None) is not None else []),
-                )
+            in_bf16_autocast = (
+                xs.dtype == torch.bfloat16
+                and torch.is_autocast_enabled(xs.device.type)
+                and torch.get_autocast_dtype(xs.device.type) == torch.bfloat16
             )
             use_gmm = (
-                not has_quant_or_hook
-                and hasattr(F, "grouped_mm")
+                hasattr(F, "grouped_mm")
+                and xs.device.type in ("cuda", "cpu")
                 and xs.dtype == torch.bfloat16
-                and up_w0.dtype == torch.bfloat16
+                and (up_w0.dtype == torch.bfloat16 or (in_bf16_autocast and up_w0.dtype == torch.float32))
                 and (not xs.is_cuda or (xs.shape[-1] % 16 == 0 and up_w0.shape[0] % 16 == 0))
+                and not self._has_quant_or_hook()
             )
             if use_gmm:
                 gmm = F.grouped_mm
@@ -275,15 +307,35 @@ class MoE(KeepsState):
                     0, flat, torch.ones_like(flat, dtype=torch.int32)
                 )
                 offs = counts_i32.cumsum(0).to(torch.int32)
-                w_up = torch.stack([cast(nn.Linear, cast(FFN, e).up).weight for e in self.experts], dim=0)
                 w_down = torch.stack([cast(nn.Linear, cast(FFN, e).down).weight for e in self.experts], dim=0)
+                if w_down.dtype != xs.dtype:
+                    w_down = w_down.to(xs.dtype)
                 if self.expert == "swiglu":
-                    w_gate = torch.stack([cast(nn.Linear, cast(FFN, e).gate).weight for e in self.experts], dim=0)
-                    h = F.silu(gmm(xs, w_gate.transpose(-2, -1), offs=offs)) * gmm(xs, w_up.transpose(-2, -1), offs=offs)
-                elif self.expert == "relu2":
-                    h = F.relu(gmm(xs, w_up.transpose(-2, -1), offs=offs)).square()
+                    w_gate_up = torch.stack(
+                        [
+                            torch.cat(
+                                (
+                                    cast(nn.Linear, cast(FFN, e).gate).weight,
+                                    cast(nn.Linear, cast(FFN, e).up).weight,
+                                ),
+                                dim=0,
+                            )
+                            for e in self.experts
+                        ],
+                        dim=0,
+                    )
+                    if w_gate_up.dtype != xs.dtype:
+                        w_gate_up = w_gate_up.to(xs.dtype)
+                    g, u = gmm(xs, w_gate_up.transpose(-2, -1), offs=offs).chunk(2, dim=-1)
+                    h = F.silu(g) * u
                 else:
-                    h = F.gelu(gmm(xs, w_up.transpose(-2, -1), offs=offs), approximate="tanh")
+                    w_up = torch.stack([cast(nn.Linear, cast(FFN, e).up).weight for e in self.experts], dim=0)
+                    if w_up.dtype != xs.dtype:
+                        w_up = w_up.to(xs.dtype)
+                    if self.expert == "relu2":
+                        h = F.relu(gmm(xs, w_up.transpose(-2, -1), offs=offs)).square()
+                    else:
+                        h = F.gelu(gmm(xs, w_up.transpose(-2, -1), offs=offs), approximate="tanh")
                 routed = gmm(h.contiguous(), w_down.transpose(-2, -1), offs=offs)
                 inv = torch.empty_like(order)
                 inv[order] = torch.arange(order.numel(), device=order.device, dtype=order.dtype)

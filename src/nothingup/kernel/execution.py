@@ -404,8 +404,9 @@ def build_default_registry() -> KernelRegistry:
         RegisteredKernel("torch_attnres", "attnres", lambda: True, is_eager_fallback=True)
     )
 
-    # mhc: fla_fused_hc -> torch_mhc
+    # mhc: fla_fused_hc -> triton_mhc -> torch_mhc
     reg.register(RegisteredKernel("fla_fused_hc", "mhc", _has_fla_hc))
+    reg.register(RegisteredKernel("triton_mhc", "mhc", _has_triton_cuda))
     reg.register(
         RegisteredKernel("torch_mhc", "mhc", lambda: True, is_eager_fallback=True)
     )

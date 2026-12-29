@@ -15,9 +15,46 @@ Matches `fla-core 0.6.1` contracts exactly:
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 
 import torch
 import torch.nn.functional as F
+
+_PATH_FIXED_META_CACHE: OrderedDict[
+    tuple[int, int, int, int, torch.device],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int],
+] = OrderedDict()
+_PATH_FIXED_META_CACHE_MAX = 32
+
+
+def _get_fixed_path_split_meta(
+    B: int, T: int, S: int, BT: int, dev: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Bounded LRU cache of `(bos_t, eos_t, hc_base_t, bt_arange, NS)` for fixed-length PaTH backward."""
+    key = (B, T, S, BT, dev)
+    cached = _PATH_FIXED_META_CACHE.get(key)
+    if cached is not None:
+        _PATH_FIXED_META_CACHE.move_to_end(key)
+        return cached
+    n_splits_per_doc = (T + S - 1) // S
+    n_chunks_per_doc = (T + BT - 1) // BT
+    b_idx = torch.arange(B, device=dev, dtype=torch.long)
+    s_idx = torch.arange(n_splits_per_doc, device=dev, dtype=torch.long)
+    doc_bos = (b_idx * T)[:, None]
+    bos_t = (doc_bos + s_idx[None, :] * S).reshape(-1)
+    eos_t = torch.minimum(
+        bos_t + S,
+        (doc_bos + T).expand(B, n_splits_per_doc).reshape(-1),
+    )
+    hc_base_t = (
+        (b_idx * n_chunks_per_doc)[:, None] + (s_idx[None, :] * S + BT - 1) // BT
+    ).reshape(-1)
+    bt_arange = torch.arange(BT, device=dev, dtype=torch.long)
+    meta = (bos_t, eos_t, hc_base_t, bt_arange, B * n_splits_per_doc)
+    _PATH_FIXED_META_CACHE[key] = meta
+    if len(_PATH_FIXED_META_CACHE) > _PATH_FIXED_META_CACHE_MAX:
+        _PATH_FIXED_META_CACHE.popitem(last=False)
+    return meta
 
 _FLA_PATH_ATTN_CACHE: object = None
 _FLA_PATH_ATTN_PROBED: bool = False
@@ -84,41 +121,44 @@ def _chunk_cumprod_householder_bwd_torch(
     H = k.shape[2]
     G = HQ // H
     dev = dk.device
-
-    if cu_seqlens is None:
-        doc_starts = [i * T for i in range(B)]
-        doc_lens = [T] * B
-    else:
-        cu_list = [int(v) for v in cu_seqlens.tolist()]
-        doc_starts = cu_list[:-1]
-        doc_lens = [cu_list[i + 1] - cu_list[i] for i in range(len(cu_list) - 1)]
-
     total_tok = B * T
+    split_elems = HQ * K * K
+    NS = int(dhc_whole.numel() // split_elems) if split_elems > 0 else 0
+
+    if NS == 0 or total_tok == 0:
+        z = torch.zeros((B, T, HQ, K), device=dev, dtype=torch.float32)
+        return z, z.clone(), z.clone()
+
+    # Zero-sync split metadata construction:
+    #   - Fixed-length (`cu_seqlens=None`): bounded LRU cache keyed by `(B, T, S, BT, device)`.
+    #   - Packed varlen (`cu_seqlens!=None`): computed entirely on-device using `repeat_interleave`
+    #     with explicit `output_size=NS` (eliminates both `cu_seqlens.tolist()` and hidden `.sum().item()` syncs!).
+    if cu_seqlens is None:
+        bos_t, eos_t, hc_base_t, bt_arange, _ = _get_fixed_path_split_meta(B, T, S, BT, dev)
+    else:
+        cu = cu_seqlens.to(device=dev, dtype=torch.long)
+        doc_starts = cu[:-1]
+        doc_ends = cu[1:]
+        doc_lens = (doc_ends - doc_starts).clamp_min(0)
+        n_splits = (doc_lens + S - 1) // S
+        n_chunks = (doc_lens + BT - 1) // BT
+        boh = torch.cumsum(n_chunks, dim=0) - n_chunks
+        split_doc_starts = torch.repeat_interleave(doc_starts, n_splits, output_size=NS)
+        split_doc_ends = torch.repeat_interleave(doc_ends, n_splits, output_size=NS)
+        split_boh = torch.repeat_interleave(boh, n_splits, output_size=NS)
+        split_offsets = torch.cumsum(n_splits, dim=0) - n_splits
+        split_base_idx = torch.repeat_interleave(split_offsets, n_splits, output_size=NS)
+        i_s = torch.arange(NS, device=dev, dtype=torch.long) - split_base_idx
+        bos_t = split_doc_starts + i_s * S
+        eos_t = torch.minimum(bos_t + S, split_doc_ends)
+        hc_base_t = split_boh + (i_s * S + BT - 1) // BT
+        bt_arange = torch.arange(BT, device=dev, dtype=torch.long)
+
     w1_flat = w1.reshape(total_tok, H, K)
     w2_flat = w2.reshape(total_tok, H, K)
     k_flat = k.reshape(total_tok, H, K)
     dk_flat = dk.reshape(total_tok, HQ, K)
     hc_flat = hc_suffix.reshape(-1, H, K, K)
-
-    # Build split metadata arrays across all documents: `(NS,)`
-    split_bos: list[int] = []
-    split_eos: list[int] = []
-    split_hc_base: list[int] = []
-    boh = 0
-    for bos, length in zip(doc_starts, doc_lens, strict=True):
-        n_splits = (length + S - 1) // S
-        doc_end = bos + length
-        for i_s in range(n_splits):
-            s_start = bos + i_s * S
-            split_bos.append(s_start)
-            split_eos.append(min(s_start + S, doc_end))
-            split_hc_base.append(boh + (i_s * S + BT - 1) // BT)
-        boh += (length + BT - 1) // BT
-
-    NS = len(split_bos)
-    if NS == 0:
-        z = torch.zeros((B, T, HQ, K), device=dev, dtype=torch.float32)
-        return z, z.clone(), z.clone()
 
     # Zero-sync consumer-GPU backward:
     #   1. Append a single zero sink row at index `total_tok` on inputs & outputs so out-of-bounds
@@ -136,18 +176,15 @@ def _chunk_cumprod_householder_bwd_torch(
     dk_new_pad = torch.zeros((total_tok + 1, HQ, K), device=dev, dtype=torch.float32)
 
     b_dhc = dhc_whole.reshape(NS, H, G, K, K).float().clone()
-    bos_t = torch.tensor(split_bos, device=dev, dtype=torch.long)  # (NS,)
-    eos_t = torch.tensor(split_eos, device=dev, dtype=torch.long)  # (NS,)
-    hc_base_t = torch.tensor(split_hc_base, device=dev, dtype=torch.long)  # (NS,)
-    bt_arange = torch.arange(BT, device=dev, dtype=torch.long)
     max_hc_idx = hc_flat.shape[0] - 1
     n_steps = (S + BT - 1) // BT
-    sink_tok = torch.tensor(total_tok, device=dev, dtype=torch.long)
+    eos_col = eos_t[:, None]
+    base_tok = bos_t[:, None] + bt_arange[None, :]  # (NS, BT)
 
     for i_t_small in range(n_steps):
-        tok_idx = bos_t[:, None] + i_t_small * BT + bt_arange[None, :]  # (NS, BT)
-        valid = tok_idx < eos_t[:, None]
-        safe_tok = torch.where(valid, tok_idx, sink_tok)  # invalid rows read/write zero sink row
+        tok_idx = base_tok + i_t_small * BT
+        valid = tok_idx < eos_col
+        safe_tok = torch.where(valid, tok_idx, total_tok)  # scalar sink index: zero extra GPU alloc
 
         # Gather `[NS, BT, H, K]` -> `[NS, H, 1, BT, K]` (zero-copy broadcast over GQA group `G`)
         b_k = k_pad[safe_tok].permute(0, 2, 1, 3).unsqueeze(2)

@@ -239,6 +239,7 @@ def hargrave_arm_models() -> dict[str, dict[str, Any]]:
                 "expert_hidden": 640,
                 "balance": "quantile",
                 "aux_weight": 0.01,
+                "dispatch": "grouped",
             },
             "layout": _uniform_4_to_1_layout(gdn_moe, attn_moe),
         },
