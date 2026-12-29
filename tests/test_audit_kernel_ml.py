@@ -12,10 +12,11 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import torch
-import torch.nn as nn
 
-from nothingup.kernel import (
+torch = pytest.importorskip("torch")
+import torch.nn as nn  # noqa: E402
+
+from nothingup.kernel import (  # noqa: E402
     curriculum,
     distill,
     export,
@@ -31,8 +32,8 @@ from nothingup.kernel import (
     step_torch,
     triton_kernels,
 )
-from nothingup.kernel import spec as spec_mod
-from nothingup.kernel.models import (
+from nothingup.kernel import spec as spec_mod  # noqa: E402
+from nothingup.kernel.models import (  # noqa: E402
     gpt_torch,
     gpt_torch_ext,
     gpt_torch_ext_layers,

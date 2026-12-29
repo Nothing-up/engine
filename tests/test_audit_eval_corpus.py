@@ -11,9 +11,10 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-import torch
 
-from nothingup.corpus import (
+torch = pytest.importorskip("torch")
+
+from nothingup.corpus import (  # noqa: E402
     gather,
     library_doc,
     library_eligibility,
@@ -22,10 +23,10 @@ from nothingup.corpus import (
     selection,
     shards,
 )
-from nothingup.corpus.charter_tools import decon
-from nothingup.corpus.sources import character_distill, english_expansion, irish_sources
-from nothingup.eval import universal_adapter
-from nothingup.eval.benchmarks import (
+from nothingup.corpus.charter_tools import decon  # noqa: E402
+from nothingup.corpus.sources import character_distill, english_expansion, irish_sources  # noqa: E402
+from nothingup.eval import universal_adapter  # noqa: E402
+from nothingup.eval.benchmarks import (  # noqa: E402
     adapters,
     attractors,
     bfcl,
@@ -38,7 +39,7 @@ from nothingup.eval.benchmarks import (
     livemcpbench,
     when2call,
 )
-from nothingup.eval.evaluators import heads_v2, ontology_v2
+from nothingup.eval.evaluators import heads_v2, ontology_v2  # noqa: E402
 
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
 

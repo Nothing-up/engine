@@ -12,12 +12,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from nothingup.corpus.tokeniser_dolma2 import (
+torch = pytest.importorskip("torch")
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers  # noqa: E402
+
+from nothingup.corpus.tokeniser_dolma2 import (  # noqa: E402
     DOLMA2_EOS_TOKEN,
     DOLMA2_TARGET_VOCAB,
     NOTHINGUP_DOLMA2_SPECIALS,
@@ -25,9 +26,9 @@ from nothingup.corpus.tokeniser_dolma2 import (
     load_dolma2_tokeniser,
     verify_olmo3_id_parity,
 )
-from nothingup.kernel import distill, subliminal
-from nothingup.kernel.models import registry
-from nothingup.kernel.spec import RunSpec
+from nothingup.kernel import distill, subliminal  # noqa: E402
+from nothingup.kernel.models import registry  # noqa: E402
+from nothingup.kernel.spec import RunSpec  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
