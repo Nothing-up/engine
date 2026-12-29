@@ -341,7 +341,11 @@ def _se_book(repo: str) -> BulkBook | None:
     ) or "Standard Ebooks"
     year_m = re.search(r"<dc:date[^>]*>\s*(\d{4})", opf)
     published = int(year_m.group(1)) if year_m else None
-    if "publicdomain/zero/1.0" not in opf and "public domain" not in opf.lower():
+    opf_low = opf.lower()
+    has_pd_claim = "publicdomain/zero/1.0" in opf_low or (
+        "public domain" in opf_low and "not in the public domain" not in opf_low
+    )
+    if not has_pd_claim:
         return None
     chapters = []
     for n in sorted(names):

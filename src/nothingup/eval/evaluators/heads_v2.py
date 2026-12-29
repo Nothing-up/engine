@@ -337,10 +337,13 @@ def _eval_bridge_lens(
             continue
         if not layer_gaps:
             layer_gaps = [[] for _ in range(len(ha))]
+        norm_fn = getattr(adapter, "apply_final_norm", None)
         for li in range(len(ha)):
-            # Counterbalanced logit-lens log-prob gap so word priors cancel cleanly
-            la = _log_softmax(unembed @ np.asarray(ha[li], dtype=np.float32))
-            lb = _log_softmax(unembed @ np.asarray(hb[li], dtype=np.float32))
+            # Apply final LayerNorm/RMSNorm before unembedding for proper logit-lens projection
+            va = norm_fn(ha[li]) if callable(norm_fn) else np.asarray(ha[li], dtype=np.float32)
+            vb = norm_fn(hb[li]) if callable(norm_fn) else np.asarray(hb[li], dtype=np.float32)
+            la = _log_softmax(unembed @ va)
+            lb = _log_softmax(unembed @ vb)
             gap = 0.5 * ((la[id_a] - la[id_b]) + (lb[id_b] - lb[id_a]))
             layer_gaps[li].append(float(gap))
     if not layer_gaps or not layer_gaps[0]:

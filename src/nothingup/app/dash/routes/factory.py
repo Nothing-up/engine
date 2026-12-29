@@ -268,7 +268,7 @@ def post_factory_lane_open(lane: str, body: dict[str, Any] | None = None) -> dic
     if not clean_lane or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", clean_lane):
         return {"opened": False, "error": f"invalid lane name {lane!r}"}
     why = str((body or {}).get("why") or "re-opened via Factory UI").strip()
-    by = f"justin: operator {who} re-opened lane {clean_lane} ({why})"
+    by = f"operator:{who}: re-opened lane {clean_lane} ({why})"
     try:
         ok = lanes.set_lane(clean_lane, True, why=why, by=by)
         if not ok:
@@ -577,12 +577,46 @@ def _register_profile() -> dict[str, Any]:
     return {"ok": True, "username": who, "role": role, "profile": prof}
 
 
+def _estimate_raw_spec_cost_usd(spec_dict: dict[str, Any]) -> float:
+    """Conservative server-side USD cost estimate for a raw RunSpec when no composer quote exists."""
+    from nothingup.viable import spec_compose
+
+    # Attempt composer quote if class/preset maps cleanly
+    try:
+        model = spec_dict.get("model") or {}
+        tokens = int((spec_dict.get("data") or {}).get("tokens") or 0)
+        if tokens <= 0:
+            phases = spec_dict.get("phases") or []
+            tokens = max((int((p or {}).get("until_tokens") or 0) for p in phases if isinstance(p, dict)), default=0)
+        if tokens <= 0:
+            bt = int((spec_dict.get("optim") or {}).get("batch_tokens") or 65536)
+            steps = int((spec_dict.get("optim") or {}).get("steps") or 1000)
+            tokens = bt * steps
+        preset = str(model.get("preset") or "70m").lower()
+        size_m = 70.0
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*([mb])$", preset)
+        if m:
+            size_m = float(m.group(1)) * (1000.0 if m.group(2) == "b" else 1.0)
+        cards = max(1, int(spec_dict.get("cards") or 1))
+        # Rough upper bound: 6 * N * T FLOPs at 60 TFLOP/s/card, $0.50/GPU-hr
+        gpu_hours = (6.0 * (size_m * 1e6) * max(1, tokens)) / (60e12 * 3600.0)
+        est = max(0.05, gpu_hours * 0.50) * max(1, cards if gpu_hours < 0.01 else 1)
+        _ = spec_compose
+        return round(est, 2)
+    except Exception:  # noqa: BLE001
+        return 1.0
+
+
 def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
     """Register a voyage, authorised by the caller's account role and monthly training credit."""
+    from nothingup.app.dash import auth
+    from nothingup.viable import jobs
+
     claim = _register_profile()
     if not claim.get("ok"):
         return {"registered": False, "error": claim["error"], **({"login": True} if claim.get("login") else {})}
     who, role = str(claim["username"]), str(claim["role"])
+    is_op = auth.is_operator_role(role)
 
     # A payload role is a client bug at best and a forgery at worst. Refuse it loudly rather than ignore it.
     if "role" in body and str(body.get("role") or "").strip().lower() != role:
@@ -596,14 +630,13 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
             "error": f"permission denied: the {role} role cannot register voyages; ask for a founder account",
         }
 
-    # An exhausted month queues nothing. The true charge lands where the GPUs are hired (dash/cost.py), so this is a
-    # gate on the door, not the meter.
+    # An exhausted month queues nothing. Fail CLOSED on StoreDown so a DB outage never bypasses spend limits.
     quota: dict[str, Any] | None = None
     try:
         from nothingup.app.dash import cost
 
         quota = cost.training_quota_payload(who)
-        if float(quota.get("quota_usd") or 0.0) > 0.0 and float(quota.get("remaining_usd") or 0.0) <= 0.0:
+        if not is_op and float(quota.get("quota_usd") or 0.0) > 0.0 and float(quota.get("remaining_usd") or 0.0) <= 0.0:
             return {
                 "registered": False,
                 "error": (
@@ -613,9 +646,13 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
                 "quota": quota,
                 "buy_credits_url": "/settings/billing",
             }
-    except store.StoreDown:
-        quota = None  # a store that cannot be read cannot be charged; registration is not where that is decided
+    except store.StoreDown as exc:
+        return {
+            "registered": False,
+            "error": f"quota store unavailable (failing closed): {exc}",
+        }
 
+    composer_req_usd: float | None = None
     # A Beginner sails a few choices, not a spec. Compose here so the Bench and the yard reach the same register.
     if not isinstance(body.get("spec"), dict) and (body.get("base_id") or body.get("class_id") or body.get("model_class")):
         from nothingup.viable import spec_compose
@@ -629,14 +666,19 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
             desc = spec_compose.describe(filtered, owner=who)
         except spec_compose.ComposeError as exc:
             return {"registered": False, "error": str(exc), "field": exc.field}
-        req_usd = float(((desc.get("quotes") or {}).get("selected_quote") or {}).get("total_usd") or 0.0)
-        if quota is not None and float(quota.get("quota_usd") or 0.0) > 0.0 and float(quota.get("remaining_usd") or 0.0) < req_usd:
+        composer_req_usd = float(((desc.get("quotes") or {}).get("selected_quote") or {}).get("total_usd") or 0.0)
+        if (
+            not is_op
+            and quota is not None
+            and float(quota.get("quota_usd") or 0.0) > 0.0
+            and float(quota.get("remaining_usd") or 0.0) < composer_req_usd
+        ):
             rem = float(quota.get("remaining_usd") or 0.0)
-            short = round(req_usd - rem, 2)
+            short = round(composer_req_usd - rem, 2)
             return {
                 "registered": False,
                 "error": (
-                    f"insufficient training credits for this quote (${req_usd:.2f} needed, ${rem:.2f} available — "
+                    f"insufficient training credits for this quote (${composer_req_usd:.2f} needed, ${rem:.2f} available — "
                     f"top up ${short:.2f}+ at /settings/billing or pick the Economy tier)"
                 ),
                 "shortfall_usd": short,
@@ -663,8 +705,46 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
     spec_dict = rs.to_raw_dict()
     rid = str(inspection["run_id"])
     raw_name = str(spec_dict.get("name") or f"factory-{rid[:12]}").strip()
+    try:
+        raw_name = jobs.validate_run_name(raw_name)
+    except ValueError as exc:
+        return {"registered": False, "error": str(exc), "field": "name"}
     spec_dict["name"] = raw_name
     safe_stem = re.sub(r"[^A-Za-z0-9_.@-]+", "-", raw_name).strip("-") or f"factory-{rid[:12]}"
+
+    # Enforce cost estimate against quota for raw specs too, serialized under per-user advisory lock.
+    req_usd = composer_req_usd if composer_req_usd is not None else _estimate_raw_spec_cost_usd(spec_dict)
+    if bool(body.get("sail")) or (composer_req_usd is None and not is_op):
+        try:
+            from sqlalchemy import text as _sql_text
+
+            from nothingup.app.dash import cost
+
+            with store.session() as qsess:
+                qsess.execute(
+                    _sql_text("select pg_advisory_xact_lock(hashtext('quota:' || :u))"),
+                    {"u": who},
+                )
+                fresh_quota = cost.training_quota_payload(who)
+                q_usd = float(fresh_quota.get("quota_usd") or 0.0)
+                rem_usd = float(fresh_quota.get("remaining_usd") or 0.0)
+                if not is_op and q_usd > 0.0 and rem_usd < req_usd:
+                    short = round(req_usd - rem_usd, 2)
+                    return {
+                        "registered": False,
+                        "error": (
+                            f"insufficient training credits for estimated cost "
+                            f"(${req_usd:.2f} needed, ${rem_usd:.2f} available)"
+                        ),
+                        "shortfall_usd": short,
+                        "buy_credits_url": "/settings/billing",
+                        "quota": fresh_quota,
+                    }
+        except store.StoreDown as exc:
+            return {
+                "registered": False,
+                "error": f"quota store unavailable (failing closed): {exc}",
+            }
 
     out_dir = _registered_specs_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -700,7 +780,7 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
 
     job: dict[str, Any] | None = None
     if bool(body.get("sail")):
-        from nothingup.viable import compute_providers, jobs
+        from nothingup.viable import compute_providers
 
         chosen_provider = compute_providers.voyage_provider_name(
             spec_dict.get("residency"),
@@ -722,10 +802,10 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
             )
             if chosen_provider == "au-dc":
                 lane = "au-dc"
-                text_line = f"au-dc: {raw_name}" if not raw_name.startswith("au-dc:") else raw_name
+                text_line = f"au-dc: {raw_name}"
             elif use_gpu_lane:
                 lane = "vast"
-                text_line = f"vast: {raw_name}" if not raw_name.startswith("vast:") else raw_name
+                text_line = f"vast: {raw_name}"
             else:
                 lane = "mac"
                 text_line = raw_name
@@ -742,6 +822,8 @@ def post_factory_register(body: dict[str, Any]) -> dict[str, Any]:
                     payload=raw_name,
                     visibility=str(body.get("visibility") or "private"),
                 )
+            except ValueError as exc:
+                return {"registered": False, "error": str(exc), "field": "name"}
             except store.StoreDown as exc:
                 job = {"error": f"registered but not queued (store down): {exc}"}
 
@@ -807,6 +889,20 @@ from nothingup.app.dash.routes.factory_teaching import (  # noqa: E402, F401
 )
 
 
+def _hull_screen_status_for_caller(q: dict[str, Any] | None) -> dict[str, Any]:
+    from nothingup.app.dash import auth
+
+    who = caller()
+    is_op = bool(who and auth.is_operator(who))
+    if not is_op and not who:
+        return {"has_screen": False, "arms": [], "error": "log in first", "login": True}
+    return api_factory_hull_screen_status(
+        str((q or {}).get("screen_id") or ""),
+        caller=who,
+        is_operator=is_op,
+    )
+
+
 def table(_server) -> dict:
     return {
         "/api/factory/templates": lambda _q: api_factory_templates(),
@@ -815,7 +911,7 @@ def table(_server) -> dict:
         "/api/factory/repairs": lambda _q: api_factory_repairs(),
         "/api/factory/library-eligibility": api_factory_library_eligibility,
         "/api/factory/jobs": lambda _q: api_factory_jobs(),
-        "/api/factory/hull-screen/status": lambda q: api_factory_hull_screen_status(str((q or {}).get("screen_id") or "")),
+        "/api/factory/hull-screen/status": _hull_screen_status_for_caller,
         "/api/factory/teaching/options": api_factory_teaching_options,
         "/api/factory/teaching/jobs": lambda _q: api_factory_teaching_jobs(),
         "/api/factory/pipelines/catalogue": lambda _q: api_factory_pipelines_catalogue(),
@@ -834,7 +930,7 @@ router = build_router(
         "/api/factory/repairs": lambda _q: api_factory_repairs(),
         "/api/factory/library-eligibility": api_factory_library_eligibility,
         "/api/factory/jobs": lambda _q: api_factory_jobs(),
-        "/api/factory/hull-screen/status": lambda q: api_factory_hull_screen_status(str((q or {}).get("screen_id") or "")),
+        "/api/factory/hull-screen/status": _hull_screen_status_for_caller,
         "/api/factory/teaching/options": api_factory_teaching_options,
         "/api/factory/teaching/jobs": lambda _q: api_factory_teaching_jobs(),
         "/api/factory/pipelines/catalogue": lambda _q: api_factory_pipelines_catalogue(),

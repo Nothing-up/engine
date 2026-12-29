@@ -472,16 +472,26 @@ def delta_rule_channel(q, k, v, g, beta, chunk: int = 16, *, doc_ids=None):
     sh = lambda a: a.reshape(B, n, C, H, -1).transpose(0, 3, 1, 2, 4)  # noqa: E731
     q, k, v, g = sh(q), sh(k), sh(v), sh(g)
     beta = beta.reshape(B, n, C, H).transpose(0, 3, 1, 2)
-    G = mx.cumsum(g, axis=-2)  # (B,H,n,C,Dk)
-    strict = mx.tril(mx.ones((C, C)), k=-1)
-    incl = mx.tril(mx.ones((C, C)))
-    ke, kn, qe = k * mx.exp(G), k * mx.exp(-G), q * mx.exp(G)
-    A = ((ke * beta[..., None]) @ kn.swapaxes(-1, -2)) * strict
+    G = mx.cumsum(g, axis=-2)  # (B,H,n,C,Dk), always <= 0
+    strict_mask = mx.tril(mx.ones((C, C), dtype=mx.bool_), k=-1)
+    incl_mask = mx.tril(mx.ones((C, C), dtype=mx.bool_))
+    # Compute pairwise decay exp(G_i - G_j) strictly on lower-triangular entries so -G never overflows FP32
+    # when multiple <eos> resets (-40.0 each) fall in the same chunk!
+    # Shapes: G_diff (B, H, n, C, C, Dk) -> safe because G_i - G_j <= 0 for i >= j.
+    G_diff = G[..., :, None, :] - G[..., None, :, :]
+    G_diff_strict = mx.where(strict_mask[..., None], mx.minimum(G_diff, 0.0), -mx.inf)
+    G_diff_incl = mx.where(incl_mask[..., None], mx.minimum(G_diff, 0.0), -mx.inf)
+    decay_strict = mx.exp(G_diff_strict)
+    decay_incl = mx.exp(G_diff_incl)
+    ke = k * mx.exp(mx.maximum(G, -80.0))
+    qe = q * mx.exp(mx.maximum(G, -80.0))
+    # A[i, j] = beta[i] * sum_d (k[i, d] * k[j, d] * exp(G[i, d] - G[j, d])) for i > j
+    A = ((k[..., :, None, :] * k[..., None, :, :]) * decay_strict).sum(axis=-1) * beta[..., :, None]
     inv = unit_lower_inverse(A)
     value = inv @ (v * beta[..., None])
     k_cum = inv @ (ke * beta[..., None])
-    qk = (qe @ kn.swapaxes(-1, -2)) * incl
-    kd = k * mx.exp(G[..., -1:, :] - G)
+    qk = ((q[..., :, None, :] * k[..., None, :, :]) * decay_incl).sum(axis=-1)
+    kd = k * mx.exp(mx.maximum(G[..., -1:, :] - G, -80.0))
     S = mx.zeros((B, H, Dk, Dv))
     outs = []
     for i in range(n):

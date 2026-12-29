@@ -211,8 +211,9 @@ def build_auth_router() -> APIRouter:
         return _json(410, {"error": "password login is disabled; use email code or passkey", "logged_in": False})
 
     @router.post("/api/logout", response_model=LoginResult)
-    async def api_logout():
-        return _json(200, {"logged_in": False}, headers={"Set-Cookie": auth.clear_cookie()})
+    async def api_logout(request: Request):
+        secure = _is_secure_request(request)
+        return _json(200, {"logged_in": False}, headers={"Set-Cookie": auth.clear_cookie(secure=secure)})
 
     @router.get("/api/login/invite", response_model=InvitePreview)
     async def api_login_invite(token: str = ""):
@@ -263,8 +264,8 @@ def build_auth_router() -> APIRouter:
                 return _json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 return _json(503, {"error": str(exc)})
-            except Exception as exc:  # noqa: BLE001
-                return _json(500, {"error": f"email verification unavailable ({type(exc).__name__}: {exc})"})
+            except Exception:  # noqa: BLE001
+                return _json(500, {"error": "email verification unavailable"})
 
         return await asyncio.to_thread(run)
 
@@ -468,12 +469,13 @@ def build_auth_router() -> APIRouter:
         except ValueError as exc:
             return _json(400, {"error": str(exc)})
         username = str(got.get("username") or "").strip() or "justin"
+        bootstrap_token = str(got.get("bootstrap_token") or request.headers.get("x-bootstrap-token") or "").strip() or None
 
         def start():
             from nothingup.app.dash import passkey
 
             try:
-                return _json(200, passkey.begin_first_setup(username, rp_id, origin))
+                return _json(200, passkey.begin_first_setup(username, rp_id, origin, bootstrap_token=bootstrap_token))
             except PermissionError as exc:
                 return _json(403, {"error": str(exc)})
 
@@ -497,13 +499,16 @@ def build_auth_router() -> APIRouter:
             return _json(400, {"error": str(exc)})
         username = str(got.get("username") or "").strip() or "justin"
         label = str(got.get("label") or "")
+        bootstrap_token = str(got.get("bootstrap_token") or request.headers.get("x-bootstrap-token") or "").strip() or None
         secure = _is_secure_request(request)
 
         def finish():
             from nothingup.app.dash import passkey
 
             try:
-                user, created = passkey.finish_first_setup(username, got["credential"], label, rp_id, origin)
+                user, created = passkey.finish_first_setup(
+                    username, got["credential"], label, rp_id, origin, bootstrap_token=bootstrap_token
+                )
             except PermissionError as exc:
                 return _json(403, {"error": str(exc), "logged_in": False})
             except ValueError as exc:
@@ -896,8 +901,16 @@ def build_auth_router() -> APIRouter:
 
     # ---- Unified `/api/v1/*` (Session cookie first, then API key, then legacy bearer token) ----
 
+    # Rate limit /api/v1/register per IP before expensive scrypt key derivation.
+    from nothingup.factory.public_mcp_proxy import SlidingWindowRateLimiter
+
+    register_limiter = SlidingWindowRateLimiter(max_requests=5, window_s=600.0)
+
     @router.post("/api/v1/register", include_in_schema=False)
     async def api_v1_register(request: Request):
+        ip = _client_ip(request) or "unknown"
+        if not register_limiter.allow(ip):
+            return _json(429, {"error": "too many registration requests; please wait a few minutes"})
         got, err = await _parse_json_obj(request, max_bytes=10_000)
         if err is not None:
             return err
@@ -910,7 +923,8 @@ def build_auth_router() -> APIRouter:
 
         def mint():
             out = identity.mint_key(handle, country=got.get("country"), tax_id=got.get("tax_id"))
-            return _json(400 if "error" in out else 200, out)
+            status = 409 if "already reserved" in str(out.get("error") or "") else (400 if "error" in out else 200)
+            return _json(status, out)
 
         return await asyncio.to_thread(mint)
 
@@ -1022,8 +1036,12 @@ def build_auth_router() -> APIRouter:
 
     _RETIRED_GOVERNANCE = {"error": "Provider Chamber quadratic voting has been retired."}
 
-    @router.api_route("/api/governance/{path:path}", methods=["GET", "POST"])
-    async def api_governance_retired(path: str):
+    @router.get("/api/governance/{path:path}", operation_id="get_api_governance_retired")
+    async def api_governance_retired_get(path: str):
+        return _json(410, _RETIRED_GOVERNANCE)
+
+    @router.post("/api/governance/{path:path}", operation_id="post_api_governance_retired")
+    async def api_governance_retired_post(path: str):
         return _json(410, _RETIRED_GOVERNANCE)
 
     return router

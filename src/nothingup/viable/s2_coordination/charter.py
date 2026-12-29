@@ -150,9 +150,15 @@ def papers(dst: Path, spec: dict, rid: str, rec=None) -> list[str]:
     return carried
 
 
+_ALLOWED_INSERT_TABLES = frozenset({"runs", "metrics", "evals", "run_artifacts"})
+_ALLOWED_RUN_ARTIFACT_COLS = frozenset({"run_id", "step", "kind", "path", "sha1", "text"})
+
+
 def _insert(con: sqlite3.Connection, table: str, rows: list[dict]) -> None:
     if not rows:
         return
+    if table not in _ALLOWED_INSERT_TABLES:
+        raise ValueError(f"disallowed SQLite table: {table!r}")
     # only the columns the box's SQLite log has (11 November): rows read from the store carry its own (`id`, the
     # yard and provenance columns of fleet.runs), and the papers of any voyage with a row or a parent at home failed on
     # them. A later run column the box's ledger also knows (the SOP version) is added, as Ledger.run adds it.
@@ -218,8 +224,15 @@ def _fold_sqlite(con: sqlite3.Connection, src: sqlite3.Connection, rid: str, lo:
             )
             counts[t] = len(rows)
         for r in _receipt_rows(src, rid):
+            bad_cols = set(r) - _ALLOWED_RUN_ARTIFACT_COLS
+            if bad_cols:
+                raise ValueError(f"disallowed run_artifacts column(s): {sorted(bad_cols)}")
+            cols_r = [c for c in r if c in _ALLOWED_RUN_ARTIFACT_COLS]
             con.execute("delete from run_artifacts where run_id=? and kind='receipt' and step=?", (rid, r["step"]))
-            con.execute(f"insert into run_artifacts ({', '.join(r)}) values ({', '.join('?' for _ in r)})", list(r.values()))
+            con.execute(
+                f"insert into run_artifacts ({', '.join(chr(34) + c + chr(34) for c in cols_r)}) values ({', '.join('?' for _ in cols_r)})",
+                [r[c] for c in cols_r],
+            )
     return counts
 
 

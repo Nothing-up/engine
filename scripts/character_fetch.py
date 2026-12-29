@@ -494,9 +494,7 @@ def fetch_inquiry_pages(source_key: str, *, limit: int = 100, dry_run: bool = Fa
     (out_dir / ".manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     out_jsonl = out_dir / f"{source_key}.jsonl"
     saved = 0
-    browser_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 NothingUpLibrary/0.2"
-
-    with httpx.Client(headers={"User-Agent": browser_ua}, timeout=60, follow_redirects=True) as client:
+    with httpx.Client(headers={"User-Agent": UA}, timeout=60, follow_redirects=True) as client:
         if source_key == "char-au-inquiries":
             pdf_targets: list[tuple[str, str]] = list(AU_DIRECT_INQUIRY_PDFS)
             seen_pdf_urls = {u for _, u in pdf_targets}

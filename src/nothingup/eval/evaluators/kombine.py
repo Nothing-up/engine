@@ -156,13 +156,25 @@ def evaluate(ctx: EvalContext) -> EvalResult:
         all_cdat_words.extend(core.parse_cdat_items(resp))
 
     cdat_embs: dict[str, np.ndarray] | None = None
+    shared_embedder = False
     uniq_words = sorted(set(all_cdat_words))
-    if uniq_words and hasattr(ctx.model, "hidden"):
+    embed_fn = opts.get("shared_embedder") if isinstance(opts, dict) else None
+    if uniq_words and callable(embed_fn):
+        raw_embs = embed_fn(uniq_words)
+        if isinstance(raw_embs, dict):
+            cdat_embs = {w: np.asarray(raw_embs[w], dtype=np.float32) for w in uniq_words if w in raw_embs}
+            shared_embedder = True
+    elif uniq_words and hasattr(ctx.model, "hidden"):
         w_layers = _extract_last_token_hiddens(ctx.model, tok, uniq_words, max_ctx)
         if w_layers:
             mid = len(w_layers) // 2
             cdat_embs = {w: w_layers[mid][i] for i, w in enumerate(uniq_words)}
-    cdat_metrics = core.score_cdat_responses(cdat_outputs, item_embeddings=cdat_embs)
+    cdat_metrics = core.score_cdat_responses(
+        cdat_outputs,
+        item_embeddings=cdat_embs,
+        constraints={c["id"]: c["constraint"] for c in core.CDAT_CONSTRAINTS},
+        shared_embedder=shared_embedder,
+    )
 
     # 4. Latent Creative Expansion Probe (Kombine distant blends vs factual control prompts)
     blend_prompts = [it["prompt"] for it in gen_items if it["tier"] == "blend"]

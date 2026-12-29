@@ -7,13 +7,18 @@ so the desktop app works 100% offline with zero Postgres setup.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_PATHS: set[Path] = set()
 
 
 def is_desktop_local_mode() -> bool:
@@ -29,70 +34,82 @@ def default_desktop_db_path() -> Path:
     return default_user_data_dir() / "factory.sqlite"
 
 
-def _connect(db_path: Path | None = None) -> sqlite3.Connection:
-    p = db_path or default_desktop_db_path()
+@contextlib.contextmanager
+def _connect(db_path: Path | None = None):
+    p = (db_path or default_desktop_db_path()).resolve()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p))
-    conn.row_factory = sqlite3.Row
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS local_jobs (
-            job_id TEXT PRIMARY KEY,
-            run_name TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            status TEXT NOT NULL,
-            spec_json TEXT NOT NULL,
-            passport_json TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS local_pipelines (
-            pipeline_id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            yaml_text TEXT NOT NULL,
-            canonical_sha256 TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS compute_supply_offers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            contact TEXT NOT NULL,
-            hardware TEXT NOT NULL,
-            gpus INTEGER NOT NULL DEFAULT 1,
-            availability TEXT NOT NULL DEFAULT '',
-            location TEXT NOT NULL DEFAULT '',
-            notes TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'new',
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS release_alert_subscribers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT NOT NULL,
-            email_lower TEXT NOT NULL UNIQUE,
-            source TEXT NOT NULL DEFAULT 'site',
-            unsubscribe_token TEXT NOT NULL UNIQUE,
-            status TEXT NOT NULL DEFAULT 'subscribed',
-            subscribed_at TEXT NOT NULL,
-            unsubscribed_at TEXT,
-            confirm_sent INTEGER NOT NULL DEFAULT 0
-        )
-        """
-    )
-    conn.commit()
-    return conn
+    conn = sqlite3.connect(str(p), timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        need_init = p not in _INITIALIZED_PATHS
+        if need_init:
+            with _INIT_LOCK:
+                if p not in _INITIALIZED_PATHS:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS local_jobs (
+                            job_id TEXT PRIMARY KEY,
+                            run_name TEXT NOT NULL,
+                            kind TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            spec_json TEXT NOT NULL,
+                            passport_json TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS local_pipelines (
+                            pipeline_id TEXT PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            yaml_text TEXT NOT NULL,
+                            canonical_sha256 TEXT,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS compute_supply_offers (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL,
+                            contact TEXT NOT NULL,
+                            hardware TEXT NOT NULL,
+                            gpus INTEGER NOT NULL DEFAULT 1,
+                            availability TEXT NOT NULL DEFAULT '',
+                            location TEXT NOT NULL DEFAULT '',
+                            notes TEXT NOT NULL DEFAULT '',
+                            status TEXT NOT NULL DEFAULT 'new',
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS release_alert_subscribers (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            email TEXT NOT NULL,
+                            email_lower TEXT NOT NULL UNIQUE,
+                            source TEXT NOT NULL DEFAULT 'site',
+                            unsubscribe_token TEXT NOT NULL UNIQUE,
+                            status TEXT NOT NULL DEFAULT 'subscribed',
+                            subscribed_at TEXT NOT NULL,
+                            unsubscribed_at TEXT,
+                            confirm_sent INTEGER NOT NULL DEFAULT 0
+                        )
+                        """
+                    )
+                    conn.commit()
+                    _INITIALIZED_PATHS.add(p)
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def save_local_job(

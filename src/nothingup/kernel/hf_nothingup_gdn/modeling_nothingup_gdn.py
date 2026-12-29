@@ -244,6 +244,8 @@ class _FFN(nn.Module):
             return self.down(F.silu(self.gate(x)) * self.up(x))
         if self.kind == "geglu":
             return self.down(F.gelu(self.gate(x), approximate="tanh") * self.up(x))
+        if self.kind == "relu2":
+            return self.down(F.relu(self.up(x)).square())
         return self.down(F.gelu(self.up(x), approximate="tanh"))
 
 
@@ -324,10 +326,26 @@ class NothingUpGDNForCausalLM(PreTrainedModel, GenerationMixin):
         offset = past_key_values.get_seq_length() if past_key_values is not None else 0
 
         x = self.tok(input_ids)
+        sdpa_mask: torch.Tensor | None = None
+        if attention_mask is not None and attention_mask.ndim == 2:
+            # Convert 2D padding mask (B, T_k) into causal 4D boolean mask (B, 1, T, T_k)
+            valid_k = attention_mask.to(dtype=torch.bool, device=x.device)
+            tk = int(valid_k.shape[1])
+            q_pos = torch.arange(offset, offset + T, device=x.device)[:, None]
+            k_pos = torch.arange(tk, device=x.device)[None, :]
+            causal = k_pos <= q_pos
+            combined = causal[None, :, :] & valid_k[:, None, :]
+            # Guard fully-masked rows so SDPA softmax never emits NaN.
+            has_any = combined.any(dim=-1, keepdim=True)
+            safe_diag = torch.zeros_like(combined)
+            safe_diag[:, :, 0] = True
+            sdpa_mask = torch.where(has_any, combined, safe_diag).unsqueeze(1)
+        elif attention_mask is not None:
+            sdpa_mask = attention_mask
         v1: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
             st = past_key_values.layers[i] if past_key_values is not None else None
-            x, own = layer(x, v1, state=st, offset=offset, position_ids=position_ids)
+            x, own = layer(x, v1, state=st, offset=offset, position_ids=position_ids, attn_mask=sdpa_mask)
             if v1 is None and own is not None and layer.attn is not None and layer.attn.value_residual:
                 v1 = own
 

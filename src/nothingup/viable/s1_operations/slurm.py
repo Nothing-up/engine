@@ -689,8 +689,31 @@ def sail_voyage(
         )
 
         notified_running = False
+        job_terminal = False
+        max_wall_s = max(60.0, float(walltime_hours or cluster.get("max_walltime_hours") or 12.0) * 3600.0 * 1.25)
+        poll_deadline = time.monotonic() + max_wall_s
+        consecutive_poll_errors = 0
+        max_poll_errors = 5
         while True:
-            info = client.poll_job(job_id)
+            if time.monotonic() > poll_deadline:
+                final_status = "timeout"
+                error_msg = f"Slurm job {job_id} exceeded walltime cap ({max_wall_s:.0f}s)"
+                raise TimeoutError(error_msg)
+            try:
+                info = client.poll_job(job_id)
+                consecutive_poll_errors = 0
+            except Exception as poll_exc:
+                consecutive_poll_errors += 1
+                if consecutive_poll_errors >= max_poll_errors:
+                    raise RuntimeError(
+                        f"Slurm poll_job failed {consecutive_poll_errors} consecutive times: {poll_exc}"
+                    ) from poll_exc
+                log(
+                    f"[slurm:{cluster['cluster_id']}:{job_id}] transient poll error "
+                    f"({consecutive_poll_errors}/{max_poll_errors}): {poll_exc}"
+                )
+                sleep(min(poll_s, 15.0 * consecutive_poll_errors))
+                continue
             st = str(info.get("state") or "submitted")
             elapsed_s = float(info.get("elapsed_seconds") or elapsed_s)
             gpu_hours = float(info.get("gpu_hours") or gpu_hours)
@@ -714,6 +737,7 @@ def sail_voyage(
             if prog:
                 log(f"[slurm:{cluster['cluster_id']}:{job_id}] {json.dumps(prog)[:240]}")
             if info.get("terminal"):
+                job_terminal = True
                 final_status = st
                 was_preempted = bool(info.get("preempted")) or st == "preempted"
                 break
@@ -722,6 +746,12 @@ def sail_voyage(
         error_msg = f"{type(exc).__name__}: {exc}"
         raise
     finally:
+        if job_id and not job_terminal and hasattr(client, "cancel"):
+            try:
+                client.cancel(job_id)
+                log(f"au-dc-slurm: cancelled non-terminal job {job_id} on {cluster['cluster_id']} during cleanup")
+            except Exception as cancel_exc:  # noqa: BLE001
+                log(f"au-dc-slurm: FAILED to cancel job {job_id} ({cancel_exc})")
         if hasattr(client, "close"):
             client.close()
         ended = time.time()

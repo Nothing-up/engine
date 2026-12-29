@@ -27,8 +27,11 @@ param pgAdminPassword string
 param pgAppUser string = 'thorp_app'
 
 @secure()
-@description('Password for pgAppUser; when provided, the internet API connects as least-privilege pgAppUser instead of pgAdminUser.')
-param pgAppPassword string = ''
+@description('Required password for least-privilege pgAppUser (must be non-empty; never falls back to pgAdminUser).')
+param pgAppPassword string
+
+@description('Explicitly allow all Azure services (0.0.0.0) on Postgres firewall. Defaults to false; prefer private VNet/endpoint integration.')
+param allowAzureServices bool = false
 
 @description('TLS verification mode for Azure Postgres (verify-full verifies both certificate chain and hostname).')
 param pgSslMode string = 'verify-full'
@@ -164,9 +167,9 @@ resource pg 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' existing = {
   name: pgName
 }
 
-// "Allow Azure services": the app's outbound address is not fixed without a VNet integration. Narrow this once the
-// app host is settled (README, "Narrow the database").
-resource pgFirewallAzure 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = {
+// Disabled by default (`allowAzureServices = false`). Prefer VNet / Private Endpoint integration so port 5432
+// is never exposed to all Azure tenants via the 0.0.0.0-0.0.0.0 wildcard rule.
+resource pgFirewallAzure 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = if (allowAzureServices) {
   parent: pg
   name: 'allow-azure'
   properties: {
@@ -190,8 +193,8 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
-var effectivePgUser = empty(pgAppPassword) ? pgAdminUser : pgAppUser
-var effectivePgPassword = empty(pgAppPassword) ? pgAdminPassword : pgAppPassword
+var effectivePgUser = pgAppUser
+var effectivePgPassword = pgAppPassword
 var effectivePgSslQuery = pgSslMode == 'verify-full' ? 'sslmode=verify-full&sslrootcert=system' : 'sslmode=${pgSslMode}'
 
 resource pgUri 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {

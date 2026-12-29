@@ -866,6 +866,9 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
     from nothingup.eval import hull_eval
     from nothingup.viable import spec_store
 
+    arm_count = max(1, len(prepared))
+    per_arm_cap = round(float(hard_cap_usd) / arm_count, 4) if hard_cap_usd and float(hard_cap_usd) > 0 else None
+
     for _arm, spec_dict, rid, _spec_path, qline in reversed(prepared):
         try:
             spec_store.put_spec(spec_dict, created_by=actor)
@@ -882,6 +885,21 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
                     ),
                     {"rid": rid, "who": actor, "ql": qline},
                 )
+                if per_arm_cap is not None:
+                    s.execute(
+                        _sql_text(
+                            "insert into fleet.runs (run_id, name, ship, spec_json, status, spend_cap) "
+                            "values (:rid, :name, :ship, :spec_json, 'registered', :cap) "
+                            "on conflict (run_id) do update set spend_cap = least(coalesce(fleet.runs.spend_cap, excluded.spend_cap), excluded.spend_cap)"
+                        ),
+                        {
+                            "rid": rid,
+                            "name": str(spec_dict.get("name") or rid),
+                            "ship": ship_tag,
+                            "spec_json": json.dumps(spec_dict, sort_keys=True),
+                            "cap": per_arm_cap,
+                        },
+                    )
                 s.commit()
         except Exception:  # noqa: BLE001
             pass
@@ -912,6 +930,7 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
     manifest = {
         "screen_id": screen_id,
         "ship": ship,
+        "owner": actor,
         "launched_at": datetime.now(UTC).isoformat(),
         "launched_ts": time.time(),
         "quote_usd": quote_usd,
@@ -928,11 +947,14 @@ def post_factory_hull_screen_launch(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def api_factory_hull_screen_status(screen_id: str = "") -> dict[str, Any]:
+_SCREEN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,80}$")
+
+
+def api_factory_hull_screen_status(screen_id: str = "", *, caller: str | None = None, is_operator: bool = True) -> dict[str, Any]:
     """Live status of the 3-Arm Fixed-Cost Hull Screen across Vast.ai instances, charter logs, and the ledger."""
     from nothingup.eval import hull_eval
 
-    root = _hull_screens_dir()
+    root = _hull_screens_dir().resolve()
     sid = str(screen_id or "").strip()
     if not sid:
         latest_path = root / "latest.json"
@@ -942,14 +964,21 @@ def api_factory_hull_screen_status(screen_id: str = "") -> dict[str, Any]:
             sid = str(json.loads(latest_path.read_text(encoding="utf-8")).get("screen_id") or "")
         except (OSError, ValueError):
             return {"has_screen": False, "arms": []}
-    manifest_path = root / sid / "screen.json"
-    if not sid or not manifest_path.exists():
+    if not sid or not _SCREEN_ID_RE.fullmatch(sid):
+        return {"has_screen": False, "arms": [], "error": "invalid screen_id"}
+    manifest_path = (root / sid / "screen.json").resolve()
+    if not manifest_path.is_relative_to(root) or not manifest_path.exists():
         return {"has_screen": False, "arms": []}
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"has_screen": False, "arms": []}
+
+    # Enforce tenant/operator ownership when caller metadata is provided.
+    owner = str(manifest.get("owner") or "").strip()
+    if not is_operator and (not caller or not owner or owner != caller):
+        return {"has_screen": False, "arms": [], "error": "forbidden"}
 
     # The terms in force (the search's ceiling and host floors) and the Vast lane's state (paused or open), so the
     # cards can show what a searching arm is looking for and what, if anything, is holding the lane.

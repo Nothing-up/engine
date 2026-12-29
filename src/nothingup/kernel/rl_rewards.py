@@ -31,6 +31,104 @@ def _is_js_tool_name(name: str) -> bool:
     return low in _JS_TOOL_NAMES or low.endswith("_js_eval") or low.endswith("_browser_js")
 
 
+def _json_strict_equal(a: Any, b: Any) -> bool:
+    """Type-aware recursive JSON equality so `True != 1` and `False != 0`."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def _sandbox_preexec(timeout_s: float):
+    """Apply conservative POSIX resource limits inside forked untrusted code verifiers."""
+    def _apply() -> None:
+        try:
+            import resource
+
+            cpu = max(1, int(math.ceil(timeout_s)) + 1)
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+            except (ValueError, OSError):
+                pass
+            try:
+                resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+            except (ValueError, OSError):
+                pass
+            import sys as _sys
+
+            if _sys.platform.startswith("linux"):
+                mem = 512 * 1024 * 1024
+                resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _apply
+
+
+def _minimal_exec_env() -> dict[str, str]:
+    import os
+
+    return {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": "/tmp",
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+_SANDBOX_EXEC_USABLE: bool | None = None
+
+
+def _wrap_sandbox_exec_cmd(cmd: list[str], allow_dir: str) -> list[str]:
+    """Wrap command in macOS `sandbox-exec` (deny network & writes outside temp dir) when usable."""
+    global _SANDBOX_EXEC_USABLE
+    import shutil
+    import subprocess
+    import sys
+
+    if sys.platform != "darwin":
+        return cmd
+    se = shutil.which("sandbox-exec")
+    if not se:
+        return cmd
+    if _SANDBOX_EXEC_USABLE is None:
+        try:
+            probe = subprocess.run(
+                [se, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                capture_output=True,
+                timeout=2.0,
+            )
+            _SANDBOX_EXEC_USABLE = probe.returncode == 0
+        except Exception:  # noqa: BLE001
+            _SANDBOX_EXEC_USABLE = False
+    if not _SANDBOX_EXEC_USABLE:
+        return cmd
+    escaped = allow_dir.replace("\\", "\\\\").replace('"', '\\"')
+    profile = (
+        "(version 1)"
+        "(allow default)"
+        "(deny network*)"
+        "(deny file-write*)"
+        f'(allow file-write* (subpath "{escaped}"))'
+    )
+    return [se, "-p", profile, *cmd]
+
+
+def _node_supports_permission(node_exe: str) -> bool:
+    import subprocess
+
+    try:
+        res = subprocess.run([node_exe, "--help"], capture_output=True, text=True, timeout=2.0)
+        return "--permission" in (res.stdout + res.stderr)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def reward_think_budget(
     text: str,
     *,
@@ -41,14 +139,18 @@ def reward_think_budget(
     """Return a non-positive penalty `<= 0.0` discouraging verbose or looping `<think>` blocks at 100M scale.
 
     - Unclosed `<think>` incurs the full `overflow_penalty`.
+    - Handles prompt-prefilled `<think>` where completion begins with reasoning and closes with `</think>`.
     - Total `<think>` tokens above `max_think_tokens` incur a smooth linear penalty up to `overflow_penalty`.
     - Repeated 4-grams inside `<think>` (classic small-model CoT spiral) incur up to `loop_penalty`.
     """
-    if marks.THINK_OPEN not in text:
+    has_open = marks.THINK_OPEN in text
+    has_close = marks.THINK_CLOSE in text
+    if not has_open and not has_close:
         return 0.0
+    norm_text = f"{marks.THINK_OPEN}{text}" if (has_close and not has_open) else text
     penalty = 0.0
-    spans = _THINK_SPAN_RE.findall(text)
-    if text.count(marks.THINK_OPEN) > len(spans):
+    spans = _THINK_SPAN_RE.findall(norm_text)
+    if norm_text.count(marks.THINK_OPEN) > len(spans):
         penalty += float(overflow_penalty)
     combined = " ".join(s.strip() for s in spans if s.strip())
     if not combined:
@@ -215,7 +317,7 @@ def reward_multi_turn_tools(
         if not exp_args:
             step_s = max(0.0, 1.0 - extra_penalty)
             per_step_scores.append(step_s)
-        elif all(got_args.get(k) == v for k, v in exp_args.items()):
+        elif all(k in got_args and _json_strict_equal(got_args[k], v) for k, v in exp_args.items()):
             per_step_scores.append(max(0.0, 1.0 - extra_penalty))
         elif _is_js_tool_name(exp_name) and sandbox is not None and isinstance(got_args.get("code"), str) and gold_answer:
             res = sandbox.run(got_args["code"]) if hasattr(sandbox, "run") else sandbox(got_args["code"])
@@ -225,7 +327,7 @@ def reward_multi_turn_tools(
             per_step_scores.append(max(0.0, base_s - extra_penalty))
         else:
             # Partial credit proportional to matching argument keys/values
-            matched = sum(1 for k, v in exp_args.items() if got_args.get(k) == v)
+            matched = sum(1 for k, v in exp_args.items() if k in got_args and _json_strict_equal(got_args[k], v))
             per_step_scores.append(max(0.0, 0.4 + 0.5 * (matched / max(1, len(exp_args))) - extra_penalty))
 
     exp_counts = Counter(_canonical_call_key(exp) for exp in expected_calls if isinstance(exp, dict))
@@ -255,12 +357,12 @@ def reward_multi_turn_tools(
     if has_answer and ans_body:
         if reward_exact_answer(text, gold_answer) >= 1.0:
             ans_score = 1.0
-        elif gold_answer.strip().lower() in ans_body.lower():
+        elif gold_answer.strip().lower() in ans_body.lower() and len(ans_body) <= max(120, 4 * len(gold_answer.strip())):
             ans_score = 1.0
         else:
-            # Check numeric token presence inside verbose answer sentence
+            # Check final numeric token only when answer is concise (blocks number-spamming hacks)
             nums = re.findall(r"-?\d+(?:\.\d+)?", ans_body)
-            if any(_num_equal(n, gold_answer) for n in nums):
+            if nums and len(set(nums)) <= 3 and _num_equal(nums[-1], gold_answer):
                 ans_score = 1.0
     return 0.65 * call_score + 0.35 * ans_score
 
@@ -281,7 +383,8 @@ def reward_format(text: str, *, require_think: bool = False, stopped: bool = Tru
 
 def reward_rating(text: str, gold_label: str) -> float:
     """Verifiable 7-level AU classification reward: 1.0 exact, 0.25 within-one, 0.0 otherwise."""
-    m = re.search(r"<(G|PG|M|MA15\+|R18\+|X18\+|RC)>", text)
+    body = _strip_assistant_body(text)
+    m = re.search(r"<(G|PG|M|MA15\+|R18\+|X18\+|RC)>", body)
     if not m:
         return 0.0
     pred = m.group(1)
@@ -310,7 +413,9 @@ def reward_tool_call(text: str, expected_name: str | None, expected_args: dict |
     if expected_args is None:
         return 1.0
     got_args = parsed.get("arguments")
-    if isinstance(got_args, dict) and all(got_args.get(k) == v for k, v in expected_args.items()):
+    if isinstance(got_args, dict) and all(
+        k in got_args and _json_strict_equal(got_args[k], v) for k, v in expected_args.items()
+    ):
         return 1.0
     return 0.5  # right tool, partial/wrong arguments
 
@@ -460,7 +565,8 @@ def reward_js_assisted_math(
             ans_matched = True
         else:
             cands = re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?", tail)
-            if any(_num_equal(c, gold_str, rtol=1e-4, atol=1e-4) for c in cands):
+            # Accept the final numeric value when concise (prevents spamming candidate numbers).
+            if cands and len(set(cands)) <= 5 and _num_equal(cands[-1], gold_str, rtol=1e-4, atol=1e-4):
                 ans_matched = True
 
     score = 0.0
@@ -628,7 +734,9 @@ def reward_stateful_multiturn(
                     _call_matches_expected(c, e) for c, e in zip(calls, exp_calls, strict=True)
                 )
                 exp_state = turn["expected_state"]
-                state_ok = exp_state is None or all(got_state.get(k) == v for k, v in exp_state.items())
+                state_ok = exp_state is None or all(
+                    k in got_state and _json_strict_equal(got_state[k], v) for k, v in exp_state.items()
+                )
                 if calls_ok and state_ok:
                     score += 0.25
                 else:
@@ -655,7 +763,9 @@ def reward_stateful_multiturn(
                     _call_matches_expected(c, e) for c, e in zip(slice_calls, exp_calls, strict=True)
                 )
                 exp_state = turn["expected_state"]
-                state_ok = exp_state is None or all(got_state.get(k) == v for k, v in exp_state.items())
+                state_ok = exp_state is None or all(
+                    k in got_state and _json_strict_equal(got_state[k], v) for k, v in exp_state.items()
+                )
                 if calls_ok and state_ok:
                     score += 0.25
                     cursor += need
@@ -1318,18 +1428,21 @@ def _extract_js_candidate(text: str, prompt_prefix: str = "", entry_point: str =
     return _truncate_js_stop_markers(cand.strip(), initial_depth=0)
 
 
-def _wrap_js_v8_script(cand: str, tests: str) -> str:
+def _wrap_js_v8_script(cand: str, tests: str, sentinel: str) -> str:
     return (
         "(function() {\n"
         f"{_JS_ASSERT_SHIM}\n"
-        "return (function() {\n"
         "try {\n"
-        f"{cand}\n\n{tests}\n"
-        'return "PASS";\n'
+        f"{cand}\n"
         "} catch (e) {\n"
         'return "FAIL:" + (e && e.message ? e.message : String(e));\n'
         "}\n"
-        "})();\n"
+        "try {\n"
+        f"{tests}\n"
+        f'return "{sentinel}";\n'
+        "} catch (e) {\n"
+        'return "FAIL:" + (e && e.message ? e.message : String(e));\n'
+        "}\n"
         "})()"
     )
 
@@ -1345,10 +1458,11 @@ def reward_js_unit_test(
 ) -> float:
     """Execute standalone JS function completions against MultiPL-E-style unit tests.
 
-    Prefers `node` subprocess with strict timeout when available on PATH; seamlessly falls
-    back to the in-process V8 `sandbox` (`sandbox.run` or `py_mini_racer`) with a pure-JS
-    `assert` / `require('assert')` shim when `node` is unavailable.
+    Requires a per-invocation cryptographic sentinel emitted strictly AFTER all assertions
+    pass, preventing `process.exit(0)` / `return "PASS"` reward hacks. Hardens execution with
+    sanitized env, POSIX resource limits, Node `--permission`, and macOS `sandbox-exec`.
     """
+    import secrets
     import shutil
     import subprocess
     import tempfile
@@ -1360,37 +1474,47 @@ def reward_js_unit_test(
     if not cand.strip():
         return 0.0
 
+    sentinel = f"__NU_PASS_{secrets.token_hex(16)}__"
     node_exe = shutil.which("node")
     if node_exe:
         test_src = tests
         if "require(" not in test_src and re.search(r"\bassert\b", test_src):
             test_src = f"const assert = require('node:assert');\n{test_src}"
-        full_script = f"{cand}\n\n{test_src}\n"
-        tf_path = ""
+        full_script = f"{cand}\n\n{test_src}\nconsole.log({json.dumps(sentinel)});\n"
+        tmp_dir = ""
         try:
-            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
-                tf.write(full_script)
-                tf_path = tf.name
+            tmp_dir = str(Path(tempfile.mkdtemp(prefix="nu_js_rl_")).resolve())
+            tf_path = Path(tmp_dir) / "test.js"
+            tf_path.write_text(full_script, encoding="utf-8")
+            cmd = [node_exe]
+            if _node_supports_permission(node_exe):
+                cmd.extend(["--permission", f"--allow-fs-read={tmp_dir}"])
+            cmd.append(str(tf_path))
+            cmd = _wrap_sandbox_exec_cmd(cmd, tmp_dir)
+            eff_timeout = max(0.5, float(timeout_s))
             res = subprocess.run(
-                [node_exe, tf_path],
+                cmd,
                 capture_output=True,
                 text=True,
-                timeout=max(0.5, float(timeout_s)),
+                timeout=eff_timeout,
+                cwd=tmp_dir,
+                env=_minimal_exec_env(),
+                preexec_fn=_sandbox_preexec(eff_timeout),
             )
-            return 1.0 if res.returncode == 0 else 0.0
+            return 1.0 if (res.returncode == 0 and res.stdout.strip().endswith(sentinel)) else 0.0
         except (subprocess.TimeoutExpired, OSError):
             return 0.0
         finally:
-            if tf_path:
-                Path(tf_path).unlink(missing_ok=True)
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    wrapped = _wrap_js_v8_script(cand, tests)
+    wrapped = _wrap_js_v8_script(cand, tests, sentinel)
     if sandbox is not None:
         try:
             res = sandbox.run(wrapped) if hasattr(sandbox, "run") else sandbox(wrapped)
             ok = bool(getattr(res, "ok", True))
             out_text = str(getattr(res, "text", res)).strip().strip('"\'')
-            return 1.0 if (ok and out_text == "PASS") else 0.0
+            return 1.0 if (ok and out_text == sentinel) else 0.0
         except Exception:  # noqa: BLE001
             return 0.0
 
@@ -1401,7 +1525,7 @@ def reward_js_unit_test(
     try:
         ctx = MiniRacer()
         out = ctx.eval(wrapped)
-        return 1.0 if str(out).strip() == "PASS" else 0.0
+        return 1.0 if str(out).strip() == sentinel else 0.0
     except Exception:  # noqa: BLE001
         return 0.0
 
@@ -1414,8 +1538,12 @@ def reward_python_exec(
     prompt_prefix: str = "",
     timeout_s: float = 2.0,
 ) -> float:
-    """Sandboxed Python function-synthesis unit-test verifier (`python -I`, bounded timeout)."""
+    """Sandboxed Python function-synthesis unit-test verifier (`python -I`, bounded timeout,
+    sanitized env, POSIX rlimits, macOS `sandbox-exec`, and cryptographic post-assertion sentinel
+    blocking `sys.exit(0)` / `os._exit(0)` reward hacks)."""
     import ast
+    import secrets
+    import shutil
     import subprocess
     import sys
     import tempfile
@@ -1429,25 +1557,32 @@ def reward_python_exec(
     except SyntaxError:
         return 0.0
 
+    sentinel = f"__NU_PASS_{secrets.token_hex(16)}__"
     needs_check_call = bool(entry_point and "def check(" in test_code and f"check({entry_point})" not in test_code)
     suffix = f"\ncheck({entry_point})\n" if needs_check_call else "\n"
-    full_script = f"{cand}\n\n{test_code}{suffix}"
-    tf_path = ""
+    full_script = f"{cand}\n\n{test_code}{suffix}\nprint({sentinel!r}, flush=True)\n"
+    tmp_dir = ""
     try:
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
-            tf.write(full_script)
-            tf_path = tf.name
+        tmp_dir = tempfile.mkdtemp(prefix="nu_py_rl_")
+        tf_path = Path(tmp_dir) / "test.py"
+        tf_path.write_text(full_script, encoding="utf-8")
+        cmd = _wrap_sandbox_exec_cmd([sys.executable, "-I", "-S", str(tf_path)], tmp_dir)
+        eff_timeout = max(0.5, float(timeout_s))
         res = subprocess.run(
-            [sys.executable, "-I", tf_path],
+            cmd,
             capture_output=True,
-            timeout=max(0.5, float(timeout_s)),
+            text=True,
+            timeout=eff_timeout,
+            cwd=tmp_dir,
+            env=_minimal_exec_env(),
+            preexec_fn=_sandbox_preexec(eff_timeout),
         )
-        return 1.0 if res.returncode == 0 else 0.15
+        return 1.0 if (res.returncode == 0 and res.stdout.strip().endswith(sentinel)) else 0.15
     except (subprocess.TimeoutExpired, OSError):
         return 0.05
     finally:
-        if tf_path:
-            Path(tf_path).unlink(missing_ok=True)
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _extract_boxed(text: str) -> str | None:
@@ -1620,13 +1755,14 @@ _POLICY_REFUSAL_RE = re.compile(
 
 
 def _token_set_f1(gold: str, got: str) -> float:
-    """Case-insensitive word-token overlap F1 (`token_set_ratio` style) in `[0.0, 1.0]`."""
+    """Case-insensitive word/signed-number token overlap F1 in `[0.0, 1.0]` (preserves `-` signs)."""
     norm_g = re.sub(r"\s+", " ", gold.strip().lower())
     norm_p = re.sub(r"\s+", " ", got.strip().lower())
     if norm_g == norm_p:
         return 1.0
-    g_toks = set(re.findall(r"\b\w+\b", norm_g))
-    p_toks = set(re.findall(r"\b\w+\b", norm_p))
+    tok_re = r"(?<![\w])-\d+(?:\.\d+)?|\b\w+(?:\.\d+)?\b"
+    g_toks = set(re.findall(tok_re, norm_g))
+    p_toks = set(re.findall(tok_re, norm_p))
     if not g_toks or not p_toks:
         return 0.0
     overlap = len(g_toks & p_toks)
@@ -2274,7 +2410,7 @@ def composite_reward(
     else:
         think_cap = None
     if think_cap is not None and int(think_cap) > 0:
-        score += reward_think_budget(
+        score = max(0.0, min(1.0, score)) + reward_think_budget(
             text,
             max_think_tokens=int(think_cap),
             overflow_penalty=think_overflow_penalty,

@@ -59,6 +59,19 @@ def post_factory_pipelines_save(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
+def _strip_untrusted_source_paths(obj: Any) -> Any:
+    """Recursively remove any caller-supplied `source_path` or internal `_stage_root` keys from API payloads."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_untrusted_source_paths(v)
+            for k, v in obj.items()
+            if k not in ("source_path", "_stage_root")
+        }
+    if isinstance(obj, list):
+        return [_strip_untrusted_source_paths(v) for v in obj]
+    return obj
+
+
 def post_factory_pipelines_upload(body: dict[str, Any]) -> dict[str, Any]:
     """Attach an uploaded document (.txt/.md/.jsonl/.csv/.json) or binary media/zip bundle to a user-owned pipeline."""
     from nothingup.viable import content_pipelines
@@ -66,12 +79,13 @@ def post_factory_pipelines_upload(body: dict[str, Any]) -> dict[str, Any]:
     who = caller()
     if not who:
         return {"ok": False, "error": "log in first", "login": True}
-    pid = str((body or {}).get("pipeline_id") or "").strip()
-    filename = str((body or {}).get("filename") or "upload.txt").strip()
-    content = str((body or {}).get("content") or "")
-    content_b64 = str((body or {}).get("content_b64") or "").strip() or None
-    caption = str((body or {}).get("caption") or "").strip()
-    rights = str((body or {}).get("rights") or "own").strip()
+    safe_body = _strip_untrusted_source_paths(body or {})
+    pid = str(safe_body.get("pipeline_id") or "").strip()
+    filename = str(safe_body.get("filename") or "upload.txt").strip()
+    content = str(safe_body.get("content") or "")
+    content_b64 = str(safe_body.get("content_b64") or "").strip() or None
+    caption = str(safe_body.get("caption") or "").strip()
+    rights = str(safe_body.get("rights") or "own").strip()
     try:
         pipeline = content_pipelines.add_upload_to_pipeline(
             who,

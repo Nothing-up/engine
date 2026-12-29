@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from nothingup.eval.benchmarks import adapters, common, jsonschemabench
+from nothingup.eval.benchmarks import adapters, common
 
 # 2 (23 December 2026): use Ned Kelly's native <tools>\n...\n</tools>\n<question>...</question>\n<answer> marks
 # instead of non-special <user>...</user> tokens when adapter.uses_marks is True.
@@ -160,15 +160,32 @@ def _format_tool_catalog(catalog: list[dict[str, Any]], *, uses_marks: bool) -> 
     return f"Available MCP tools:\n{blob}\n"
 
 
-def _extract_called_tool(gen: str) -> tuple[str | None, dict[str, Any] | None]:
-    cleaned = adapters.strip_ship_thought(gen or "").strip()
-    m = _TOOL_CALL_RE.search(cleaned)
-    raw_json = m.group(1) if m else cleaned
-    ok, obj = jsonschemabench.extract_json_object(raw_json)
-    if ok and isinstance(obj, dict) and isinstance(obj.get("name"), str):
-        args = obj.get("arguments") if isinstance(obj.get("arguments"), dict) else {}
-        return obj["name"].strip(), args
-    return None, None
+def _format_rival_chat_prefix(adapter: adapters.ModelAdapter, cat_str: str, question: str) -> str:
+    """Format an MCP prompt using the rival model's chat template (with `enable_thinking=False`) when available."""
+    user_msg = (
+        f"{cat_str}\nUser request: {question}\n"
+        'Select the best first MCP tool call as JSON: {"name":"<tool>","arguments":{...}}'
+    )
+    tok = getattr(adapter, "tok", None)
+    raw_tok = getattr(tok, "raw", None)
+    apply_tmpl = getattr(raw_tok, "apply_chat_template", None) if raw_tok is not None else None
+    if callable(apply_tmpl) and getattr(raw_tok, "chat_template", None):
+        msgs = [{"role": "user", "content": user_msg}]
+        try:
+            rendered = apply_tmpl(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            return f'{rendered}{{"name":"'
+        except TypeError:
+            try:
+                rendered = apply_tmpl(msgs, tokenize=False, add_generation_prompt=True)
+                return f'{rendered}{{"name":"'
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+    return (
+        f"{cat_str}\nUser request: {question}\n"
+        'Select the best first MCP tool call as JSON: {"name":"'
+    )
 
 
 def eval_livemcpbench(
@@ -179,13 +196,15 @@ def eval_livemcpbench(
     tasks_path: Path | None = None,
     tools_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Score MCP tool routing accuracy (length-normalised log-likelihood over real MCP catalog)
-    plus generative `<tool_call>` schema validity diagnostic."""
+    """Score MCP tool routing accuracy (length-normalised log-likelihood over real MCP catalog)."""
     items = load_tasks(limit=limit, tasks_path=tasks_path, tools_path=tools_path)
     if not items:
-        return common.proportion_score(0, 0)
+        res = common.proportion_score(0, 0)
+        res["skipped"] = 0
+        res["metrics"] = {"livemcpbench/tool_routing_acc": 0.0, "livemcpbench/chance": 1.0 / CATALOG_SIZE, "livemcpbench/n": 0.0, "livemcpbench/skipped": 0.0}
+        return res
 
-    # 1. Zero-shot tool-routing likelihood across the 6 real MCP tools (works cleanly on both base & instruct models)
+    # 1. Zero-shot tool-routing likelihood across the 6 real MCP tools (symmetric chat template for instruct rivals)
     pairs: list[tuple[str, str]] = []
     spans: list[tuple[int, int, int, int]] = []
     for idx, it in enumerate(items):
@@ -193,10 +212,7 @@ def eval_livemcpbench(
         if adapter.uses_marks:
             prefix = f"{cat_str}<question>{it['question']}</question>\n<answer><tool_call>{{\"name\":\""
         else:
-            prefix = (
-                f"{cat_str}\nUser request: {it['question']}\n"
-                'Select the best first MCP tool call as JSON: {"name":"'
-            )
+            prefix = _format_rival_chat_prefix(adapter, cat_str, it["question"])
         s0 = len(pairs)
         for tool in it["catalog"]:
             pairs.append((prefix, f"{tool['name']}\",\"arguments\""))
@@ -216,10 +232,12 @@ def eval_livemcpbench(
 
     ok = 0
     valid = 0
+    skipped = 0
     item_rows: list[dict[str, Any]] = []
     for idx, s0, s1, gold_idx in spans:
         cands = scored[s0:s1]
         if any(n == 0 for _, n in cands):
+            skipped += 1
             continue
         valid += 1
         vals = [lp / n for lp, n in cands]
@@ -241,10 +259,12 @@ def eval_livemcpbench(
             )
 
     res: dict[str, Any] = common.proportion_score(ok, valid)
+    res["skipped"] = skipped
     res["metrics"] = {
         "livemcpbench/tool_routing_acc": res["value"],
         "livemcpbench/chance": 1.0 / CATALOG_SIZE,
         "livemcpbench/n": float(valid),
+        "livemcpbench/skipped": float(skipped),
     }
     if return_items:
         res["items"] = item_rows

@@ -1202,9 +1202,9 @@ SOURCE_DEFAULT_LICENCE: dict[str, str] = {
     "reasoning-traces": "cc-by-nc-nd",
     "ice-aus": "ice-academic-nc",
     "open-australian-legal": "mixed-nc",
-    "au-localised": "cc-by-nc-4.0",
+    "au-localised": "unprovenanced",  # mixed per-document; matches library_sources.py (inherits upstream source licence)
     "au-identity": "own",  # Nothing Up first-party text (aligned with library_sources.INTERNAL_SOURCES)
-    "au-ratings": "cc-by-nc-4.0",
+    "au-ratings": "commonwealth-au",  # mixed per-document; matches library_sources.py (Commonwealth AU / derived)
     "ratings-ncd": "cc-by-nc-4.0",
     # Character wing expansion — non-commercial / pending legal read (NEVER admitted to Commercial)
     "char-za-trc-report": "pending-legal-read",
@@ -1257,7 +1257,7 @@ SOURCE_DEFAULT_LICENCE: dict[str, str] = {
     "taught-mining": "apache-2.0",
     "taught-health": "apache-2.0",
     # Cuneiform, Trove, gated & utility sources (reconciled so every registered bulk source has a canonical posture)
-    "cdli": "public-domain",
+    "cdli": "cc-by-sa-4.0",  # CDLI metadata/transliterations are CC BY-SA (non-clean ShareAlike)
     "etcsl": "cc-by-nc-sa",  # Oxford ETCSL: CC BY-NC-SA 3.0, research and teaching only
     "annomi": "pending-legal-read",  # repository ships no license; transcript rights need a legal read
     "trove": "pending-legal-read",     # NLA API terms (research-only / non-commercial)
@@ -1534,11 +1534,8 @@ def normalise_licence_id(raw_rights: str | None, source: str | None = None) -> s
         if lowered in LEGACY_ALIASES:
             return LEGACY_ALIASES[lowered]
     src = (source or "").strip()
-    if src:
-        if src in SOURCE_DEFAULT_LICENCE:
-            return SOURCE_DEFAULT_LICENCE[src]
-        if src.startswith(("tool-", "maths-", "cyber-")):
-            return "cc-by-4.0"
+    if src and src in SOURCE_DEFAULT_LICENCE:
+        return SOURCE_DEFAULT_LICENCE[src]
     return "unprovenanced"
 
 

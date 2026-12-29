@@ -116,7 +116,18 @@ def build_slurm_router(*, local_mode: bool) -> APIRouter:
         mode: str = "",
         caller: str | None = Depends(caller_dep),
     ) -> JSONResponse:
+        if not local_mode and not caller:
+            raise HTTPException(status_code=401, detail="Authentication required.")
         is_op = _is_operator(caller, local_mode=local_mode)
+        if not is_op and not local_mode:
+            from nothingup.app.dash import auth
+
+            prof = auth.user_profile(caller)
+            role = str(prof.get("role") or "").strip().lower()
+            orgs = list(prof.get("orgs") or [])
+            has_partner_scope = role == "partner" or any(o.get("kind") == "datacentre" for o in orgs)
+            if not has_partner_scope:
+                raise HTTPException(status_code=403, detail="Operator or partner scope required.")
         try:
             rows = await asyncio.to_thread(
                 slurm.list_clusters,

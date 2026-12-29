@@ -38,6 +38,39 @@ def _validate_kl_args(kl_mode: str, jsd_beta: float) -> tuple[str, float]:
     return mode, beta
 
 
+def resolve_topk_path(path_or_uri: str | Path, *, cache_root: Path | None = None) -> Path:
+    """Resolve a local path or `az://`/`s3://`/`hf://` top-K logit pack URI to a local directory with `topk_manifest.json`."""
+    raw = str(path_or_uri)
+    for scheme in ("az://", "s3://", "hf://"):
+        if raw.startswith(scheme):
+            from nothingup.kernel import object_store, paths
+
+            parsed = raw[len(scheme) :]
+            container, _, prefix = parsed.partition("/")
+            base = Path(cache_root) if cache_root is not None else (paths.data_dir() / "topk_cache")
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+            local_dir = base / f"{Path(prefix.rstrip('/')).name or 'pack'}-{digest}"
+            local_dir.mkdir(parents=True, exist_ok=True)
+            store = object_store.open_store(f"{scheme}{container}")
+            if store is None:
+                raise FileNotFoundError(f"cannot resolve remote top-K URI without object_store: {raw}")
+            for fname in ("topk_manifest.json", "topk_ids.bin", "topk_logprobs.bin"):
+                dst = local_dir / fname
+                if not dst.exists():
+                    key = f"{prefix.rstrip('/')}/{fname}" if prefix else fname
+                    with object_store.atomic_target(dst) as tmp:
+                        if hasattr(store, "download_file"):
+                            store.download_file(key, tmp)
+                        elif hasattr(store, "get"):
+                            tmp.write_bytes(store.get(key))
+                        else:
+                            raise FileNotFoundError(f"object store backend cannot download {key}")
+            return local_dir
+    from nothingup.kernel import paths
+
+    return paths.resolve(raw)
+
+
 def _topk_divergence_per_token(
     student_logits_f: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -46,31 +79,50 @@ def _topk_divergence_per_token(
     kl_mode: str,
     jsd_beta: float,
 ) -> torch.Tensor:
-    """Compute per-token divergence (`forward`, `reverse`, or `jsd`) over top-K teacher support."""
+    """Compute exact non-negative per-token divergence (`forward`, `reverse`, or `jsd`)
+    over the full-vocab `(K + 1)` distribution: top-K teacher support plus a tail-mass bucket
+    representing `1 - sum_k p`. By Gibbs' inequality every mode is strictly `>= 0`."""
     s_scaled = student_logits_f / T_temp
+    s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
     s_raw_tk = torch.gather(s_scaled, dim=-1, index=topk_ids.long())
-    t_lp = F.log_softmax(topk_logprobs_f / T_temp, dim=-1)
-    t_p = torch.exp(t_lp)
+    s_topk_lp = s_raw_tk - s_lse
+
+    t_lp_raw = topk_logprobs_f / T_temp
+    t_lse_k = torch.logsumexp(t_lp_raw, dim=-1, keepdim=True)
+    if T_temp == 1.0:
+        t_lp_k = torch.where(t_lse_k > 1e-4, t_lp_raw - t_lse_k, t_lp_raw)
+        t_mass_k = torch.exp(torch.logsumexp(t_lp_k, dim=-1, keepdim=True).clamp(max=0.0))
+        t_tail_p = torch.clamp(1.0 - t_mass_k, min=0.0)
+    else:
+        t_lp_k = t_lp_raw - t_lse_k
+        t_tail_p = torch.zeros_like(t_lse_k)
+
+    # Full-vocab student tail probability outside top-K support
+    s_mass_k = torch.exp(torch.logsumexp(s_topk_lp, dim=-1, keepdim=True).clamp(max=0.0))
+    s_tail_p = torch.clamp(1.0 - s_mass_k, min=0.0)
+
+    eps = 1e-12
+    t_p_all = torch.cat([torch.exp(t_lp_k), t_tail_p], dim=-1)
+    t_p_all = t_p_all / torch.clamp(t_p_all.sum(dim=-1, keepdim=True), min=eps)
+    t_lp_all = torch.log(torch.clamp(t_p_all, min=eps))
+
+    s_p_all = torch.cat([torch.exp(s_topk_lp), s_tail_p], dim=-1)
+    s_p_all = s_p_all / torch.clamp(s_p_all.sum(dim=-1, keepdim=True), min=eps)
+    s_lp_all = torch.log(torch.clamp(s_p_all, min=eps))
 
     if kl_mode == "forward":
-        s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
-        s_topk_lp = s_raw_tk - s_lse
-        div = (t_p * (t_lp - s_topk_lp)).sum(dim=-1)
+        div = (t_p_all * (t_lp_all - s_lp_all)).sum(dim=-1)
     elif kl_mode == "reverse":
-        s_tk_lp = F.log_softmax(s_raw_tk, dim=-1)
-        s_tk_p = torch.exp(s_tk_lp)
-        div = (s_tk_p * (s_tk_lp - t_lp)).sum(dim=-1)
+        div = (s_p_all * (s_lp_all - t_lp_all)).sum(dim=-1)
     else:  # "jsd"
-        s_tk_lp = F.log_softmax(s_raw_tk, dim=-1)
-        s_tk_p = torch.exp(s_tk_lp)
         log_b = math.log(jsd_beta)
         log_1mb = math.log(1.0 - jsd_beta)
-        m_lp = torch.logaddexp(log_b + t_lp, log_1mb + s_tk_lp)
-        kl_t_m = (t_p * (t_lp - m_lp)).sum(dim=-1)
-        kl_s_m = (s_tk_p * (s_tk_lp - m_lp)).sum(dim=-1)
+        m_lp = torch.logaddexp(log_b + t_lp_all, log_1mb + s_lp_all)
+        kl_t_m = (t_p_all * (t_lp_all - m_lp)).sum(dim=-1)
+        kl_s_m = (s_p_all * (s_lp_all - m_lp)).sum(dim=-1)
         div = jsd_beta * kl_t_m + (1.0 - jsd_beta) * kl_s_m
 
-    return div * (T_temp * T_temp)
+    return div.clamp(min=0.0) * (T_temp * T_temp)
 
 
 def write_topk_logits(
@@ -185,21 +237,21 @@ def chunked_topk_kl_ce_loss(
         if scale != 1.0:
             lc = lc * scale
         lc_f = lc.float()
-        ce_parts.append(F.cross_entropy(lc_f, fy[i : i + chunk], reduction="none"))
+        ce_parts.append(F.cross_entropy(lc_f, fy[i : i + chunk], reduction="none", ignore_index=-100))
         kl_parts.append(
             _topk_divergence_per_token(lc_f, fi[i : i + chunk], flp[i : i + chunk], T_temp, mode, beta)
         )
 
     ce = torch.cat(ce_parts).reshape(B, T)
     kl = torch.cat(kl_parts).reshape(B, T)
+    valid = (y != -100).to(ce.dtype)
     if loss_mask is not None:
-        m = loss_mask.to(ce.dtype)
-        denom = torch.clamp(m.sum(), min=1.0)
-        ce_m = (ce * m).sum() / denom
-        kl_m = (kl * m).sum() / denom
+        m = loss_mask.to(ce.dtype) * valid
     else:
-        ce_m = ce.mean()
-        kl_m = kl.mean()
+        m = valid
+    denom = torch.clamp(m.sum(), min=1.0)
+    ce_m = (ce * m).sum() / denom
+    kl_m = (kl * m).sum() / denom
     return (1.0 - alpha) * ce_m + alpha * kl_m, ce_m.detach(), kl_m.detach()
 
 
@@ -558,7 +610,7 @@ def blend_topk_packs(
 
         row_idx = np.repeat(np.arange(m, dtype=np.int64), k_tot)[first_flat]
         col_idx = (np.cumsum(first, axis=1) - 1).ravel()[first_flat]
-        merged_ids = np.zeros((m, k_tot), dtype=np.int64)
+        merged_ids = np.repeat(cand_ids[:, :1], k_tot, axis=1).astype(np.int64, copy=True)
         merged_p = np.zeros((m, k_tot), dtype=np.float32)
         merged_ids[row_idx, col_idx] = s_ids.ravel()[first_flat]
         merged_p[row_idx, col_idx] = sum_p
@@ -570,10 +622,17 @@ def blend_topk_packs(
         else:
             top_order = np.argsort(-merged_p, axis=1)
             pad = k_out - k_tot
-            top_ids = np.pad(np.take_along_axis(merged_ids, top_order, axis=1), ((0, 0), (0, pad)))
-            top_p = np.pad(np.take_along_axis(merged_p, top_order, axis=1), ((0, 0), (0, pad)))
+            raw_ids = np.take_along_axis(merged_ids, top_order, axis=1)
+            raw_p = np.take_along_axis(merged_p, top_order, axis=1)
+            # Pad unused tail slots with the row's first valid token id and zero mass (never token 0 at -27.6)
+            fill_ids = np.repeat(raw_ids[:, :1], pad, axis=1) if raw_ids.shape[1] else np.zeros((m, pad), dtype=np.int64)
+            top_ids = np.concatenate([raw_ids, fill_ids], axis=1)
+            top_p = np.pad(raw_p, ((0, 0), (0, pad)), constant_values=0.0)
 
-        top_lp = np.log(np.maximum(top_p, 1e-12)).astype(np.float16)
+        p_sum = top_p.sum(axis=1, keepdims=True)
+        # Preserve original total probability mass <= 1 (only renormalize if numerical rounding exceeded 1.0)
+        top_p = np.where(p_sum > 1.0, top_p / np.maximum(p_sum, 1e-12), top_p)
+        top_lp = np.where(top_p > 0.0, np.log(np.maximum(top_p, 1e-12)), -1e4).astype(np.float16)
         out_ids[s:e] = top_ids.astype(id_dtype)
         out_lp[s:e] = top_lp
 

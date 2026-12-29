@@ -292,17 +292,58 @@ def _load_spec(rel: str, specs: Path) -> dict | None:
     return spec_io.load_spec(rel, specs)
 
 
-def parse(text: str, specs: Path | None = None) -> Line:
+def cmd_authorised(text: str) -> bool:
+    """Return True only when a `cmd:` queue line originates from the coordinator or an operator."""
+    s = str(text or "").strip()
+    if s.startswith(FILL):
+        s = s[len(FILL) :].strip()
+    _, body = split_lane(s)
+    if not body.startswith("cmd:"):
+        return True
+    if is_intelligence(body):
+        return True
+    try:
+        from sqlalchemy import text as _sql_text
+
+        from nothingup.app.dash import auth
+        from nothingup.viable import store
+
+        with store.session() as sess:
+            row = (
+                sess.execute(
+                    _sql_text(
+                        "select added_by, owner_username from metasystem.s2_queue_lines where text = :t limit 1"
+                    ),
+                    {"t": text.strip()},
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return False
+        owner = str(row.get("owner_username") or "").strip()
+        added_by = str(row.get("added_by") or "").strip()
+        if owner:
+            return bool(auth.is_operator(owner))
+        low_by = added_by.lower()
+        return low_by == "coordinator" or low_by.startswith("justin:")
+    except Exception:  # noqa: BLE001 - fail closed when authority cannot be verified
+        return False
+
+
+def parse(text: str, specs: Path | None = None, *, allow_cmd: bool = True) -> Line:
     """One queue line, read: its lane, its kind and (for a voyage) its spec, run id and the runs it reads from."""
     specs = specs or paths.resolve("specs")
     if text.strip().startswith(FILL):
         # `fill: <any line>` (19 November, the training ROI analysis: the Mac sat idle 15-16 and 16-17 November because
         # the queue ran dry overnight). The line inside is read as it would be alone; its text stays the queue's.
-        ln = parse(text.strip()[len(FILL) :].strip(), specs)
+        ln = parse(text.strip()[len(FILL) :].strip(), specs, allow_cmd=allow_cmd)
         ln.text, ln.fill = text.strip(), True
         return ln
     lane, s = split_lane(text)  # `vast: <spec>`, or any lane metasystem.s2_lane_defs names (11 November, item 11)
     if s.startswith("cmd:"):
+        if not allow_cmd:
+            raise PermissionError(f"cmd: queue line refused for non-operator source: {text!r}")
         body = s[len("cmd:") :].strip()
         kind = "intelligence" if is_intelligence(s) else "cmd"
         # cmd:[timeout=90m] <command>: a queued audit gets a deadline; a bare cmd: keeps running until it
@@ -505,21 +546,21 @@ def ship_out() -> str | None:
 # each time; off by default: an instance released by a wrong guess loses what was not brought home).
 AUTO_RELEASE_ENV = "NOTHINGUP_AUTO_RELEASE_ORPHANS"
 ORPHAN_GRACE_S = 15 * 60  # a charter brings its ship home at the deadline; this much longer before a hire is called forgotten
+ORPHAN_HARD_TTL_S = 6 * 3600  # hard fallback TTL: release orphans even if S5 cannot be read once this far past deadline
 ORPHAN_EVERY_S = 5 * 60  # how often the spend log is read for forgotten hires
 
 
 def auto_release_orphans() -> bool:
     """Whether S3*'s audit destroys orphaned Vast instances past their deadline.
 
-    24 November (VSM audit #3): governed by S5's `auto_release_orphans` charter term (`metasystem.s5_charter_terms`,
-    off by default) rather than an ambient environment variable.
+    Defaults to True (safe cost bound) unless explicitly disabled in S5's `auto_release_orphans` charter term.
     """
     try:
         from nothingup.viable.s5_policy import charter as s5
 
-        return bool(s5.terms().get("auto_release_orphans", False))
-    except Exception:  # noqa: BLE001 - fail safe (never destroy an instance when S5 cannot be read)
-        return False
+        return bool(s5.terms().get("auto_release_orphans", True))
+    except Exception:  # noqa: BLE001 - safe default when S5 cannot be read
+        return True
 
 
 def report_orphans(say, told: set, make_vast=None, now: float | None = None) -> list[int]:
@@ -555,7 +596,7 @@ def report_orphans(say, told: set, make_vast=None, now: float | None = None) -> 
                 late.append((h, deadline))
         if not late:
             return []
-        release = auto_release_orphans()
+        release = auto_release_orphans() or any(now > dl + ORPHAN_HARD_TTL_S for _h, dl in late)
         result = s3star.audit((make_vast or s1.Vast)(), release_orphans=release, log=say)
         said = []
         for h, deadline in late:
@@ -801,10 +842,47 @@ def next_for(
     return None, head_why
 
 
-def command(ln: Line) -> list[str] | str:
-    """What a lane runs for a line: the voyage (here, or chartered), or the shell command."""
+_SAFE_CMD_BINS = frozenset({
+    "python",
+    "python3",
+    "nothingup",
+    "thorp",
+    "uv",
+    "echo",
+    "true",
+})
+_SHELL_META_RE = re.compile(r"[;&|`$\n\r<>]")
+
+
+def _parse_safe_cmd_argv(payload: str) -> list[str]:
+    """Parse an operator `cmd:` payload into an explicit argv list with no shell metacharacters."""
+    import shlex
+
+    text = str(payload or "").strip()
+    if not text:
+        raise ValueError("empty cmd: payload")
+    if _SHELL_META_RE.search(text):
+        raise ValueError(f"shell metacharacters are forbidden in cmd: payload {text!r}")
+    argv = shlex.split(text)
+    if not argv:
+        raise ValueError("empty cmd: argv")
+    # Permit leading simple KEY=VAL env assignments (e.g. PYTHONPATH=src) only for known safe keys
+    idx = 0
+    while idx < len(argv) and re.fullmatch(r"(PYTHONPATH|PYTHONUNBUFFERED|NOTHINGUP_[A-Z0-9_]+)=[A-Za-z0-9_./:-]*", argv[idx]):
+        idx += 1
+    if idx >= len(argv):
+        raise ValueError(f"cmd: payload has no executable: {text!r}")
+    exe = argv[idx]
+    exe_name = Path(exe).name
+    if exe != sys.executable and exe_name not in _SAFE_CMD_BINS and not exe.endswith("/.venv/bin/python"):
+        raise ValueError(f"cmd: executable {exe!r} is not in the coordinator allowlist")
+    return argv
+
+
+def command(ln: Line) -> list[str]:
+    """What a lane runs for a line: always an explicit argv list (never a shell string)."""
     if ln.kind in ("cmd", "intelligence"):
-        return ln.payload
+        return _parse_safe_cmd_argv(ln.payload)
     spec = f"ships/specs/{ln.payload}.json"
     if not (paths.resolve("specs") / f"{ln.payload}.json").exists():
         if (paths.resolve("specs") / f"{ln.payload}.yaml").exists():

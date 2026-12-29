@@ -83,6 +83,8 @@ def run(
     allow_unsigned: bool = False,
     authority: bool = False,
     set_name: str = "recipe",
+    licence_group: str | None = None,
+    commercial_only: bool = False,
     log=print,
     **source_kw,
 ) -> dict:
@@ -90,6 +92,17 @@ def run(
     records, for a second pass over a shard that was cut short."""
     src = bulk.source(key)
     entry = catalog.get(key)
+    req_group = licence_group or ("commercial" if commercial_only else None)
+    if req_group is not None:
+        from nothingup.corpus import licences as lic_mod
+
+        if req_group not in lic_mod.GROUP_MEMBERS_SEED:
+            raise ValueError(f"unknown licence_group {req_group!r}; choose from {sorted(lic_mod.GROUP_MEMBERS_SEED)}")
+        src_lic = lic_mod.normalise_licence_id(entry.get("rights"), key)
+        if src_lic not in lic_mod.GROUP_MEMBERS_SEED[req_group]:
+            raise PermissionError(
+                f"{key} resolves to licence {src_lic!r}, which is not allowed by licence_group={req_group!r}"
+            )
     unsigned_gather = entry["status"] == "awaits S5 (unsigned work)" and allow_unsigned
     if entry["status"] != "admitted" and not unsigned_gather:
         raise PermissionError(f"{key} is {entry['status']}: {entry.get('wall', 'not admitted')}")

@@ -204,6 +204,24 @@ class CoreAIRunner:
         self.fns = {g: model.load_function(g)
                     for g in ["window", *map(decode_name, hull.contexts), *map(prefill_name, hull.contexts)]}
 
+    def close(self) -> None:
+        loop = getattr(self, "loop", None)
+        if loop is not None and not loop.is_closed():
+            loop.close()
+        self.loop = None  # type: ignore[assignment]
+
+    def __enter__(self) -> CoreAIRunner:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
     def window(self, toks: np.ndarray) -> np.ndarray:
         from coreai.runtime import NDArray
 

@@ -42,11 +42,28 @@ jobs:
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
-      - name: Build ACR image and update thorp-dash
+      - name: Build ACR image and update thorp-dash, thorp-coordinator, and thorp-coordinator-sweep
         if: github.ref == 'refs/heads/main' && env.HAS_AZURE_CREDENTIALS == 'true'
         env:
           HAS_AZURE_CREDENTIALS: ${{ secrets.AZURE_CREDENTIALS != '' }}
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
+          IMAGE="acrdemitonstaging.azurecr.io/thorp-dash:${SHORT_SHA}"
           az acr build --registry acrdemitonstaging --image "thorp-dash:${SHORT_SHA}" --image thorp-dash:latest .
-          az containerapp update --name thorp-dash --resource-group rg-nothingup-aue --image "acrdemitonstaging.azurecr.io/thorp-dash:${SHORT_SHA}"
+          az containerapp update --name thorp-dash --resource-group rg-nothingup-aue --image "$IMAGE"
+          if err="$(az containerapp show --name thorp-coordinator --resource-group rg-nothingup-aue --output none 2>&1)"; then
+            az containerapp update --name thorp-coordinator --resource-group rg-nothingup-aue --image "$IMAGE"
+          elif printf '%s' "$err" | grep -qiE 'ResourceNotFound|could not be found|was not found'; then
+            echo "thorp-coordinator not yet provisioned; skipping update"
+          else
+            echo "ERROR looking up thorp-coordinator: $err" >&2
+            exit 1
+          fi
+          if err="$(az containerapp job show --name thorp-coordinator-sweep --resource-group rg-nothingup-aue --output none 2>&1)"; then
+            az containerapp job update --name thorp-coordinator-sweep --resource-group rg-nothingup-aue --image "$IMAGE"
+          elif printf '%s' "$err" | grep -qiE 'ResourceNotFound|could not be found|was not found'; then
+            echo "thorp-coordinator-sweep not yet provisioned; skipping update"
+          else
+            echo "ERROR looking up thorp-coordinator-sweep: $err" >&2
+            exit 1
+          fi

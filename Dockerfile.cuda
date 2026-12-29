@@ -35,8 +35,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/run/sshd
 
-# Install uv directly into /usr/local/bin so non-interactive SSH shells always find it on PATH.
-RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+# Install uv directly into /usr/local/bin over strict TLS 1.2+ via temp-file staging (no raw curl | sh).
+RUN tmp="$(mktemp)" \
+    && curl --proto '=https' --tlsv1.2 -fsSL https://astral.sh/uv/install.sh -o "$tmp" \
+    && env UV_INSTALL_DIR=/usr/local/bin sh "$tmp" \
+    && rm -f "$tmp"
 
 WORKDIR /root/thorp
 
@@ -63,9 +66,10 @@ RUN if [ "$INSTALL_FLASH_ATTN" = "1" ]; then \
     fi
 
 # Ensure charter runtime directories exist out of the box.
-# /root is opened for reading because Singularity on NCI Gadi runs the image as an ordinary user, who must reach the
-# virtualenv; the second half loads torch as such a user, so an image Gadi could not run fails here, before it is published.
+# Vast.ai runs SSH/rsync as root against /root/thorp; Singularity on NCI Gadi always drops to the host's unprivileged
+# UID automatically, so /root is chmod 755 and the setpriv check proves an ordinary user can import torch from the venv.
 RUN mkdir -p /root/thorp/data/charter /root/thorp/data/runs /root/thorp/data/checkpoints \
-    && chmod 755 /root && setpriv --reuid=65534 --regid=65534 --clear-groups /root/thorp/.venv/bin/python -c "import torch"
+    && chmod 755 /root \
+    && setpriv --reuid=65534 --regid=65534 --clear-groups /root/thorp/.venv/bin/python -c "import torch"
 
 CMD ["/bin/bash"]

@@ -18,7 +18,10 @@ COPY uv.lock Dockerfile.cuda ./
 COPY src ./src
 COPY migrations ./migrations
 
-RUN uv pip install --system --no-cache -e ".[store,cloud]"
+ENV PATH="/app/.venv/bin:${PATH}"
+
+RUN uv sync --frozen --no-dev --extra store --extra cloud --no-install-project \
+    && uv pip install --python /app/.venv/bin/python --no-deps --no-cache -e .
 
 RUN addgroup --system appuser && adduser --system --ingroup appuser --home /home/appuser appuser \
     && chown -R appuser:appuser /app

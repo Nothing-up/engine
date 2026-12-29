@@ -449,7 +449,7 @@ def fetch_oa_papers(client: httpx.Client, *, max_openalex: int = 80) -> list[dic
 
     print(f"  OpenAlex candidates with direct PDFs & verified CC licence: {len(candidates)}", flush=True)
     browser_headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 NothingUpLibrary/0.2",
+        "User-Agent": UA,
         "Accept": "application/pdf,application/octet-stream,*/*",
     }
     fetched_oa = 0

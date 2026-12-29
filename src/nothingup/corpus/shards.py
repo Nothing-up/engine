@@ -1,6 +1,6 @@
-"""Token shards: data/shards/<tokeniser_id>/<book_id>.npy, uint16, each ending in EOS, written once.
-A shard is the book as its tokeniser reads it (tokeniser.clean): a cleaned tokeniser has its own id, so
-its shards never mix with raw ones."""
+"""Token shards: data/shards/<tokeniser_id>/<book_id>.npy, uint16 (or uint32 when vocab_size > 65536),
+each ending in EOS, written once. A shard is the book as its tokeniser reads it (tokeniser.clean): a cleaned
+tokeniser has its own id, so its shards never mix with raw ones."""
 
 from __future__ import annotations
 
@@ -27,10 +27,10 @@ def encode(tokeniser_id: str, book_id: str, tok: tokmod.Tokeniser | None = None)
     text = tok.text(book_id)
     p.parent.mkdir(parents=True, exist_ok=True)
     if not p.exists():
-        assert tok.vocab_size <= 65536, "uint16 shards need a vocabulary under 65,536"
+        dtype = np.uint32 if tok.vocab_size > 65536 else np.uint16
         ids = tok.encode(text) + [tok.eos_id]
         tmp = p.with_name(f".{p.stem}.{os.getpid()}.tmp.npy")
-        np.save(tmp, np.asarray(ids, dtype=np.uint16))
+        np.save(tmp, np.asarray(ids, dtype=dtype))
         tmp.rename(p)
     if not bp.exists():
         tmp_b = bp.with_name(f".{p.stem}.{os.getpid()}.tmp.bytes")

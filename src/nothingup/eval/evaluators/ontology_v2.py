@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -164,20 +163,10 @@ class _OntologyWorld:
         if name in (T.BROWSER_JS, "js", "browser_js"):
             code = str(args.get("code") or args.get("script") or "")
             sb = self._get_sandbox()
-            if sb is not None:
-                res = sb.run(code)
-                return (res.text if res.ok else f"Error: {res.text}") or "undefined"
-            runner = (
-                "const vm=require('vm');const logs=[];"
-                "const sb={console:{log:(...a)=>logs.push(a.map(String).join(' '))},Date,Math,Intl,Number,String,Array,Object,JSON,RegExp};"
-                "try{const v=vm.runInNewContext(process.argv[1],sb,{timeout:200});if(v!==undefined)logs.push(String(v));process.stdout.write(logs.join('\\n'));}"
-                "catch(e){process.stdout.write(e.name+': '+e.message);}"
-            )
-            try:
-                p = subprocess.run(["node", "-e", runner, code], capture_output=True, text=True, timeout=5, check=False)
-                return (p.stdout or p.stderr or "").strip() or "undefined"
-            except Exception as e:  # noqa: BLE001
-                return f"Error: {e}"
+            if sb is None:
+                return "Error: hardened JS sandbox unavailable"
+            res = sb.run(code)
+            return (res.text if res.ok else f"Error: {res.text}") or "undefined"
         if name == T.BROWSER_RENVOIS:
             ent = str(args.get("entity") or "")
             conn = str(args.get("connect_to") or "")

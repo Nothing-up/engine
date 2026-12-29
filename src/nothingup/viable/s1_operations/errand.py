@@ -382,9 +382,21 @@ def sail(name: str, command: str, packages: list[str], hours: float, gpus: list[
         guard = ch._recallable(log)  # a SIGTERM (the lane's timeout, a stop) raises here, so the release still runs
         g = guard.__enter__()
         try:
-            s3.record("hired", **{k: v for k, v in hire.items() if k != "started"}, started=hire["started"],
-                      offer=q["offer_id"], machine_id=q.get("machine_id"), quote=q["cost"], quote_hours=q["hours"],
-                      errand=True, command=command)  # fmt: skip
+            from nothingup.viable import store as _store
+
+            with contextlib.ExitStack() as lock_stack:
+                with contextlib.suppress(_store.StoreDown, ModuleNotFoundError):
+                    if _store.available():
+                        sess = lock_stack.enter_context(_store.session())
+                        s3.hire_lock(sess)
+                        live_out = len(s3.out_now())
+                        if live_out >= int(t.get("max_instances", 1)):
+                            raise ch.NoOffer(
+                                f"{live_out} ship(s) already hired (the terms allow {t.get('max_instances', 1)} at once)"
+                            )
+                s3.record("hired", **{k: v for k, v in hire.items() if k != "started"}, started=hire["started"],
+                          offer=q["offer_id"], machine_id=q.get("machine_id"), quote=q["cost"], quote_hours=q["hours"],
+                          errand=True, command=command)  # fmt: skip
             key = ch._public_key(t)
             if key:
                 vast.attach_ssh(instance, key)

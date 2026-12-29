@@ -41,7 +41,6 @@ if _ENGINE_SRC.is_dir() and str(_ENGINE_SRC) not in sys.path:
 from nothingup.kernel import export  # noqa: E402
 from nothingup.kernel.models import registry  # noqa: E402
 
-
 DEFAULT_TOKENIZER = _REPO_ROOT / "nothingup-site" / "public" / "models" / "100m" / "tokenizer.json"
 
 DEFAULT_TOOLS = [

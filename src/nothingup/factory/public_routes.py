@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 _CACHE_TTL_S = 60.0
+_CACHE_MAX_KEYS = 256
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
 
@@ -35,9 +36,32 @@ def _cached(key: str, fn) -> Any:
         if hit and now - hit[0] < _CACHE_TTL_S:
             return hit[1]
     val = fn()
+    now_set = time.monotonic()
     with _CACHE_LOCK:
-        _CACHE[key] = (time.monotonic(), val)
+        if len(_CACHE) >= _CACHE_MAX_KEYS:
+            expired = [k for k, (ts, _v) in _CACHE.items() if now_set - ts >= _CACHE_TTL_S]
+            for k in expired:
+                _CACHE.pop(k, None)
+            if len(_CACHE) >= _CACHE_MAX_KEYS:
+                oldest = sorted(_CACHE.items(), key=lambda kv: kv[1][0])[: max(1, _CACHE_MAX_KEYS // 4)]
+                for k, _ in oldest:
+                    _CACHE.pop(k, None)
+        _CACHE[key] = (now_set, val)
     return val
+
+
+async def _read_body_bounded(request: Request, limit: int) -> bytes | None:
+    """Stream request body with a running byte counter; return None if limit exceeded."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _finite(obj: Any) -> Any:
@@ -375,8 +399,8 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
             relay_public_mcp,
         )
 
-        raw_body = await request.body()
-        if len(raw_body) > MAX_REQUEST_BYTES:
+        raw_body = await _read_body_bounded(request, MAX_REQUEST_BYTES)
+        if raw_body is None:
             return JSONResponse(
                 {"detail": f"request body exceeds {MAX_REQUEST_BYTES} bytes limit"},
                 status_code=413,
@@ -413,8 +437,11 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
     async def api_mcp_nothingup_post(request: Request):
         from nothingup.factory.deps import client_ip as _resolve_client_ip
         from nothingup.factory.mcp_nothingup import handle_post as _handle_nothingup_mcp
+        from nothingup.factory.public_mcp_proxy import MAX_REQUEST_BYTES
 
-        raw_body = await request.body()
+        raw_body = await _read_body_bounded(request, MAX_REQUEST_BYTES)
+        if raw_body is None:
+            return JSONResponse({"detail": "request body too large"}, status_code=413)
         ip = _resolve_client_ip(request) or "unknown"
         return await asyncio.to_thread(_handle_nothingup_mcp, raw_body, client_ip=ip, local_mode=local_mode)
 
@@ -428,8 +455,11 @@ def build_public_router(*, local_mode: bool = False) -> APIRouter:
     async def api_mcp_arxiv_post(request: Request):
         from nothingup.factory.deps import client_ip as _resolve_client_ip
         from nothingup.factory.mcp_arxiv import ARXIV_MCP_SERVER
+        from nothingup.factory.public_mcp_proxy import MAX_REQUEST_BYTES
 
-        raw_body = await request.body()
+        raw_body = await _read_body_bounded(request, MAX_REQUEST_BYTES)
+        if raw_body is None:
+            return JSONResponse({"detail": "request body too large"}, status_code=413)
         ip = _resolve_client_ip(request) or "unknown"
         return await asyncio.to_thread(ARXIV_MCP_SERVER.handle_post, raw_body, client_ip=ip)
 

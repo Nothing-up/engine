@@ -154,6 +154,12 @@ def apply_int4_g64_fake_quant(
                 continue
             if "mtp" in lname:
                 continue
+            parts = lname.split(".")
+            leaf = parts[-2] if parts[-1] == "weight" and len(parts) >= 2 else parts[-1]
+            if leaf in ("b_res", "beta_proj", "forget_proj", "level_proj", "a_proj", "b_proj", "w_proj", "router"):
+                continue
+            if leaf == "proj" and any(p.startswith("mhc") for p in parts):
+                continue
             orig = param.data.float()
             deq = fake_quantize_int4_groupwise(param.data, group_size=group_size)
             err = float(torch.linalg.norm(orig - deq.float()) / max(float(torch.linalg.norm(orig)), 1e-8))

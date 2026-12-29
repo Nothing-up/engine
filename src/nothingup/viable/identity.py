@@ -81,6 +81,13 @@ def mint_key(handle: str, scope: str = "member", *, country: str | None = None, 
     key_id = raw[:ID_LEN]
     salt = secrets.token_bytes(16)
     with store.session() as s:
+        # Prevent cross-table handle hijacking of existing `public.dash_logins` accounts.
+        collision = s.execute(
+            text("select exists (select 1 from public.dash_logins where lower(username) = lower(:h))"),
+            {"h": h},
+        ).scalar()
+        if collision:
+            return {"error": f"handle {h!r} is already reserved"}
         row = s.execute(
             text("insert into public.accounts (handle, scope, key_id, key_salt, key_hash, country, tax_id) "
                  "values (:h, :sc, :kid, :salt, :hash, :cc, :tid) returning id, created_at"),

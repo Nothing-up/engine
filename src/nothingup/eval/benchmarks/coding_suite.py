@@ -21,6 +21,7 @@ alike, so all models are read on the same items.
 
 from __future__ import annotations
 
+import ast
 import base64
 import io
 import json
@@ -144,7 +145,7 @@ def load_livecodebench(limit: int | None) -> list[dict[str, Any]]:
 # ------------------------------------------------------------------------------------------------ running code
 
 
-def _make_preexec(max_mem_mb: int, max_fsize_mb: int, timeout: float):
+def _make_preexec(max_mem_mb: int, max_fsize_mb: int, timeout: float, max_nproc: int = 32):
     """Build a POSIX `preexec_fn` applying resource limits inside the child process."""
 
     def _apply() -> None:
@@ -164,6 +165,15 @@ def _make_preexec(max_mem_mb: int, max_fsize_mb: int, timeout: float):
                 resource.setrlimit(lim, (soft, hard))
             except (OSError, ValueError):
                 pass
+        # RLIMIT_NPROC applies per-UID on POSIX; apply on Linux where child tests don't share desktop UID procs.
+        if sys.platform.startswith("linux") and max_nproc > 0:
+            try:
+                _soft, cur_hard = resource.getrlimit(resource.RLIMIT_NPROC)
+                soft = max_nproc if cur_hard == resource.RLIM_INFINITY else min(max_nproc, cur_hard)
+                hard = max_nproc if cur_hard == resource.RLIM_INFINITY else min(max_nproc, cur_hard)
+                resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
+            except (OSError, ValueError):
+                pass
         # RLIMIT_AS breaks macOS ARM64 Python/Node virtual memory reservations;
         # enforce the virtual address cap on Linux only.
         if sys.platform.startswith("linux") and max_mem_mb > 0:
@@ -177,6 +187,48 @@ def _make_preexec(max_mem_mb: int, max_fsize_mb: int, timeout: float):
                 pass
 
     return _apply
+
+
+def _macos_sandbox_profile(workdir: str) -> str:
+    """Seatbelt profile denying network access and writes outside the temp sandbox directory."""
+    real_wd = os.path.realpath(workdir)
+    escaped_wd = real_wd.replace("\\", "\\\\").replace('"', '\\"')
+    home_dir = os.path.realpath(os.path.expanduser("~")).replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        "(version 1)"
+        "(allow default)"
+        "(deny network*)"
+        f'(deny file-read* (subpath "{home_dir}/.ssh") (subpath "{home_dir}/.aws") '
+        f'(subpath "{home_dir}/.config") (subpath "{home_dir}/.gnupg"))'
+        f'(deny file-write* (subpath "{home_dir}"))'
+        f'(allow file-write* (subpath "{escaped_wd}") (subpath "/private/tmp") (subpath "/tmp"))'
+    )
+
+
+_MACOS_SB_AVAILABLE: bool | None = None
+
+
+def _macos_sandbox_available(workdir: str) -> str | None:
+    """Return `sandbox-exec` path when macOS Seatbelt permits nesting; None inside an already-sandboxed process."""
+    global _MACOS_SB_AVAILABLE
+    if sys.platform != "darwin":
+        return None
+    sb_exec = shutil.which("sandbox-exec")
+    if not sb_exec:
+        return None
+    if _MACOS_SB_AVAILABLE is None:
+        try:
+            probe = subprocess.run(
+                [sb_exec, "-p", _macos_sandbox_profile(workdir), "/usr/bin/true"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            _MACOS_SB_AVAILABLE = probe.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _MACOS_SB_AVAILABLE = False
+    return sb_exec if _MACOS_SB_AVAILABLE else None
 
 
 def run_sandboxed(
@@ -212,6 +264,10 @@ def run_sandboxed(
             for k in ("SYSTEMROOT", "WINDIR", "COMSPEC"):
                 if k in os.environ:
                     env[k] = os.environ[k]
+        exec_cmd = list(cmd) + [str(f)]
+        sb_exec = _macos_sandbox_available(d)
+        if sb_exec:
+            exec_cmd = [sb_exec, "-p", _macos_sandbox_profile(d), *exec_cmd]
         popen_kw: dict[str, Any] = {
             "cwd": d,
             "env": env,
@@ -223,7 +279,7 @@ def run_sandboxed(
         if is_posix:
             popen_kw["start_new_session"] = True
             popen_kw["preexec_fn"] = _make_preexec(max_mem_mb, max_fsize_mb, timeout)
-        proc = subprocess.Popen(cmd + [str(f)], **popen_kw)
+        proc = subprocess.Popen(exec_cmd, **popen_kw)
         try:
             out, _err = proc.communicate(input=stdin, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -381,7 +437,19 @@ def eval_cruxeval_o(adapter: Any, items: list[dict[str, Any]]) -> dict[str, floa
     ok = 0
     for it, gen in zip(items, gens, strict=True):
         ans = crux_answer(gen)
-        if ans and run_python(f"{it['code']}\nassert f({it['input']}) == {ans}\n", timeout=5.0)[0]:
+        if not ans:
+            continue
+        try:
+            parsed = ast.literal_eval(ans)
+        except (SyntaxError, ValueError):
+            continue
+        check_src = (
+            f"{it['code']}\n"
+            f"_got = f({it['input']})\n"
+            f"_want = {parsed!r}\n"
+            "assert type(_got) is type(_want) and _got == _want\n"
+        )
+        if run_python(check_src, timeout=5.0)[0]:
             ok += 1
     return _score(ok, len(items))
 

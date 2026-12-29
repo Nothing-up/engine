@@ -1019,6 +1019,7 @@ class GPTExt(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: int | None = None,
         return_aux: bool = False,
+        apply_embed_down: bool = True,
         media_embeds: torch.Tensor | None = None,
         media_mask: torch.Tensor | None = None,
         media_modality: str = "image",
@@ -1143,7 +1144,7 @@ class GPTExt(nn.Module):
             aux=aux,
         )
         x = self.ln_f(x)
-        if self.factorised:
+        if self.factorised and apply_embed_down:
             x = self.embed_down(x)
         if aux is not None:
             return x, (torch.stack([a.float() for a in aux]).sum() if aux else x.new_zeros((), dtype=torch.float32))
@@ -1155,6 +1156,7 @@ class GPTExt(nn.Module):
         *,
         eos_id: int | None = None,
         return_hidden: bool = False,
+        apply_embed_down: bool = True,
         position_ids: torch.Tensor | None = None,
         doc_ids: torch.Tensor | None = None,
         cu_seqlens: torch.Tensor | None = None,
@@ -1173,6 +1175,7 @@ class GPTExt(nn.Module):
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             return_aux=return_aux,
+            apply_embed_down=apply_embed_down,
             media_embeds=media_embeds,
             media_mask=media_mask,
             media_modality=media_modality,

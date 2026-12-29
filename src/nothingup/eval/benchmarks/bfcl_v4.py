@@ -615,7 +615,6 @@ def eval_web_search_split(
             )
             for call, r_txt in zip(calls, exec_res, strict=False):
                 history.append({"role": "tool", "name": call["name"], "content": r_txt})
-                final_answer = r_txt  # fallback if cap reached
         if agentic_check(final_answer, [str(x) for x in (it.get("ground_truth") or [])]):
             ok += 1
     n = len(sampled)
@@ -691,7 +690,6 @@ def eval_memory_split(
             )
             for call, r_txt in zip(calls, exec_res, strict=False):
                 history.append({"role": "tool", "name": call["name"], "content": r_txt})
-                final_answer = r_txt
         if agentic_check(final_answer, [str(x) for x in (it.get("ground_truth") or [])]):
             ok += 1
     n = len(sampled)
@@ -758,7 +756,8 @@ def evaluate_v4_suite(
 
     overall = (float(single_turn_acc) + multi_turn_acc + agentic_acc) / 3.0
     v3_overall = 0.5 * (float(single_turn_acc) + multi_turn_acc)
-    total_n = float(mt_total + ws_n + mem_n)
+    st_total = sum(counts[sp][0] for sp in bfcl_st.SPLITS)
+    total_n = float(st_total + mt_total + ws_n + mem_n)
     se = common.proportion_se(overall, int(total_n))
 
     metrics: dict[str, float] = {

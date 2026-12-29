@@ -208,7 +208,7 @@ def hargrave_333m_models() -> dict[str, dict[str, Any]]:
     }
     loglin_layer = {
         "mixer": "log_linear",
-        "deltanet": {"heads": 8, "head_dim": 128, "d_conv": 4},
+        "log_linear": {"heads": 8, "head_dim": 128, "d_conv": 4},
         "feed_forward": "swiglu",
     }
     gdn2_layer = {
@@ -273,6 +273,7 @@ def hargrave_333m_models() -> dict[str, dict[str, Any]]:
                 "expert_hidden": 640,
                 "balance": "quantile",
                 "aux_weight": 0.01,
+                "dispatch": "grouped",
             },
             "layout": _uniform_4_to_1_layout(gdn_moe, attn_moe, layers=20),
         },

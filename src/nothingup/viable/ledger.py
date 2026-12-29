@@ -166,11 +166,15 @@ class ShipLog:
                 "insert into run_artifacts values (?,?,?,?,?,?)", (run_id, step, kind, path, sha1, text)
             )
 
+    _ALLOWED_CLEAR_TABLES = frozenset({"metrics", "evals", "run_artifacts"})
+
     def truncate_after(self, run_id: str, step: int) -> None:
         """On resume, forget anything recorded after the checkpoint being resumed. Receipts stay: what a
         hire built is a fact about that hire, whatever is trained again."""
         with self.con:
             for t in ("metrics", "evals", "run_artifacts"):
+                if t not in self._ALLOWED_CLEAR_TABLES:
+                    raise ValueError(f"disallowed ledger table: {t!r}")
                 keep = " and kind!='receipt'" if t == "run_artifacts" else ""
                 self.con.execute(f"delete from {t} where run_id=? and step>?{keep}", (run_id, step))
 
@@ -179,6 +183,8 @@ class ShipLog:
         checkpoint on a new list never removes the scores it already has on another."""
         with self.con:
             for t in tables:
+                if t not in self._ALLOWED_CLEAR_TABLES:
+                    raise ValueError(f"disallowed ledger table: {t!r}")
                 if t == "evals" and sets is not None:
                     for s in sets:
                         self.con.execute(

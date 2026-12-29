@@ -20,7 +20,7 @@ from nothingup.kernel import protocols as _protocols
 
 purposes = _protocols.hook_proxy("purposes_mod")
 
-SCHEMA = paths.ROOT / "backend/thorp/kernel/schemas/library-1.schema.json"
+SCHEMA = Path(__file__).resolve().parents[1] / "kernel/schemas/library-1.schema.json"
 # A checkout with a ships/ folder keeps the document at ships/library/. The engine image has no ships/ folder (and
 # must not get one: paths.ships_dir() would then stop using the user data dir), so the package carries its own copy
 # beside this module (23 December: every /api/factory/compose and /api/factory/library-eligibility call failed in

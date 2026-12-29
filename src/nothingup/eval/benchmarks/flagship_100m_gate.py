@@ -293,32 +293,26 @@ _THINK_SPAN_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
 def run_js_sandbox(code: str, *, timeout_s: float = 5.0) -> dict[str, Any]:
-    """Execute a short JavaScript expression in an isolated Node `vm` context (no fs/process/require)."""
+    """Execute a short JavaScript expression inside the hardened Node `--permission` sandbox."""
+    from nothingup.corpus.reasoning.sandbox import Sandbox
+
     expr = str(code or "").strip()
     if not expr or len(expr) > 1000:
         return {"ok": False, "error": "empty or overly long expression"}
-    driver = (
-        "const vm = require('node:vm');"
-        "const code = process.argv[1];"
-        "const ctx = vm.createContext(Object.create(null));"
-        "const res = vm.runInContext(code, ctx, { timeout: 400 });"
-        "process.stdout.write(JSON.stringify({ ok: true, result: res }));"
-    )
+    time_ms = max(50, min(int(timeout_s * 1000), 5000))
     try:
-        proc = subprocess.run(
-            ["node", "-e", driver, "--", expr],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            parsed = json.loads(proc.stdout.strip())
-            if isinstance(parsed, dict) and parsed.get("ok"):
-                return {"ok": True, "result": parsed.get("result")}
-        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200]
-        return {"ok": False, "error": err}
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        with Sandbox(time_ms=time_ms) as box:
+            res = box.run(expr)
+        if not res.ok:
+            return {"ok": False, "error": res.text[:200]}
+        text = res.text.strip()
+        # Preserve parsed scalar/JSON result when evaluating arithmetic/expression strings.
+        try:
+            parsed: Any = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = text
+        return {"ok": True, "result": parsed}
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
         return {"ok": False, "error": str(exc)[:200]}
 
 

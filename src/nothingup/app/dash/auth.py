@@ -70,120 +70,60 @@ PUBLIC_GET: frozenset[str] = frozenset(
         "/api/health",
         "/api/factory/capabilities",
         "/api/factory/schema",
-        "/api/flagship/claims",
-        "/api/flagship/checkpoints",
-        # the ship registry: what the Factory shows before anybody logs in (2 December)
         "/api/factory/ship-classes",
         "/api/factory/modes",
         "/api/factory/repairs",
         "/api/factory/library-eligibility",
-        # what teaching would cost, which teachers fit and which licences the base allows (3 December); seeds,
-        # previews, launches and the job list stay behind the login
         "/api/factory/teaching/options",
         "/api/factory/pipelines/catalogue",
-        # the site's own catalogue and chrome: the language list, the image library, the document reader, the
-        # decision book, the components the charter pages draw
-        "/api/language",
-        "/api/images",
-        "/api/image",
+        "/api/factory/hf/preflight",
+        "/api/factory/hpc/targets",
+        # flagship claims and checkpoints
+        "/api/flagship/claims",
+        "/api/flagship/checkpoints",
+        # login and public docs/decisions/overlays
         "/api/login",
         "/api/login/invite",
         "/api/docs",
-        "/api/doc",
         "/api/decisions",
-        "/api/components",
-        "/api/evaluators",
-        "/api/charter/matrix",
-        "/api/variant_groups",
-        # the leaderboard and the records (public: outside models, the fleet's own scores, the museum's shelves)
+        "/api/icons",
+        "/api/overlays",
+        # leaderboard, ladder, held-out, museum, records, labs, market
         "/api/leaderboard",
-        "/api/leaderboard/internal",
         "/api/fleet/leaderboard",
         "/api/ladder",
-        "/api/ladder_chaining",
-        "/api/goal_ladder",
-        "/api/makeup",
-        "/api/class_best",
-        "/api/class_score",
-        "/api/class_cards",
-        "/api/class_vs",
-        "/api/class_charters",
-        "/api/class_charter_read",
-        "/api/class_deck",
-        "/api/class_logic",
-        "/api/class_shapes",
-        "/api/class_subjects",
-        "/api/suit_ratings",
-        "/api/star_points",
-        "/api/scorecard",
-        "/api/census",
-        "/api/climb",
-        "/api/chain",
-        "/api/chains",
-        "/api/card_deck",
-        "/api/decks",
-        "/api/stars_deviation",
-        "/api/competitor",
-        "/api/foreign",
-        "/api/foreign_control_tokens",
-        "/api/knockout",
         "/api/records",
-        "/api/runs",
-        "/api/tomes",
         "/api/heldout",
         "/api/heldout_items",
         "/api/museum",
         "/api/museum/text",
-        "/api/essay",
-        "/api/waypoints",
-        "/api/trick",
-        "/api/stages",
-        "/api/sieves",
-        "/api/experiment",
-        "/api/bridge",
         "/api/smoking_qwen",
         "/api/model-approaches",
-        "/api/model_families",
         "/api/model-market",
         "/api/labs",
         "/api/lab",
-        "/api/lab_models",
-        "/api/lab_model_tests",
-        "/api/lab_download",
-        # the Library (public since 22 November): the shelves, the catalogue, the wings, the saved configurations
+        # Library wings, rooms, collections, search, and book reader
         "/api/library",
-        "/api/shelves",
-        "/api/library_browse",
-        "/api/library_browse/summary",
-        "/api/library_browse/books",
         "/api/library/summary",
-        "/api/library/books",
-        "/api/library_books",
-        "/api/library_summary",
-        "/api/library_sources",
-        "/api/library/plan",
-        "/api/library/selections",
         "/api/library/tree",
         "/api/library/room",
         "/api/library/room_books",
         "/api/library/search",
+        "/api/library_summary",
+        "/api/library_sources",
         "/api/wings",
         "/api/wings/library",
-        "/api/collection_books",
-        "/api/book/epub",
-        "/api/book/chapters",
         "/api/wing",
-        "/api/wing/epub",
-        "/api/flagships",
-        "/api/icons",
+        "/api/collection_books",
         "/api/book",
-        "/api/selection",
-        # the passports a ship's page publishes (the public reads one by name)
+        "/api/book/chapters",
+        "/api/book/epub",
+        # passports
         "/api/passports",
         "/api/passport",
         "/api/passport_books",
         "/api/voyage_page",
-        # Masaq' Reach and the Information Network: the map, the countries, the factions, the forum, the magazines
+        # Masaq' Reach & Information Network
         "/api/reach_index",
         "/api/continents",
         "/api/groupings",
@@ -194,27 +134,10 @@ PUBLIC_GET: frozenset[str] = frozenset(
         "/api/faction-leanings",
         "/api/faction-market",
         "/api/hub-categories",
-        "/api/overlays",
         "/api/vendors",
         "/api/startups",
-        # the public market (/orbitals/masaq/market) and the provider chamber: chamber reads open, offer leads stay owner-only
-        "/api/governance/chamber",
-        "/api/governance/voice",
-        "/api/personas",
-        "/api/heads",
-        "/api/wiring",
-        "/api/wiring/families",
-        # the course on /new-here and the chat console's model list (the stream itself is a POST, gated to the visitor's
-        # one open model by _gate)
-        "/api/chat/models",
-        "/api/chat/prompt",
-        "/api/ask_questions",
-        "/api/maths_book",
-        # the voyage's own post-training page (public: the essay beside a class)
-        "/api/post_training",
-        # public Hugging Face preflight & NCRIS HPC (NCI Gadi / Pawsey Setonix) target descriptors
-        "/api/factory/hf/preflight",
-        "/api/factory/hpc/targets",
+        # 1-click release-alert unsubscribe (GET)
+        "/api/public/release-alerts/unsubscribe",
     }
 )
 
@@ -241,8 +164,7 @@ def is_public_get(path: str) -> bool:
 # outside frontend/src/lib/edition.ts PRIVATE_PREFIXES) posts to it, or the protocol needs it open.
 PUBLIC_POST: frozenset[str] = frozenset(
     {
-        # composing a Beginner's spec is a pure preflight (a meta-device build, no GPUs): the Bench shows a visitor
-        # what their choices would cost before asking them to log in and sail (2 December)
+        # public factory preflight / compose / preview
         "/api/factory/pipelines/yaml",
         "/api/factory/hf/request-support",
         "/api/factory/compose",
@@ -261,37 +183,19 @@ PUBLIC_POST: frozenset[str] = frozenset(
         "/api/login/passkey/signup/verify",
         "/api/login/passkey/enroll/options",
         "/api/login/passkey/enroll/verify",
-        # the internet-facing member API (25 November): signup and the key-for-token trade carry their own bearer
-        # guard, and the routes answer only where thorp.mode is internet (a local dashboard 404s them)
+        # the internet-facing member API
         "/api/v1/register",
         "/api/v1/token",
         "/api/v1/memory/forget",
         "/api/v1/consent",
-        # the learner's own record: practice, a submission, a share and its revocation
-        "/api/v1/lms/note",
-        "/api/v1/lms/submit",
-        "/api/v1/lms/share",
-        "/api/v1/lms/revoke",
-        # the public market's offer form (/orbitals/masaq/market & /partners/compute), the Australian university
-        # intake form (/universities), and the provider chamber's ballot and vote (/provider-chamber)
+        # the public market's offer form
         "/api/marketplace/offer",
-        "/api/universities/intake",
-        "/api/governance/ballot",
-        "/api/governance/vote",
-        # allowlisted public MCP CORS relay (rate-limited, SSRF-guarded)
+        # allowlisted public MCP CORS relay & first-party zero-auth MCP servers
         "/api/mcp/public-proxy",
-        # first-party zero-auth read-only MCP servers (CORS-open, rate-limited)
         "/api/mcp/nothingup",
         "/api/mcp/arxiv",
-        # public Postgres-backed release-alert signup & 1-click unsubscribe
+        # public Postgres-backed release-alert signup (unsubscribe is GET above)
         "/api/public/release-alerts",
-        "/api/public/release-alerts/unsubscribe",
-        # the training course on /new-here, which runs a small sum for the visitor
-        "/api/workshop/compute",
-        # the fleet's A2A card says this is where agents post (JSON-RPC). The path is open (a protocol endpoint, not a
-        # page) but only its `help` skill answers a caller with no cookie: thorp.a2a.handle's `owner` argument refuses
-        # news/browse/phone to a visitor (24 November, audit #1: they spend Exa credits, fly Chrome, open a phone line).
-        "/a2a",
     }
 )
 
@@ -345,6 +249,7 @@ ACCOUNT_GET: frozenset[str] = frozenset({
     "/api/factory/jobs",
     "/api/factory/teaching/jobs",
     "/api/factory/pipelines",
+    "/api/factory/slurm/clusters",
 })
 
 ACCOUNT_POST: frozenset[str] = frozenset({
@@ -356,6 +261,7 @@ ACCOUNT_POST: frozenset[str] = frozenset({
     "/api/settings/billing-profile",
     "/api/factory/inspect",
     "/api/factory/register",
+    "/api/factory/experiment/plan",
     "/api/factory/jobs/cancel",
     "/api/factory/teaching/seeds",
     "/api/factory/teaching/preview",
@@ -366,6 +272,8 @@ ACCOUNT_POST: frozenset[str] = frozenset({
     "/api/factory/pipelines/upload",
     "/api/factory/pipelines/run",
     "/api/factory/pipelines/delete",
+    "/api/factory/slurm/clusters",
+    "/api/factory/slurm/enqueue",
 })
 
 ACCOUNT_PREFIXES: tuple[str, ...] = ("/api/partner/",)
@@ -438,13 +346,29 @@ def _hash(password: str, salt: bytes, iterations: int) -> bytes:
 
 
 _LOGIN_ROW_TTL = 30.0
+_LOGIN_ROW_MAX = 1024
+_LOGIN_ROW_LOCK = threading.Lock()
 _LOGIN_ROW_CACHE: dict[str, tuple[float, dict | None]] = {}
+
+
+def _cache_login_row(username: str, now: float, val: dict | None) -> None:
+    with _LOGIN_ROW_LOCK:
+        if len(_LOGIN_ROW_CACHE) >= _LOGIN_ROW_MAX:
+            expired = [k for k, (ts, _v) in _LOGIN_ROW_CACHE.items() if (now - ts) >= _LOGIN_ROW_TTL]
+            for k in expired:
+                _LOGIN_ROW_CACHE.pop(k, None)
+            if len(_LOGIN_ROW_CACHE) >= _LOGIN_ROW_MAX:
+                oldest = sorted(_LOGIN_ROW_CACHE.items(), key=lambda kv: kv[1][0])[: max(1, _LOGIN_ROW_MAX // 4)]
+                for k, _ in oldest:
+                    _LOGIN_ROW_CACHE.pop(k, None)
+        _LOGIN_ROW_CACHE[username] = (now, val)
 
 
 def _row(username: str, *, fresh: bool = False) -> dict | None:
     now = time.monotonic()
     if not fresh:
-        hit = _LOGIN_ROW_CACHE.get(username)
+        with _LOGIN_ROW_LOCK:
+            hit = _LOGIN_ROW_CACHE.get(username)
         if hit is not None and (now - hit[0]) < _LOGIN_ROW_TTL:
             return dict(hit[1]) if hit[1] is not None else None
     with store.session() as s:
@@ -457,15 +381,16 @@ def _row(username: str, *, fresh: bool = False) -> dict | None:
             {"u": username},
         ).mappings().first()
     val = dict(r) if r else None
-    _LOGIN_ROW_CACHE[username] = (now, val)
+    _cache_login_row(username, now, val)
     return dict(val) if val else None
 
 
 def invalidate_cache(username: str | None = None) -> None:
-    if username is None:
-        _LOGIN_ROW_CACHE.clear()
-    else:
-        _LOGIN_ROW_CACHE.pop(username, None)
+    with _LOGIN_ROW_LOCK:
+        if username is None:
+            _LOGIN_ROW_CACHE.clear()
+        else:
+            _LOGIN_ROW_CACHE.pop(username, None)
 
 
 def user_profile(username: str | None) -> dict[str, object]:
@@ -553,12 +478,25 @@ def set_billing_profile(username: str, country: str, tax_id: str = "") -> dict[s
     return {"country": cc, "tax_id": tid}
 
 
+_OTP_RATE_MAX_BUCKETS = 4096
+
+
 def _otp_rate_check(email: str, client_ip: str = "") -> None:
     now = time.monotonic()
     keys = [f"email:{email}"]
     if client_ip:
         keys.append(f"ip:{client_ip}")
     with _OTP_RATE_LOCK:
+        if len(_OTP_RATE_BUCKETS) >= _OTP_RATE_MAX_BUCKETS:
+            stale = [
+                k for k, v in _OTP_RATE_BUCKETS.items()
+                if not v or (now - v[-1]) >= OTP_RATE_WINDOW_SECONDS
+            ]
+            for k in stale:
+                _OTP_RATE_BUCKETS.pop(k, None)
+            if len(_OTP_RATE_BUCKETS) >= _OTP_RATE_MAX_BUCKETS:
+                for k in list(_OTP_RATE_BUCKETS.keys())[: max(1, _OTP_RATE_MAX_BUCKETS // 4)]:
+                    _OTP_RATE_BUCKETS.pop(k, None)
         for k in keys:
             recent = [t for t in _OTP_RATE_BUCKETS.get(k, []) if now - t < OTP_RATE_WINDOW_SECONDS]
             if len(recent) >= OTP_RATE_LIMIT:
@@ -568,9 +506,6 @@ def _otp_rate_check(email: str, client_ip: str = "") -> None:
             recent = [t for t in _OTP_RATE_BUCKETS.get(k, []) if now - t < OTP_RATE_WINDOW_SECONDS]
             recent.append(now)
             _OTP_RATE_BUCKETS[k] = recent
-        if len(_OTP_RATE_BUCKETS) > 4096:
-            for k in [k for k, v in _OTP_RATE_BUCKETS.items() if not v][:1024]:
-                _OTP_RATE_BUCKETS.pop(k, None)
 
 
 def clear_otp_rate_limits() -> None:
@@ -616,7 +551,6 @@ def request_email_code(email: str, *, invite_token: str | None = None, client_ip
     clean_email = orgs.clean_email(email)
     _otp_rate_check(clean_email, client_ip)
 
-    invite_summary: dict | None = None
     invite_token_hash: str | None = None
 
     if invite_token and invite_token.strip():
@@ -624,15 +558,6 @@ def request_email_code(email: str, *, invite_token: str | None = None, client_ip
         if inv["email"].lower() != clean_email:
             raise ValueError("this invite was sent to a different email address")
         invite_token_hash = orgs.hash_token(invite_token)
-        invite_summary = {"org_name": inv["org_name"], "org_id": inv["org_id"], "role": inv["role"]}
-    else:
-        pending = orgs.pending_invite_for_email(clean_email)
-        if pending:
-            invite_summary = {
-                "org_name": pending["org_name"],
-                "org_id": pending["org_id"],
-                "role": pending["role"],
-            }
 
     code = f"{secrets.randbelow(1_000_000):06d}"
     code_hash = _hash_otp_code(code, secrets.token_bytes(16))
@@ -652,12 +577,6 @@ def request_email_code(email: str, *, invite_token: str | None = None, client_ip
         if recent_db >= OTP_RATE_LIMIT:
             raise RateLimitError("too many verification code requests; please wait a few minutes")
 
-        is_new = not bool(
-            s.execute(
-                text("select exists (select 1 from public.dash_logins where lower(email) = :e)"),
-                {"e": clean_email},
-            ).scalar()
-        )
         s.execute(
             text(
                 "update public.email_otp_codes set consumed_at = now() "
@@ -688,8 +607,6 @@ def request_email_code(email: str, *, invite_token: str | None = None, client_ip
     return {
         "sent": True,
         "expires_in": OTP_TTL_SECONDS,
-        "is_new": is_new,
-        "invite": invite_summary,
     }
 
 
@@ -948,8 +865,8 @@ def set_cookie(tok: str, secure: bool = False) -> str:
     return f"{COOKIE}={tok}; Path=/; Max-Age={MAX_AGE}; HttpOnly; SameSite=Lax" + ("; Secure" if secure else "")
 
 
-def clear_cookie() -> str:
-    return f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+def clear_cookie(secure: bool = False) -> str:
+    return f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax" + ("; Secure" if secure else "")
 
 
 def credentials_path():

@@ -245,9 +245,26 @@ class MoE(KeepsState):
             flat = idx.reshape(-1)  # (N * k,): piece-major, as repeat_interleave lays the pieces out
             order = torch.argsort(flat, stable=True)
             xs = xe.repeat_interleave(self.k, dim=0)[order].contiguous()
-            up_w0 = cast(nn.Linear, cast(FFN, self.experts[0]).up).weight
+            up_m0 = cast(nn.Linear, cast(FFN, self.experts[0]).up)
+            up_w0 = up_m0.weight
+            has_quant_or_hook = any(
+                (
+                    type(lin) is not nn.Linear
+                    or "forward" in lin.__dict__
+                    or bool(lin._forward_pre_hooks)
+                    or bool(lin._forward_hooks)
+                    or type(lin.weight.data) is not torch.Tensor
+                )
+                for e in self.experts
+                for lin in (
+                    cast(FFN, e).up,
+                    cast(FFN, e).down,
+                    *([cast(FFN, e).gate] if self.expert == "swiglu" and getattr(e, "gate", None) is not None else []),
+                )
+            )
             use_gmm = (
-                hasattr(F, "grouped_mm")
+                not has_quant_or_hook
+                and hasattr(F, "grouped_mm")
                 and xs.dtype == torch.bfloat16
                 and up_w0.dtype == torch.bfloat16
                 and (not xs.is_cuda or (xs.shape[-1] % 16 == 0 and up_w0.shape[0] % 16 == 0))

@@ -102,9 +102,14 @@ def save_torch_checkpoint(
             )
             return save_checkpoint_flat(_rid, _step, m_np, snap["opt"], _meta, ema_np=e_np)
 
+        def _on_written(saved_p: Any, _rid: str = rid, _step: int = step_idx) -> None:
+            _enqueue_scorer(saved_p, _rid, _step)
+            if saved_p is not None and res.ckpt_uploader is not None:
+                res.ckpt_uploader.enqueue(saved_p)
+
         expected_path = T.checkpoint_root(rid) / f"step-{step_idx}"
-        res.async_ckpt_writer.submit(_write_snapshot, bundle, on_complete=_enqueue_scorer)
-        if step_idx == total or is_plateau or is_phase_boundary or res.ckpt_uploader is not None:
+        res.async_ckpt_writer.submit(_write_snapshot, bundle, on_complete=_on_written)
+        if step_idx == total or is_plateau or is_phase_boundary:
             return res.async_ckpt_writer.flush(), ema_weights
         return expected_path, ema_weights
     else:

@@ -137,6 +137,30 @@ def _map_state_tensors(obj: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> 
     return obj
 
 
+def _map_log_linear_state(
+    state: dict[str, Any] | None,
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    repeats: int | None = None,
+    indices: torch.Tensor | None = None,
+) -> dict[str, Any] | None:
+    if state is None:
+        return None
+    out: dict[str, Any] = {}
+    for k, v in state.items():
+        if k == "counts" and isinstance(v, list):
+            if repeats is not None:
+                out[k] = [c for c in v for _ in range(repeats)]
+            elif indices is not None:
+                idx_list = [int(i) for i in indices.tolist()]
+                out[k] = [v[i] for i in idx_list]
+            else:
+                out[k] = list(v)
+        else:
+            out[k] = _map_state_tensors(v, fn)
+    return out
+
+
 @dataclass
 class LayerCache:
     """Incremental inference state for one logical layer (KV cache + optional SSM/DeltaNet state)."""
@@ -169,7 +193,9 @@ class LayerCache:
             if self.branch_kv is not None
             else None
         )
-        ll_state = _map_state_tensors(self.log_linear_state, lambda t: t.repeat_interleave(r, dim=0))
+        ll_state = _map_log_linear_state(
+            self.log_linear_state, lambda t: t.repeat_interleave(r, dim=0), repeats=r
+        )
         return LayerCache(
             k=rep(self.k),
             v=rep(self.v),
@@ -195,7 +221,9 @@ class LayerCache:
             if self.branch_kv is not None
             else None
         )
-        ll_state = _map_state_tensors(self.log_linear_state, lambda t: t.index_select(0, indices))
+        ll_state = _map_log_linear_state(
+            self.log_linear_state, lambda t: t.index_select(0, indices), indices=indices
+        )
         return LayerCache(
             k=sel(self.k),
             v=sel(self.v),

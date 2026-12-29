@@ -105,14 +105,38 @@ DEFAULT_BENCHMARK_SPLITS: tuple[SplitSpec, ...] = (
     SplitSpec("sciq_test", "sciq/test.parquet", "parquet", ("question",)),
     SplitSpec("truthfulqa_val", "truthfulqa/mc_val.parquet", "parquet", ("question",)),
     SplitSpec("winogrande_val", "winogrande/val.parquet", "parquet", ("sentence",)),
+    # Queensberry & Undercard benchmarks
+    SplitSpec("bfcl_v3_simple", "bfcl/BFCL_v3_simple.json", "jsonl", ("question",)),
+    SplitSpec("bfcl_v3_multiple", "bfcl/BFCL_v3_multiple.json", "jsonl", ("question",)),
+    SplitSpec("bfcl_v3_parallel", "bfcl/BFCL_v3_parallel.json", "jsonl", ("question",)),
+    SplitSpec("bfcl_v4_multi_turn_base", "bfcl/BFCL_v4_multi_turn_base.json", "jsonl", ("question",)),
+    SplitSpec("bfcl_v4_web_search", "bfcl/BFCL_v4_web_search.json", "jsonl", ("question",)),
+    SplitSpec("bfcl_v4_memory", "bfcl/BFCL_v4_memory.json", "jsonl", ("question",)),
+    SplitSpec("when2call", "when2call/test.jsonl", "jsonl", ("question",)),
+    SplitSpec("livemcpbench", "livemcpbench/tasks.jsonl", "jsonl", ("question", "prompt")),
+    SplitSpec("jsonschemabench", "jsonschemabench/github_easy.parquet", "parquet", ("json_schema",)),
+    SplitSpec("bbh", "bbh/test.parquet", "parquet", ("input", "question")),
+    SplitSpec("commonsenseqa", "commonsenseqa/validation.parquet", "parquet", ("question",)),
+    SplitSpec("simpleqa", "simpleqa/test.csv", "csv", ("problem", "question")),
+    SplitSpec("arc_ai2", "arc/arc_challenge_test.parquet", "parquet", ("question",)),
+    SplitSpec("blimp", "blimp/test.parquet", "parquet", ("sentence_good", "sentence_bad")),
+    SplitSpec("ruler", "ruler/test.jsonl", "jsonl", ("prompt", "input")),
+    SplitSpec("graphwalks", "graphwalks/test.jsonl", "jsonl", ("prompt", "question")),
+    SplitSpec("attractors", "attractors/prompts.jsonl", "jsonl", ("prompt", "text")),
+    SplitSpec("kombine", "kombine/prompts.jsonl", "jsonl", ("prompt", "constraint")),
+    SplitSpec("heads_v2", "heads_v2/prompts.jsonl", "jsonl", ("prompt", "text")),
 )
 
 
 def resolve_bench_cache(bench_cache: Path | str | None = None) -> Path | None:
     """Resolve benchmark cache directory from explicit arg, `NOTHINGUP_BENCHMARKS_CACHE`, or eval helper."""
-    candidates: list[Path] = []
     if bench_cache is not None:
-        candidates.append(Path(bench_cache))
+        c = Path(bench_cache)
+        try:
+            return c if (c.exists() and c.is_dir()) else None
+        except OSError:
+            return None
+    candidates: list[Path] = []
     env_dir = os.environ.get("NOTHINGUP_BENCHMARKS_CACHE")
     if env_dir:
         candidates.append(Path(env_dir))
@@ -258,15 +282,20 @@ _SPLIT_READERS = {
 }
 
 
+def _strip_turn_tags(text: str) -> str:
+    """Strip common `<question>`, `<answer>`, `<think>`, `<end>` wrappers for short-item matching."""
+    return re.sub(r"</?(?:question|answer|think|end|tool_call|tool_response|tools|bos|eos)>", " ", text or "", flags=re.IGNORECASE)
+
+
 class Decontaminator:
-    """13-word n-gram + exact-prompt + overlap-marker decontamination engine."""
+    """13-word n-gram + 8-gram/substring (short-item) + exact-prompt + overlap-marker decontamination engine."""
 
     def __init__(
         self,
         cache_dir: Path | str | None = None,
         bench_cache_dir: Path | str | None = None,
         *,
-        require_bench_cache: bool = False,
+        require_bench_cache: bool = True,
         overlap_markers: Iterable[str] | None = None,
         extra_splits: Iterable[SplitSpec] = (),
         include_default_splits: bool = True,
@@ -275,43 +304,63 @@ class Decontaminator:
         raw_markers = _default_overlap_markers() if overlap_markers is None else set(overlap_markers)
         self.markers: list[str] = sorted({m.lower() for m in raw_markers if len(m) >= 12})
         self.blocked_exact: set[str] = set()
+        self.blocked_short_substrings: set[str] = set()
+        self.blocked_8grams: set[tuple[str, ...]] = set()
         self.blocked_13grams: set[tuple[str, ...]] = set()
         self.source_counts: dict[str, int] = {}
         self.source_details: dict[str, dict[str, int]] = {}
         self.bench_cache_used: str | None = None
-
-        croot = Path(cache_dir) if cache_dir is not None else None
-        broot = resolve_bench_cache(bench_cache_dir)
-        if broot is None and require_bench_cache:
-            raise RuntimeError(
-                "Benchmark cache directory not accessible. Set NOTHINGUP_BENCHMARKS_CACHE or pass bench_cache_dir."
-            )
-        if broot is not None:
-            self.bench_cache_used = str(broot)
 
         specs: list[SplitSpec] = []
         if include_default_splits:
             specs.extend(DEFAULT_CACHE_SPLITS)
             specs.extend(DEFAULT_BENCHMARK_SPLITS)
         specs.extend(extra_splits)
+        needs_bench = any(s.root != "cache" for s in specs)
 
+        croot = Path(cache_dir) if cache_dir is not None else None
+        broot = resolve_bench_cache(bench_cache_dir)
+        if needs_bench and broot is None and require_bench_cache:
+            raise FileNotFoundError(
+                "Benchmark cache directory not accessible. Set NOTHINGUP_BENCHMARKS_CACHE or pass bench_cache_dir."
+            )
+        if broot is not None:
+            self.bench_cache_used = str(broot)
+
+        missing_splits: list[str] = []
+        empty_splits: list[str] = []
         for spec in specs:
             base = croot if spec.root == "cache" else broot
             if base is None:
                 continue
+            split_path = base / spec.rel_path
+            if not split_path.exists():
+                if require_bench_cache:
+                    missing_splits.append(f"{spec.name}:{spec.rel_path}")
+                continue
             reader = _SPLIT_READERS.get(spec.fmt)
             if reader is None:
                 raise ValueError(f"Unsupported SplitSpec fmt={spec.fmt!r} for {spec.name!r}")
-            texts = reader(base / spec.rel_path, spec.cols)
+            texts = reader(split_path, spec.cols)
             if texts:
                 self.add_test_texts(spec.name, texts)
+            elif require_bench_cache:
+                empty_splits.append(f"{spec.name}:{spec.rel_path}")
+
+        if require_bench_cache and (missing_splits or empty_splits):
+            parts = []
+            if missing_splits:
+                parts.append(f"missing={missing_splits[:8]}")
+            if empty_splits:
+                parts.append(f"empty={empty_splits[:8]}")
+            raise ValueError(f"Decontaminator failed closed: {'; '.join(parts)}")
 
         if extra_blocked_texts:
             for name, texts in extra_blocked_texts.items():
                 self.add_test_texts(name, texts)
 
     def add_test_texts(self, name: str, texts: Iterable[str]) -> None:
-        """Index read-only benchmark texts for exact and 13-gram blocking."""
+        """Index read-only benchmark texts for exact, short-item substring/8-gram, and 13-gram blocking."""
         cnt = 0
         exact_added = 0
         ngrams_added = 0
@@ -319,11 +368,17 @@ class Decontaminator:
             if not t:
                 continue
             cnt += 1
-            w = norm_words(t)
+            w = norm_words(_strip_turn_tags(t))
             nw = " ".join(w)
             if len(nw) >= 20 and nw not in self.blocked_exact:
                 self.blocked_exact.add(nw)
                 exact_added += 1
+            if 0 < len(w) < 13:
+                if len(nw) >= 20:
+                    self.blocked_short_substrings.add(nw)
+                if len(w) >= 8:
+                    for i in range(len(w) - 7):
+                        self.blocked_8grams.add(tuple(w[i : i + 8]))
             if len(w) >= 13:
                 for i in range(len(w) - 12):
                     ng = tuple(w[i : i + 13])
@@ -348,10 +403,20 @@ class Decontaminator:
         for m in self.markers:
             if m in low:
                 return f"eval_marker:{m[:40]}"
-        w = norm_words(text)
+        w = norm_words(_strip_turn_tags(text))
         nw = " ".join(w)
         if len(nw) >= 20 and nw in self.blocked_exact:
             return "exact_prompt"
+        if len(nw) >= 20 and self.blocked_short_substrings:
+            for short_s in self.blocked_short_substrings:
+                if short_s in nw:
+                    return f"short_substr:{short_s[:40]}"
+        if len(w) >= 8 and self.blocked_8grams:
+            b8 = self.blocked_8grams
+            for i in range(len(w) - 7):
+                ng8 = tuple(w[i : i + 8])
+                if ng8 in b8:
+                    return "8gram:" + " ".join(ng8)
         if len(w) >= 13:
             b13 = self.blocked_13grams
             for i in range(len(w) - 12):

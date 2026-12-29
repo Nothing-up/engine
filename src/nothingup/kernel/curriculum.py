@@ -44,6 +44,9 @@ class ResolvedPhase:
     sparse: str | None = None  # (3 December) sparse attention's phase: off, warm or on; None leaves it as it was
     freeze_backbone: bool | None = None
     train_projectors: bool | None = None
+    cooldown_frac: float = 0.0
+    min_lr_ratio: float = 0.0
+    save_plateau: bool = False
 
     @property
     def num_steps(self) -> int:
@@ -168,6 +171,17 @@ class CurriculumController:
                         sparse=str(p["sparse"]) if p.get("sparse") is not None else None,
                         freeze_backbone=bool(p["freeze_backbone"]) if p.get("freeze_backbone") is not None else None,
                         train_projectors=bool(p["train_projectors"]) if p.get("train_projectors") is not None else None,
+                        cooldown_frac=float(
+                            p["cooldown"]
+                            if p.get("cooldown") is not None
+                            else (o.get("cooldown") if o.get("cooldown") is not None else 0.0)
+                        ),
+                        min_lr_ratio=float(
+                            p["min_lr_ratio"]
+                            if p.get("min_lr_ratio") is not None
+                            else (o.get("min_lr_ratio") if o.get("min_lr_ratio") is not None else 0.0)
+                        ),
+                        save_plateau=bool(p.get("save_plateau", False)),
                     )
                 )
                 cur = end
@@ -241,8 +255,22 @@ class CurriculumController:
         s0, s1 = p.lr_start_mult, p.lr_end_mult
         if p.schedule == "constant":
             return s0
-        if p.schedule in ("linear", "wsd", "wsd-slope"):
+        if p.schedule == "linear":
             return s0 + (s1 - s0) * t
+        if p.schedule in ("wsd", "wsd-slope"):
+            cd = max(0.0, min(1.0, float(p.cooldown_frac)))
+            # When cooldown is configured inside this phase, stay on plateau [0, 1 - cd] then decay.
+            # When a separate cooldown phase follows (cd == 0.0), honor [s0, s1] directly (1.0 -> 1.0 stays flat).
+            if cd <= 0.0:
+                return s0 + (s1 - s0) * t
+            plat = 1.0 - cd
+            if t <= plat:
+                return s0
+            prog = max(0.0, min(1.0, (t - plat) / max(1e-12, cd)))
+            target = float(p.min_lr_ratio) * s0 if s1 == s0 else s1
+            if p.schedule == "wsd-slope":
+                return target + (s0 - target) * (1.0 - math.sqrt(prog))
+            return target + (s0 - target) * (1.0 - prog)
         # cosine
         cos_t = 0.5 * (1.0 + math.cos(math.pi * t))
         return s1 + (s0 - s1) * cos_t

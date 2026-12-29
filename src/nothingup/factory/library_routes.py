@@ -313,13 +313,13 @@ def _book_slice(book_id: str, offset: int = 0, length: int = 20000) -> dict[str,
 
 
 def _book_read(book_id: str, offset: int = 0, length: int = 20000, research: int = 0) -> dict[str, Any]:
-    """Read a book with register licence & research-only confirmation gating."""
+    """Read a book with fail-closed register licence & research-only confirmation gating."""
     from nothingup.corpus import library_cloud, manifest
 
     try:
         r = library_cloud.rights(book_id)
-    except Exception:  # noqa: BLE001
-        r = None
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"rights check unavailable for {book_id}") from exc
     if r and not r.get("readable"):
         raise PermissionError(
             f"{book_id}'s rights ({r.get('reader_label') or r.get('licence') or 'none recorded'}) "
@@ -350,13 +350,13 @@ def _book_read(book_id: str, offset: int = 0, length: int = 20000, research: int
 
 
 def _book_chapters(book_id: str) -> dict[str, Any]:
-    """Detect chapter offsets for a readable book without requiring legacy dash hooks."""
+    """Detect chapter offsets for a readable book with fail-closed rights gating."""
     from nothingup.corpus import chapters, library_cloud
 
     try:
         r = library_cloud.rights(book_id)
-    except Exception:  # noqa: BLE001
-        r = None
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"rights check unavailable for {book_id}") from exc
     if r and not r.get("readable"):
         raise PermissionError(
             f"{book_id}'s rights ({r.get('reader_label') or r.get('licence') or 'none recorded'}) "
@@ -547,6 +547,8 @@ def build_library_router(*, local_mode: bool = False) -> APIRouter:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (LookupError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/api/book/chapters")
     async def api_book_chapters(id: str = Query(..., min_length=1)) -> dict[str, Any]:  # noqa: A002
@@ -556,6 +558,8 @@ def build_library_router(*, local_mode: bool = False) -> APIRouter:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (LookupError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/api/book/epub")
     async def api_book_epub(id: str = Query(..., min_length=1)) -> Response:  # noqa: A002
@@ -569,7 +573,7 @@ def build_library_router(*, local_mode: bool = False) -> APIRouter:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (TypeError, RuntimeError) as exc:
             raise HTTPException(status_code=501, detail=f"EPUB export unavailable: {exc}") from exc
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(meta.get("title") or id)).strip("-") or id
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(meta.get("title") or "")).strip("-") or "book"
         return Response(
             content=data,
             media_type="application/epub+zip",
@@ -640,10 +644,26 @@ def build_library_router(*, local_mode: bool = False) -> APIRouter:
 
     @router.get("/api/library_summary")
     async def api_library_summary_path(path: str = Query(..., min_length=1)) -> dict[str, Any]:
-        from nothingup.corpus import library
+        from pathlib import Path
 
+        from nothingup.corpus import library
+        from nothingup.kernel import paths
+
+        raw = str(path or "").strip()
+        rel = Path(raw)
+        if not raw or rel.is_absolute() or ".." in rel.parts or "\x00" in raw:
+            raise HTTPException(status_code=400, detail="invalid library list path")
+        lists_root = (paths.ships_dir() / "lists").resolve()
+        # Accept either "foo.jsonl" or "lists/foo.jsonl" / "ships/lists/foo.jsonl" normalized inside ships/lists.
+        if rel.parts[:2] == ("ships", "lists"):
+            rel = Path(*rel.parts[2:])
+        elif rel.parts[:1] == ("lists",):
+            rel = Path(*rel.parts[1:])
+        resolved = (lists_root / rel).resolve()
+        if not resolved.is_relative_to(lists_root) or not resolved.exists():
+            raise HTTPException(status_code=404, detail="library list not found")
         try:
-            return await asyncio.to_thread(library.summary, path)
+            return await asyncio.to_thread(library.summary, str(resolved))
         except (LookupError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

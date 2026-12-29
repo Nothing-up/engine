@@ -747,13 +747,17 @@ class SpendCapReached(RuntimeError):
 
 
 def cap_left(rid: str) -> float | None:
-    """Dollars left under the launch row's spend cap, by the spend log; None for a voyage with no cap. A store that cannot
-    be read raises: a cap that cannot be checked is not a cap that was kept."""
+    """Dollars left under the launch row's spend cap, by the spend log (including accruing in-flight hires);
+    None for a voyage with no cap. A store that cannot be read raises: a cap that cannot be checked is not kept."""
     row = store.one("select spend_cap from fleet.runs where run_id = :r", r=rid)
     cap = (row or {}).get("spend_cap")
     if cap is None:
         return None
-    return float(cap) - sum(float(r.get("cost") or 0.0) for r in s3.log() if r.get("run_id") == rid and r.get("event") == "released")
+    rows = s3.log()
+    released = sum(float(r.get("cost") or 0.0) for r in rows if r.get("run_id") == rid and r.get("event") == "released")
+    now = time.time()
+    in_flight = sum(s3.cost_of(h, now) for h in s3.out_now(rows, warm=True) if h.get("run_id") == rid)
+    return float(cap) - released - in_flight
 
 
 def require_cap(rid: str) -> None:
@@ -1077,12 +1081,19 @@ def provision_or_board_box(
         dph=q["dph"],
     )
     src = warm or q
-    hire = s3.record("hired", **{k: v for k, v in hire.items() if k != "started"},
-                     offer=src.get("offer") if warm else q["offer_id"], machine_id=src.get("machine_id"),
-                     storage_dph=src.get("storage_dph"), started=hire["started"], quote=q["cost"],
-                     quote_hours=q["hours"], commit=commit, setup_assumed_h=q.get("setup_hours"),
-                     offer_type=q.get("offer_type") or "on-demand", expected_cost=q.get("expected_cost"),
-                     **({"from_warm": warm.get("from_run")} if warm else {}))  # fmt: skip
+    # Serialize budget/instance checks + hire insert via S3's Postgres advisory lock when available.
+    with contextlib.ExitStack() as lock_stack:
+        with contextlib.suppress(store.StoreDown, ModuleNotFoundError):
+            if store.available():
+                sess = lock_stack.enter_context(store.session())
+                s3.hire_lock(sess)
+                require_cap(rid)
+        hire = s3.record("hired", **{k: v for k, v in hire.items() if k != "started"},
+                         offer=src.get("offer") if warm else q["offer_id"], machine_id=src.get("machine_id"),
+                         storage_dph=src.get("storage_dph"), started=hire["started"], quote=q["cost"],
+                         quote_hours=q["hours"], commit=commit, setup_assumed_h=q.get("setup_hours"),
+                         offer_type=q.get("offer_type") or "on-demand", expected_cost=q.get("expected_cost"),
+                         **({"from_warm": warm.get("from_run")} if warm else {}))  # fmt: skip
     ctx["hire"] = hire
     _PHASES[int(instance)] = Phases(hire["started"])
     key = _public_key(t)

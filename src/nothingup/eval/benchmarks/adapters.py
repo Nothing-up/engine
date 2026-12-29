@@ -379,7 +379,12 @@ def load_thorp_torch(
             pos = 0
             while pos < len(encoded):
                 next_l = len(encoded[pos][1])
-                step_bs = 1 if next_l > 4096 else (2 if next_l > 2048 else batch_size)
+                if device == "mps":
+                    # KDA / GDN pure-PyTorch chunked recurrence on MPS allocates O(B * L * D^2);
+                    # keep MPS batch size tight so unified memory stays < 4 GB instead of swapping.
+                    step_bs = 1 if next_l > 768 else (2 if next_l > 256 else min(4, batch_size))
+                else:
+                    step_bs = 1 if next_l > 4096 else (2 if next_l > 2048 else batch_size)
                 chunk = encoded[pos : pos + step_bs]
                 pos += len(chunk)
                 max_l = max(len(t[1]) for t in chunk)
@@ -399,6 +404,9 @@ def load_thorp_torch(
                     L = len(seq) - 1
                     c_ce = ce_np[bi, L - clen : L]
                     results[orig_idx] = (float(-np.sum(c_ce)), clen)
+                del out, logits, shift_logits, ce, inp
+                if device == "mps":
+                    torch.mps.empty_cache()
         return results
 
     def exact_next_match_batch(pairs: list[tuple[str, str]], batch_size: int = 16) -> list[bool]:
@@ -413,7 +421,7 @@ def load_thorp_torch(
                 p_ids = p_ids[-(ctx_len - len(t_ids)) :]
             encoded.append((idx, p_ids + t_ids, t_ids, len(p_ids) - 1))
         encoded.sort(key=lambda t: len(t[1]))
-        bs = max(1, int(batch_size))
+        bs = min(2, max(1, int(batch_size))) if device == "mps" else max(1, int(batch_size))
         with torch.no_grad():
             for start in range(0, len(encoded), bs):
                 chunk = encoded[start : start + bs]
@@ -426,6 +434,9 @@ def load_thorp_torch(
                 preds = logits.argmax(dim=-1).cpu().tolist()
                 for bi, (orig_idx, _, t_ids, start_pos) in enumerate(chunk):
                     results[orig_idx] = preds[bi][start_pos : start_pos + len(t_ids)] == t_ids
+                del out, logits, inp
+                if device == "mps":
+                    torch.mps.empty_cache()
         return results
 
     def exact_next_match(prefix: str, target: str) -> bool:
@@ -440,7 +451,7 @@ def load_thorp_torch(
         cap = max(1, ctx_len - max_new - 2)
         encoded = [([eos_id] + tok.encode(p))[-cap:] for p in prompts]
         out: list[str] = []
-        bs = max(1, int(batch_size))
+        bs = min(2, max(1, int(batch_size))) if device == "mps" else max(1, int(batch_size))
         for start in range(0, len(encoded), bs):
             chunk = encoded[start : start + bs]
             gens, _fin = tops.batched_generate_torch(
@@ -454,6 +465,8 @@ def load_thorp_torch(
                 include_stop_token=False,
             )
             out.extend(tok.decode(g) for g in gens)
+            if device == "mps":
+                torch.mps.empty_cache()
         return out
 
     def generate(prompt: str, max_new: int = 96) -> str:
@@ -634,7 +647,12 @@ def _encode_respecting_bos(tok: Any, text: str) -> list[int]:
     return tok.encode(text, add_special_tokens=add_special)
 
 
-def load_hf_model(repo_id: str) -> ModelAdapter:
+def load_hf_model(
+    repo_id: str,
+    *,
+    revision: str | None = None,
+    trust_remote_code: bool = False,
+) -> ModelAdapter:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -643,17 +661,30 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         patch_legacy_remote_model,
     )
 
-    install_transformers5_remote_code_shims()
+    if trust_remote_code and not revision:
+        import warnings
+
+        warnings.warn(
+            f"Loading {repo_id!r} with trust_remote_code=True and no pinned revision SHA.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if trust_remote_code:
+        install_transformers5_remote_code_shims()
 
     device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
-    tok = AutoTokenizer.from_pretrained(repo_id, trust_remote_code=True)
+    hf_kw: dict[str, Any] = {"trust_remote_code": bool(trust_remote_code)}
+    if revision:
+        hf_kw["revision"] = str(revision)
+    tok = AutoTokenizer.from_pretrained(repo_id, **hf_kw)
     if tok.pad_token_id is None:
         tok.pad_token_id = tok.eos_token_id
     model = AutoModelForCausalLM.from_pretrained(
-        repo_id, torch_dtype=dtype, trust_remote_code=True
+        repo_id, torch_dtype=dtype, **hf_kw
     ).to(device)
-    patch_legacy_remote_model(model, device=device, dtype=dtype)
+    if trust_remote_code:
+        patch_legacy_remote_model(model, device=device, dtype=torch.float32)
     model.eval()
     text_cfg = getattr(model.config, "text_config", None) or model.config
     ctx_len = int(getattr(text_cfg, "max_position_embeddings", 2048) or 2048)
@@ -724,7 +755,7 @@ def load_hf_model(repo_id: str) -> ModelAdapter:
         results = [False] * len(pairs)
         encoded: list[tuple[int, list[int], list[int], int]] = []
         for idx, (prefix, target) in enumerate(pairs):
-            p_ids = tok.encode(prefix, add_special_tokens=True)
+            p_ids = _encode_respecting_bos(tok, prefix)
             t_ids = tok.encode(target, add_special_tokens=False)
             if not t_ids:
                 continue

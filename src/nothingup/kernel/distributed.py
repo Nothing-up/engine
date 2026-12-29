@@ -477,8 +477,10 @@ class Zero1ShardedOptimizer:
         comm_dtype: torch.dtype | None = None,
         muon_ortho: str = "ns5",
         fused_optimizer: str = "auto",
+        owner_model: torch.nn.Module | None = None,
     ):
         self.params = dict(params)
+        self._owner_model = owner_model
         self.ctx = ctx
         self.lr = float(lr)
         self.betas = (float(betas[0]), float(betas[1]))
@@ -701,9 +703,11 @@ class Zero1ShardedOptimizer:
             if W <= 1:
                 for k in self.owned_keys:
                     self.params[k].copy_(self.master[k])
+                self._invalidate_fused_caches()
                 return
             if os.environ.get("NOTHINGUP_ZERO1_FP8_GATHER", "0") == "1" and hasattr(torch, "float8_e4m3fn"):
                 self._all_gather_weights_fp8()
+                self._invalidate_fused_caches()
                 return
             sample_p = next(iter(self.params.values()))
             dev, cdtype = sample_p.device, sample_p.dtype
@@ -749,6 +753,14 @@ class Zero1ShardedOptimizer:
                             src_lo = r_base + (lo - b_start)
                             src_hi = r_base + (hi - b_start)
                             self.params[k].view(-1)[dst_lo:dst_hi].copy_(recv_buf[src_lo:src_hi])
+            self._invalidate_fused_caches()
+
+    def _invalidate_fused_caches(self) -> None:
+        owner = getattr(self, "_owner_model", None)
+        if owner is not None:
+            from nothingup.kernel.models.gpt_torch_ext_primitives import invalidate_fused_cache
+
+            invalidate_fused_cache(owner)
 
     def has_overlap_handles(self) -> bool:
         return bool(self._overlap_handles or self._overlap_flush is not None)

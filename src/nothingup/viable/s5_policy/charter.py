@@ -135,10 +135,11 @@ DEFAULTS: dict = {
     # after this many lines have ended, so the 15 GB model has the Mac to itself; 0 never queues it
     "intelligence_audit_every": 5,
     # S5 policy terms migrated from ambient env vars (24 November, VSM audit #3):
-    # - auto_release_orphans: whether S3*'s audit destroys orphaned Vast instances past their deadline (off by default)
+    # - auto_release_orphans: whether S3*'s audit destroys orphaned Vast instances past their deadline (on by default;
+    #   hard fallback TTL still prevents silent runaway billing)
     # - mac_seats: S5's seat cap for the Mac lane (None delegates to metasystem.s2_lanes.seats / metasystem.s2_lane_defs.seats)
     # - auto_backlog: whether an idle Mac lane may auto-enqueue the top valid S4 backlog item as `fill:` (off by default)
-    "auto_release_orphans": False,
+    "auto_release_orphans": True,
     "mac_seats": None,
     "auto_backlog": False,
 }

@@ -590,12 +590,17 @@ def test_an_existing_sweep_job_is_moved_to_the_new_image(tmp_path):
 
 @needs_bash
 def test_the_at_sea_notice_falls_back_to_nothingup_pg_and_does_not_wait_on_the_database(tmp_path):
-    """M14: only THORP_PG was read, and `psql` had no connect timeout, so an unreachable database held the deploy."""
-    sb = deploy_sandbox(tmp_path, az_script="exit 0", psql_script='echo "PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-unset}" >> "$(dirname "$0")/../calls.log"; echo 3')
-    r = run_deploy_fn(sb, "at_sea_notice", NOTHINGUP_PG="postgresql://nothingup-db/thorp")
+    """M14 + SEC-H6: falls back to NOTHINGUP_PG with connect timeout and passes credentials via env (not argv)."""
+    sb = deploy_sandbox(
+        tmp_path,
+        az_script="exit 0",
+        psql_script='echo "PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-unset} PGPASSWORD=${PGPASSWORD:-unset} PGSSLMODE=${PGSSLMODE:-unset}" >> "$(dirname "$0")/../calls.log"; echo 3',
+    )
+    r = run_deploy_fn(sb, "at_sea_notice", NOTHINGUP_PG="postgresql://u:topsecret@nothingup-db/thorp?sslmode=require")
     assert r.returncode == 0 and "3 voyage(s) at sea" in r.stdout
     log = calls(sb)
-    assert any(c.startswith("psql postgresql://nothingup-db/thorp") for c in log) and "PGCONNECT_TIMEOUT=5" in log
+    assert any(c.startswith("psql ") and "-h nothingup-db" in c and "-d thorp" in c and "topsecret" not in c for c in log)
+    assert "PGCONNECT_TIMEOUT=5 PGPASSWORD=topsecret PGSSLMODE=require" in log
 
 
 @needs_bash
@@ -603,4 +608,4 @@ def test_thorp_pg_is_preferred_and_an_unreachable_database_is_never_fatal(tmp_pa
     sb = deploy_sandbox(tmp_path, az_script="exit 0", psql_script="echo 'could not connect' >&2; exit 2")
     r = run_deploy_fn(sb, "at_sea_notice", THORP_PG="postgresql://thorp-db/thorp", NOTHINGUP_PG="postgresql://other/thorp")
     assert r.returncode == 0 and "voyage(s) at sea" not in r.stdout
-    assert any(c.startswith("psql postgresql://thorp-db/thorp") for c in calls(sb))
+    assert any(c.startswith("psql ") and "-h thorp-db" in c and "-d thorp" in c for c in calls(sb))

@@ -441,6 +441,58 @@ def validate_specs(specs: dict[str, dict[str, Any]]) -> dict[str, Any]:
             info["inference_params"] = int(counts.get("inference_total", counts.get("inference", counts["total"])))
             info["tc128_aligned"] = len(align_issues) == 0
             info["embed_dim"] = m.get("embed_dim", m["width"])
+            # Tiny CPU 1-step forward + MTP smoke check to catch embed_dim/MTP shape mismatches
+            # that meta-device construction alone cannot detect.
+            if int(m.get("mtp") or 0) > 0:
+                smoke_m = copy.deepcopy(m)
+                smoke_w = 64
+                smoke_h = 2
+                smoke_hd = 32
+                smoke_m["layers"] = 2
+                smoke_m["width"] = smoke_w
+                smoke_m["heads"] = smoke_h
+                smoke_m["kv_heads"] = 1
+                smoke_m["head_dim"] = smoke_hd
+                smoke_m["context"] = 32
+                if "embed_dim" in smoke_m:
+                    smoke_m["embed_dim"] = 32
+                if "attn_res" in smoke_m:
+                    smoke_m["attn_res"] = {"block": 1}
+                if isinstance(smoke_m.get("layout"), list):
+                    s_layout = []
+                    for entry in smoke_m["layout"][:2]:
+                        ce = copy.deepcopy(entry)
+                        ce["head_dim"] = smoke_hd
+                        for subk in ("deltanet", "kda", "gdn2", "log_linear"):
+                            if isinstance(ce.get(subk), dict):
+                                ce[subk]["heads"] = smoke_h
+                                ce[subk]["head_dim"] = smoke_hd
+                        s_layout.append(ce)
+                    smoke_m["layout"] = s_layout
+                smoke_mod = registry.build(
+                    smoke_m.get("family", "gpt"),
+                    smoke_m["preset"],
+                    128,
+                    32,
+                    smoke_m.get("positions", "nope"),
+                    backend="torch",
+                    kv_heads=1,
+                    layers=2,
+                    width=smoke_w,
+                    heads=smoke_h,
+                    **registry.hull_switches(smoke_m),
+                )
+                sx = torch.randint(0, 128, (1, 8), dtype=torch.long)
+                sy = torch.randint(0, 128, (1, 8), dtype=torch.long)
+                sh_w = smoke_mod.forward_hidden(sx, apply_embed_down=False)
+                sml = smoke_mod.mtp_loss(sh_w, sy)
+                if not bool(torch.isfinite(sml).item()):
+                    raise RuntimeError(f"non-finite MTP smoke loss: {sml.item()}")
+                sh_d = smoke_mod.embed_down(sh_w) if getattr(smoke_mod, "factorised", False) else sh_w
+                if sh_d.shape[-1] != int(smoke_mod.output_weight().shape[-1]):
+                    raise RuntimeError(
+                        f"hidden/output_weight dim mismatch: {sh_d.shape[-1]} vs {smoke_mod.output_weight().shape[-1]}"
+                    )
             info["ok"] = True
             if align_issues:
                 out["ok"] = False

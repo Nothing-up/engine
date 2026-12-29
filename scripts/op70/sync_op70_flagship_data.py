@@ -35,10 +35,11 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
@@ -218,7 +219,7 @@ class SyncBundle:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _safe_float(val: Any) -> float | None:
@@ -374,7 +375,7 @@ def load_sync_bundle(
     # Collect lantern input values from receipts + metadata + Q4 + HF parity reports.
     lantern_inputs: dict[str, float] = {}
     # Sub-metrics from receipt metadata first, so direct top-level receipts win if present.
-    for bk, rec in sorted(receipts.items()):
+    for _bk, rec in sorted(receipts.items()):
         for mk, mv in rec.metadata_metrics.items():
             lantern_inputs[mk] = mv
 

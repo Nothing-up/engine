@@ -94,8 +94,31 @@ az containerapp update \
 at_sea_notice() {
   local url="${THORP_PG:-${NOTHINGUP_PG:-}}"
   if [ -n "$url" ] && command -v psql >/dev/null 2>&1; then
-    local n
-    n="$(PGCONNECT_TIMEOUT=5 psql "$url" -Atc 'select count(*) from metasystem.s2_at_sea' 2>/dev/null || true)"
+    local n pg_host pg_port pg_user pg_db pg_pass pg_sslmode
+    # Pass Postgres credentials via environment variables (PGPASSWORD/PGSSLMODE) rather than exposing the full URL in argv.
+    if command -v python3 >/dev/null 2>&1; then
+      eval "$(PG_DSN="$url" python3 - <<'PY'
+import os, shlex, urllib.parse
+u = urllib.parse.urlsplit(os.environ["PG_DSN"])
+qs = urllib.parse.parse_qs(u.query)
+sslmode = (qs.get("sslmode") or [""])[0]
+print(f"pg_host={shlex.quote(u.hostname or '')}")
+print(f"pg_port={shlex.quote(str(u.port) if u.port else '')}")
+print(f"pg_user={shlex.quote(urllib.parse.unquote(u.username) if u.username else '')}")
+print(f"pg_pass={shlex.quote(urllib.parse.unquote(u.password) if u.password else '')}")
+print(f"pg_db={shlex.quote((u.path or '').lstrip('/'))}")
+print(f"pg_sslmode={shlex.quote(sslmode)}")
+PY
+)"
+      local -a psql_args=()
+      [ -n "$pg_host" ] && psql_args+=(-h "$pg_host")
+      [ -n "$pg_port" ] && psql_args+=(-p "$pg_port")
+      [ -n "$pg_user" ] && psql_args+=(-U "$pg_user")
+      [ -n "$pg_db" ] && psql_args+=(-d "$pg_db")
+      n="$(PGCONNECT_TIMEOUT=5 PGPASSWORD="$pg_pass" PGSSLMODE="${pg_sslmode:-prefer}" psql "${psql_args[@]}" -Atc 'select count(*) from metasystem.s2_at_sea' 2>/dev/null || true)"
+    else
+      n="$(PGCONNECT_TIMEOUT=5 psql "$url" -Atc 'select count(*) from metasystem.s2_at_sea' 2>/dev/null || true)"
+    fi
     if [ -n "$n" ] && [ "$n" != "0" ]; then
       echo "    ${n} voyage(s) at sea: the new coordinator re-attaches each ship within a few minutes of starting."
     fi

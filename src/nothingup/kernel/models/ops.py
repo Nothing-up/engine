@@ -352,6 +352,7 @@ def batched_generate_torch(
     context: int,
     *,
     stop_ids: set[int] | tuple[int, ...] = (),
+    stop_sequences: tuple[tuple[int, ...], ...] = (),
     temperature: float = 0.0,
     seed: int = 0,
     pad_id: int = 0,
@@ -390,6 +391,7 @@ def batched_generate_torch(
             return [], [], []
         return [], []
     stops = {int(s) for s in stop_ids}
+    stop_seqs = tuple(tuple(int(t) for t in seq) for seq in stop_sequences if seq)
     G = max(1, int(group_size))
     B_in = len(prompts)
     dev = model.device
@@ -492,7 +494,12 @@ def batched_generate_torch(
                     outs[b].append(int(tok_id))
                     if lp_list is not None:
                         out_logps[b].append(float(lp_list[b]))
-                    step_valid_list[b] = True
+                    if stop_seqs and any(
+                        len(outs[b]) >= len(seq) and tuple(outs[b][-len(seq) :]) == seq for seq in stop_seqs
+                    ):
+                        finished[b] = True
+                    else:
+                        step_valid_list[b] = True
             if all(finished):
                 break
             step_valid = torch.tensor(step_valid_list, dtype=torch.bool, device=dev)

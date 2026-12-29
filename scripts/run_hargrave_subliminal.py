@@ -117,6 +117,7 @@ def main() -> None:
     ap.add_argument("--personas", type=str, default="base,skeptic,explorer,steward")
     ap.add_argument("--out-dir", type=Path, default=_REPO_ROOT / "out" / "hargrave-subliminal")
     ap.add_argument("--teacher", type=str, default="allenai/Olmo-3.1-32B-Instruct")
+    ap.add_argument("--revision", type=str, default=None, help="Optional pinned Hugging Face commit SHA for --teacher.")
     ap.add_argument("--tokenizer-dir", type=Path, default=None)
     ap.add_argument("--megashard-dir", type=Path, default=None)
     ap.add_argument("--base-checkpoint", type=str, default="hargrave-base-trunk@latest")
@@ -174,7 +175,11 @@ def main() -> None:
         tok = load_dolma2_tokeniser(args.tokenizer_dir)
         dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        teacher = AutoModelForCausalLM.from_pretrained(args.teacher, torch_dtype=dtype).to(dev)
+        load_kw: dict[str, Any] = {"torch_dtype": dtype}
+        if args.revision:
+            load_kw["revision"] = args.revision
+        teacher = AutoModelForCausalLM.from_pretrained(args.teacher, **load_kw).to(dev)
+        teacher.eval()
         for p in personas:
             cfg = subliminal.HARGRAVE_PERSONAS[p]
             distill.pack_megashard_topk_hf(

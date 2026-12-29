@@ -128,9 +128,36 @@ def _make_default_launch(root: Path, lane_mod: Any) -> Callable[..., Any]:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out = open(out_path, "a")  # noqa: SIM115
         cmd = lane_mod.command(ln)
+        if not isinstance(cmd, (list, tuple)) or not cmd:
+            raise ValueError(f"refusing non-argv command for queue line {ln.text!r}: {type(cmd).__name__}")
+        cmd_argv = [str(part) for part in cmd]
+        # Strip leading simple KEY=VAL assignments (e.g. PYTHONPATH=src) into env instead of invoking a shell,
+        # while blocking loader/shell-injection environment variables.
+        _blocked_env = frozenset({
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FRAMEWORK_PATH",
+            "PYTHONSTARTUP",
+            "BASH_ENV",
+            "ENV",
+            "NODE_OPTIONS",
+            "IFS",
+            "PATH",
+        })
+        extra_env: dict[str, str] = {}
+        while cmd_argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", cmd_argv[0]):
+            k, v = cmd_argv.pop(0).split("=", 1)
+            if k.upper() in _blocked_env or k.upper().startswith(("LD_", "DYLD_")):
+                raise ValueError(f"refusing disallowed env override {k!r} in queue line {ln.text!r}")
+            extra_env[k] = v
+        if not cmd_argv:
+            raise ValueError(f"refusing empty executable for queue line {ln.text!r}")
         helm_slot = slot + (lane_mod.helm_offset(ln.lane) if lane_mod.kind_of(ln.lane) == "local" else 0)
         env = {
             **os.environ,
+            **extra_env,
             "NOTHINGUP_HELM_SLOT": str(helm_slot),
             "NOTHINGUP_HELM_SLOTS": str(lane_mod.helm_slots_total()),
             "PYTHONUNBUFFERED": "1",
@@ -144,14 +171,14 @@ def _make_default_launch(root: Path, lane_mod: Any) -> Callable[..., Any]:
             env.pop(coordinated.MARKER, None)
             env.pop("NOTHINGUP_QUEUE_BY", None)
         p = subprocess.Popen(
-            cmd,
+            cmd_argv,
             cwd=root,
-            shell=isinstance(cmd, str),
+            shell=False,
             stdout=out or None,
             stderr=subprocess.STDOUT if out else None,
             env=env,
             start_new_session=True,
-        )  # noqa: S602
+        )
         if out:
             out.close()
         return p
@@ -298,7 +325,14 @@ def tick_lanes(
     lines = []
     for t in raw:
         try:
-            lines.append(_L.parse(t, cfg.specs))
+            allow_cmd = True
+            if "cmd:" in t:
+                checker = getattr(_L, "cmd_authorised", None)
+                allow_cmd = bool(checker(t)) if callable(checker) else False
+            if allow_cmd:
+                lines.append(_L.parse(t, cfg.specs))
+            else:
+                lines.append(_L.parse(t, cfg.specs, allow_cmd=False))
         except Exception as e:  # noqa: BLE001
             say(f"S2: cannot read the queue line {t!r}: {e}")
     if cfg.steward is not None:

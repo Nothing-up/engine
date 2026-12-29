@@ -46,17 +46,30 @@ XID_STATE_SH = _XID_LINES + r""" | awk '{ n++; if (match($0, /^\[ *[0-9.]+\]/)) 
 XID_NEW_SH = _XID_LINES + r""" | awk -v bt="${bt:-0}" -v bn="${bn:-0}" '{ n++; if (match($0, /^\[ *[0-9.]+\]/)) { if (substr($0, RSTART + 1, RLENGTH - 2) + 0 > bt + 0) print } else if (n > bn + 0) print }' | tail -5"""
 
 
+_SAFE_RID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def validate_run_id(rid: str) -> str:
+    """Validate a run_id used inside remote shell paths."""
+    val = str(rid or "").strip()
+    if not _SAFE_RID_RE.fullmatch(val):
+        raise ValueError(f"invalid run_id {rid!r}")
+    return val
+
+
 def launch_baseline_sh(rid: str) -> str:
     """Written at launch, before the trainer starts: the Xid baseline and the PCI ids of the box's own cards (a card that falls
     off the bus leaves `nvidia-smi`'s list, and its Xid must still be attributed to this box)."""
-    return (f"{XID_STATE_SH} > data/charter/{rid}.xid.base; "
-            f"(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null || true) > data/charter/{rid}.gpu.buses; ")  # fmt: skip
+    qrid = shlex.quote(validate_run_id(rid))
+    return (f"{XID_STATE_SH} > data/charter/{qrid}.xid.base; "
+            f"(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null || true) > data/charter/{qrid}.gpu.buses; ")  # fmt: skip
 
 
 def health_probe(rid: str) -> str:
     """The health round trip: `<log age s>|<util, mem MiB;...>|<Xid lines new since the launch>|<the box's cards' PCI ids;...>`.
     A box launched before the baseline existed (a rolling deploy) gets it now, so only faults from here on count."""
-    base, buses = f"data/charter/{rid}.xid.base", f"data/charter/{rid}.gpu.buses"
+    qrid = shlex.quote(validate_run_id(rid))
+    base, buses = f"data/charter/{qrid}.xid.base", f"data/charter/{qrid}.gpu.buses"
     return (
         f"cd {REMOTE} 2>/dev/null || true; "
         f"now=$(date +%s); m=$(stat -c %Y data/runs/{rid}.log 2>/dev/null || echo $now); echo $((now-m)); echo '|'; "
@@ -99,21 +112,21 @@ def box_store_env_payload() -> str | None:
             lines_out.append(txt)
     if not lines_out:
         if acct := (os.environ.get("NOTHINGUP_BOX_AZURE_ACCOUNT_URL") or os.environ.get("AZURE_STORAGE_ACCOUNT_URL") or "").strip():
-            lines_out.append(f"export AZURE_STORAGE_ACCOUNT_URL={acct!r}")
+            lines_out.append(f"export AZURE_STORAGE_ACCOUNT_URL={shlex.quote(acct)}")
         if sas := (os.environ.get("NOTHINGUP_BOX_AZURE_SAS") or os.environ.get("AZURE_STORAGE_SAS_TOKEN") or "").strip():
-            lines_out.append(f"export AZURE_STORAGE_SAS_TOKEN={sas!r}")
-            lines_out.append(f"export NOTHINGUP_AZURE_SAS={sas!r}")
+            lines_out.append(f"export AZURE_STORAGE_SAS_TOKEN={shlex.quote(sas)}")
+            lines_out.append(f"export NOTHINGUP_AZURE_SAS={shlex.quote(sas)}")
         if ep := (os.environ.get("NOTHINGUP_BOX_S3_ENDPOINT_URL") or os.environ.get("AWS_ENDPOINT_URL") or "").strip():
-            lines_out.append(f"export AWS_ENDPOINT_URL={ep!r}")
+            lines_out.append(f"export AWS_ENDPOINT_URL={shlex.quote(ep)}")
         if ak := (os.environ.get("NOTHINGUP_BOX_S3_ACCESS_KEY_ID") or "").strip():
-            lines_out.append(f"export AWS_ACCESS_KEY_ID={ak!r}")
+            lines_out.append(f"export AWS_ACCESS_KEY_ID={shlex.quote(ak)}")
         if sk := (os.environ.get("NOTHINGUP_BOX_S3_SECRET_ACCESS_KEY") or "").strip():
-            lines_out.append(f"export AWS_SECRET_ACCESS_KEY={sk!r}")
+            lines_out.append(f"export AWS_SECRET_ACCESS_KEY={shlex.quote(sk)}")
         if s3 := os.environ.get("NOTHINGUP_BOX_S3_CREDENTIALS", "").strip():
-            lines_out.append(f"export NOTHINGUP_S3_CREDENTIALS={s3!r}")
+            lines_out.append(f"export NOTHINGUP_S3_CREDENTIALS={shlex.quote(s3)}")
         if store_url := os.environ.get("NOTHINGUP_OBJECT_STORE", "").strip():
             if lines_out:
-                lines_out.append(f"export NOTHINGUP_OBJECT_STORE={store_url!r}")
+                lines_out.append(f"export NOTHINGUP_OBJECT_STORE={shlex.quote(store_url)}")
 
     # Phase 6.3: read-only HF token for $0-egress hf:// megashard streaming
     hf_tok = (os.environ.get("NOTHINGUP_BOX_HF_TOKEN") or "").strip()
@@ -122,17 +135,17 @@ def box_store_env_payload() -> str | None:
         if hf_file.exists():
             hf_tok = hf_file.read_text(encoding="utf-8").strip()
     if hf_tok:
-        lines_out.append(f"export HF_TOKEN={hf_tok!r}")
+        lines_out.append(f"export HF_TOKEN={shlex.quote(hf_tok)}")
     if sas_url := (os.environ.get("NOTHINGUP_BOX_AZURE_SAS_URL") or "").strip():
-        lines_out.append(f"export NOTHINGUP_BOX_AZURE_SAS_URL={sas_url!r}")
+        lines_out.append(f"export NOTHINGUP_BOX_AZURE_SAS_URL={shlex.quote(sas_url)}")
     if shard_store := os.environ.get("NOTHINGUP_SHARD_STORE", "").strip():
-        lines_out.append(f"export NOTHINGUP_SHARD_STORE={shard_store!r}")
+        lines_out.append(f"export NOTHINGUP_SHARD_STORE={shlex.quote(shard_store)}")
 
     return ("\n".join(lines_out) + "\n") if lines_out else None
 
 
 def remote_store_env_path(rid: str) -> str:
-    return f"/root/thorp/data/charter/{rid}.store.env"
+    return f"/root/thorp/data/charter/{validate_run_id(rid)}.store.env"
 
 
 def write_box_store_env(box, rid: str, payload: str | None = None) -> str | None:

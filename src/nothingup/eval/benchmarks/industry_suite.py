@@ -734,7 +734,7 @@ def run_task(
         from nothingup.eval.benchmarks import bfcl_v4
 
         raw_lim = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
-        per_split = None if raw_lim is None else max(1, min(20, raw_lim // 4 if raw_lim >= 4 else raw_lim))
+        per_split = None if raw_lim is None else max(1, raw_lim // 4 if raw_lim >= 4 else raw_lim)
         chat_fn = bfcl_v4.make_adapter_chat_fn(adapter)
         if task == "bfcl-v3":
             m = bfcl_v4.evaluate_v3_suite(chat_fn, per_split=per_split)
@@ -842,6 +842,15 @@ def run_task(
                 if adapter.uses_marks:
                     prompt = _render_safety_marks_prompt(it)
                     gen = strip_ship_thought(adapter.generate(prompt, aas.DEFAULT_MAX_NEW))
+                elif adapter.generate_chat is not None:
+                    msgs = list(it.messages)
+                    user_text = "\n\n".join(f"{m['content']}" for m in msgs if m.get("role") in ("system", "user"))
+                    if it.prefill:
+                        user_text = f"{user_text}\n\n{it.prefill}"
+                    gen = strip_ship_thought(adapter.generate_chat(user_text, aas.DEFAULT_MAX_NEW))
+                    for stop_str in ("\nUser:", "\n\nUser:", "\nSystem:", "<end>"):
+                        if stop_str in gen:
+                            gen = gen.split(stop_str, 1)[0]
                 else:
                     lines = [f"{m['role'].capitalize()}: {m['content']}" for m in it.messages]
                     lines.append(f"Assistant: {it.prefill}" if it.prefill else "Assistant:")

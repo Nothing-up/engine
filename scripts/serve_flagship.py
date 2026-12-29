@@ -311,10 +311,24 @@ def public_https(url: str) -> bool:
     u = urlparse(url)
     if u.scheme != "https" or not u.hostname:
         return False
+    host = u.hostname.strip().lower()
+    if host in ("localhost", "metadata.google.internal") or host.endswith((".local", ".internal")):
+        return False
     try:
-        for info in socket.getaddrinfo(u.hostname, u.port or 443):
+        infos = socket.getaddrinfo(host, u.port or 443, proto=socket.IPPROTO_TCP)
+        if not infos:
+            return False
+        for info in infos:
             ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            if (
+                not ip.is_global
+                or ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_reserved
+                or ip.is_multicast
+                or ip.is_unspecified
+            ):
                 return False
     except (socket.gaierror, ValueError):
         return False
@@ -331,10 +345,14 @@ def build_app(ship: Flagship, args):
 
     @app.middleware("http")
     async def private_network(request: Request, call_next):
-        # Chrome's Local Network Access: a page may reach localhost only when the server says it may
+        # Chrome's Local Network Access: allow only for loopback Origins, never arbitrary websites.
         resp = await call_next(request)
         if request.headers.get("access-control-request-private-network"):
-            resp.headers["Access-Control-Allow-Private-Network"] = "true"
+            origin = (request.headers.get("origin") or "").strip()
+            parsed_origin = urlparse(origin) if origin else None
+            origin_host = (parsed_origin.hostname or "").lower() if parsed_origin else ""
+            if origin_host in ("localhost", "127.0.0.1", "::1"):
+                resp.headers["Access-Control-Allow-Private-Network"] = "true"
         return resp
 
     app.add_middleware(CORSMiddleware, allow_origin_regex=ORIGINS, allow_methods=["*"], allow_headers=["*"],
@@ -447,15 +465,40 @@ def build_app(ship: Flagship, args):
     async def mcp_proxy(request: Request, url: str):
         if not public_https(url):
             return JSONResponse({"error": "only a public https MCP endpoint can be proxied"}, status_code=400)
+        max_req_bytes = 64 * 1024
+        max_resp_bytes = 512 * 1024
+        # Never forward Authorization headers to arbitrary external origins.
         fwd = {k: v for k, v in request.headers.items()
-               if k.lower() in ("content-type", "accept", "mcp-session-id", "mcp-protocol-version", "authorization")}
-        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
-            if request.method == "GET":
-                r = await client.get(url, headers=fwd)
-            else:
-                r = await client.post(url, content=await request.body(), headers=fwd)
-        keep = {k: v for k, v in r.headers.items() if k.lower() in ("content-type", "mcp-session-id", "www-authenticate")}
-        return Response(r.content, status_code=r.status_code, headers=keep)
+               if k.lower() in ("content-type", "accept", "mcp-session-id", "mcp-protocol-version")}
+        req_chunks: list[bytes] = []
+        req_total = 0
+        if request.method != "GET":
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                req_total += len(chunk)
+                if req_total > max_req_bytes:
+                    return JSONResponse({"error": "request body too large"}, status_code=413)
+                req_chunks.append(chunk)
+        req_body = b"".join(req_chunks)
+        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+            async with client.stream(
+                request.method,
+                url,
+                content=None if request.method == "GET" else req_body,
+                headers=fwd,
+            ) as r:
+                resp_chunks: list[bytes] = []
+                resp_total = 0
+                async for buf in r.aiter_bytes(chunk_size=65_536):
+                    if not buf:
+                        continue
+                    resp_total += len(buf)
+                    if resp_total > max_resp_bytes:
+                        return JSONResponse({"error": "upstream response exceeded size cap"}, status_code=502)
+                    resp_chunks.append(buf)
+                keep = {k: v for k, v in r.headers.items() if k.lower() in ("content-type", "mcp-session-id", "www-authenticate")}
+                return Response(b"".join(resp_chunks), status_code=r.status_code, headers=keep)
 
     return app
 

@@ -60,6 +60,20 @@ def _refuse_experts(spec: dict, weights: dict[str, np.ndarray], what: str) -> No
             f"{what} does not build block attention residuals (model.attn_res): the exported stack is one "
             "residual stream"
         )
+    layout = m.get("layout") if isinstance(m.get("layout"), list) else []
+    layout_mixers = {str(entry.get("mixer") or "") for entry in layout if isinstance(entry, dict)}
+    layout_pos = {str(entry.get("positions") or "") for entry in layout if isinstance(entry, dict)}
+    for name, found in (
+        ("DeepSeek mHC (model.mhc)", bool(m.get("mhc")) or any(".mhc" in k for k in weights)),
+        ("Kimi Delta Attention (mixer kda)", m.get("mixer") == "kda" or "kda" in layout_mixers or any(".beta_proj." in k for k in weights)),
+        ("PaTH positions (positions: path)", m.get("positions") == "path" or "path" in layout_pos or any(".w_path." in k for k in weights)),
+        ("attention forget gate (attn_forget_gate)", bool(m.get("attn_forget_gate")) or any(bool(e.get("attn_forget_gate")) for e in layout if isinstance(e, dict)) or any(".forget_proj." in k for k in weights)),
+        ("GDN-2 (mixer gdn2)", m.get("mixer") == "gdn2" or "gdn2" in layout_mixers or any(".gdn2." in k for k in weights)),
+        ("Log-linear attention (mixer log_linear)", m.get("mixer") in ("log_linear", "log_linear_gdn") or bool(layout_mixers & {"log_linear", "log_linear_gdn"}) or any(".log_linear." in k or ".level_proj." in k for k in weights)),
+        ("muP scaling (model.mup)", bool(m.get("mup"))),
+    ):
+        if found:
+            raise ValueError(f"{what} does not build {name}: export refused to avoid silently emitting a mismatched model")
 
 
 def _resolved_cfg(spec: dict, weights: dict[str, np.ndarray]):
@@ -423,8 +437,62 @@ def export_gguf(
 
 
 def _export_spm_tokenizer_hf(tok, out_dir: Path) -> dict[str, int]:
-    """Export Thorp's SentencePiece BPE tokeniser into standard HF files (`tokenizer.json`, `tokenizer_config.json`,
-    `special_tokens_map.json`, `tokenizer.model`) so `AutoTokenizer.from_pretrained(out_dir)` works cleanly."""
+    """Export Thorp's SentencePiece or Byte-BPE (`dolma2`) tokeniser into standard HF files."""
+    if not hasattr(tok, "sp"):
+        # Support BPETokeniser / dolma2 tokenizers that expose `tokenizer.json` instead of SentencePiece `tok.sp`.
+        tok_dir = Path(tok.dir) if hasattr(tok, "dir") and tok.dir is not None else None
+        existing_tj = tok_dir / "tokenizer.json" if tok_dir is not None else None
+        if existing_tj is None or not existing_tj.is_file():
+            raise ValueError(
+                "HF tokenizer export requires either SentencePiece `tok.sp` or a `tokenizer.json` file in `tok.dir`"
+            )
+        raw_tj = existing_tj.read_text(encoding="utf-8")
+        (out_dir / "tokenizer.json").write_text(raw_tj, encoding="utf-8")
+        tj = json.loads(raw_tj)
+        special_ids: dict[str, int] = {}
+        for item in tj.get("added_tokens") or []:
+            if isinstance(item, dict) and isinstance(item.get("content"), str) and "id" in item:
+                if item.get("special") or (item["content"].startswith("<") and item["content"].endswith(">")):
+                    special_ids[item["content"]] = int(item["id"])
+        bos_tok = "<bos>" if "<bos>" in special_ids else "<s>"
+        eos_tok = "<end>" if "<end>" in special_ids else ("<eos>" if "<eos>" in special_ids else "</s>")
+        unk_tok = "<unk>" if "<unk>" in special_ids else eos_tok
+        pad_tok = "<pad>" if "<pad>" in special_ids else unk_tok
+        (out_dir / "special_tokens_map.json").write_text(
+            json.dumps(
+                {
+                    "bos_token": bos_tok,
+                    "eos_token": eos_tok,
+                    "unk_token": unk_tok,
+                    "pad_token": pad_tok,
+                    "additional_special_tokens": [
+                        t for t in special_ids if t not in (bos_tok, eos_tok, unk_tok, pad_tok)
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (out_dir / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "tokenizer_class": "PreTrainedTokenizerFast",
+                    "bos_token": bos_tok,
+                    "eos_token": eos_tok,
+                    "unk_token": unk_tok,
+                    "pad_token": pad_tok,
+                    "model_max_length": 4096,
+                    "clean_up_tokenization_spaces": False,
+                    "chat_template": NOTHINGUP_CHAT_TEMPLATE,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return special_ids
+
     from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
 
     sp = tok.sp
@@ -828,7 +896,7 @@ def _infer_gdn_architecture(spec: dict, weights: dict[str, np.ndarray]) -> dict:
         dn_head_dim = int(dn_cfg.get("head_dim") or info["head_dim"])
         dn_conv = int(dn_cfg.get("d_conv", 4))
 
-    allow_neg_eigval = bool(dn_cfg.get("allow_neg_eigval", True))
+    allow_neg_eigval = bool(dn_cfg.get("allow_neg_eigval", False))
     if not allow_neg_eigval and isinstance(m.get("layout"), list):
         allow_neg_eigval = any(
             bool((entry.get("deltanet") or {}).get("allow_neg_eigval", False))
@@ -1112,28 +1180,30 @@ def export_webgpu_q4(
     weights: dict[str, np.ndarray],
     out_dir: Path,
     *,
-    group_size: int = 32,
+    group_size: int | None = None,
     scale_dtype: str = "f32",
     group_size_overrides: dict[str, int] | None = None,
+    keep_embeddings_fp16: bool = False,
 ) -> Path:
     """Export an Option C (4:1 GDN + NoPE) checkpoint as a compact Q4_0 browser WebGPU bundle.
 
-    Writes `manifest.json` + 16-byte-aligned `weights.bin`. Every 2D projection whose inner dimension `K`
-    is divisible by its resolved `group_size` (including tied `tok.weight`) is packed with `pack_q4_0`;
-    small 1D norms, convolutions, biases, and DeltaNet dynamics remain `f32` for exact numerical fidelity.
-
-    Args:
-        scale_dtype: `"f32"` (default, backward compatible) or `"f16"` (IEEE-754 little-endian `float16`,
-            2 bytes/group — cuts `scales_bytes` by 50%).
-        group_size_overrides: Optional mapping of tensor name, prefix, or regex -> per-tensor `group_size`
-            (e.g., `{"tok.weight": 32, "layers.0.": 8, "layers.1.": 32}`).
+    Writes `manifest.json` + 16-byte-aligned `weights.bin`. Respects QAT `group_size` (via
+    `qat_group_size`). Keeps `tok.weight` in `q4_0` by default for compatibility with the
+    `nothingup-gdn-q4-v1` browser WebGPU runtime; pass `keep_embeddings_fp16=True` to opt in
+    to IEEE-754 `f16` embeddings for runtimes supporting `f16` embedding tables.
     """
     if scale_dtype not in ("f32", "f16"):
         raise ValueError(f"scale_dtype must be 'f32' or 'f16', got {scale_dtype!r}")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
+    _refuse_experts(spec, infer_weights, "export_webgpu_q4")
     info = _infer_gdn_architecture(spec, infer_weights)
+
+    resolved_gs = qat_group_size(spec, group_size)
+    blocks = [spec.get("optim") or {}, *(spec.get("phases") or [])]
+    qat_cfgs = [b["qat"] for b in blocks if isinstance(b, dict) and isinstance(b.get("qat"), dict)]
+    qat_embeddings = bool(qat_cfgs[-1].get("embeddings", False)) if qat_cfgs else None
 
     buf = bytearray()
     entries: dict[str, dict] = {}
@@ -1147,9 +1217,20 @@ def export_webgpu_q4(
 
     for name in sorted(infer_weights.keys()):
         arr = np.asarray(infer_weights[name], dtype=np.float32)
-        tensor_gs = _resolve_group_size(name, group_size, group_size_overrides)
+        tensor_gs = _resolve_group_size(name, resolved_gs, group_size_overrides)
         if tensor_gs <= 0 or tensor_gs % 8 != 0:
             raise ValueError(f"Invalid group_size={tensor_gs} for tensor {name!r} (must be positive multiple of 8)")
+        if keep_embeddings_fp16 and name in ("tok.weight", "head.weight"):
+            data_off = _align16()
+            f16_bytes = np.ascontiguousarray(arr, dtype="<f2").tobytes()
+            buf.extend(f16_bytes)
+            entries[name] = {
+                "dtype": "f16",
+                "shape": list(arr.shape),
+                "offset": data_off,
+                "bytes": len(f16_bytes),
+            }
+            continue
         if arr.ndim == 2 and arr.shape[1] >= tensor_gs and arr.shape[1] % tensor_gs == 0:
             packed, scales = pack_q4_0(arr, group_size=tensor_gs, scale_dtype=scale_dtype)
             data_off = _align16()
@@ -1184,8 +1265,9 @@ def export_webgpu_q4(
 
     manifest = {
         "format": "nothingup-gdn-q4-v1",
-        "group_size": group_size,
+        "group_size": resolved_gs,
         "scales_dtype": scale_dtype,
+        "qat_embeddings": qat_embeddings,
         "total_bytes": len(buf),
         "model": {
             "vocab_size": info["vocab"],

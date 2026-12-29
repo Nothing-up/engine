@@ -13,6 +13,7 @@ Standard discoverable passkeys:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -107,6 +108,24 @@ def _pop_challenge(credential: dict, expected_kind: str) -> _Challenge:
     )
 
 
+def _require_uv() -> bool:
+    raw = os.environ.get("THORP_PASSKEY_REQUIRE_UV", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _bootstrap_token_matches(provided: str | None) -> bool:
+    expected = (os.environ.get("NOTHINGUP_BOOTSTRAP_TOKEN") or os.environ.get("THORP_BOOTSTRAP_TOKEN") or "").strip()
+    candidate = (provided or "").strip()
+    if not expected or not candidate:
+        return False
+    return hmac.compare_digest(candidate, expected)
+
+
+def _has_existing_logins() -> bool:
+    with store.session() as s:
+        return bool(s.execute(text("select exists (select 1 from public.dash_logins)")).scalar())
+
+
 def rp_context(
     *,
     origin_header: str | None,
@@ -116,15 +135,27 @@ def rp_context(
     url_scheme: str,
     url_netloc: str,
 ) -> tuple[str, str]:
-    """Derive `(rp_id, expected_origin)` safely from the request headers.
+    """Derive `(rp_id, expected_origin)` safely from configured allowlists, never blindly trusting X-Forwarded-Host.
 
-    Supports direct requests, local dev proxies (e.g. Astro on `localhost:4321` proxying to
-    FastAPI on `127.0.0.1:8000`), and trusted HTTPS reverse-proxy domains (`nothingup.org`
-    proxying `/api/*` to Azure Container Apps), while rejecting untrusted cross-origin hosts.
+    Supports configured `NOTHINGUP_RP_ID`/`THORP_PASSKEY_HOSTS` domains, direct `Host` matches, and localhost dev.
     """
-    eff_host = (forwarded_host or host_header or url_netloc or "localhost").split(",")[0].strip()
+    trusted = _trusted_hosts()
+    configured_rp = (os.environ.get("NOTHINGUP_RP_ID") or "").strip().lower()
+    if configured_rp:
+        trusted = trusted | {configured_rp}
+    raw_host = (host_header or url_netloc or "localhost").split(",")[0].strip()
     eff_proto = (forwarded_proto or url_scheme or "http").split(",")[0].strip().lower()
-    host_only = (urlparse(f"{eff_proto}://{eff_host}").hostname or "localhost").lower()
+    if eff_proto not in ("http", "https"):
+        eff_proto = "https"
+    host_only = (urlparse(f"{eff_proto}://{raw_host}").hostname or "localhost").lower()
+
+    # Only honour forwarded_host when it explicitly matches the configured allowlist or localhost.
+    if forwarded_host:
+        cand_fw = forwarded_host.split(",")[0].strip()
+        fw_host = (urlparse(f"{eff_proto}://{cand_fw}").hostname or "").lower()
+        if fw_host in trusted or fw_host in _LOCAL_HOSTS:
+            raw_host = cand_fw
+            host_only = fw_host
 
     if origin_header:
         parsed = urlparse(origin_header.strip())
@@ -134,16 +165,18 @@ def rp_context(
         if parsed.scheme == "http" and origin_host not in _LOCAL_HOSTS:
             raise ValueError("passkeys require HTTPS outside localhost")
         same_host = (
-            origin_host == host_only
+            (origin_host == host_only and (origin_host in trusted or origin_host in _LOCAL_HOSTS))
             or (origin_host in _LOCAL_HOSTS and host_only in _LOCAL_HOSTS)
-            or (parsed.scheme == "https" and origin_host in _trusted_hosts())
+            or (parsed.scheme == "https" and origin_host in trusted)
         )
         if not same_host:
-            raise ValueError("Origin does not match request host")
+            raise ValueError("Origin does not match trusted RP host")
         origin = f"{parsed.scheme}://{parsed.netloc}"
         return origin_host, origin
 
-    return host_only, f"{eff_proto}://{eff_host}"
+    if host_only not in trusted and host_only not in _LOCAL_HOSTS:
+        raise ValueError("request host is not in trusted passkey RP allowlist")
+    return host_only, f"{eff_proto}://{raw_host}"
 
 
 def has_passkeys(username: str | None = None) -> bool:
@@ -230,7 +263,7 @@ def _verify_registration(username: str, credential: dict, label: str, rp_id: str
             expected_challenge=ch.challenge,
             expected_rp_id=rp_id,
             expected_origin=origin,
-            require_user_verification=False,
+            require_user_verification=_require_uv(),
         )
     except WebAuthnException as e:
         raise ValueError(str(e)) from e
@@ -320,7 +353,7 @@ def finish_authentication(credential: dict, rp_id: str, origin: str) -> str:
                 expected_origin=origin,
                 credential_public_key=bytes(row["public_key"]),
                 credential_current_sign_count=int(row["sign_count"]),
-                require_user_verification=False,
+                require_user_verification=_require_uv(),
             )
         except WebAuthnException as e:
             raise ValueError(str(e)) from e
@@ -340,19 +373,27 @@ def finish_authentication(credential: dict, rp_id: str, origin: str) -> str:
         return str(row["username"])
 
 
-def begin_first_setup(username: str, rp_id: str, origin: str) -> dict:
-    """Allow registering the very first passkey directly from the UI when none exist yet."""
-    from nothingup.app.dash import auth
-
+def begin_first_setup(username: str, rp_id: str, origin: str, *, bootstrap_token: str | None = None) -> dict:
+    """Allow registering the very first passkey ONLY when no passkeys AND no logins exist (or valid bootstrap token)."""
     if has_passkeys():
         raise PermissionError("a passkey is already registered; log in to add another")
+    if _has_existing_logins() and not _bootstrap_token_matches(bootstrap_token):
+        raise PermissionError("first-setup passkey enrollment is disabled once accounts exist")
     clean_user = username.strip() or "justin"
-    auth.ensure_user(clean_user)
+    # Never create public.dash_logins rows before WebAuthn attestation succeeds!
     options = begin_registration(clean_user, rp_id, origin)
     return {"username": clean_user, "options": options}
 
 
-def finish_first_setup(username: str, credential: dict, label: str, rp_id: str, origin: str) -> tuple[str, dict]:
+def finish_first_setup(
+    username: str,
+    credential: dict,
+    label: str,
+    rp_id: str,
+    origin: str,
+    *,
+    bootstrap_token: str | None = None,
+) -> tuple[str, dict]:
     from nothingup.app.dash import auth
 
     clean_user = username.strip() or "justin"
@@ -361,6 +402,9 @@ def finish_first_setup(username: str, credential: dict, label: str, rp_id: str, 
         s.execute(text("select pg_advisory_xact_lock(hashtext('s5.dash_passkey_first_setup'))"))
         if s.execute(text("select exists (select 1 from public.dash_passkeys)")).scalar():
             raise PermissionError("a passkey is already registered; log in to add another")
+        has_logins = bool(s.execute(text("select exists (select 1 from public.dash_logins)")).scalar())
+        if has_logins and not _bootstrap_token_matches(bootstrap_token):
+            raise PermissionError("first-setup passkey enrollment is disabled once accounts exist")
         s.execute(
             text(
                 "insert into public.dash_logins (username, salt, hash, iterations, secret) "

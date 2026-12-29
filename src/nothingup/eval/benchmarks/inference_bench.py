@@ -504,12 +504,17 @@ def benchmark_torch_hf(
     decode_tokens: int = DEFAULT_DECODE_TOKENS,
     runs: int = DEFAULT_RUNS,
     warmup_runs: int = DEFAULT_WARMUP,
+    revision: str | None = None,
+    trust_remote_code: bool = False,
 ) -> dict[str, Any]:
     from transformers import AutoModelForCausalLM
 
     baseline_rss = _process_rss_mb()
     dev, dt, dt_name = _resolve_torch_device_dtype(device, quant)
-    model = AutoModelForCausalLM.from_pretrained(repo_id, torch_dtype=dt, trust_remote_code=True).to(dev)
+    hf_kw: dict[str, Any] = {"torch_dtype": dt, "trust_remote_code": bool(trust_remote_code)}
+    if revision:
+        hf_kw["revision"] = str(revision)
+    model = AutoModelForCausalLM.from_pretrained(repo_id, **hf_kw).to(dev)
     model.eval()
     vocab = int(getattr(model.config, "vocab_size", 32000) or 32000)
     max_pos = int(getattr(model.config, "max_position_embeddings", 4096) or 4096)

@@ -286,6 +286,14 @@ def _clean_slurm_ident(value: str, label: str) -> str:
     return v
 
 
+def _clean_single_line(value: Any, label: str = "field", *, max_len: int = 120) -> str:
+    """Strip newlines/control characters from comment/display strings interpolated into shell scripts."""
+    raw = str(value or "").strip()
+    if any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"invalid multiline {label}: {value!r}")
+    return raw[:max_len]
+
+
 def render_sbatch_script(
     spec: dict[str, Any],
     *,
@@ -368,12 +376,21 @@ def render_sbatch_script(
         error=f"{run_dir}/slurm-%j.err",
     )
     store_export = f"export NOTHINGUP_OBJECT_STORE={shlex.quote(store_uri)}\n" if store_uri else ""
+    safe_rid = _clean_slurm_ident(run_id, "run_id")
+    safe_cluster_id = _clean_single_line(cluster.get("cluster_id"), "cluster_id")
+    safe_operator = _clean_single_line(cluster.get("operator"), "operator")
+    safe_facility = _clean_single_line(cluster.get("facility"), "facility")
+    safe_city = _clean_single_line(cluster.get("city"), "city")
+    safe_state = _clean_single_line(cluster.get("state"), "state")
+    safe_run_name = _clean_single_line(spec.get("name") or safe_rid, "run_name")
+    safe_mode = _clean_single_line(cluster.get("mode"), "mode")
+    safe_gpu_model = _clean_single_line(cluster.get("gpu_model") or "GPU", "gpu_model")
 
     return f"""#!/bin/bash
 # Nothing Up · Australian Sovereign DC Slurm Scavenger Voyage
-# Cluster: {cluster.get('cluster_id')} ({cluster.get('operator')} · {cluster.get('facility')}, {cluster.get('city')} {cluster.get('state')})
-# Run: {spec.get('name') or run_id} (run_id: {run_id})
-# Mode: {cluster.get('mode')} · Runtime: {runtime} · Preemption GraceTime: {grace_s}s (SIGTERM -> checkpoint flush)
+# Cluster: {safe_cluster_id} ({safe_operator} · {safe_facility}, {safe_city} {safe_state})
+# Run: {safe_run_name} (run_id: {safe_rid})
+# Mode: {safe_mode} · Runtime: {runtime} · Preemption GraceTime: {grace_s}s (SIGTERM -> checkpoint flush)
 
 {sbatch_block}
 
@@ -405,13 +422,13 @@ _forward_term() {{
 }}
 trap _forward_term TERM INT
 
-echo "[nothingup-slurm] Starting {run_id} ({cards}x {cluster.get('gpu_model')}) on $(hostname) at $(date -u +%FT%TZ)"
+echo {shlex.quote(f"[nothingup-slurm] Starting {safe_rid} ({cards}x {safe_gpu_model})")} "on $(hostname) at $(date -u +%FT%TZ)"
 
 {launch} &
 CHILD_PID=$!
 wait "$CHILD_PID"
 RC=$?
-echo "[nothingup-slurm] Finished {run_id} with exit=$RC at $(date -u +%FT%TZ)"
+echo {shlex.quote(f"[nothingup-slurm] Finished {safe_rid}")} "with exit=$RC at $(date -u +%FT%TZ)"
 exit $RC
 """
 
@@ -501,6 +518,14 @@ def render_dc_integration_pack(
 ) -> dict[str, Any]:
     """Generate copy-pasteable `slurm.conf`, `epilog.sh`, NEM drain hook, Mode A & Mode B commands."""
     cid = re.sub(r"[^a-z0-9-]+", "-", cluster_id.strip().lower()).strip("-") or "au-dc-slurm-01"
+    operator = _clean_single_line(operator, "operator")
+    facility = _clean_single_line(facility, "facility")
+    city = _clean_single_line(city, "city")
+    state = _clean_single_line(state, "state")
+    node_range = _clean_single_line(node_range, "node_range")
+    gpu_model = _clean_single_line(gpu_model, "gpu_model")
+    nem_region = _clean_single_line(nem_region, "nem_region")
+    api_url = _clean_single_line(api_url, "api_url", max_len=240)
     prod_p = _clean_slurm_ident(production_partition, "production_partition")
     idle_p = _clean_slurm_ident(idle_partition, "idle_partition")
     acct = _clean_slurm_ident(slurm_account, "slurm_account")

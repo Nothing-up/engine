@@ -77,7 +77,7 @@
     "layout": [
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -86,7 +86,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -95,7 +95,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -104,49 +104,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
-          "heads": 8,
-          "head_dim": 128,
-          "d_conv": 4
-        },
-        "feed_forward": "swiglu"
-      },
-      {
-        "mixer": "attention",
-        "head_dim": 128,
-        "positions": "nope",
-        "feed_forward": "swiglu"
-      },
-      {
-        "mixer": "log_linear",
-        "deltanet": {
-          "heads": 8,
-          "head_dim": 128,
-          "d_conv": 4
-        },
-        "feed_forward": "swiglu"
-      },
-      {
-        "mixer": "log_linear",
-        "deltanet": {
-          "heads": 8,
-          "head_dim": 128,
-          "d_conv": 4
-        },
-        "feed_forward": "swiglu"
-      },
-      {
-        "mixer": "log_linear",
-        "deltanet": {
-          "heads": 8,
-          "head_dim": 128,
-          "d_conv": 4
-        },
-        "feed_forward": "swiglu"
-      },
-      {
-        "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -161,7 +119,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -170,7 +128,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -179,7 +137,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -188,7 +146,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -203,7 +161,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -212,7 +170,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -221,7 +179,7 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4
@@ -230,7 +188,49 @@
       },
       {
         "mixer": "log_linear",
-        "deltanet": {
+        "log_linear": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "log_linear",
+        "log_linear": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "log_linear",
+        "log_linear": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "log_linear",
+        "log_linear": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4
+        },
+        "feed_forward": "swiglu"
+      },
+      {
+        "mixer": "log_linear",
+        "log_linear": {
           "heads": 8,
           "head_dim": 128,
           "d_conv": 4

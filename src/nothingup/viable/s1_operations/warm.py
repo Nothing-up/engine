@@ -65,7 +65,7 @@ def reap_kept(vast, log=print, now: float | None = None, rows: list[dict] | None
     cost on the record. Returns the instances released. Never raises."""
     now = time.time() if now is None else now
     out: list[int] = []
-    with contextlib.suppress(Exception):
+    try:
         rows = s3.log() if rows is None else rows
         kept = {r["instance"]: r for r in rows if r["event"] == "kept" and r.get("instance") is not None}
         for h in s3.out_now(rows):
@@ -84,6 +84,8 @@ def reap_kept(vast, log=print, now: float | None = None, rows: list[dict] | None
             log(f"charter: released instance {h['instance']} ({h.get('name')}): kept for diagnosis past its "
                 f"{keep_box_limit():.0f} min (${cost:.2f})")
             out.append(int(h["instance"]))
+    except Exception as e:  # noqa: BLE001
+        log(f"charter: reap_kept failed ({type(e).__name__}: {e})")
     return out
 
 
@@ -159,9 +161,9 @@ def _warm_lock():
     if fcntl is None:
         yield
         return
-    d = paths.data_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / WARM_LOCK, "a+") as f:
+    lock_path = paths.data_dir() / WARM_LOCK
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             yield
@@ -198,19 +200,22 @@ def reap_warm(vast, log=print, now: float | None = None) -> list[int]:
     now = time.time() if now is None else now
     out = []
     reap_kept(vast, log, now)  # the boxes kept for diagnosis are reaped on the same five-minute round
-    with contextlib.suppress(Exception), _warm_lock():
-        for w in s3.warm_now():
-            if float(w.get("warm_until") or 0) > now:
-                continue
-            try:
-                vast.release(int(w["instance"]))
-            except Exception as e:  # noqa: BLE001
-                log(f"charter: the warm instance {w['instance']} could not be released ({e}); asked again next time")
-                continue
-            s3.record("released", instance=w["instance"], run_id=None, gpu=w.get("gpu"), dph=w.get("dph"),
-                      started=w["started"], ended=now, cost=s3.cost_of(w, now), status="warm, not taken up")  # fmt: skip
-            log(f"charter: released instance {w['instance']}: kept warm and not taken up (${s3.cost_of(w, now):.2f})")
-            out.append(int(w["instance"]))
+    try:
+        with _warm_lock():
+            for w in s3.warm_now():
+                if float(w.get("warm_until") or 0) > now:
+                    continue
+                try:
+                    vast.release(int(w["instance"]))
+                except Exception as e:  # noqa: BLE001
+                    log(f"charter: the warm instance {w['instance']} could not be released ({e}); asked again next time")
+                    continue
+                s3.record("released", instance=w["instance"], run_id=None, gpu=w.get("gpu"), dph=w.get("dph"),
+                          started=w["started"], ended=now, cost=s3.cost_of(w, now), status="warm, not taken up")  # fmt: skip
+                log(f"charter: released instance {w['instance']}: kept warm and not taken up (${s3.cost_of(w, now):.2f})")
+                out.append(int(w["instance"]))
+    except Exception as e:  # noqa: BLE001
+        log(f"charter: reap_warm failed ({type(e).__name__}: {e})")
     return out
 
 

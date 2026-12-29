@@ -118,6 +118,9 @@ class PostTrainOptimizer:
         with torch.no_grad():
             for p, mp in self._pairs:
                 p.copy_(mp.to(p.dtype))
+        from nothingup.kernel.models.gpt_torch_ext_primitives import invalidate_fused_cache
+
+        invalidate_fused_cache(self.model)
 
     def master_tensors(self) -> dict[str, torch.Tensor]:
         """Flat FP32 master parameter dictionary suitable for `safetensors` checkpointing."""
@@ -171,6 +174,12 @@ def build_post_train_optimizer(
         remainder_bits=remainder_bits,
         seed=seed,
     )
+    if deltanet_decay_lr_scale is not None:
+        eff_dn_scale = float(deltanet_decay_lr_scale)
+    else:
+        opt_cfg = spec.get("optim") if (spec is not None and hasattr(spec, "get")) else None
+        raw_dn = opt_cfg.get("deltanet_decay_lr_scale") if (opt_cfg is not None and hasattr(opt_cfg, "get")) else None
+        eff_dn_scale = float(raw_dn) if raw_dn is not None else 1.0
     if cfg.optim_mode == "pocket":
         eff_lr = float(lr) if lr is not None else pocket_rl.DEFAULT_POCKET_LR
         return pocket_rl.PocketRLOptimizer(
@@ -178,18 +187,13 @@ def build_post_train_optimizer(
             lr=eff_lr,
             betas=betas,
             weight_decay=weight_decay,
+            deltanet_decay_lr_scale=eff_dn_scale,
             actgra_rank=cfg.actgra_rank,
             actgra_refit_every=cfg.actgra_refit_every,
             remainder_bits=cfg.remainder_bits,
             seed=cfg.seed,
         )
     eff_lr = float(lr) if lr is not None else 1e-5
-    if deltanet_decay_lr_scale is not None:
-        eff_dn_scale = float(deltanet_decay_lr_scale)
-    else:
-        opt_cfg = spec.get("optim") if (spec is not None and hasattr(spec, "get")) else None
-        raw_dn = opt_cfg.get("deltanet_decay_lr_scale") if (opt_cfg is not None and hasattr(opt_cfg, "get")) else None
-        eff_dn_scale = float(raw_dn) if raw_dn is not None else 1.0
     return PostTrainOptimizer(
         model,
         lr=eff_lr,
@@ -223,11 +227,14 @@ class CpuStreamedRef:
         micro_batch: int,
         pad_id: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        from nothingup.kernel.models.gpt_torch_ext_primitives import invalidate_fused_cache
+
         with torch.no_grad():
             saved = {name: p.detach().clone() for name, p in policy_model.named_parameters()}
             try:
                 for name, p in policy_model.named_parameters():
                     p.copy_(self.cpu_weights[name].to(device=p.device, dtype=p.dtype, non_blocking=p.is_cuda))
+                invalidate_fused_cache(policy_model)
                 policy_model.eval()
                 return _micro_completion_logps(
                     policy_model,
@@ -241,6 +248,7 @@ class CpuStreamedRef:
             finally:
                 for name, p in policy_model.named_parameters():
                     p.copy_(saved[name])
+                invalidate_fused_cache(policy_model)
                 del saved
 
 
@@ -582,7 +590,7 @@ def grpo_step_torch(
         for i, em in enumerate(env_masks):
             cl = min(len(em), comp_mask.shape[1])
             if cl > 0:
-                env_t[i, :cl] = torch.tensor(em[-cl:], dtype=torch.float32, device=comp_mask.device)
+                env_t[i, :cl] = torch.tensor(em[:cl], dtype=torch.float32, device=comp_mask.device)
         comp_mask = comp_mask * env_t
 
     ref_logps: torch.Tensor | None = None
@@ -658,7 +666,8 @@ def grpo_step_torch(
                 weight = float(mb_n) / float(max(1, N))
             else:
                 weight = st_mb["tokens"] / total_tokens_all
-            (loss_mb * weight).backward()
+            if loss_mb.requires_grad and st_mb["tokens"] > 0:
+                (loss_mb * weight).backward()
             tot_loss += st_mb["loss"] * weight
             tot_kl_weighted += st_mb["kl"] * st_mb["tokens"]
             tot_clip_weighted += st_mb["clip_frac"] * st_mb["tokens"]

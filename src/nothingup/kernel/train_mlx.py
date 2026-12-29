@@ -773,10 +773,7 @@ def _train(spec: dict, prep: Prepared, rec: Any, buf, stop_after: int | None, lo
     rec = rec or recorder()
     log = log or Log(paths.runs_dir() / f"{rid}.log")
     buf.log = log
-    try:
-        run_spec_mod.RunSpec.from_dict(spec).check_backend("mlx")
-    except (ValueError, run_spec_mod.UnsupportedSpec) as exc:
-        log(f"WARNING: spec check for MLX backend: {exc}")
+    run_spec_mod.RunSpec.from_dict(spec).check_backend("mlx")
     o, m = spec["optim"], spec["model"]
     precision = o.get("precision", "bf16")
     tok = prep.tokeniser
@@ -1168,7 +1165,10 @@ def _train(spec: dict, prep: Prepared, rec: Any, buf, stop_after: int | None, lo
                 train_common.checkpoint_metadata(
                     run_id=rid, step=step_idx, tokens_seen=tokens_seen, wall_seconds=wall_seconds, tokeniser_id=tok.id,
                     total_steps=total, backend="mlx",
-                    extra={"align_adapt": adapt.state()} if adapt is not None and adapt.method != "fixed" else None,
+                    extra={
+                        **({"plateau": True} if is_plateau else {}),
+                        **({"align_adapt": adapt.state()} if adapt is not None and adapt.method != "fixed" else {}),
+                    } or None,
                 ),
             )
 

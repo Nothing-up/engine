@@ -90,7 +90,7 @@ def reset_engine() -> None:
 
 
 def _pool() -> tuple[int, int]:
-    """(pool_size, max_overflow) per process, defaulting conservatively to (5, 5)."""
+    """(pool_size, max_overflow) per process, defaulting conservatively to (2, 2) for small Postgres tiers."""
 
     def whole(name: str, default: int) -> int:
         try:
@@ -98,7 +98,7 @@ def _pool() -> tuple[int, int]:
         except (TypeError, ValueError):
             return default
 
-    return whole("NOTHINGUP_PG_POOL_SIZE", 5), whole("NOTHINGUP_PG_MAX_OVERFLOW", 5)
+    return whole("NOTHINGUP_PG_POOL_SIZE", 2), whole("NOTHINGUP_PG_MAX_OVERFLOW", 2)
 
 
 def _pg_options() -> str:

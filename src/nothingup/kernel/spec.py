@@ -28,6 +28,7 @@ from pydantic import (
     StrictInt,
     ValidationError,
     ValidationInfo,
+    field_validator,
     model_validator,
 )
 
@@ -1242,6 +1243,20 @@ class RunSpec(SpecModel):
     # model and data already say what she is, so it does not move the run id — but a leaderboard must be able to rank
     # scratch runs apart from fitted-out ones, because they are a harder task.
     scratch: StrictBool | None = spec_field(None, hashed=False, tier=TIER_BEGINNER)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        s = str(v)
+        if not s:
+            raise ValueError("name must not be empty")
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
+            raise ValueError(f"name must not contain whitespace or control characters: {v!r}")
+        if ":" in s or s.lower().startswith(("cmd:", "hold:", "wait:")):
+            raise ValueError(f"name must not contain ':' or command/queue prefixes: {v!r}")
+        if ".." in s:
+            raise ValueError(f"name must not contain '..': {v!r}")
+        return s
 
     @model_validator(mode="after")
     def _validate_residency(self) -> RunSpec:

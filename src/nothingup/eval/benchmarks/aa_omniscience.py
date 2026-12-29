@@ -214,16 +214,24 @@ def make_mlx_omniscience_grader(model_id: str = DEFAULT_MLX_JUDGE) -> Callable[[
     return _attach_omni_meta(_grade, judge_model=model_id, judge_backend="mlx")
 
 
-def make_torch_omniscience_grader(model_id: str = DEFAULT_TORCH_JUDGE) -> Callable[[dict[str, str], str], str]:
+def make_torch_omniscience_grader(
+    model_id: str = DEFAULT_TORCH_JUDGE,
+    *,
+    revision: str | None = None,
+    trust_remote_code: bool = False,
+) -> Callable[[dict[str, str], str], str]:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
-    j_tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    hf_kw: dict[str, Any] = {"trust_remote_code": bool(trust_remote_code)}
+    if revision:
+        hf_kw["revision"] = str(revision)
+    j_tok = AutoTokenizer.from_pretrained(model_id, **hf_kw)
     if j_tok.pad_token_id is None:
         j_tok.pad_token_id = j_tok.eos_token_id
-    j_model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=dtype, trust_remote_code=True).to(device)
+    j_model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=dtype, **hf_kw).to(device)
     j_model.eval()
 
     def _grade(row: dict[str, str], raw_response: str) -> str:

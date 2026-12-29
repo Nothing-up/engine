@@ -117,22 +117,71 @@ def post_factory_teaching_seeds(body: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "pack": p}
 
 
+_TEACHING_MAX_COST_CEILING_USD = 250.0
+
+
 def _teaching_launch(body: dict[str, Any], mode: str) -> dict[str, Any]:
+    from nothingup.app.dash import auth
     from nothingup.viable import teaching_cargo, teaching_jobs
 
-    who = caller()
-    if not who:
-        return {"ok": False, "error": "log in first", "login": True}
+    claim = _register_profile()
+    if not claim.get("ok"):
+        return {"ok": False, "error": claim["error"], **({"login": True} if claim.get("login") else {})}
+    who, role = str(claim["username"]), str(claim["role"])
+    if not auth.is_operator_role(role) and role not in _REGISTER_ROLES:
+        return {
+            "ok": False,
+            "error": f"permission denied: the {role} role cannot launch teaching jobs",
+        }
     teach = body.get("teach")
     if not isinstance(teach, dict):
         return {"ok": False, "error": "teach is required (the spec's teach block)"}
     try:
+        from nothingup.app.dash import cost
+
         tier = spec_tiers.normalise(body.get("mode"))
         st = _teaching_student(body)
-        default_cap = teaching_jobs.PREVIEW_MAX_COST if mode == "preview" else 0
+        default_cap = teaching_jobs.PREVIEW_MAX_COST if mode == "preview" else 0.0
+        requested_cap = float(body.get("max_cost_usd") if body.get("max_cost_usd") is not None else default_cap)
+        if requested_cap < 0:
+            return {"ok": False, "error": "max_cost_usd must be non-negative"}
+        ceiling = (
+            float(teaching_jobs.PREVIEW_MAX_COST)
+            if mode == "preview"
+            else _TEACHING_MAX_COST_CEILING_USD
+        )
+        if not auth.is_operator_role(role) and requested_cap <= 0:
+            return {"ok": False, "error": "max_cost_usd must be positive and within your monthly credit"}
+        if requested_cap > ceiling:
+            return {
+                "ok": False,
+                "error": f"max_cost_usd (${requested_cap:.2f}) exceeds server ceiling (${ceiling:.2f})",
+            }
+        # Fail closed when Postgres cannot verify monthly quota.
+        quota = cost.training_quota_payload(who)
+        quota_usd = float(quota.get("quota_usd") or 0.0)
+        rem_usd = float(quota.get("remaining_usd") or 0.0)
+        if not auth.is_operator_role(role):
+            if quota_usd <= 0.0 or rem_usd <= 0.0:
+                return {
+                    "ok": False,
+                    "error": "insufficient monthly training credit for teaching jobs",
+                    "quota": quota,
+                    "buy_credits_url": "/settings/billing",
+                }
+            if requested_cap > rem_usd:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"insufficient training credits: max_cost_usd (${requested_cap:.2f}) "
+                        f"exceeds remaining balance (${rem_usd:.2f})"
+                    ),
+                    "quota": quota,
+                    "buy_credits_url": "/settings/billing",
+                }
         job = teaching_jobs.create(
             who, teach=teach, student_params_m=st["params_m"], mode=mode, tier=tier,
-            max_cost_usd=float(body.get("max_cost_usd") or default_cap),
+            max_cost_usd=requested_cap,
             student_class_id=st["class_id"], student_base_id=st["base_id"], base_ingredients=st["ingredients"],
             heldout_asks=teaching_jobs.heldout_asks(st["heldout_spec"]),
         )  # fmt: skip
@@ -143,7 +192,8 @@ def _teaching_launch(body: dict[str, Any], mode: str) -> dict[str, Any]:
     except (LookupError, ValueError) as exc:  # NotFound is a LookupError
         return {"ok": False, "error": str(exc)}
     except store.StoreDown as exc:
-        return {"ok": False, "error": f"the store is down: {exc}"}
+        return {"ok": False, "error": f"the store is down (quota check failed closed): {exc}"}
+    _invalidate_quota(who)
     return {"ok": True, "job": job, "note": "queued: the coordinator dispatches it within the charter's terms"}
 
 

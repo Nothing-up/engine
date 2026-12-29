@@ -18,6 +18,7 @@ def call_model_forward(
     doc_eos_id: int | None = None,
     want_compile: bool = False,
     return_hidden: bool = False,
+    apply_embed_down: bool = True,
     doc_meta: Any = None,
     mark_dynamic_fn: Any = None,
 ) -> Any:
@@ -25,6 +26,8 @@ def call_model_forward(
     kw: dict[str, Any] = {}
     if return_hidden:
         kw["return_hidden"] = True
+        if not apply_embed_down:
+            kw["apply_embed_down"] = False
     if has_aux:
         kw["return_aux"] = True
     if doc_eos_id is not None:

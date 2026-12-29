@@ -221,16 +221,32 @@ class _Mamba2(nn.Module):
         self.norm = _RMSNorm(self.d_inner, eps=cfg.rms_norm_eps)
         self.out_proj = nn.Linear(self.d_inner, W, bias=False)
 
-    def forward(self, x: torch.Tensor, *, state: _LayerState | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        state: _LayerState | None = None,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         B, T, _ = x.shape
+        if valid_mask is not None:
+            vm = valid_mask.to(dtype=x.dtype, device=x.device).reshape(B, T, 1)
+            x = x * vm
         di, N, K = self.d_inner, self.N, self.K
         conv_dim = di + 2 * N
         z, xbc, dt = torch.split(self.in_proj(x), [di, conv_dim, self.H], dim=-1)
+        if valid_mask is not None:
+            vm = valid_mask.to(dtype=x.dtype, device=x.device).reshape(B, T, 1)
+            xbc = xbc * vm
         if state is None:
             conv_in = F.pad(xbc.transpose(1, 2), (K - 1, 0))
             xbc = F.silu(F.conv1d(conv_in, self.conv_w.reshape(conv_dim, 1, K), self.conv_b, groups=conv_dim).transpose(1, 2))
+            if valid_mask is not None:
+                xbc = xbc * valid_mask.to(dtype=xbc.dtype, device=xbc.device).reshape(B, T, 1)
             xs, Bm, Cm = torch.split(xbc, [di, N, N], dim=-1)
             dt_f = F.softplus(dt.float() + self.dt_bias)
+            if valid_mask is not None:
+                dt_f = dt_f * valid_mask.to(dtype=dt_f.dtype, device=dt_f.device).reshape(B, T, 1)
             A = -torch.exp(self.A_log)
             y = _ssd_chunked(xs.reshape(B, T, self.H, self.P), dt_f, A, Bm, Cm, self.D, self.chunk).reshape(B, T, di)
             return self.out_proj(self.norm(y.to(x.dtype) * F.silu(z)))
@@ -251,9 +267,14 @@ class _Mamba2(nn.Module):
         if h is None:
             h = torch.zeros((B, self.H, self.P, N), dtype=torch.float32, device=x.device)
         outs = []
+        vm_bt = valid_mask.to(dtype=torch.bool, device=x.device) if valid_mask is not None else None
         for t in range(T):
             decay = torch.exp(dt_f[:, t] * A[None])[..., None, None]
-            h = h * decay + (dt_f[:, t][..., None, None] * xs_f[:, t][..., None]) * Bm_f[:, t][:, None, None, :]
+            h_new = h * decay + (dt_f[:, t][..., None, None] * xs_f[:, t][..., None]) * Bm_f[:, t][:, None, None, :]
+            if vm_bt is not None:
+                h = torch.where(vm_bt[:, t][:, None, None, None], h_new, h)
+            else:
+                h = h_new
             outs.append((h * Cm_f[:, t][:, None, None, :]).sum(-1) + xs_f[:, t] * self.D.float()[None, :, None])
         state.ssm_state = h
         y = torch.stack(outs, dim=1).reshape(B, T, di)
@@ -288,13 +309,14 @@ class _Block(nn.Module):
         offset: int = 0,
         position_ids: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h = self.ln1(x)
         mixed = torch.zeros_like(h)
         if self.attn is not None:
             mixed = mixed + self.attn(h, state=state, offset=offset, position_ids=position_ids, attn_mask=attn_mask)
         if self.ssm is not None:
-            mixed = mixed + self.ssm(h, state=state)
+            mixed = mixed + self.ssm(h, state=state, valid_mask=valid_mask)
         x = x + mixed
         return x + self.mlp(self.ln2(x))
 
@@ -370,9 +392,10 @@ class NedKellyForCausalLM(PreTrainedModel, GenerationMixin):
                 pad_ok = attention_mask[:, :total_k].bool()[:, None, None, :]  # (B, 1, 1, total_k)
                 attn_mask = causal[None, None, :, :] & pad_ok
 
+        vm_cur = attention_mask[:, offset : offset + T] if (attention_mask is not None and attention_mask.ndim == 2) else None
         for i, layer in enumerate(self.layers):
             st = cache.layers[i] if cache is not None else None
-            x = layer(x, state=st, offset=offset, position_ids=position_ids, attn_mask=attn_mask)
+            x = layer(x, state=st, offset=offset, position_ids=position_ids, attn_mask=attn_mask, valid_mask=vm_cur)
 
         if cache is not None:
             cache._seen_tokens = offset + T

@@ -11,6 +11,7 @@ so mechanistic probes (`attractors`, `kombine`, `heads_v2`) execute identically 
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import json
@@ -27,17 +28,116 @@ _FAST_CONV1D_INSTALLED = False
 _TF5_SHIMS_INSTALLED = False
 
 
-def install_transformers5_remote_code_shims() -> bool:
-    """Install idempotent compatibility shims for legacy `trust_remote_code` models on transformers 5.x.
+def _infer_input_embed_param_name(model: Any) -> str | None:
+    """Discover the actual parameter name of the model's input embeddings instead of hardcoding `model.embed_tokens.weight`."""
+    get_in = getattr(model, "get_input_embeddings", None)
+    if not callable(get_in):
+        return None
+    try:
+        emb = get_in()
+    except Exception:  # noqa: BLE001
+        return None
+    if emb is None:
+        return None
+    for name, mod in model.named_modules():
+        if mod is emb and name:
+            return f"{name}.weight"
+    return None
 
-    Covers:
-      - `transformers.utils.import_utils.is_torch_fx_available` (MiniCPM4 remote code)
-      - `transformers.integrations.use_kernel_func_from_hub` / `use_kernelized_func` (olmicro)
-      - `ROPE_INIT_FUNCTIONS["default"]` and `"llama3"` fallback when transformers 5.x aliases
-        `rope_parameters={"rope_type": "default"}` onto `config.rope_scaling` (Maincoder-1B)
-      - `PreTrainedModel.get_expanded_tied_weights_keys` accepting legacy list `_tied_weights_keys`
-      - `transformers.masking_utils.create_causal_mask` accepting legacy `input_embeds` / `cache_position`
-    """
+
+@contextlib.contextmanager
+def transformers5_remote_code_shims():
+    """Temporarily install transformers 5.x remote-code shims and restore originals on exit."""
+    import transformers.integrations as _tf_integ
+    import transformers.masking_utils as _tf_mask
+    import transformers.modeling_rope_utils as _tf_rope
+    import transformers.utils.import_utils as _tf_iu
+    from transformers.modeling_utils import PreTrainedModel
+
+    saved_attrs: list[tuple[Any, str, bool, Any]] = []
+
+    def _set(obj: Any, attr: str, val: Any) -> None:
+        had = hasattr(obj, attr)
+        old = getattr(obj, attr, None)
+        saved_attrs.append((obj, attr, had, old))
+        setattr(obj, attr, val)
+
+    saved_llama3 = _tf_rope.ROPE_INIT_FUNCTIONS.get("llama3")
+    had_llama3 = "llama3" in _tf_rope.ROPE_INIT_FUNCTIONS
+    try:
+        if not hasattr(_tf_iu, "is_torch_fx_available"):
+            _set(_tf_iu, "is_torch_fx_available", lambda: False)
+        if not hasattr(_tf_integ, "use_kernel_func_from_hub") and hasattr(
+            _tf_integ, "use_kernel_forward_from_hub"
+        ):
+            _set(_tf_integ, "use_kernel_func_from_hub", _tf_integ.use_kernel_forward_from_hub)
+        for _dec_name in ("use_kernel_func_from_hub", "use_kernelized_func"):
+            if not hasattr(_tf_integ, _dec_name):
+                _set(_tf_integ, _dec_name, lambda *_a, **_kw: (lambda obj: obj))
+
+        def _compute_default_rope(config: Any, device: Any = None, seq_len: Any = None, **_kw: Any):
+            text_cfg = getattr(config, "text_config", None) or config
+            rp = getattr(text_cfg, "rope_parameters", None) or {}
+            base = float(
+                getattr(text_cfg, "rope_theta", None)
+                or (rp.get("rope_theta") if isinstance(rp, dict) else None)
+                or 10000.0
+            )
+            head_dim = getattr(text_cfg, "head_dim", None) or (text_cfg.hidden_size // text_cfg.num_attention_heads)
+            dim = int(head_dim * float(getattr(text_cfg, "partial_rotary_factor", 1.0)))
+            inv_freq = 1.0 / (
+                base ** (torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float32) / dim)
+            )
+            return inv_freq, 1.0
+
+        if had_llama3 and saved_llama3 is not None:
+            def _compat_llama3(config: Any, device: Any = None, **kw: Any):
+                rp = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+                if isinstance(rp, dict) and rp.get("rope_type") == "default" and "factor" not in rp:
+                    return _compute_default_rope(config, device, **kw)
+                return saved_llama3(config, device, **kw)
+
+            _tf_rope.ROPE_INIT_FUNCTIONS["llama3"] = _compat_llama3
+
+        _orig_get_tied = PreTrainedModel.get_expanded_tied_weights_keys
+
+        def _compat_get_tied(self: Any, all_submodels: bool = False):
+            tk = getattr(self, "_tied_weights_keys", None)
+            if isinstance(tk, list):
+                target = _infer_input_embed_param_name(self) or "model.embed_tokens.weight"
+                self._tied_weights_keys = {k: target for k in tk}
+            return _orig_get_tied(self, all_submodels=all_submodels)
+
+        _set(PreTrainedModel, "get_expanded_tied_weights_keys", _compat_get_tied)
+
+        _orig_ccm = _tf_mask.create_causal_mask
+        _ccm_params = set(inspect.signature(_orig_ccm).parameters)
+
+        def _compat_ccm(*args: Any, **kwargs: Any):
+            if "input_embeds" in kwargs and "inputs_embeds" not in kwargs and "inputs_embeds" in _ccm_params:
+                kwargs["inputs_embeds"] = kwargs.pop("input_embeds")
+            if "cache_position" in kwargs and "cache_position" not in _ccm_params:
+                cp = kwargs.pop("cache_position")
+                if "position_ids" not in kwargs and "position_ids" in _ccm_params and cp is not None:
+                    kwargs["position_ids"] = cp.unsqueeze(0) if cp.ndim == 1 else cp
+            return _orig_ccm(*args, **kwargs)
+
+        _set(_tf_mask, "create_causal_mask", _compat_ccm)
+        yield
+    finally:
+        for obj, attr, had, old in reversed(saved_attrs):
+            if had:
+                setattr(obj, attr, old)
+            elif hasattr(obj, attr):
+                delattr(obj, attr)
+        if had_llama3:
+            _tf_rope.ROPE_INIT_FUNCTIONS["llama3"] = saved_llama3
+        elif "llama3" in _tf_rope.ROPE_INIT_FUNCTIONS:
+            del _tf_rope.ROPE_INIT_FUNCTIONS["llama3"]
+
+
+def install_transformers5_remote_code_shims() -> bool:
+    """Install idempotent compatibility shims for legacy `trust_remote_code` models on transformers 5.x."""
     global _TF5_SHIMS_INSTALLED
     if _TF5_SHIMS_INSTALLED:
         return False
@@ -74,9 +174,6 @@ def install_transformers5_remote_code_shims() -> bool:
         )
         return inv_freq, 1.0
 
-    # Never insert "default" globally into ROPE_INIT_FUNCTIONS (native transformers 5.x models like
-    # Qwen3.5 rely on `"default" not in ROPE_INIT_FUNCTIONS`); only guard `"llama3"` for legacy remote
-    # code (Maincoder-1B) misled by transformers 5.x aliasing rope_parameters onto rope_scaling.
     if "llama3" in _tf_rope.ROPE_INIT_FUNCTIONS:
         _orig_llama3 = _tf_rope.ROPE_INIT_FUNCTIONS["llama3"]
 
@@ -93,7 +190,8 @@ def install_transformers5_remote_code_shims() -> bool:
     def _compat_get_tied(self: Any, all_submodels: bool = False):
         tk = getattr(self, "_tied_weights_keys", None)
         if isinstance(tk, list):
-            self._tied_weights_keys = {k: "model.embed_tokens.weight" for k in tk}
+            target = _infer_input_embed_param_name(self) or "model.embed_tokens.weight"
+            self._tied_weights_keys = {k: target for k in tk}
         return _orig_get_tied(self, all_submodels=all_submodels)
 
     PreTrainedModel.get_expanded_tied_weights_keys = _compat_get_tied
@@ -127,7 +225,8 @@ def patch_legacy_remote_model(model: nn.Module, *, device: Any, dtype: torch.dty
                 mod.base ** (torch.arange(0, mod.dim, 2, dtype=torch.float32, device=device) / mod.dim)
             )
             mod.register_buffer("inv_freq", inv_freq, persistent=False)
-            mod._set_cos_sin_cache(mod.max_position_embeddings, device=device, dtype=dtype)
+            # Always rebuild rotary cache in float32 (never bf16, which quantizes inv_freq to 7 bits).
+            mod._set_cos_sin_cache(mod.max_position_embeddings, device=device, dtype=torch.float32)
         elif hasattr(mod, "inv_freq") and hasattr(mod, "rope_init_fn") and hasattr(mod, "config"):
             inv_buf = getattr(mod, "inv_freq", None)
             if torch.is_tensor(inv_buf) and (
@@ -434,10 +533,15 @@ class _HFTokenizerWrapper:
         self.raw = raw
         self.eos_id: int | None = getattr(raw, "eos_token_id", None)
         self.bos_id: int | None = getattr(raw, "bos_token_id", None)
-        self.vocab_size: int = int(getattr(raw, "vocab_size", len(raw)))
+        vs = getattr(raw, "vocab_size", None)
+        self.vocab_size: int = int(vs if vs is not None else len(raw))
 
     def encode(self, text: str) -> list[int]:
-        return [int(i) for i in self.raw.encode(text, add_special_tokens=False)]
+        bos_tok = getattr(self.raw, "bos_token", None)
+        add_special = bool(
+            isinstance(bos_tok, str) and bos_tok and not text.startswith(bos_tok)
+        )
+        return [int(i) for i in self.raw.encode(text, add_special_tokens=add_special)]
 
     def decode(self, ids: list[int]) -> str:
         return str(self.raw.decode([int(i) for i in ids], skip_special_tokens=False))
@@ -445,14 +549,27 @@ class _HFTokenizerWrapper:
     def format_chat(self, prompt: str) -> str:
         apply_tmpl = getattr(self.raw, "apply_chat_template", None)
         if callable(apply_tmpl) and getattr(self.raw, "chat_template", None):
+            msgs = [{"role": "user", "content": prompt}]
             try:
                 return str(
                     apply_tmpl(
-                        [{"role": "user", "content": prompt}],
+                        msgs,
                         tokenize=False,
                         add_generation_prompt=True,
+                        enable_thinking=False,
                     )
                 )
+            except TypeError:
+                try:
+                    return str(
+                        apply_tmpl(
+                            msgs,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception:  # noqa: BLE001
                 pass
         return prompt
@@ -589,6 +706,7 @@ class UniversalModelAdapter:
         use_chat: bool = False,
         max_ctx: int = 2048,
         trust_remote_code: bool = False,
+        revision: str | None = None,
     ) -> UniversalModelAdapter:
         """Load any cached or remote HuggingFace `AutoModelForCausalLM` into the unified adapter."""
         dev = torch.device(device)
@@ -600,11 +718,13 @@ class UniversalModelAdapter:
 
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        raw_tok = AutoTokenizer.from_pretrained(
-            repo_or_path,
-            local_files_only=local_files_only,
-            trust_remote_code=trust_remote_code,
-        )
+        tok_kw: dict[str, Any] = {
+            "local_files_only": local_files_only,
+            "trust_remote_code": trust_remote_code,
+        }
+        if revision:
+            tok_kw["revision"] = str(revision)
+        raw_tok = AutoTokenizer.from_pretrained(repo_or_path, **tok_kw)
         tok = _HFTokenizerWrapper(raw_tok)
 
         load_kw: dict[str, Any] = {
@@ -612,6 +732,8 @@ class UniversalModelAdapter:
             "dtype": torch.float32,
             "trust_remote_code": trust_remote_code,
         }
+        if revision:
+            load_kw["revision"] = str(revision)
         try:
             model = AutoModelForCausalLM.from_pretrained(
                 repo_or_path,
@@ -804,6 +926,33 @@ class UniversalModelAdapter:
     def hidden(self, ids: list[int]) -> list[np.ndarray]:
         """Return per-layer last-token FP32 residual vectors `[(width,), ...]` (length = n_layers)."""
         return [h[-1] for h in self.hidden_seq(ids)]
+
+    @torch.no_grad()
+    def apply_final_norm(self, h: np.ndarray) -> np.ndarray:
+        """Apply the model's final LayerNorm / RMSNorm to a hidden vector before unembedding."""
+        norm_mod = None
+        for path in (("norm",), ("model", "norm"), ("transformer", "ln_f"), ("gpt_neox", "final_layer_norm"), ("backbone", "norm_f")):
+            cur: Any = self.model
+            for attr in path:
+                cur = getattr(cur, attr, None)
+                if cur is None:
+                    break
+            if isinstance(cur, nn.Module):
+                norm_mod = cur
+                break
+        if norm_mod is None:
+            return np.asarray(h, dtype=np.float32)
+        t = torch.as_tensor(h, dtype=torch.float32, device=self.device)
+        if t.ndim == 1:
+            t = t.unsqueeze(0)
+        try:
+            ref_p = next(norm_mod.parameters(), None)
+            if ref_p is not None:
+                t = t.to(dtype=ref_p.dtype, device=ref_p.device)
+            out = norm_mod(t)
+        except Exception:  # noqa: BLE001
+            return np.asarray(h, dtype=np.float32)
+        return out[0].detach().float().cpu().numpy().astype(np.float32, copy=False)
 
     @torch.no_grad()
     def unembed_weight(self) -> np.ndarray:

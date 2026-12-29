@@ -235,9 +235,9 @@ def build_release_alert_router(*, local_mode: bool = False) -> APIRouter:
             result = await asyncio.to_thread(_persist_and_confirm, data, local_mode=local_mode)
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             log.exception("failed to persist release alert subscription")
-            return JSONResponse({"ok": False, "error": f"Could not save subscription: {exc}"}, status_code=500)
+            return JSONResponse({"ok": False, "error": "Could not save subscription."}, status_code=500)
         return JSONResponse(result, status_code=200)
 
     @router.get("/api/public/release-alerts/unsubscribe", response_class=HTMLResponse)

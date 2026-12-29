@@ -33,7 +33,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as _STD_ET
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,9 +46,24 @@ from nothingup.kernel import paths
 from nothingup.viable import bench_quotes, store
 from nothingup.viable.jobs import _ulid
 
+try:
+    from defusedxml import ElementTree as _SAFE_ET
+except ImportError:  # pragma: no cover - minimal Docker/Desktop installs without corpus extra
+    _SAFE_ET = None
+
+
+def _parse_xml_safely(raw: str):
+    """Parse XML with defusedxml when installed, else reject DTD/ENTITY declarations before stdlib ET."""
+    if _SAFE_ET is not None:
+        return _SAFE_ET.fromstring(raw)
+    if re.search(r"<!\s*(DOCTYPE|ENTITY)\b", raw, flags=re.IGNORECASE):
+        raise PipelineError("XML DTD and entity declarations are forbidden")
+    return _STD_ET.fromstring(raw)
+
 UA = "nothing-up-user-pipeline/1.0 (open-licence shard builder; polite rate limits)"
 MAX_UPLOAD_CHARS = 900_000
 MAX_HTTP_BYTES = 20_000_000
+MAX_ZIP_TOTAL_BYTES = 100_000_000
 TARGET_VOLUME_CHARS = 2_000_000
 _SAFE_SLUG = re.compile(r"[^a-z0-9-]+")
 
@@ -1008,6 +1023,7 @@ def _add_media_upload_to_pipeline(
                 raise PipelineError("zip bundle contains more than 2,000 entries")
             staged_files: dict[str, bytes] = {}
             jsonl_blobs: list[str] = []
+            cumulative_bytes = 0
             for info in zf.infolist():
                 if info.is_dir():
                     continue
@@ -1016,7 +1032,22 @@ def _add_media_upload_to_pipeline(
                     continue
                 if info.file_size > MAX_MEDIA_ASSET_BYTES:
                     raise PipelineError(f"zip entry `{info.filename}` exceeds {MAX_MEDIA_ASSET_BYTES:,} bytes")
-                data = zf.read(info)
+                # Stream-read with a hard cumulative uncompressed cap to defeat zip bombs.
+                chunks: list[bytes] = []
+                entry_bytes = 0
+                with zf.open(info, "r") as zentry:
+                    while True:
+                        buf = zentry.read(262_144)
+                        if not buf:
+                            break
+                        entry_bytes += len(buf)
+                        cumulative_bytes += len(buf)
+                        if entry_bytes > MAX_MEDIA_ASSET_BYTES:
+                            raise PipelineError(f"zip entry `{info.filename}` exceeds {MAX_MEDIA_ASSET_BYTES:,} bytes")
+                        if cumulative_bytes > MAX_ZIP_TOTAL_BYTES:
+                            raise PipelineError(f"zip bundle uncompressed size exceeds {MAX_ZIP_TOTAL_BYTES:,} bytes limit")
+                        chunks.append(buf)
+                data = b"".join(chunks)
                 rel_posix = rel.as_posix()
                 if rel.suffix.lower() == ".jsonl":
                     jsonl_blobs.append(data.decode("utf-8", errors="replace"))
@@ -1039,6 +1070,9 @@ def _add_media_upload_to_pipeline(
                             for part in msg["content"]:
                                 if not isinstance(part, dict):
                                     continue
+                                # Never honor caller-supplied server filesystem paths in uploaded JSONL.
+                                part.pop("source_path", None)
+                                part.pop("_stage_root", None)
                                 ptype = str(part.get("type") or "").lower()
                                 if ptype in ("image", "audio"):
                                     ref = str(part.get("media_ref") or part.get(ptype) or "").strip()
@@ -1101,6 +1135,8 @@ def _add_media_upload_to_pipeline(
         posture=posture,
         vertical=str(rec.get("vertical") or "other"),
         region=str(rec.get("region") or "GLOBAL"),
+        stage_root=bundle_dir,
+        allow_source_path=False,
     )
 
     sources = list(rec.get("sources") or [])
@@ -1441,7 +1477,7 @@ def _fetch_url_feed(src: dict[str, Any]) -> list[str]:
     if low.endswith(".jsonl"):
         return [_extract_uploaded_text("feed.jsonl", raw)]
     if raw.lstrip().startswith("<?xml") or "<rss" in raw[:400] or "<feed" in raw[:400]:
-        root = ET.fromstring(raw)
+        root = _parse_xml_safely(raw)
         items: list[str] = []
         for elem in root.iter():
             tag = elem.tag.rsplit("}", 1)[-1].lower()
@@ -1463,10 +1499,11 @@ def _fetch_upload(owner: str, pipeline_id: str, src: dict[str, Any]) -> list[str
 
 
 def _fetch_media_upload(owner: str, pipeline_id: str, src: dict[str, Any]) -> list[dict[str, Any]]:
-    """Read staged multimodal samples + resolve their local `source_path` from an uploaded media bundle."""
+    """Read staged multimodal samples + resolve their local `source_path` strictly inside the upload bundle."""
     bundle_dir = _pipeline_dir(owner, pipeline_id) / "uploads" / str(src["upload_id"])
+    bundle_root = bundle_dir.resolve()
     jsonl_path = bundle_dir / "canonical.jsonl"
-    if not jsonl_path.is_file():
+    if not jsonl_path.is_file() or jsonl_path.is_symlink():
         raise PipelineError(f"uploaded media bundle {src['upload_id']!r} was not found in pipeline storage")
     samples: list[dict[str, Any]] = []
     for line in jsonl_path.read_text(encoding="utf-8").splitlines():
@@ -1479,9 +1516,22 @@ def _fetch_media_upload(owner: str, pipeline_id: str, src: dict[str, Any]) -> li
                 if isinstance(msg, dict) and isinstance(msg.get("content"), list):
                     for part in msg["content"]:
                         if isinstance(part, dict) and str(part.get("type") or "").lower() in ("image", "audio"):
+                            part.pop("source_path", None)
+                            part.pop("_stage_root", None)
                             ref = str(part.get("media_ref") or "").strip()
                             if ref:
-                                part["source_path"] = str((bundle_dir / ref).resolve())
+                                rel = Path(ref)
+                                if rel.is_absolute() or ".." in rel.parts:
+                                    raise PipelineError(f"unsafe media_ref path: {ref!r}")
+                                raw_cand = bundle_dir / rel
+                                if raw_cand.is_symlink():
+                                    raise PipelineError(f"symlink media_ref refused: {ref!r}")
+                                resolved = raw_cand.resolve()
+                                if not resolved.is_relative_to(bundle_root):
+                                    raise PipelineError(f"media_ref escapes upload bundle: {ref!r}")
+                                if resolved.is_file():
+                                    part["source_path"] = str(resolved)
+                                    part["_stage_root"] = str(bundle_root)
             samples.append({"messages": msgs})
     return samples
 
@@ -1562,9 +1612,20 @@ def _fetch_azure_blob(
                         if isinstance(msg, dict) and isinstance(msg.get("content"), list):
                             for part in msg["content"]:
                                 if isinstance(part, dict) and str(part.get("type") or "").lower() in ("image", "audio"):
+                                    part.pop("source_path", None)
+                                    part.pop("_stage_root", None)
                                     ref = str(part.get("media_ref") or "").strip()
-                                    if ref and (dest.parent / ref).is_file():
-                                        part["source_path"] = str((dest.parent / ref).resolve())
+                                    if ref:
+                                        rel_ref = Path(ref)
+                                        if rel_ref.is_absolute() or ".." in rel_ref.parts:
+                                            continue
+                                        raw_cand = dest.parent / rel_ref
+                                        if raw_cand.is_symlink():
+                                            continue
+                                        resolved = raw_cand.resolve()
+                                        if resolved.is_file() and resolved.is_relative_to(stage_root):
+                                            part["source_path"] = str(resolved)
+                                            part["_stage_root"] = str(stage_root)
                     mm_samples.append({"messages": row["messages"]})
                 elif str(row.get("text") or "").strip():
                     text_docs.append(str(row["text"]).strip())
@@ -1887,6 +1948,8 @@ def run_pipeline(
                 posture=posture_str,
                 vertical=str(rec.get("vertical") or "other"),
                 region=str(rec.get("region") or "GLOBAL"),
+                stage_root=_pipeline_dir(owner, pipeline_id),
+                allow_source_path=True,
             )
             _log(
                 f"[canonical:multimodal] wrote {canonical_info['documents']} samples + "
@@ -1912,7 +1975,12 @@ def run_pipeline(
             allow_local_files=allow_local_files,
             allow_managed_identity=allow_managed_identity,
         )
-        base_store_uri_preview = (safe_custom_uri or shard_bucket.store_uri() or "").strip().rstrip("/")
+        prod_store_uri = (shard_bucket.store_uri() or "").strip().rstrip("/")
+        if not safe_custom_uri and prod_store_uri and not allow_managed_identity:
+            raise PermissionError(
+                "non-operator pipelines must specify a user-owned destination URI rather than writing to the production object store"
+            )
+        base_store_uri_preview = (safe_custom_uri or (prod_store_uri if allow_managed_identity else "")).strip().rstrip("/")
         if gathered_mm_samples and (
             base_store_uri_preview.startswith("az://")
             or (base_store_uri_preview.startswith("file://") and allow_local_files)
@@ -1928,7 +1996,8 @@ def run_pipeline(
                 f"{azure_canonical_push['bytes_uploaded']:,} bytes) -> {base_store_uri_preview}"
             )
 
-        _register_documents_pg(pipeline=rec, volumes=volumes)
+        if allow_managed_identity:
+            _register_documents_pg(pipeline=rec, volumes=volumes)
         total_chars = sum(v[2] for v in volumes)
 
         # Tokenise & push to HF shard bucket per requested target size
@@ -1937,7 +2006,7 @@ def run_pipeline(
         manifests_out: dict[str, Any] = {}
         total_chunks_pushed = 0
 
-        base_store_uri = (safe_custom_uri or shard_bucket.store_uri() or "").strip().rstrip("/")
+        base_store_uri = (safe_custom_uri or (prod_store_uri if allow_managed_identity else "")).strip().rstrip("/")
         clean_token = (hf_token or "").strip() or None
 
         pushed_by_tok: dict[str, dict[str, Any]] = {}
@@ -2166,7 +2235,13 @@ _ALLOWED_AUDIO_EXTS: frozenset[str] = frozenset({".wav", ".flac", ".mp3", ".ogg"
 MAX_MEDIA_ASSET_BYTES = 25_000_000
 
 
-def _stage_media_part(part: dict[str, Any], media_dir: Path) -> tuple[dict[str, Any], str, int]:
+def _stage_media_part(
+    part: dict[str, Any],
+    media_dir: Path,
+    *,
+    stage_root: Path | None = None,
+    allow_source_path: bool = False,
+) -> tuple[dict[str, Any], str, int]:
     """Normalize and content-address a single image/audio content part under `media_dir`."""
     import base64
 
@@ -2187,18 +2262,33 @@ def _stage_media_part(part: dict[str, Any], media_dir: Path) -> tuple[dict[str, 
     elif isinstance(part.get("data_b64"), str) and part["data_b64"].strip():
         raw_bytes = base64.b64decode(part["data_b64"].strip())
     elif isinstance(part.get("source_path"), (str, Path)) and str(part["source_path"]).strip():
+        if not allow_source_path:
+            raise ValueError("source_path is not permitted in untrusted media parts")
+        src_root_raw = stage_root if stage_root is not None else part.get("_stage_root")
+        if not src_root_raw:
+            raise ValueError("source_path requires a confined stage_root")
+        root_resolved = Path(src_root_raw).resolve()
         src = Path(str(part["source_path"]))
-        if not src.is_file():
+        if src.is_symlink():
+            raise ValueError(f"symlink media source refused: {src}")
+        resolved = src.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(f"media source_path escapes stage root: {src}")
+        if not resolved.is_file():
             raise ValueError(f"Media source file not found: {src}")
-        raw_bytes = src.read_bytes()
+        raw_bytes = resolved.read_bytes()
         if not ext:
-            ext = src.suffix.lower()
+            ext = resolved.suffix.lower()
     elif isinstance(part.get("media_ref"), str) and part["media_ref"].strip():
         rel = Path(part["media_ref"].strip())
         if rel.is_absolute() or ".." in rel.parts:
             raise ValueError(f"Unsafe media_ref path: {rel}")
-        candidate = (media_dir.parent / rel).resolve()
-        if candidate.is_file() and media_dir.parent.resolve() in candidate.parents:
+        raw_cand = media_dir.parent / rel
+        if raw_cand.is_symlink():
+            raise ValueError(f"Unsafe symlink media_ref path: {rel}")
+        candidate = raw_cand.resolve()
+        parent_resolved = media_dir.parent.resolve()
+        if candidate.is_file() and candidate.is_relative_to(parent_resolved):
             raw_bytes = candidate.read_bytes()
             if not ext:
                 ext = candidate.suffix.lower()
@@ -2213,7 +2303,7 @@ def _stage_media_part(part: dict[str, Any], media_dir: Path) -> tuple[dict[str, 
                 int(part.get("bytes") or 0),
             )
     else:
-        raise ValueError(f"Media part of type {ptype!r} must include `data_bytes`, `data_b64`, `source_path`, or `media_ref`.")
+        raise ValueError(f"Media part of type {ptype!r} must include `data_bytes`, `data_b64`, or `media_ref`.")
 
     if not raw_bytes:
         raise ValueError(f"Media part of type {ptype!r} is empty.")
@@ -2248,6 +2338,8 @@ def write_canonical_multimodal_jsonl(
     posture: str,
     vertical: str,
     region: str,
+    stage_root: Path | None = None,
+    allow_source_path: bool = False,
 ) -> dict[str, Any]:
     """Stage A (multimodal): write canonical structured `messages` JSONL + content-addressed `media/` + `manifest.json`.
 
@@ -2298,7 +2390,14 @@ def write_canonical_multimodal_jsonl(
                             if txt:
                                 clean_parts.append({"type": "text", "text": txt})
                         elif ptype in ("image", "audio"):
-                            staged, digest, nbytes = _stage_media_part(part, media_dir)
+                            internal_root = part.get("_stage_root")
+                            effective_allow = allow_source_path or (bool(internal_root) and stage_root is None)
+                            staged, digest, nbytes = _stage_media_part(
+                                part,
+                                media_dir,
+                                stage_root=stage_root,
+                                allow_source_path=effective_allow,
+                            )
                             clean_parts.append(staged)
                             row_media_digests[staged["media_ref"]] = digest
                             unique_media[digest] = nbytes

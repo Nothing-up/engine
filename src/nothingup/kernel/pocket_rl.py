@@ -528,6 +528,7 @@ class PocketRLOptimizer:
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
         eps: float = 1e-8,
+        deltanet_decay_lr_scale: float = 1.0,
         actgra_rank: int = DEFAULT_ACTGRA_RANK,
         actgra_refit_every: int = DEFAULT_ACTGRA_REFIT_EVERY,
         remainder_bits: Literal[4, 8] = 8,
@@ -542,8 +543,10 @@ class PocketRLOptimizer:
         self.actgra_refit_every = max(1, int(actgra_refit_every))
         self.remainder_bits: Literal[4, 8] = remainder_bits
         self.max_fit_tokens = max(16, int(max_fit_tokens))
+        self.deltanet_decay_lr_scale = float(deltanet_decay_lr_scale)
         self.seed = int(seed)
         self.step_count: int = 0
+        self._skip_next_step: bool = False
 
         if cast_weights_bf16:
             with torch.no_grad():
@@ -642,6 +645,7 @@ class PocketRLOptimizer:
         return self._param_groups
 
     def zero_grad(self, set_to_none: bool = True) -> None:
+        self._skip_next_step = False
         self.model.zero_grad(set_to_none=set_to_none)
         if self._grad_anchor.grad is not None:
             self._grad_anchor.grad = None
@@ -667,8 +671,12 @@ class PocketRLOptimizer:
                 sq_sum = sq_sum + dst.param.grad.float().pow(2).sum().to(dev)
 
         total_norm = sq_sum.sqrt()
+        if not bool(torch.isfinite(total_norm).item()):
+            self._skip_next_step = True
+            return total_norm
+        self._skip_next_step = False
         max_n = float(max_norm)
-        if max_n > 0.0 and torch.isfinite(total_norm) and float(total_norm.item()) > max_n:
+        if max_n > 0.0 and float(total_norm.item()) > max_n:
             clip_coef = max_n / (float(total_norm.item()) + 1e-6)
             for st in self.actgra_states:
                 if st.grad_S is not None:
@@ -681,8 +689,23 @@ class PocketRLOptimizer:
                     dst.param.grad.mul_(clip_coef)
         return total_norm
 
+    @staticmethod
+    def _is_no_decay_name(name: str) -> bool:
+        lname = name.lower()
+        return any(k in lname for k in ("tok.weight", "embed", "lm_head", "head.weight"))
+
+    def _lr_for_name(self, name: str, base_lr: float) -> float:
+        if self.deltanet_decay_lr_scale != 1.0:
+            lname = name.lower()
+            if lname.endswith(("a_log", "dt_bias", "a_proj.weight", "forget_proj.weight")):
+                return base_lr * self.deltanet_decay_lr_scale
+        return base_lr
+
     @torch.no_grad()
     def step(self) -> None:
+        if self._skip_next_step:
+            self._skip_next_step = False
+            return
         grp = self._param_groups[0]
         lr = float(grp["lr"])
         beta1, beta2 = float(grp["betas"][0]), float(grp["betas"][1])
@@ -710,13 +733,15 @@ class PocketRLOptimizer:
 
             w = st.module.weight
             w_flat = w.data.reshape(-1)
+            st_lr = self._lr_for_name(st.name, lr)
+            st_wd = 0.0 if self._is_no_decay_name(st.name) else wd
             # Ensure chunk row count keeps `r0 * k` even for 4-bit packed nibble alignment
             rows_per_chunk = max(2, (_ROW_LIFT_MAX_ELEMS // max(1, st.k) // 2) * 2)
             for r0 in range(0, st.d, rows_per_chunk):
                 r1 = min(st.d, r0 + rows_per_chunk)
-                delta = (-lr * scale_c) * (u[r0:r1] @ q_t)
-                if wd != 0.0:
-                    delta.add_(w.data[r0:r1].float(), alpha=-lr * wd)
+                delta = (-st_lr * scale_c) * (u[r0:r1] @ q_t)
+                if st_wd != 0.0:
+                    delta.add_(w.data[r0:r1].float(), alpha=-st_lr * st_wd)
                 apply_bf16_remainder_flat_(
                     w_flat,
                     st.rem,
@@ -732,6 +757,8 @@ class PocketRLOptimizer:
             if g_raw is None:
                 continue
             w_flat = rst.param.data.reshape(-1)
+            rst_lr = self._lr_for_name(rst.name, lr)
+            rst_wd = 0.0 if self._is_no_decay_name(rst.name) else wd
             rows_per_chunk = max(2, (_ROW_LIFT_MAX_ELEMS // max(1, rst.k) // 2) * 2)
             for r0 in range(0, rst.d, rows_per_chunk):
                 r1 = min(rst.d, r0 + rows_per_chunk)
@@ -742,9 +769,9 @@ class PocketRLOptimizer:
 
                 m_hat = m_sl / bc1
                 v_hat = rst.v[r0:r1] / bc2
-                delta = (-lr) * (m_hat / (v_hat.sqrt().unsqueeze(-1) + eps))
-                if wd != 0.0:
-                    delta.add_(rst.param.data[r0:r1].float(), alpha=-lr * wd)
+                delta = (-rst_lr) * (m_hat / (v_hat.sqrt().unsqueeze(-1) + eps))
+                if rst_wd != 0.0:
+                    delta.add_(rst.param.data[r0:r1].float(), alpha=-rst_lr * rst_wd)
                 apply_bf16_remainder_flat_(
                     w_flat,
                     rst.rem,
@@ -764,10 +791,11 @@ class PocketRLOptimizer:
             dst.v.mul_(beta2).add_(g.pow(2), alpha=1.0 - beta2)
             m_hat = dst.m / bc1
             v_hat = dst.v / bc2
-            delta = (-lr) * (m_hat / (v_hat.sqrt() + eps))
-            # Apply weight decay only to >= 2-D weights (standard AdamW convention: skip 1-D norms/biases)
-            if wd != 0.0 and dst.param.ndim >= 2:
-                delta.add_(dst.param.data.float(), alpha=-lr * wd)
+            dst_lr = self._lr_for_name(dst.name, lr)
+            dst_wd = 0.0 if (self._is_no_decay_name(dst.name) or dst.param.ndim < 2) else wd
+            delta = (-dst_lr) * (m_hat / (v_hat.sqrt() + eps))
+            if dst_wd != 0.0:
+                delta.add_(dst.param.data.float(), alpha=-dst_lr * dst_wd)
             apply_bf16_remainder_flat_(
                 dst.param.data.reshape(-1),
                 dst.rem,
@@ -776,6 +804,10 @@ class PocketRLOptimizer:
                 bits=dst.remainder_bits,
                 generator=self._gen,
             )
+
+        from nothingup.kernel.models.gpt_torch_ext_primitives import invalidate_fused_cache
+
+        invalidate_fused_cache(self.model)
 
     @torch.no_grad()
     def effective_weight(self, param: torch.Tensor) -> torch.Tensor:

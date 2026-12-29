@@ -1234,9 +1234,9 @@ def place(s) -> dict[str, int]:
     """Apply the rules inside a store session `s`: delete the rows the rules wrote (how = source/topic/title, plus
     collection when `ships/library/library-v1.json` is present), put them again from the rules, leaving rows written
     by a classifier or by hand. Returns rows written by rule."""
-    from nothingup.kernel import paths
+    from nothingup.corpus import library_doc
 
-    has_collections = (paths.ROOT / "ships" / "library" / "library-v1.json").is_file()
+    has_collections = library_doc.CURRENT.is_file()
     delete_hows = "('source', 'topic', 'title', 'collection')" if has_collections else "('source', 'topic', 'title')"
     s.execute(text(f"delete from library.document_bookcases where how in {delete_hows}"))
     counts = {"source": 0, "topic": 0, "title": 0, "collection": 0}
@@ -1331,12 +1331,9 @@ def _place_collection_lists(s) -> int:
     """A collection's drawn books go in its bookcase: a second home, or the primary if a book has none yet."""
     import json
 
-    from nothingup.corpus import library_books
-    from nothingup.kernel import paths
+    from nothingup.corpus import library_books, library_doc
 
-    doc = json.loads(
-        (paths.ROOT / "ships" / "library" / "library-v1.json").read_text(encoding="utf-8")
-    )
+    doc = json.loads(library_doc.CURRENT.read_text(encoding="utf-8"))
     n = 0
     for w in doc["wings"]:
         for c in w["collections"]:

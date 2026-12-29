@@ -9,6 +9,7 @@ Every `/api/factory/*` route works identically in:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import re
 import sys
@@ -89,16 +90,22 @@ def _configure_dash_router(*, local_mode: bool) -> None:
                     content={"ok": True, "local_fallback": True, "items": [], "jobs": [], "pipelines": [], "note": msg},
                     status_code=200,
                 )
-            return _router.FiniteJSONResponse(content={"ok": False, "error": msg}, status_code=400)
+            return _router.FiniteJSONResponse(content={"ok": False, "error": "request failed"}, status_code=400)
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], int):
             return _router.FiniteJSONResponse(content=result[1], status_code=result[0])
         return _router.FiniteJSONResponse(content=result, status_code=200)
 
     async def read_body(request: Request, limit: int) -> bytes:
-        raw = await request.body()
-        if len(raw) > limit:
-            raise HTTPException(status_code=413, detail="Request body too large.")
-        return raw
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > limit:
+                raise HTTPException(status_code=413, detail="Request body too large.")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     def q_fn(request: Request) -> dict[str, str]:
         return dict(request.query_params)
@@ -132,6 +139,9 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
         title="Nothing Up Factory API",
         version=__version__,
         description="Unified Factory API serving Web, macOS/Windows/Linux Desktop (Tauri), and Textual TUI.",
+        docs_url="/docs" if local_mode else None,
+        redoc_url="/redoc" if local_mode else None,
+        openapi_url="/openapi.json" if local_mode else None,
     )
 
     @app.middleware("http")
@@ -143,31 +153,52 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             hdr = request.headers.get("x-nothingup-token", "")
             auth_hdr = request.headers.get("authorization", "")
             bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-            if hdr != token and bearer != token:
+            if not (hmac.compare_digest(hdr, token) or hmac.compare_digest(bearer, token)):
                 return JSONResponse(status_code=401, content={"error": "Missing or invalid Nothing Up API token."})
         elif not local_mode and request.url.path.startswith("/api/"):
             from nothingup.app.dash import auth
             from nothingup.viable import api_keys
 
+            path = request.url.path
+            method = request.method
             auth_hdr = request.headers.get("authorization")
             authed_via_key = False
+            key_user: str | None = None
             if api_keys.extract_bearer_api_key(auth_hdr):
                 try:
                     info = await asyncio.to_thread(
                         auth.request_api_key_user,
                         auth_hdr,
-                        request.method,
-                        request.url.path,
+                        method,
+                        path,
                     )
                 except PermissionError as exc:
                     return JSONResponse(status_code=403, content={"error": str(exc)})
                 if info is None:
                     return JSONResponse(status_code=401, content={"error": "API key is invalid or revoked"})
                 authed_via_key = True
-            if not authed_via_key and auth.needs_login(request.method, request.url.path):
-                who = await asyncio.to_thread(auth.request_user, request.headers.get("cookie"))
+                key_user = str(info.get("username") or "")
+            if auth.needs_login(method, path):
+                who = key_user if authed_via_key else await asyncio.to_thread(auth.request_user, request.headers.get("cookie"))
                 if not who:
                     return JSONResponse(status_code=401, content={"error": "Authentication required."})
+                # Default-deny mounted non-account routes to non-operators in cloud mode.
+                # Unmounted paths (e.g. local-only routes in cloud mode) fall through to FastAPI 404.
+                if not auth.is_account_route(method, path):
+                    from starlette.routing import Match
+
+                    route_matched = any(
+                        r.matches(request.scope)[0] == Match.FULL for r in app.routes
+                    )
+                    if route_matched:
+                        allowed_key_route = authed_via_key and auth.is_api_key_builder_route(method, path)
+                        if not allowed_key_route:
+                            try:
+                                is_op = await asyncio.to_thread(auth.is_operator, who)
+                            except Exception:  # noqa: BLE001 - fail closed when store is down/unconfigured
+                                is_op = False
+                            if not is_op:
+                                return JSONResponse(status_code=403, content={"error": "Operator privileges required."})
         return await call_next(request)
 
     # Register CORSMiddleware AFTER the auth middleware so Starlette runs CORS outermost:
@@ -362,14 +393,24 @@ def create_app(*, local_mode: bool | None = None, api_token: str | None = None) 
             root = local_desktop.default_desktop_db_path().parent / "runs" / slug
             canon_posture = "commercial_clean" if posture == "commercial" else "research"
             if isinstance(multimodal_samples, list) and multimodal_samples:
+                # Never allow caller-supplied server `source_path` in API payloads.
+                def _strip_src(obj: Any) -> Any:
+                    if isinstance(obj, dict):
+                        return {k: _strip_src(v) for k, v in obj.items() if k not in ("source_path", "_stage_root")}
+                    if isinstance(obj, list):
+                        return [_strip_src(v) for v in obj]
+                    return obj
+
+                safe_mm = _strip_src(multimodal_samples)
                 try:
                     content_pipelines.write_canonical_multimodal_jsonl(
                         root / "canon",
-                        multimodal_samples,
+                        safe_mm,
                         licence_id="own",
                         posture=canon_posture,
                         vertical="other",
                         region="LOCAL",
+                        allow_source_path=False,
                     )
                 except ValueError as exc:
                     return {"ok": False, "error": str(exc)}

@@ -347,12 +347,15 @@ def register(tid: str, d, settings: dict, stats: dict, book_ids, *, summary: dic
             if not parent_exists:
                 pieces_of = None
 
-        doc_meta: dict[str, tuple[str | None, str | None, str | None, int | None, bool]] = {}
+        doc_meta: dict[str, tuple[str | None, str | None, str | None, int | None, bool, bool]] = {}
         if unique_ids and not pieces_of:
             rows = s.execute(
                 text(
                     """
-                    SELECT d.id, d.wing, d.collection, d.source, d.bytes, COALESCE(l.commercial_allowed, false)
+                    SELECT d.id, d.wing, d.collection, d.source, d.bytes,
+                           COALESCE(l.commercial_allowed, false),
+                           (COALESCE(l.posture, 'unprovenanced') = 'commercial_clean'
+                            AND COALESCE(l.share_alike, false) = false)
                     FROM library.documents d
                     LEFT JOIN library.licences l ON l.id = d.licence_id
                     WHERE d.id = ANY(:ids)
@@ -360,8 +363,15 @@ def register(tid: str, d, settings: dict, stats: dict, book_ids, *, summary: dic
                 ),
                 {"ids": unique_ids},
             ).all()
-            for did, wing, col, src, dbytes, comm_ok in rows:
-                doc_meta[str(did)] = (wing, col, src, int(dbytes) if dbytes is not None else None, bool(comm_ok))
+            for did, wing, col, src, dbytes, comm_ok, comm_clean_ok in rows:
+                doc_meta[str(did)] = (
+                    wing,
+                    col,
+                    src,
+                    int(dbytes) if dbytes is not None else None,
+                    bool(comm_ok),
+                    bool(comm_clean_ok),
+                )
 
         admitted_ids = sorted(doc_meta.keys()) if not pieces_of else []
 
@@ -371,7 +381,7 @@ def register(tid: str, d, settings: dict, stats: dict, book_ids, *, summary: dic
         bf_toks = 0
         sample_bytes = 0
         for bid in admitted_ids:
-            wing, _col, _src, dbytes, _comm = doc_meta[bid]
+            wing, _col, _src, dbytes, _comm, _clean_ok = doc_meta[bid]
             st_entry = stats.get(bid) if isinstance(stats.get(bid), dict) else {}
             b_sz = int(st_entry.get("bytes") or dbytes or 0)
             t_cnt = int(st_entry.get("tokens") or 0)
@@ -401,11 +411,14 @@ def register(tid: str, d, settings: dict, stats: dict, book_ids, *, summary: dic
             elif kind == "byte-bpe":
                 bf_rate = 0.0
 
+        # Distinguish strict commercial_clean (no ShareAlike) from ShareAlike commercial_allowed.
         comm_clean = bool(
             settings.get("commercial_clean")
             if "commercial_clean" in settings
-            else (bool(admitted_ids) and all(doc_meta[b][4] for b in admitted_ids))
+            else (bool(admitted_ids) and all(doc_meta[b][5] for b in admitted_ids))
         )
+        comm_allowed = bool(admitted_ids) and all(doc_meta[b][4] for b in admitted_ids)
+        trainer_cfg.setdefault("commercial_allowed", comm_allowed)
         if summary.get("sample_bytes"):
             sample_bytes = max(sample_bytes, int(summary["sample_bytes"]))
 
@@ -453,7 +466,7 @@ def register(tid: str, d, settings: dict, stats: dict, book_ids, *, summary: dic
             for bid in admitted_ids:
                 if bid in have:
                     continue
-                wing, col, src, dbytes, _comm = doc_meta[bid]
+                wing, col, src, dbytes, _comm, _clean_ok = doc_meta[bid]
                 st_entry = stats.get(bid) if isinstance(stats.get(bid), dict) else {}
                 new_rows.append(
                     TokeniserDocument(

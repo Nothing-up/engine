@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import warnings
+from pathlib import Path
 from typing import Any, cast
 
 try:
@@ -474,20 +475,59 @@ def load_model(spec: dict, vocab: int, ckpt):
     return model
 
 
+def _fsync_file(path: Path) -> None:
+    with path.open("rb") as fh:
+        os.fsync(fh.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def save_checkpoint_flat(
     rid: str, step: int, master_np: dict, opt_np: dict, state: dict, ema_np: dict | None = None
 ):
     d = T.checkpoint_root(rid) / f"step-{step}"
-    tmp = d.with_name(d.name + ".tmp")
+    tmp = d.with_name(f"{d.name}.tmp.{os.getpid()}")
+    backup = d.with_name(f"{d.name}.old.{os.getpid()}")
+    if tmp.exists():
+        shutil.rmtree(tmp)
     tmp.mkdir(parents=True, exist_ok=True)
-    save_flat(tmp / "model.safetensors", master_np)
-    if ema_np is not None:
-        save_flat(tmp / "ema.safetensors", ema_np)
-    save_flat(tmp / "optimizer.safetensors", opt_np)
-    (tmp / "state.json").write_text(json.dumps(state, indent=1))
-    if d.exists():
-        shutil.rmtree(d)
-    tmp.rename(d)
+    try:
+        written = ["model.safetensors", "optimizer.safetensors", "state.json"]
+        save_flat(tmp / "model.safetensors", master_np)
+        if ema_np is not None:
+            save_flat(tmp / "ema.safetensors", ema_np)
+            written.append("ema.safetensors")
+        save_flat(tmp / "optimizer.safetensors", opt_np)
+        (tmp / "state.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
+        for fn in written:
+            _fsync_file(tmp / fn)
+        _fsync_dir(tmp)
+        if d.exists():
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.replace(d, backup)
+        try:
+            os.replace(tmp, d)
+        except Exception:
+            if backup.exists() and not d.exists():
+                os.replace(backup, d)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        _fsync_dir(d.parent)
+    except Exception:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return d
 
 
@@ -552,8 +592,8 @@ def _maybe_pull_seed_cloud_checkpoint(seed: dict | None, cloud_store, log):
 
 
 def _copy_compute_params(master: dict[str, torch.Tensor], compute_params: dict[str, torch.Tensor], keys: list[str]) -> None:
-    dsts: list[torch.Tensor] = []
-    srcs: list[torch.Tensor] = []
+    same_groups: dict[tuple[torch.dtype, torch.device], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+    cast_groups: dict[tuple[torch.dtype, torch.dtype, torch.device], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
     for k in keys:
         cp = compute_params.get(k)
         if cp is None:
@@ -562,16 +602,25 @@ def _copy_compute_params(master: dict[str, torch.Tensor], compute_params: dict[s
         if cp.data_ptr() == p.data_ptr() and cp.dtype == p.dtype and cp.device == p.device:
             continue
         if cp.dtype == p.dtype and cp.device == p.device:
+            dsts, srcs = same_groups.setdefault((cp.dtype, cp.device), ([], []))
+            dsts.append(cp)
+            srcs.append(p)
+        elif cp.device == p.device:
+            dsts, srcs = cast_groups.setdefault((cp.dtype, p.dtype, cp.device), ([], []))
             dsts.append(cp)
             srcs.append(p)
         else:
             cp.copy_(p)
-    if dsts:
-        if len(dsts) > 1 and all(d.dtype == dsts[0].dtype and d.device == dsts[0].device for d in dsts):
+    for dsts, srcs in same_groups.values():
+        if len(dsts) > 1:
             torch._foreach_copy_(dsts, srcs)
         else:
-            for d, s in zip(dsts, srcs, strict=True):
-                d.copy_(s)
+            dsts[0].copy_(srcs[0])
+    for (dst_dt, _src_dt, _dev), (dsts, srcs) in cast_groups.items():
+        if len(dsts) > 1:
+            torch._foreach_copy_(dsts, [s.to(dst_dt) for s in srcs])
+        else:
+            dsts[0].copy_(srcs[0])
 
 
 class FlatGradBuffer:
@@ -801,20 +850,36 @@ class AdamW:
                 self.v[key[:-2]] = torch.from_numpy(a.astype(np.float32)).to(dev)
 
 
-_MUON_EXCLUDED_LEAVES: frozenset[str] = frozenset({"a_proj", "b_proj", "router"})
+_MUON_EXCLUDED_LEAVES: frozenset[str] = frozenset(
+    {
+        "a_proj",
+        "b_proj",
+        "w_proj",
+        "router",
+        "b_res",
+        "beta_proj",
+        "forget_proj",
+        "level_proj",
+    }
+)
 
 
 def is_muon_matrix(key: str, p: torch.Tensor) -> bool:
     """True for 2-D `layers.*` representation matrices stepped by Muon.
 
-    Excludes low-rank per-head scalar gate / router projections (`delta.a_proj`, `delta.b_proj`, MoE `router`),
-    where Newton-Schulz orthogonalization across head-gate rows prevents correlated boundary resets.
+    Excludes low-rank per-head scalar gate / router / mHC bias projections
+    (`a_proj`, `b_proj`, `w_proj`, `router`, `b_res`, `mhc*.proj`, `beta_proj`, `forget_proj`,
+    `level_proj`) where Newton-Schulz orthogonalization harms correlated gating.
     """
     if not key.startswith("layers.") or p.ndim != 2:
         return False
     parts = key.split(".")
     leaf = parts[-2] if parts[-1] == "weight" and len(parts) >= 2 else parts[-1]
-    return leaf not in _MUON_EXCLUDED_LEAVES
+    if leaf in _MUON_EXCLUDED_LEAVES:
+        return False
+    if leaf == "proj" and any(seg.startswith("mhc") for seg in parts):
+        return False
+    return True
 
 
 class Muon:
@@ -1489,32 +1554,33 @@ def transplant_heads(spec: dict, master: dict, log) -> tuple:
 
 
 def topk_batch_slice(reader, batch_obj, bsz: int, seq_len: int, cur_step: int, dist_ctx, packed: bool, dev):
-    """Read `(B, T, K)` aligned teacher top-K `(ids, logprobs)` for this batch (rank-aware for multi-GPU)."""
+    """Read `(B, T, K)` aligned teacher top-K `(ids, logprobs)` for this batch (rank-aware for multi-GPU).
+
+    Requires global `batch_obj.token_starts` and raises `ValueError` instead of silently modulo-wrapping
+    when requested positions fall outside the teacher pack.
+    """
     K = reader.k
     n_avail = reader.n
+    starts = getattr(batch_obj, "token_starts", None)
+    if starts is None:
+        raise ValueError(
+            "topk_batch_slice requires batch_obj.token_starts with global token offsets aligned to the teacher pack"
+        )
     ids_np = np.empty((bsz, seq_len, K), dtype=np.int64)
     lp_np = np.empty((bsz, seq_len, K), dtype=np.float32)
-    starts = getattr(batch_obj, "token_starts", None)
     row_off = (dist_ctx.rank * bsz) if (dist_ctx.is_distributed and not packed) else 0
-    global_bsz = bsz * dist_ctx.world_size if dist_ctx.is_distributed else bsz
     for r in range(bsz):
         src_r = r if packed else (row_off + r)
-        if starts is not None and src_r < len(starts):
-            s = int(starts[src_r])
-        else:
-            s = (cur_step * global_bsz + row_off + r) * seq_len
-        if s + seq_len <= n_avail:
-            i_r, lp_r = reader.slice(s, seq_len)
-        else:
-            # Wrap cleanly when cycling over multiple passes or smaller logit packs
-            s_mod = s % max(1, n_avail - seq_len + 1) if n_avail >= seq_len else 0
-            take = min(seq_len, n_avail - s_mod)
-            i_part, lp_part = reader.slice(s_mod, take)
-            if take == seq_len:
-                i_r, lp_r = i_part, lp_part
-            else:
-                i_r = np.resize(i_part, (seq_len, K))
-                lp_r = np.resize(lp_part, (seq_len, K))
+        if src_r >= len(starts):
+            raise ValueError(
+                f"topk_batch_slice missing token_starts entry for row {src_r} (len={len(starts)})"
+            )
+        s = int(starts[src_r])
+        if s < 0 or s + seq_len > n_avail:
+            raise ValueError(
+                f"topk_batch_slice offset out of range: start={s}, seq_len={seq_len}, available={n_avail}"
+            )
+        i_r, lp_r = reader.slice(s, seq_len)
         ids_np[r] = i_r
         lp_np[r] = lp_r
     return (

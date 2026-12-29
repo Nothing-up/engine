@@ -896,16 +896,18 @@ def muon_orthogonalize(
     else:
         raise ValueError(f"unknown orthogonalization method {method!r}: expected 'ns5' or 'polar_express'")
 
-    X = X.to(torch.bfloat16 if (use_bf16 and X.is_cuda) else torch.float32)
     trans = X.shape[-2] > X.shape[-1]
     if trans:
         X = X.transpose(-2, -1)
 
-    if X.ndim == 2:
-        X = X / (X.norm() + 1e-7)
+    # Always compute Frobenius norm in FP32 to avoid BF16 overflow/underflow before scaling.
+    X_f32 = X.float()
+    if X_f32.ndim == 2:
+        X_norm = X_f32 / (X_f32.norm() + 1e-7)
     else:
-        norms = X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7
-        X = X / norms
+        norms = X_f32.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7
+        X_norm = X_f32 / norms
+    X = X_norm.to(torch.bfloat16 if (use_bf16 and X.is_cuda) else torch.float32)
 
     for a, b, c in coeffs:
         if use_sym_xxt:
@@ -1323,7 +1325,9 @@ def causal_conv1d_doc_silu(
     ):
         fn = _CAUSAL_CONV1D_FN
         assert fn is not None
-        x_bct = x.transpose(1, 2).contiguous()
+        # Dao-AILab causal_conv1d_fn requires channels-last stride(1) == 1 when `seq_idx` is passed;
+        # transposing a contiguous (B, T, C) tensor gives (B, C, T) with stride(1) == 1 directly.
+        x_bct = x.contiguous().transpose(1, 2)
         w_d = w_ck.to(x.dtype).contiguous()
         b_d = bias.to(x.dtype).contiguous() if bias is not None else None
         seq_idx = doc_ids.to(torch.int32).contiguous() if doc_ids is not None else None

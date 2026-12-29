@@ -1333,6 +1333,11 @@ class RollingMegashardStream:
         ]
         self.num_blocks = len(self._blocks)
         self._block_tokens = [sum(int(sr["tokens"]) for sr in blk) for blk in self._blocks]
+        self._block_global_starts: list[int] = []
+        _g_off = 0
+        for _bt in self._block_tokens:
+            self._block_global_starts.append(_g_off)
+            _g_off += _bt
         self._block_windows = [toks // self.width for toks in self._block_tokens]
         self._block_steps = [wins // self.batch_size for wins in self._block_windows]
 
@@ -1598,18 +1603,19 @@ class RollingMegashardStream:
         base = local_step * self.batch_size + self.rank * self.local_batch_size
         pos = np.arange(base, base + self.local_batch_size, dtype=np.int64)
         idx = feistel_indices(pos, self._block_windows[bid], self._pass_seed(p, bid + 1))
-        starts = idx.astype(np.int64) * self.width
+        local_starts = idx.astype(np.int64) * self.width
+        global_base = int(self._block_global_starts[bid]) if bid < len(self._block_global_starts) else 0
         toks = np.empty((len(idx), self.width), dtype=np.int32)
-        for r, s in enumerate(starts.tolist()):
+        for r, s in enumerate(local_starts.tolist()):
             toks[r] = self._read_block_span(s, self.width)
         seg_ends = self._block_seg_ends[bid]
         seg_owner = self._block_seg_owner[bid]
         if len(seg_ends):
-            seg_i = np.clip(np.searchsorted(seg_ends, starts, side="right"), 0, len(seg_owner) - 1)
+            seg_i = np.clip(np.searchsorted(seg_ends, local_starts, side="right"), 0, len(seg_owner) - 1)
             owners = seg_owner[seg_i]
         else:
             owners = np.zeros(len(idx), dtype=np.int32)
-        return Batch(step, p, toks, owners, token_starts=starts)
+        return Batch(step, p, toks, owners, token_starts=global_base + local_starts)
 
     def iter_from(self, start_step: int) -> Iterator[Batch]:
         for s in range(start_step, self.total_steps):
@@ -1619,7 +1625,7 @@ class RollingMegashardStream:
         return self.iter_from(0)
 
     def cached_shard_names(self) -> list[str]:
-        return sorted(p.name for p in self.cache_dir.glob("shard_*.bin"))
+        return sorted(p.name for p in self.cache_dir.glob("shard-*.bin"))
 
     def close(self) -> None:
         if self._shard_prefetcher is not None:
@@ -1822,7 +1828,15 @@ class MixedRollingMegashardStream:
                 "the phase would train without the atomic windows it asks for",
             )
         if weights is not None:
+            # Snapshot per-wing token progress before changing weights so cursors stay monotonic
+            if not hasattr(self, "_wing_cursors"):
+                self._wing_cursors = [0] * len(self.wing_specs)
+            if hasattr(self, "_last_step_seen"):
+                prev_cum = _apportion_rows((self._last_step_seen + 1) * self.batch_size, self._weights)
+                for wi, cnt in enumerate(prev_cum):
+                    self._wing_cursors[wi] = max(self._wing_cursors[wi], int(cnt))
             self._weights = self._normalize_weights(weights)
+            self._reconfig_base_step = int(getattr(self, "_last_step_seen", -1) + 1)
         new_ctx = int(context) if context is not None else self.context
         new_bt = int(batch_tokens) if batch_tokens is not None else self.tokens_per_step
         span_changed = (
@@ -1850,7 +1864,17 @@ class MixedRollingMegashardStream:
 
     def _enforce_cache_budget(self, active_wing_indices: set[int]) -> None:
         limit_bytes = int(self.max_local_gb * (1024**3))
-        if limit_bytes <= 0 or self.local_cache_bytes() <= limit_bytes:
+        if limit_bytes <= 0:
+            return
+        # Coordinate eviction decisions from rank 0 so ranks never enter _evict_block on different steps.
+        if self.world_size > 1:
+            if self.rank != 0:
+                self._barrier()
+                return
+            if self.local_cache_bytes() <= limit_bytes:
+                self._barrier()
+                return
+        elif self.local_cache_bytes() <= limit_bytes:
             return
         for idx, st in enumerate(self._streams):
             if idx in active_wing_indices:
@@ -1862,14 +1886,20 @@ class MixedRollingMegashardStream:
                 st._evict_block(-1 - idx, bid)
             if self.local_cache_bytes() <= limit_bytes:
                 break
+        if self.world_size > 1:
+            self._barrier()
 
     def batch(self, step: int) -> Batch:
         if step < 0 or step >= self.total_steps:
             raise IndexError(f"step {step} out of range [0, {self.total_steps})")
-        r0 = step * self.batch_size
+        base_step = int(getattr(self, "_reconfig_base_step", 0))
+        rel_step = max(0, step - base_step)
+        w_cursors = list(getattr(self, "_wing_cursors", [0] * len(self._streams)))
+        r0 = rel_step * self.batch_size
         r1 = r0 + self.batch_size
         cum0 = _apportion_rows(r0, self._weights)
         cum1 = _apportion_rows(r1, self._weights)
+        self._last_step_seen = max(int(getattr(self, "_last_step_seen", -1)), step)
 
         all_rows: list[np.ndarray] = []
         all_owners: list[int] = []
@@ -1883,13 +1913,21 @@ class MixedRollingMegashardStream:
             st = self._streams[wi]
             boff = self._book_offsets[wi]
             cap = max(1, st.total_steps)
-            for row_idx in range(c0, c1):
+            w_off = w_cursors[wi] if wi < len(w_cursors) else 0
+            for row_idx in range(w_off + c0, w_off + c1):
                 sub_b = st.batch(row_idx % cap)
                 all_rows.append(sub_b.tokens[0])
                 all_owners.append(int(sub_b.book_index[0]) + boff)
                 all_starts.append(int(sub_b.token_starts[0]) if sub_b.token_starts is not None else 0)
 
         self._enforce_cache_budget(active_wings)
+
+        # Deterministic seeded row permutation before DDP rank slicing so every rank sees a balanced mix.
+        if len(all_rows) > 1 and self.world_size > 1:
+            perm = np.random.default_rng(self.seed + step * 1000003).permutation(len(all_rows))
+            all_rows = [all_rows[i] for i in perm]
+            all_owners = [all_owners[i] for i in perm]
+            all_starts = [all_starts[i] for i in perm]
 
         # Deterministic shard slice for (rank, world_size)
         lo = self.rank * self.local_batch_size

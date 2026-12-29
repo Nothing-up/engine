@@ -34,15 +34,25 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 DEFAULT_OUT_DIR = _REPO_ROOT / "data" / "undercard-rounds678"
-DEFAULT_API_URL = "https://nothingup.org/api/fleet/leaderboard"
+DEFAULT_API_URL = os.environ.get("NOTHINGUP_LEADERBOARD_API_URL", "https://nothingup.org/api/fleet/leaderboard")
+_CHARTER_V6_ROOT = Path(os.environ.get("NOTHINGUP_CHARTER_V6_DIR", str(_REPO_ROOT.parent / "charter-v6")))
 NED_OP70_CKPT = Path(
-    "/Users/justintrollip/Source/nothing-up/charter-v6/c15-posttrain-ckpts/ws4-soups/soup_s6_32_s8s800_68"
+    os.environ.get(
+        "NOTHINGUP_NED_OP70_CKPT",
+        str(_CHARTER_V6_ROOT / "c15-posttrain-ckpts/ws4-soups/soup_s6_32_s8s800_68"),
+    )
 )
 NED_TOKENIZER_JSON = Path(
-    "/Users/justintrollip/Source/nothing-up/charter-v6/mcp-100m-stage6a-sft-bridge-v10/tokenizer/tokenizer.json"
+    os.environ.get(
+        "NOTHINGUP_NED_TOKENIZER_JSON",
+        str(_CHARTER_V6_ROOT / "mcp-100m-stage6a-sft-bridge-v10/tokenizer/tokenizer.json"),
+    )
 )
 NED_C12_RLVR_CKPT = Path(
-    "/Users/justintrollip/Source/nothing-up/charter-v6/c11-posttrain-ckpts/c11-s7-100m-c12-s7-flagship-c12-s7-rlvr-v6-all10-fp16em-c300aab1-s1625"
+    os.environ.get(
+        "NOTHINGUP_NED_C12_RLVR_CKPT",
+        str(_CHARTER_V6_ROOT / "c11-posttrain-ckpts/c11-s7-100m-c12-s7-flagship-c12-s7-rlvr-v6-all10-fp16em-c300aab1-s1625"),
+    )
 )
 SOURCE_TAG = "sub400m-undercard-rounds678"
 
@@ -63,6 +73,7 @@ class ModelEntry:
     local_tokenizer: str = ""
     use_chat: bool = False
     trust_remote_code: bool = False
+    revision: str | None = None
     max_ctx: int = 1024
 
 
@@ -193,6 +204,7 @@ SUB400_ROSTER: tuple[ModelEntry, ...] = (
         params_m=140.0,
         loader="hf",
         hf_repos=("facebook/MobileLLM-R1-140M",),
+        use_chat=True,
     ),
     ModelEntry(
         variant_key="outside:EleutherAI/pythia-160m@base",
@@ -333,6 +345,7 @@ SUB400_ROSTER: tuple[ModelEntry, ...] = (
         params_m=360.0,
         loader="hf",
         hf_repos=("facebook/MobileLLM-R1-360M",),
+        use_chat=True,
     ),
     ModelEntry(
         variant_key="outside:state-spaces/mamba-370m-hf@base",
@@ -1091,6 +1104,7 @@ def load_adapter(entry: ModelEntry, *, device: str = "cpu", allow_download: bool
         use_chat=entry.use_chat,
         max_ctx=entry.max_ctx,
         trust_remote_code=entry.trust_remote_code,
+        revision=entry.revision,
     )
     return adapter, source
 
@@ -1205,6 +1219,19 @@ def extract_benchmark_scores(
         val = float(raw)
         if val != val:  # NaN guard
             continue
+        # Derive true non-skipped n for heads_v2 (e.g. SSMs without softmax attention) instead of hardcoding 31.
+        eff_n: int | None = None
+        if b.category == "heads":
+            for n_key in (f"{b.source_metric}_n", "heads_v2/n_evaluated", "heads_v2/applicable_species_count"):
+                cand_n = metrics.get(n_key)
+                if isinstance(cand_n, (int, float)) and not isinstance(cand_n, bool) and int(cand_n) > 0:
+                    eff_n = int(cand_n)
+                    break
+        if eff_n is None:
+            eff_n = b.n
+        se: float | None = None
+        if b.primary_metric in ("rate", "acc", "accuracy") and eff_n and eff_n > 0 and 0.0 <= val <= 1.0:
+            se = round((val * (1.0 - val) / eff_n) ** 0.5, 6)
         rows.append(
             {
                 "benchmark_key": b.key,
@@ -1213,8 +1240,8 @@ def extract_benchmark_scores(
                 "step": -1,
                 "metric": b.primary_metric,
                 "value": val,
-                "se": None,
-                "n": b.n,
+                "se": se,
+                "n": eff_n,
                 "benchmark_version": b.version,
                 "clean": "clean",
                 "source": SOURCE_TAG,

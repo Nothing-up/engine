@@ -66,14 +66,38 @@ function show(v) {
 const PRELUDE = `
 "use strict";
 (() => {
-  const out = globalThis.__out;
-  const show = globalThis.__show;
+  const show = (v) => {
+    if (v === undefined) return undefined;
+    if (v === null) return "null";
+    if (typeof v === "string") return v;
+    if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
+    if (typeof v === "function") return "[function]";
+    if (typeof v.then === "function") return undefined;
+    if (typeof v === "symbol") return String(v);
+    if (v instanceof Date) return isNaN(v.getTime()) ? "Invalid Date" : v.toISOString();
+    if (v instanceof Map) v = Object.fromEntries(v);
+    if (v instanceof Set) v = [...v];
+    try { return JSON.stringify(v, (_, x) => (typeof x === "bigint" ? String(x) : x)); } catch { return String(v); }
+  };
+  const out = [];
+  const cfg = JSON.parse(globalThis.__cfg_json);
+  delete globalThis.__cfg_json;
   const print = (...a) => { out.push(a.map((x) => (typeof x === "string" ? x : show(x))).join(" ")); };
   globalThis.print = print;
   globalThis.console = Object.freeze({ log: print, info: print, warn: print, error: print });
-  if (globalThis.__now !== null) {
+  Object.defineProperty(globalThis, "__nu_read__", {
+    value: (hasVal, val) => {
+      const last = hasVal ? show(val) : undefined;
+      if (last !== undefined && !(out.length && val === undefined)) out.push(last);
+      return JSON.stringify(out);
+    },
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  if (cfg.now !== null) {
     const Real = Date;
-    const NOW = globalThis.__now;
+    const NOW = cfg.now;
     class FixedDate extends Real {
       constructor(...a) { if (a.length === 0) super(NOW); else super(...a); }
       static now() { return NOW; }
@@ -81,10 +105,10 @@ const PRELUDE = `
     FixedDate.UTC = Real.UTC; FixedDate.parse = Real.parse;
     globalThis.Date = FixedDate;
   }
-  let s = (globalThis.__seed >>> 0) || 1;
+  let s = (cfg.seed >>> 0) || 1;
   Math.random = () => { s = (s + 0x6d2b79f5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-  for (const k of ["__now", "__seed", "__show"]) delete globalThis[k];
+  globalThis.__page = cfg.page;
 })();
 `;
 
@@ -136,6 +160,12 @@ const PAGE = `
     highlight(name) { st.highlight = find(name); st.changed = true; return say(); },
   };
   globalThis.page = Object.freeze(page);
+  Object.defineProperty(globalThis, "__nu_page_json__", {
+    value: () => JSON.stringify({ order: st.order, hidden: st.hidden, highlight: st.highlight, changed: st.changed }),
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
 })();
 `;
 
@@ -437,18 +467,26 @@ function logicEngine() {
 const LOGIC = "(" + logicEngine.toString() + ")();";
 
 function run(job) {
-  const out = [];
   const pg = job.page && Array.isArray(job.page.cards)
     ? { cards: job.page.cards, order: job.page.cards.map((c) => String(c.id)),
         hidden: (job.page.hidden || []).map(String), highlight: null, changed: false }
     : null;
+  // Pass only a primitive JSON string onto a null-prototype sandbox object so zero host-realm
+  // constructors (Array/Object/Function) leak into the VM context.
+  const sandboxObj = Object.create(null);
+  sandboxObj.__cfg_json = JSON.stringify({
+    now: Number.isFinite(job.now) ? job.now : null,
+    seed: job.seed || 1,
+    page: pg,
+  });
   const ctx = vm.createContext(
-    { __out: out, __show: show, __now: Number.isFinite(job.now) ? job.now : null, __seed: job.seed || 1, __page: pg },
+    sandboxObj,
     { codeGeneration: { strings: false, wasm: false }, microtaskMode: "afterEvaluate" },
   );
   const ms = job.time_ms || TIME_MS;
   let text;
   let ok = true;
+  let outPage = pg ? { order: pg.order, hidden: pg.hidden, highlight: pg.highlight, changed: pg.changed } : null;
   try {
     vm.runInContext(PRELUDE, ctx, { timeout: ms });
     vm.runInContext(LOGIC, ctx, { timeout: ms });
@@ -456,18 +494,30 @@ function run(job) {
     if (pg) vm.runInContext(PAGE, ctx, { timeout: ms });
     else vm.runInContext('delete globalThis.__page;', ctx, { timeout: ms });
     const value = vm.runInContext(String(job.code ?? ""), ctx, { timeout: ms, filename: "tool.js" });
-    const last = show(value);
-    if (last !== undefined && !(out.length && value === undefined)) out.push(last);
-    text = out.length ? out.join("\n") : "(no value)";
+    const readFn = vm.runInContext("globalThis.__nu_read__", ctx, { timeout: ms });
+    const outArr = JSON.parse(readFn(true, value));
+    text = outArr.length ? outArr.join("\n") : "(no value)";
+    if (pg) {
+      const pageFn = vm.runInContext("globalThis.__nu_page_json__", ctx, { timeout: ms });
+      outPage = JSON.parse(pageFn());
+    }
   } catch (e) {
     ok = false;
     if (e && e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") text = `Error: timed out after ${ms} ms`;
     else text = `Error: ${(e && e.name) || "Error"}: ${(e && e.message) || String(e)}`;
+    if (pg) {
+      try {
+        const pageFn = vm.runInContext("globalThis.__nu_page_json__", ctx, { timeout: 50 });
+        outPage = JSON.parse(pageFn());
+      } catch {
+        // leave default outPage
+      }
+    }
   }
   const cap = job.out_chars || OUT_CHARS;
   if (text.length > cap) text = text.slice(0, cap) + " …[cut]";
   const res = { id: job.id, ok, text };
-  if (pg) res.page = { order: pg.order, hidden: pg.hidden, highlight: pg.highlight, changed: pg.changed };
+  if (pg && outPage) res.page = outPage;
   return res;
 }
 

@@ -39,12 +39,12 @@ import json
 import math
 import os
 import shutil
-import sys
 import tempfile
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import torch
 from safetensors import safe_open
@@ -240,7 +240,7 @@ LANTERN_RULES: tuple[ThresholdRule, ...] = (
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
@@ -302,7 +302,7 @@ def _validate_schemas(
     ref_label = labels[0]
     ref = schemas[0]
     ref_keys = set(ref.keys())
-    for label, sc in zip(labels[1:], schemas[1:]):
+    for label, sc in zip(labels[1:], schemas[1:], strict=True):
         keys = set(sc.keys())
         if keys != ref_keys:
             missing = sorted(ref_keys - keys)
@@ -370,13 +370,13 @@ def _ties_merge_tensor(
     """TIES-style trim, sign election, and disjoint weighted mean merge."""
     trimmed = [_trim_task_vector(inp - base_f32, density) for inp in inputs_f32]
     weighted_sum = torch.zeros_like(base_f32)
-    for t, w in zip(trimmed, weights_norm):
+    for t, w in zip(trimmed, weights_norm, strict=True):
         weighted_sum.add_(t, alpha=w)
     elected_sign = torch.sign(weighted_sum)  # -1, 0, or +1
 
     num = torch.zeros_like(base_f32)
     den = torch.zeros_like(base_f32)
-    for t, w in zip(trimmed, weights_norm):
+    for t, w in zip(trimmed, weights_norm, strict=True):
         if w == 0.0:
             continue
         agree = (torch.sign(t) == elected_sign) & (elected_sign != 0)
@@ -518,7 +518,7 @@ def soup_checkpoints(
                 all_f32 = [t_primary.to(torch.float32)] + [o.to(torch.float32) for o in others]
                 if method == "linear":
                     acc = torch.zeros_like(all_f32[0])
-                    for t_f32, w in zip(all_f32, weights_norm):
+                    for t_f32, w in zip(all_f32, weights_norm, strict=True):
                         if w != 0.0:
                             acc.add_(t_f32, alpha=w)
                     out_tensor = acc.to(orig_dtype)
@@ -588,7 +588,7 @@ def soup_checkpoints(
         "weights": weights_norm,
         "inputs": [
             {"name": d.name, "sha256": sha, "weight": w}
-            for (d, _), sha, w in zip(resolved_inputs, input_shas, weights_norm)
+            for (d, _), sha, w in zip(resolved_inputs, input_shas, weights_norm, strict=True)
         ],
         "base": (
             {"name": resolved_base[0].name, "sha256": base_sha}
@@ -624,7 +624,7 @@ def soup_checkpoints(
                 "metadata_keys": sorted(m.keys()),
             }
             for (d, wp), sha, rw, nw, sc, m in zip(
-                resolved_inputs, input_shas, weights, weights_norm, schemas, metas
+                resolved_inputs, input_shas, weights, weights_norm, schemas, metas, strict=True
             )
         ],
         "base": (
@@ -690,7 +690,7 @@ def is_valid_soup_dir(
             got_w = manifest.get("weights_normalized", [])
             if len(got_w) != len(expected_weights):
                 return False
-            if any(abs(float(a) - float(b)) > 1e-6 for a, b in zip(got_w, expected_weights)):
+            if any(abs(float(a) - float(b)) > 1e-6 for a, b in zip(got_w, expected_weights, strict=True)):
                 return False
         if expected_method == "ties":
             got_base = (manifest.get("base") or {}).get("sha256")

@@ -69,8 +69,19 @@ def _matches_type(val: Any, expected: str) -> bool:
     return True
 
 
+def _json_equal(a: Any, b: Any) -> bool:
+    """JSON Schema equality where booleans never coerce to numbers (`True != 1`, `False != 0`)."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a.keys()) == set(b.keys()) and all(_json_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
 def validate_json_schema(instance: Any, schema: Any, *, root: dict[str, Any] | None = None, depth: int = 0) -> tuple[bool, str]:
-    """Pure-Python validator for core JSON Schema constraints."""
+    """Pure-Python validator for core JSON Schema constraints (type-strict for bool vs int)."""
     if depth > 24:
         return True, "depth-limit"
     if isinstance(schema, bool):
@@ -86,11 +97,11 @@ def validate_json_schema(instance: Any, schema: Any, *, root: dict[str, Any] | N
             if not ok:
                 return False, err
 
-    if "const" in schema and instance != schema["const"]:
+    if "const" in schema and not _json_equal(instance, schema["const"]):
         return False, "const mismatch"
 
     if "enum" in schema and isinstance(schema["enum"], list):
-        if instance not in schema["enum"]:
+        if not any(_json_equal(instance, opt) for opt in schema["enum"]):
             return False, "enum mismatch"
 
     if "type" in schema:
@@ -112,32 +123,45 @@ def validate_json_schema(instance: Any, schema: Any, *, root: dict[str, Any] | N
             try:
                 if re.search(pat, instance) is None:
                     return False, "pattern mismatch"
-            except re.error:
-                pass
+            except re.error as exc:
+                return False, f"invalid pattern regex: {exc}"
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
-        if isinstance(schema.get("minimum"), (int, float)):
+        if isinstance(schema.get("minimum"), (int, float)) and not isinstance(schema.get("minimum"), bool):
             if schema.get("exclusiveMinimum") is True:
                 if instance <= schema["minimum"]:
                     return False, "exclusiveMinimum violation"
             elif instance < schema["minimum"]:
                 return False, "minimum violation"
-        if isinstance(schema.get("exclusiveMinimum"), (int, float)) and instance <= schema["exclusiveMinimum"]:
+        if isinstance(schema.get("exclusiveMinimum"), (int, float)) and not isinstance(schema.get("exclusiveMinimum"), bool) and instance <= schema["exclusiveMinimum"]:
             return False, "exclusiveMinimum violation"
-        if isinstance(schema.get("maximum"), (int, float)):
+        if isinstance(schema.get("maximum"), (int, float)) and not isinstance(schema.get("maximum"), bool):
             if schema.get("exclusiveMaximum") is True:
                 if instance >= schema["maximum"]:
                     return False, "exclusiveMaximum violation"
             elif instance > schema["maximum"]:
                 return False, "maximum violation"
-        if isinstance(schema.get("exclusiveMaximum"), (int, float)) and instance >= schema["exclusiveMaximum"]:
+        if isinstance(schema.get("exclusiveMaximum"), (int, float)) and not isinstance(schema.get("exclusiveMaximum"), bool) and instance >= schema["exclusiveMaximum"]:
             return False, "exclusiveMaximum violation"
+        mult = schema.get("multipleOf")
+        if isinstance(mult, (int, float)) and not isinstance(mult, bool) and mult > 0:
+            rem = abs(instance / mult - round(instance / mult))
+            if rem > 1e-9:
+                return False, "multipleOf violation"
 
     if isinstance(instance, list):
         if isinstance(schema.get("minItems"), int) and len(instance) < schema["minItems"]:
             return False, "minItems violation"
         if isinstance(schema.get("maxItems"), int) and len(instance) > schema["maxItems"]:
             return False, "maxItems violation"
+        if schema.get("uniqueItems") is True:
+            for i in range(len(instance)):
+                for j in range(i + 1, len(instance)):
+                    if _json_equal(instance[i], instance[j]):
+                        return False, "uniqueItems violation"
+        if isinstance(schema.get("contains"), dict):
+            if not any(validate_json_schema(elem, schema["contains"], root=root_schema, depth=depth + 1)[0] for elem in instance):
+                return False, "contains violation"
         items_schema = schema.get("items")
         if isinstance(items_schema, dict):
             for elem in instance:
@@ -151,6 +175,10 @@ def validate_json_schema(instance: Any, schema: Any, *, root: dict[str, Any] | N
                     return False, err
 
     if isinstance(instance, dict):
+        if isinstance(schema.get("minProperties"), int) and len(instance) < schema["minProperties"]:
+            return False, "minProperties violation"
+        if isinstance(schema.get("maxProperties"), int) and len(instance) > schema["maxProperties"]:
+            return False, "maxProperties violation"
         req = schema.get("required")
         if isinstance(req, list):
             for key in req:
@@ -169,6 +197,10 @@ def validate_json_schema(instance: Any, schema: Any, *, root: dict[str, Any] | N
                 ok, err = validate_json_schema(v, addl, root=root_schema, depth=depth + 1)
                 if not ok:
                     return False, err
+
+    if isinstance(schema.get("not"), dict):
+        if validate_json_schema(instance, schema["not"], root=root_schema, depth=depth + 1)[0]:
+            return False, "not schema matched"
 
     if isinstance(schema.get("allOf"), list):
         for sub in schema["allOf"]:

@@ -17,8 +17,8 @@ classical public-domain canon / royal commissions and modern Australian conversa
 Strict commercial-base provenance gate (enforced at generation AND at pack):
 - Every record MUST record a `teacher_model_id` from `APPROVED_COMMERCIAL_TEACHERS` (Apache-2.0 / MIT open
   weights with zero output restrictions and zero naming duty — never GPT, Claude, Gemini, Llama, or Qwen-72B).
-- Every record MUST ground strictly on a commercial-clean `source_licence_id` (`public-domain*`, `cc0-1.0`,
-  `cc-by*`, `cc-by-sa*`, `ogl-3.0`, `open-parliament-licence-3.0`, `odc-by-1.0`, `own`).
+- Every record MUST ground strictly on a non-ShareAlike commercial-clean `source_licence_id` (excluding `cc-by-sa*`,
+  `cdla-sharing-1.0`, NC, ND, copyleft, and unprovenanced sources).
 """
 
 from __future__ import annotations
@@ -73,7 +73,11 @@ APPROVED_COMMERCIAL_TEACHERS: frozenset[str] = frozenset(
     }
 )
 
-_COMMERCIAL_LICENCE_IDS: frozenset[str] = frozenset(lic_mod.GROUP_MEMBERS_SEED["commercial"])
+_COMMERCIAL_LICENCE_IDS: frozenset[str] = frozenset(
+    lid
+    for lid in lic_mod.GROUP_MEMBERS_SEED["commercial_clean"]
+    if not lid.startswith("cc-by-sa") and lid != "cdla-sharing-1.0"
+)
 
 # Canonical prompt templates used by `scripts/character_distill.py`
 AUTHOR_EXPLAINED_SYSTEM_PROMPT = (

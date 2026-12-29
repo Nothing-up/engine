@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
+import shutil
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,14 +16,6 @@ import numpy as np
 
 if TYPE_CHECKING:
     from nothingup.kernel.train_mlx import Prepared
-
-try:
-    import mlx.core as mx
-    import mlx.nn as nn
-    import mlx.optimizers as optim
-    from mlx.utils import tree_flatten, tree_map, tree_unflatten
-except ImportError:
-    mx = nn = optim = tree_flatten = tree_map = tree_unflatten = cast(Any, None)
 
 from nothingup.kernel import data, protocols, train_common
 from nothingup.kernel.models import registry
@@ -58,6 +52,35 @@ from nothingup.kernel.train_common import (  # noqa: F401
     writers_deferred,
 )
 
+# Defer MLX imports until an MLX symbol is actually accessed so importing `step_mlx`
+# on headless/sandboxed macOS never triggers eager Metal initialization (SIGABRT).
+_MLX_LAZY_EXPORTS = {"mx", "nn", "optim", "tree_flatten", "tree_map", "tree_unflatten"}
+_MLX_LOADED = False
+
+
+def _load_mlx() -> None:
+    global _MLX_LOADED, mx, nn, optim, tree_flatten, tree_map, tree_unflatten
+    if _MLX_LOADED:
+        return
+    _MLX_LOADED = True
+    try:
+        mx = importlib.import_module("mlx.core")
+        nn = importlib.import_module("mlx.nn")
+        optim = importlib.import_module("mlx.optimizers")
+        mlx_utils = importlib.import_module("mlx.utils")
+        tree_flatten = mlx_utils.tree_flatten
+        tree_map = mlx_utils.tree_map
+        tree_unflatten = mlx_utils.tree_unflatten
+    except ImportError:
+        mx = nn = optim = tree_flatten = tree_map = tree_unflatten = cast(Any, None)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MLX_LAZY_EXPORTS:
+        _load_mlx()
+        return globals().get(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 evaluators = protocols.hook_proxy("evaluators_mod")
 shards = protocols.hook_proxy("shards_mod")
 tokmod = protocols.hook_proxy("tokeniser_mod")
@@ -90,18 +113,54 @@ def _checkpoint_tokeniser(ckpt: Path) -> str | None:
 
 
 
-def save_checkpoint(rid: str, step: int, master, opt, state: dict) -> Path:
-    d = checkpoint_root(rid) / f"step-{step}"
-    tmp = d.with_name(d.name + ".tmp")
-    tmp.mkdir(parents=True, exist_ok=True)
-    mx.save_safetensors(str(tmp / "model.safetensors"), dict(tree_flatten(master)))
-    mx.save_safetensors(str(tmp / "optimizer.safetensors"), dict(tree_flatten(opt.state)))
-    (tmp / "state.json").write_text(json.dumps(state, indent=1))
-    if d.exists():
-        import shutil
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
-        shutil.rmtree(d)
-    tmp.rename(d)
+
+def _fsync_file(path: Path) -> None:
+    with path.open("rb") as fh:
+        os.fsync(fh.fileno())
+
+
+def save_checkpoint(rid: str, step: int, master, opt, state: dict) -> Path:
+    _load_mlx()
+    d = checkpoint_root(rid) / f"step-{step}"
+    tmp = d.with_name(f"{d.name}.tmp.{os.getpid()}")
+    backup = d.with_name(f"{d.name}.old.{os.getpid()}")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        mx.save_safetensors(str(tmp / "model.safetensors"), dict(tree_flatten(master)))
+        mx.save_safetensors(str(tmp / "optimizer.safetensors"), dict(tree_flatten(opt.state)))
+        (tmp / "state.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
+        for f in ("model.safetensors", "optimizer.safetensors", "state.json"):
+            _fsync_file(tmp / f)
+        _fsync_dir(tmp)
+        if d.exists():
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.replace(d, backup)
+        try:
+            os.replace(tmp, d)
+        except Exception:
+            if backup.exists() and not d.exists():
+                os.replace(backup, d)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        _fsync_dir(d.parent)
+    except Exception:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return d
 
 
@@ -238,12 +297,44 @@ def accumulated_grads(step_fn, x, y, args, rows_per_micro: int):
     return grads, loss_sum, np.concatenate(pw_parts), np.mean(np.stack(sl_parts), axis=0)
 
 
+_MUON_EXCLUDED_LEAVES: frozenset[str] = frozenset(
+    {
+        "a_proj",
+        "b_proj",
+        "w_proj",
+        "router",
+        "b_res",
+        "beta_proj",
+        "forget_proj",
+        "level_proj",
+    }
+)
+
+
+def is_muon_matrix_key(path: str, ndim: int) -> bool:
+    """True for 2-D `layers.*` representation matrices stepped by Muon.
+
+    Matches `step_torch.is_muon_matrix`: excludes low-rank scalar gate / router / mHC bias
+    projections where Newton-Schulz orthogonalization harms correlated gating.
+    """
+    if not path.startswith("layers.") or ndim != 2:
+        return False
+    parts = path.split(".")
+    leaf = parts[-2] if parts[-1] == "weight" and len(parts) >= 2 else parts[-1]
+    if leaf in _MUON_EXCLUDED_LEAVES:
+        return False
+    if leaf == "proj" and any(p.startswith("mhc") for p in parts):
+        return False
+    return True
+
+
 def make_optimizer(o: dict):
     """AdamW, as every voyage has had; or, when `optim.muon` is named (14 November, the 300k juice experiments),
     Muon for the layers' matrices (the weight matrices inside `layers.`: attention and feed-forward) and AdamW for
     the rest (the embedding table, the norms' gains, the value-mix weights), as Muon's authors advise.
     `optim.muon`: {lr (default 0.02), momentum (0.95), weight_decay (0.01)}; its rate follows the same schedule
     as AdamW's, scaled by muon.lr / optim.lr."""
+    _load_mlx()
     adamw = optim.AdamW(learning_rate=o["lr"], betas=list(o["betas"]), weight_decay=o["weight_decay"])
     mu = o.get("muon")
     if not mu:
@@ -251,7 +342,7 @@ def make_optimizer(o: dict):
     mu = mu if isinstance(mu, dict) else {}
     muon = optim.Muon(learning_rate=float(mu.get("lr", 0.02)), momentum=float(mu.get("momentum", 0.95)),
                       weight_decay=float(mu.get("weight_decay", 0.01)))
-    return optim.MultiOptimizer([muon, adamw], [lambda path, w: path.startswith("layers.") and w.ndim == 2])
+    return optim.MultiOptimizer([muon, adamw], [lambda path, w: is_muon_matrix_key(path, w.ndim)])
 
 
 def set_lr(opt, lr: float, o: dict) -> None:

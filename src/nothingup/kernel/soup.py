@@ -103,15 +103,43 @@ def soup(parents: list[str], name: str, weights: list[float] | None = None, step
     log(f"soup {rid[:12]} ({name}): {', '.join(f'{p} {r[:12]} step {s['step']} x{w:.3f}' for p, r, s, w in zip(parents, rids, states, weights, strict=True))}")
     if dry_run:
         return rid
+    import os
+    import shutil
+
     flat = average([_flat(ck / "model.safetensors") for _, ck in got], weights)
     d = train.checkpoint_root(rid) / f"step-{at}"
-    d.mkdir(parents=True, exist_ok=True)
-    save_flat(d / "model.safetensors", flat)
+    d.parent.mkdir(parents=True, exist_ok=True)
+    tmp = d.with_name(f"{d.name}.tmp.{os.getpid()}")
+    backup = d.with_name(f"{d.name}.old.{os.getpid()}")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
     meta = {"run_id": rid, "step": at, "tokens_seen": int(max(s.get("tokens_seen", 0) for s in states)),
             "wall_seconds": 0.0, "tokeniser_id": states[0]["tokeniser_id"], "total_steps": at,
             "backend": states[0].get("backend", "torch"),
             "soup": {"parents": rids, "names": parents, "weights": weights, "steps": [s["step"] for s in states]}}  # fmt: skip
-    (d / "state.json").write_text(json.dumps(meta, indent=1))
+    try:
+        save_flat(tmp / "model.safetensors", flat)
+        (tmp / "state.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+        for fn in ("model.safetensors", "state.json"):
+            with (tmp / fn).open("rb") as fh:
+                os.fsync(fh.fileno())
+        if d.exists():
+            if backup.exists():
+                shutil.rmtree(backup)
+            os.replace(d, backup)
+        try:
+            os.replace(tmp, d)
+        except Exception:
+            if backup.exists() and not d.exists():
+                os.replace(backup, d)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+    except Exception:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     spec = {**specs[0], "name": name, "soup": meta["soup"]}
     now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     ledger.recorder().run({"run_id": rid, "name": name, "ship": f"the soup of {', '.join(parents)}",

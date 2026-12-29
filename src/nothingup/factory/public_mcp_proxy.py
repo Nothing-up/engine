@@ -92,11 +92,17 @@ class RelayResponse:
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe per-IP sliding-window rate limiter."""
+    """Thread-safe per-IP sliding-window rate limiter with bounded key capacity."""
 
-    def __init__(self, max_requests: int = RATE_LIMIT_MAX_REQUESTS, window_s: float = RATE_LIMIT_WINDOW_S):
+    def __init__(
+        self,
+        max_requests: int = RATE_LIMIT_MAX_REQUESTS,
+        window_s: float = RATE_LIMIT_WINDOW_S,
+        max_keys: int = 4096,
+    ):
         self.max_requests = int(max_requests)
         self.window_s = float(window_s)
+        self.max_keys = int(max_keys)
         self._lock = threading.Lock()
         self._hits: dict[str, deque[float]] = {}
 
@@ -104,6 +110,13 @@ class SlidingWindowRateLimiter:
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self.window_s
         with self._lock:
+            if key not in self._hits and len(self._hits) >= self.max_keys:
+                expired = [k for k, d in self._hits.items() if not d or d[-1] <= cutoff]
+                for k in expired:
+                    self._hits.pop(k, None)
+                if len(self._hits) >= self.max_keys:
+                    for k in list(self._hits.keys())[: max(1, self.max_keys // 4)]:
+                        self._hits.pop(k, None)
             dq = self._hits.setdefault(key, deque())
             while dq and dq[0] <= cutoff:
                 dq.popleft()

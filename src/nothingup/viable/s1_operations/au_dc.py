@@ -527,14 +527,40 @@ def sail_errand(
         with contextlib.suppress(Exception):
             s3.record("at sea", instance=instance, run_id=rid, deadline=deadline, provider="au-dc", owner=owner)
         pulled, said = time.time(), ""
+        consecutive_poll_errors = 0
+        max_poll_errors = 5
         while True:
             sleep(poll_s)
-            r = box.sh(
-                f"cat {ch.REMOTE}/{remote_out}.exit 2>/dev/null; echo '|'; tail -n 1 {ch.REMOTE}/{remote_out}/progress.jsonl 2>/dev/null",
-                check=False,
-                timeout=60,
-                quiet=True,
-            )
+            if time.time() > deadline:
+                status = "overran its deadline"
+                with contextlib.suppress(Exception):
+                    box.sh(
+                        f"pkill -TERM -f {shlex.quote(remote_out)} 2>/dev/null || true; sleep 2; "
+                        f"pkill -KILL -f {shlex.quote(remote_out)} 2>/dev/null || true",
+                        check=False,
+                        timeout=30,
+                        quiet=True,
+                    )
+                break
+            try:
+                r = box.sh(
+                    f"cat {ch.REMOTE}/{remote_out}.exit 2>/dev/null; echo '|'; tail -n 1 {ch.REMOTE}/{remote_out}/progress.jsonl 2>/dev/null",
+                    check=False,
+                    timeout=60,
+                    quiet=True,
+                )
+                consecutive_poll_errors = 0
+            except Exception as poll_exc:
+                consecutive_poll_errors += 1
+                if consecutive_poll_errors >= max_poll_errors:
+                    raise RuntimeError(
+                        f"au-dc SSH poll failed {consecutive_poll_errors} consecutive times: {poll_exc}"
+                    ) from poll_exc
+                log(
+                    f"[au-dc:{node['node_id']}] transient poll error "
+                    f"({consecutive_poll_errors}/{max_poll_errors}): {poll_exc}"
+                )
+                continue
             code, _, last = (r.stdout or "").partition("|")
             last = last.strip()
             if last and last != said:
@@ -542,9 +568,6 @@ def sail_errand(
                 said = last
             if code.strip():
                 status = "home" if code.strip() == "0" else f"failed (exit {code.strip()})"
-                break
-            if time.time() > deadline:
-                status = "overran its deadline"
                 break
             if time.time() - pulled > er.PULL_EVERY_S:
                 with contextlib.suppress(Exception):

@@ -604,29 +604,86 @@ def parse_cdat_items(text: str, *, max_items: int = 6) -> list[str]:
     return out
 
 
+_CDAT_CONSTRAINT_LEXICON: dict[str, frozenset[str]] = {
+    "cdat_float": frozenset(
+        {"boat", "raft", "cork", "log", "kayak", "canoe", "ship", "buoy", "duck", "feather", "sponge", "bottle", "plank", "surfboard", "iceberg", "leaf", "ball", "balloon", "foam", "rubber", "wood", "timber", "vessel", "yacht", "ferry", "barge", "petal", "twig", "oar", "barrel"}
+    ),
+    "cdat_no_electricity": frozenset(
+        {"hammer", "saw", "chisel", "wrench", "screwdriver", "pliers", "axe", "rake", "shovel", "spade", "crowbar", "file", "level", "clamp", "mallet", "plane", "trowel", "wheelbarrow", "compass", "pulley", "lever", "ladder", "broom", "scissors", "knife", "awl", "hoe", "sickle", "anvil", "ruler", "caliper"}
+    ),
+    "cdat_night_sounds": frozenset(
+        {"owl", "cricket", "frog", "cicada", "wind", "rain", "thunder", "wolf", "coyote", "dog", "cat", "bat", "clock", "bell", "train", "wave", "waves", "ocean", "surf", "stream", "chime", "siren", "car", "rustle", "leaves", "snore", "loons", "loon", "nightingale", "fox"}
+    ),
+    "cdat_store_memory": frozenset(
+        {"book", "diary", "journal", "library", "archive", "photo", "photograph", "painting", "fossil", "stone", "monument", "statue", "museum", "letter", "scroll", "tablet", "ledger", "tape", "disk", "drive", "chip", "brain", "dna", "tree", "ring", "strata", "cave", "mural", "coin", "record", "vinyl", "album", "map"}
+    ),
+}
+
+
+def _center_unit_embeddings(item_embeddings: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Mean-center and L2-normalize embeddings to remove shared anisotropy before cosine distance."""
+    keys = sorted(item_embeddings)
+    mat = np.stack([np.asarray(item_embeddings[k], dtype=np.float64).reshape(-1) for k in keys], axis=0)
+    if len(keys) >= 2:
+        mat = mat - mat.mean(axis=0, keepdims=True)
+    out: dict[str, np.ndarray] = {}
+    for k, row in zip(keys, mat, strict=True):
+        n = float(np.linalg.norm(row))
+        out[k] = (row / n) if n > 1e-12 else row
+    return out
+
+
 def score_cdat_responses(
     responses: dict[str, str],
     *,
     item_embeddings: dict[str, np.ndarray] | None = None,
     target_n: int = 6,
+    constraints: dict[str, str] | None = None,
+    shared_embedder: bool = False,
 ) -> dict[str, float]:
-    """Score CDAT valid-list compliance and mean pairwise semantic distance (latent embeddings or lexical fallback)."""
-    if not responses:
-        return {"kombine/cdat_valid_rate": 0.0, "kombine/cdat_semantic_spread": 0.0}
+    """Score CDAT valid-list compliance, constraint relevance, and mean pairwise semantic distance.
 
+    When `shared_embedder=False` and `item_embeddings` come from the evaluated model's own hidden states,
+    embeddings are mean-centered + L2-normalized to reduce anisotropy bias and flagged explicitly via
+    `kombine/cdat_embedder_is_shared = 0.0` so cross-model comparisons are never silently confounded.
+    """
+    if not responses:
+        return {
+            "kombine/cdat_valid_rate": 0.0,
+            "kombine/cdat_semantic_spread": 0.0,
+            "kombine/cdat_constraint_relevance": 0.0,
+            "kombine/cdat_embedder_is_shared": 1.0 if shared_embedder else 0.0,
+        }
+
+    norm_embs = _center_unit_embeddings(item_embeddings) if (item_embeddings and not shared_embedder) else item_embeddings
     valid_rates: list[float] = []
+    rel_rates: list[float] = []
     spreads: list[float] = []
 
-    for text in responses.values():
+    for cid, text in responses.items():
         items = parse_cdat_items(text, max_items=target_n)
         valid_rates.append(min(1.0, len(items) / max(1, target_n)))
+        # Verify prompt-constraint relevance when a known constraint lexicon or description is available.
+        if items:
+            lex = _CDAT_CONSTRAINT_LEXICON.get(cid)
+            if lex is not None:
+                hits = sum(1 for it in items if any(w in lex for w in it.split()))
+                rel_rates.append(hits / len(items))
+            elif constraints and cid in constraints:
+                c_words = {w for w in _WORD_RE.findall(constraints[cid].lower()) if w not in _STOPWORDS and len(w) >= 3}
+                hits = sum(1 for it in items if any(w in c_words for w in it.split()))
+                rel_rates.append(hits / len(items))
+            else:
+                rel_rates.append(1.0)
+        else:
+            rel_rates.append(0.0)
         if len(items) < 2:
             spreads.append(0.0)
             continue
 
         dists: list[float] = []
-        if item_embeddings and all(it in item_embeddings for it in items):
-            vecs = [item_embeddings[it].astype(np.float64) for it in items]
+        if norm_embs and all(it in norm_embs for it in items):
+            vecs = [np.asarray(norm_embs[it], dtype=np.float64) for it in items]
             for i in range(len(vecs)):
                 for j in range(i + 1, len(vecs)):
                     na = float(np.linalg.norm(vecs[i]))
@@ -642,6 +699,8 @@ def score_cdat_responses(
     return {
         "kombine/cdat_valid_rate": round(float(np.mean(valid_rates)), 4),
         "kombine/cdat_semantic_spread": round(float(np.mean(spreads)), 4),
+        "kombine/cdat_constraint_relevance": round(float(np.mean(rel_rates)), 4),
+        "kombine/cdat_embedder_is_shared": 1.0 if shared_embedder else 0.0,
     }
 
 

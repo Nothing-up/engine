@@ -102,11 +102,17 @@ class SlurmSSHClient:
             walltime_hours=walltime_hours,
             object_store_uri=object_store_uri,
         )
+        import secrets
+
         spec_payload = json.dumps(spec, indent=2, sort_keys=True) + "\n"
+        spec_delim = f"__NU_SPEC_{secrets.token_hex(12)}__"
+        slurm_delim = f"__NU_SLURM_{secrets.token_hex(12)}__"
+        if spec_delim in spec_payload or slurm_delim in script:
+            raise RuntimeError("heredoc delimiter collision")
         stage_cmd = (
             f"mkdir -p {shlex.quote(run_dir)} && "
-            f"cat <<'__NU_SPEC__' > {shlex.quote(run_dir + '/spec.json')}\n{spec_payload}__NU_SPEC__\n"
-            f"cat <<'__NU_SLURM__' > {shlex.quote(run_dir + '/voyage.slurm')}\n{script}__NU_SLURM__\n"
+            f"cat <<'{spec_delim}' > {shlex.quote(run_dir + '/spec.json')}\n{spec_payload}{spec_delim}\n"
+            f"cat <<'{slurm_delim}' > {shlex.quote(run_dir + '/voyage.slurm')}\n{script}{slurm_delim}\n"
             f"chmod +x {shlex.quote(run_dir + '/voyage.slurm')} && "
             f"sbatch --parsable {shlex.quote(run_dir + '/voyage.slurm')}"
         )

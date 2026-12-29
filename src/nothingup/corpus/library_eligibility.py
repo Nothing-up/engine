@@ -118,12 +118,33 @@ LICENCE_MODES: dict[str, dict[str, Any]] = {
         "allowed_postures": ("commercial_clean", "commercial_attributed"),
         "base_policy": {
             "can_finetune_nothing_up_base": True,
-            "requires_approval": True,
-            "licence": "CC BY-NC 4.0",
+            "requires_approval": False,
+            "licence": "Apache-2.0",
             "note": (
-                "Nothing Up's released base checkpoints are trained on the full Library under CC BY-NC 4.0: "
-                "commercial release of a fine-tune needs prior written approval (/licensing), whereas creating a "
-                "model from scratch on commercial-eligible documents inherits zero NC terms."
+                "Commercially cleared Nothing Up flagship models (including Ned Kelly 100M) are released under "
+                "Apache-2.0 with zero ShareAlike or NC duties. Non-commercial Library shelves remain under "
+                "CC BY-NC 4.0 and are excluded from commercial-clean builds."
+            ),
+        },
+    },
+    "commercial_clean": {
+        "id": "commercial_clean",
+        "label": "Commercial Clean",
+        "badge": "Apache-2.0 / PD / CC0 (no ShareAlike)",
+        "summary": "Strict commercial-clean subset excluding ShareAlike, attribution-only copyleft, and NC shelves.",
+        "detail": (
+            "Includes only commercial_clean licences in library.licences (Public Domain, CC0, MIT, Apache-2.0, "
+            "BSD, PSF and first-party text). Excludes ShareAlike licences (CC BY-SA, CDLA-Sharing-1.0) and all "
+            "Non-Commercial or unprovenanced corpora."
+        ),
+        "allowed_postures": ("commercial_clean",),
+        "base_policy": {
+            "can_finetune_nothing_up_base": True,
+            "requires_approval": False,
+            "licence": "Apache-2.0",
+            "note": (
+                "Commercially cleared Nothing Up flagship models (including Ned Kelly 100M) are released under "
+                "Apache-2.0. Non-commercial Library shelves are governed separately under CC BY-NC 4.0."
             ),
         },
     },
@@ -142,8 +163,9 @@ LICENCE_MODES: dict[str, dict[str, Any]] = {
             "requires_approval": False,
             "licence": "CC BY-NC 4.0",
             "note": (
-                "Nothing Up's base checkpoints and full provenanced Library are open for any non-commercial "
-                "research or educational build with attribution under CC BY-NC 4.0."
+                "Non-commercial Library shelves and research-only checkpoints are open for non-commercial "
+                "research or educational use with attribution under CC BY-NC 4.0; commercially cleared flagship "
+                "models (including Ned Kelly 100M) are released under Apache-2.0."
             ),
         },
     },
@@ -199,7 +221,7 @@ def normalise_model_class(raw: str | None) -> str:
 def normalise_licence(raw: str | None) -> str:
     key = str(raw or "research").strip().lower()
     aliases = {
-        "commercial_clean": "commercial",
+        "commercial-clean": "commercial_clean",
         "commercial_attributed": "commercial",
         "non_commercial": "research",
         "non-commercial": "research",

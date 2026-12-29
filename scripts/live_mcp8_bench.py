@@ -234,6 +234,26 @@ def run_dry_run(tasks: tuple[BenchTask, ...] = TASKS) -> dict[str, Any]:
     return _summarize(results, mode="dry-run", model="mock-deterministic")
 
 
+def _parse_sse_json(text: str) -> dict[str, Any]:
+    """Parse single- or multi-line SSE `data:` payloads per the EventSource specification."""
+    events: list[str] = []
+    buf: list[str] = []
+    for line in text.splitlines():
+        if line == "":
+            if buf:
+                events.append("\n".join(buf))
+                buf = []
+        elif line.startswith("data:"):
+            buf.append(line[5:].lstrip(" "))
+    if buf:
+        events.append("\n".join(buf))
+    for ev in reversed(events):
+        raw = ev.strip()
+        if raw and raw != "[DONE]":
+            return json.loads(raw)
+    return {}
+
+
 def _mcp_rpc(client: Any, url: str, method: str, params: dict[str, Any] | None = None, req_id: int = 1) -> dict[str, Any]:
     headers = {
         "Content-Type": "application/json",
@@ -246,13 +266,23 @@ def _mcp_rpc(client: Any, url: str, method: str, params: dict[str, Any] | None =
     resp.raise_for_status()
     ctype = resp.headers.get("content-type", "")
     if "text/event-stream" in ctype:
-        for line in resp.text.splitlines():
-            if line.startswith("data:"):
-                raw = line[5:].strip()
-                if raw:
-                    return json.loads(raw)
-        return {}
+        return _parse_sse_json(resp.text)
     return resp.json()
+
+
+def _select_server_tools(
+    srv: str,
+    tools: list[dict[str, Any]],
+    expected_tools: tuple[str, ...],
+    max_per_server: int = 12,
+) -> list[dict[str, Any]]:
+    """Keep expected tools first (never silently dropping them behind an arbitrary slice)."""
+    want = {t.split(".", 1)[1] for t in expected_tools if t.startswith(f"{srv}.")}
+    if len(tools) <= max_per_server:
+        return tools
+    prioritized = [t for t in tools if t.get("name") in want]
+    rest = [t for t in tools if t.get("name") not in want]
+    return (prioritized + rest)[: max(max_per_server, len(prioritized))]
 
 
 def run_live(
@@ -269,19 +299,37 @@ def run_live(
     results: list[dict[str, Any]] = []
     with httpx.Client(timeout=timeout) as client:
         tool_catalog: dict[str, list[dict[str, Any]]] = {}
+        catalog_errors: dict[str, str] = {}
         for srv, url in OPEN_MCP8_SERVERS.items():
             try:
                 data = _mcp_rpc(client, url, "tools/list", {})
                 tools = ((data.get("result") or {}).get("tools")) or []
                 tool_catalog[srv] = tools
-            except Exception:
-                tool_catalog[srv] = []
+            except Exception as exc:  # noqa: BLE001
+                catalog_errors[srv] = f"{type(exc).__name__}: {exc}"
 
         for task in tasks:
             t0 = time.perf_counter()
+            missing_srvs = [s for s in task.servers if s in catalog_errors]
+            if missing_srvs:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                results.append(
+                    {
+                        "id": task.id,
+                        "category": task.category,
+                        "servers": list(task.servers),
+                        "expected_tools": list(task.expected_tools),
+                        "called_tools": [],
+                        "passed": False,
+                        "error": True,
+                        "reason": "tools/list outage: " + "; ".join(f"{s} ({catalog_errors[s]})" for s in missing_srvs),
+                        "elapsed_ms": round(elapsed_ms, 2),
+                    }
+                )
+                continue
             openai_tools: list[dict[str, Any]] = []
             for srv in task.servers:
-                for t in tool_catalog.get(srv, [])[:6]:
+                for t in _select_server_tools(srv, tool_catalog.get(srv, []), task.expected_tools):
                     openai_tools.append({
                         "type": "function",
                         "function": {

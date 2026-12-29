@@ -79,7 +79,8 @@ def check_row(row: dict[str, Any], response: str) -> dict[str, Any]:
             inst.build_description(**clean_kw)
             args = inst.get_instruction_args()
             if args and "prompt" in args:
-                inst.build_description(prompt=row["prompt"])
+                merged_kw = {**clean_kw, "prompt": row["prompt"]}
+                inst.build_description(**merged_kw)
             ok_strict = bool(resp.strip() and inst.check_following(resp))
             ok_loose = ok_strict or any(bool(v.strip() and inst.check_following(v)) for v in variants[1:])
         except Exception as e:  # noqa: BLE001

@@ -172,13 +172,26 @@ def expire_host(host: str | None = None, *, session=None, now=time.time) -> int:
 
 
 @contextlib.contextmanager
-def hold(max_slots: int, run_id: str, *, ttl: float = TTL_S, renew_s: float = RENEW_S, session=None, now=time.time, log=print):
+def hold(
+    max_slots: int,
+    run_id: str,
+    *,
+    ttl: float = TTL_S,
+    renew_s: float = RENEW_S,
+    session=None,
+    now=time.time,
+    log=print,
+    lost_event: threading.Event | None = None,
+    on_lost=None,
+):
     """Hold a berth for the length of the block, renewing its lease on a thread; yields the slot. The lease is
-    deleted when the block ends, however it ends."""
+    deleted when the block ends, however it ends. When a lease is permanently lost, `lost_event` is set and
+    `on_lost(run_id, err)` is invoked so the charter can halt safely."""
     holder = holder_id()
     slot = acquire(max_slots, run_id, holder, ttl=ttl, session=session, now=now)
     held = {"slot": slot}  # the berth it is on now: a lapsed lease taken again may come back on another one
     stop = threading.Event()
+    lease_lost = lost_event if lost_event is not None else threading.Event()
 
     def beat() -> None:
         while not stop.wait(renew_s):
@@ -189,6 +202,11 @@ def hold(max_slots: int, run_id: str, *, ttl: float = TTL_S, renew_s: float = RE
                         log(f"charter: the berth lease for {run_id[:12]} had lapsed and was taken again")
                     except NoBerth as e:
                         log(f"charter: LEASE LOST for {run_id[:12]}: {e}")
+                        lease_lost.set()
+                        if on_lost is not None:
+                            with contextlib.suppress(Exception):
+                                on_lost(run_id, e)
+                        return
             except Exception as e:  # noqa: BLE001 - the store being away for one beat costs nothing: the TTL covers it
                 log(f"charter: lease renewal failed ({e.__class__.__name__}: {e}); trying again in {renew_s:.0f}s")
 
@@ -204,14 +222,14 @@ def hold(max_slots: int, run_id: str, *, ttl: float = TTL_S, renew_s: float = RE
 
 
 @contextlib.contextmanager
-def best_effort(max_slots: int, run_id: str, log=print):
+def best_effort(max_slots: int, run_id: str, log=print, *, lost_event: threading.Event | None = None, on_lost=None):
     """`hold` where a store is configured, else nothing (yields None). A refusal (`NoBerth`) is raised; a store that
     cannot be reached for the first take lets the voyage sail on its lock file alone, said, rather than not sail."""
     with contextlib.ExitStack() as stack:
         slot = None
         if available():
             try:
-                slot = stack.enter_context(hold(max_slots, run_id, log=log))
+                slot = stack.enter_context(hold(max_slots, run_id, log=log, lost_event=lost_event, on_lost=on_lost))
             except NoBerth:
                 raise
             except Exception as e:  # noqa: BLE001

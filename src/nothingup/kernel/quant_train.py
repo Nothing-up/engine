@@ -135,9 +135,22 @@ def qat_state(model: nn.Module) -> dict:
     }
 
 
-def disable_qat(handles: list) -> None:
+def restore_qat_weights(model: nn.Module) -> int:
+    """Restore any original weight tensors stashed by QAT `_pre_hook` if a forward aborted (e.g. OOM)."""
+    restored = 0
+    for mod in model.modules():
+        if hasattr(mod, "_qat_orig_weight"):
+            mod._parameters["weight"] = mod._qat_orig_weight  # type: ignore[attr-defined,assignment]
+            delattr(mod, "_qat_orig_weight")
+            restored += 1
+    return restored
+
+
+def disable_qat(handles: list, model: nn.Module | None = None) -> None:
     for h in handles:
         h.remove()
+    if model is not None:
+        restore_qat_weights(model)
 
 
 def fp8_eligible(mod: nn.Module, fqn: str) -> bool:
@@ -464,6 +477,11 @@ def disable_fp8(model: nn.Module) -> int:
                 plain.bias = b
             setattr(parent, child_name, plain)
             restored += 1
+    if restored > 0:
+        try:
+            torch._dynamo.reset()
+        except Exception:  # noqa: BLE001
+            pass
     return restored
 
 

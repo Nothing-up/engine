@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import random
 import time
 from dataclasses import dataclass
@@ -297,11 +298,24 @@ class SimPOTrainer:
         last_save_t = clock()
 
         history: list[dict[str, float]] = []
+        total_sched = max(1, len(schedule))
+        warmup_steps = max(0, int(round(total_sched * 0.05)))
+        base_lr = float(self.cfg.lr)
+        min_lr = base_lr * 0.1
         limit = min(len(schedule), start_step + int(stop_after)) if stop_after is not None else len(schedule)
         cur_step = start_step
         for idx in range(start_step, limit):
+            if warmup_steps > 0 and idx < warmup_steps:
+                cur_lr = base_lr * float(idx + 1) / float(warmup_steps)
+            else:
+                denom = max(1, total_sched - warmup_steps)
+                prog = max(0.0, min(1.0, float(idx - warmup_steps) / float(denom)))
+                cur_lr = min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+            for pg in getattr(self.opt, "param_groups", ()):
+                pg["lr"] = cur_lr
             ep_num, batch = schedule[idx]
             st = self.step(batch)
+            st["lr"] = cur_lr
             cur_step = idx + 1
             st["epoch"] = float(ep_num)
             st["step"] = float(cur_step)
@@ -534,6 +548,10 @@ def _load_simpo_resume(model, opt, ckpt_dir: Path) -> tuple[int, dict[str, Any]]
     if opt_path.exists() and hasattr(opt, "load_master_tensors"):
         opt_raw = load_file(str(opt_path))
         opt.load_master_tensors({k: torch.from_numpy(v) for k, v in opt_raw.items()})
+    adam_state_path = latest / "optimizer_state.pt"
+    inner = getattr(opt, "inner", None)
+    if adam_state_path.exists() and inner is not None and hasattr(inner, "load_state_dict"):
+        inner.load_state_dict(torch.load(str(adam_state_path), map_location="cpu", weights_only=True))
     state = json.loads((latest / "state.json").read_text(encoding="utf-8"))
     _restore_rng_state(state.get("rng_state") or {})
     return int(state.get("step", 0)), state
@@ -562,6 +580,11 @@ def save_simpo_checkpoint(model, out_dir: Path, meta: dict, *, opt=None, receipt
         opt_flat = {k: v.detach().float().cpu().numpy().astype(np.float32) for k, v in opt.master_tensors().items()}
         if opt_flat:
             save_file(opt_flat, str(out_dir / "optimizer.safetensors"))
+    inner = getattr(opt, "inner", None) if opt is not None else None
+    if inner is not None and hasattr(inner, "state_dict"):
+        tmp_opt = out_dir / ".optimizer_state.pt.tmp"
+        torch.save(inner.state_dict(), str(tmp_opt))
+        tmp_opt.replace(out_dir / "optimizer_state.pt")
     state_payload = {**meta, "rng_state": _capture_rng_state()}
     tmp_st = out_dir / ".state.json.tmp"
     tmp_st.write_text(json.dumps(state_payload, indent=2), encoding="utf-8")

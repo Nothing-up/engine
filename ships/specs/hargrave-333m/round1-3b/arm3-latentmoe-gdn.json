@@ -83,7 +83,8 @@
       "expert": "swiglu",
       "expert_hidden": 640,
       "balance": "quantile",
-      "aux_weight": 0.01
+      "aux_weight": 0.01,
+      "dispatch": "grouped"
     },
     "layout": [
       {

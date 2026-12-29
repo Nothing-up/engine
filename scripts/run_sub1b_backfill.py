@@ -87,7 +87,6 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         loader="hf",
         hf_repos=("ibm-granite/granite-4.0-1b",),
         use_chat=True,
-        trust_remote_code=True,
     ),
     r678.ModelEntry(
         variant_key="outside:Qwen/Qwen3-0.6B@instruct",
@@ -114,7 +113,6 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         loader="hf",
         hf_repos=("Qwen/Qwen3.5-0.8B",),
         use_chat=True,
-        trust_remote_code=True,
     ),
     r678.ModelEntry(
         variant_key="outside:tiiuae/Falcon3-1B@instruct",
@@ -194,7 +192,6 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         loader="hf",
         hf_repos=("tiiuae/Falcon-H1-0.5B-Instruct",),
         use_chat=True,
-        trust_remote_code=True,
     ),
     r678.ModelEntry(
         variant_key="outside:tiiuae/Falcon-H1-Tiny-0.6B@reasoning",
@@ -208,7 +205,6 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         loader="hf",
         hf_repos=("tiiuae/Falcon-H1-Tiny-R-0.6B",),
         use_chat=True,
-        trust_remote_code=True,
     ),
     r678.ModelEntry(
         variant_key="outside:openbmb/MiniCPM5-1B@reasoning",
@@ -236,7 +232,6 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         loader="hf",
         hf_repos=("facebook/MobileLLM-R1-950M",),
         use_chat=True,
-        trust_remote_code=True,
     ),
     r678.ModelEntry(
         variant_key="outside:allenai/olmicro-810M@base",
@@ -277,7 +272,6 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         loader="hf",
         hf_repos=("tencent/Hunyuan-0.5B-Instruct",),
         use_chat=True,
-        trust_remote_code=True,
     ),
     r678.ModelEntry(
         variant_key="outside:Qwen/Qwen2.5-0.5B@instruct",
@@ -379,7 +373,11 @@ def run_dock8_for_model(entry: r678.ModelEntry, out_path: Path, *, force: bool =
     repo_id = entry.hf_repos[0]
     t0 = time.time()
     print(f"  [dock8] loading {repo_id} (missing {len(missing_specs)}/{len(DOCK8_SPECS)}: {[s.key for s in missing_specs]})", flush=True)
-    adapter = adapters.load_hf_model(repo_id)
+    adapter = adapters.load_hf_model(
+        repo_id,
+        revision=getattr(entry, "revision", None) or None,
+        trust_remote_code=bool(entry.trust_remote_code),
+    )
     try:
         for sp in missing_specs:
             ts = time.time()

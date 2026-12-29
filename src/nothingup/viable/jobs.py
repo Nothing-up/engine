@@ -12,11 +12,54 @@ the same ship must still hold two jobs.
 
 from __future__ import annotations
 
+import re
 import time
 
 from sqlalchemy import text
 
 from nothingup.viable import store
+
+_SAFE_RUN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
+_FORBIDDEN_QUEUE_PREFIXES = ("cmd:", "hold:", "wait:", "fill:")
+_ALLOWED_QUEUE_KINDS = frozenset({"voyage", "spec"})
+
+
+def validate_run_name(name: str) -> str:
+    """Strictly validate a user-supplied run name so it cannot inject queue directives or shell syntax."""
+    val = str(name or "").strip()
+    if not val:
+        raise ValueError("run name must not be empty")
+    low = val.lower()
+    if any(low.startswith(pfx) for pfx in _FORBIDDEN_QUEUE_PREFIXES):
+        raise ValueError(f"run name {val!r} cannot start with a queue directive prefix")
+    if ":" in val or not _SAFE_RUN_NAME_RE.fullmatch(val):
+        raise ValueError(
+            f"invalid run name {val!r}: use 1-128 chars of [A-Za-z0-9._@-] starting with alphanumeric"
+        )
+    return val
+
+
+def validate_queue_text(text_line: str, *, allow_cmd: bool = False) -> str:
+    """Validate a queue line string against directive injection (e.g., `vast: cmd:...`)."""
+    raw = str(text_line or "").strip()
+    if not raw or any(ch in raw for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"invalid queue line {text_line!r}")
+    # Strip at most one leading lane prefix (e.g. "vast:", "au-dc:", "mac:")
+    body = raw
+    head, sep, rest = raw.partition(":")
+    if sep and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", head.strip()):
+        body = rest.strip()
+        if head.strip().lower() in ("cmd", "hold", "wait", "fill") and not (
+            allow_cmd and head.strip().lower() == "cmd"
+        ):
+            raise ValueError(f"queue directive prefix {head.strip()!r}: is not allowed")
+    low_body = body.lower()
+    for pfx in _FORBIDDEN_QUEUE_PREFIXES:
+        if low_body.startswith(pfx):
+            if allow_cmd and pfx == "cmd:":
+                return raw
+            raise ValueError(f"queue directive prefix {pfx!r} is not allowed in enqueued jobs")
+    return raw
 
 
 def _ulid() -> str:
@@ -46,10 +89,17 @@ def enqueue(
     kind: str = "voyage",
     payload: str = "",
     visibility: str = "private",
+    allow_cmd: bool = False,
 ) -> dict:
     """Put a line on the queue for `owner`, serialized with `queue_store` via the `s2.queue` advisory lock."""
     from nothingup.viable.s2_coordination import queue_store
 
+    clean_kind = str(kind or "voyage").strip().lower()
+    if not allow_cmd and clean_kind not in _ALLOWED_QUEUE_KINDS:
+        raise ValueError(f"queue kind {kind!r} is not allowed")
+    clean_text = validate_queue_text(text_line, allow_cmd=allow_cmd)
+    if payload and clean_kind in _ALLOWED_QUEUE_KINDS:
+        validate_run_name(payload)
     job_id = _ulid()
     with store.session() as s:
         queue_store.queue_lock(s)
@@ -63,8 +113,8 @@ def enqueue(
             ),
             {
                 "position": pos,
-                "text": text_line,
-                "kind": kind,
+                "text": clean_text,
+                "kind": clean_kind,
                 "payload": payload,
                 "lane": lane,
                 "added_by": owner,
@@ -75,7 +125,7 @@ def enqueue(
                 "spec_id": spec_id,
             },
         )
-    return {"job_id": job_id, "position": pos, "owner": owner, "text": text_line, "lane": lane}
+    return {"job_id": job_id, "position": pos, "owner": owner, "text": clean_text, "lane": lane}
 
 
 def mine(username: str, *, limit: int = 50) -> tuple[list[dict], dict[str, int]]:

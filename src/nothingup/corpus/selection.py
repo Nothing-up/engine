@@ -66,7 +66,8 @@ def _group(dim: str):
     return lambda b: b[key]
 RANKS = ("ogden", "id", "hash")
 KEYS = {"as_of", "languages", "ogden", "period", "kinds", "voices", "sources", "shelves", "weights", "dedupe",
-        "carry", "strike", "append", "words", "rank", "seed", "note", "order", "carry_only", "not_in", "max_book_words"}  # fmt: skip
+        "carry", "strike", "append", "words", "rank", "seed", "note", "order", "carry_only", "not_in", "max_book_words",
+        "licence_group", "commercial_only"}  # fmt: skip
 LIST_FIELDS = ["title", "author", "language", "family", "text"]
 
 
@@ -101,7 +102,13 @@ def validate(spec: dict) -> dict:
         "seed": int(spec.get("seed") or 0),
         "order": spec.get("order") or "id",
         "note": spec.get("note") or "",
+        "licence_group": spec.get("licence_group") or None,
+        "commercial_only": bool(spec.get("commercial_only")),
     }
+    if out["licence_group"] is not None and out["licence_group"] not in ("commercial", "commercial_clean", "research"):
+        raise SelectionError(
+            f"licence_group must be one of ('commercial', 'commercial_clean', 'research'); got {out['licence_group']!r}"
+        )
     if not out["languages"] or any(float(v) < 0 for v in out["languages"].values()) or sum(out["languages"].values()) <= 0:
         raise SelectionError("languages needs at least one language with a share above zero, e.g. {\"en\": 1.0}")
     if out["order"] not in ("id", "carried-first"):
@@ -289,6 +296,18 @@ def compose(spec: dict, facts: list[dict] | None = None) -> Composition:
          f"no credited name dead after {lf.GATE_DEATH_LIMIT} (S5 'period')")  # fmt: skip
     # the sources never hand-listed: Nothing Up's own program's books come in only by `append`
     step("not derived", lambda b: b["source"] != "local" or b["book"] in carried, "Nothing Up's own derived books come in by append")
+
+    lic_group = spec.get("licence_group") or ("commercial" if spec.get("commercial_only") else None)
+    if lic_group:
+        from nothingup.corpus import licences as lic_mod
+
+        allowed_lics = set(lic_mod.GROUP_MEMBERS_SEED[lic_group])
+
+        def _licence_ok(b: dict) -> bool:
+            lid = lic_mod.normalise_licence_id(b.get("rights") or b.get("licence_id"), b.get("source"))
+            return lid in allowed_lics
+
+        step(f"licence ({lic_group})", _licence_ok, f"only licences in group {lic_group!r}")
 
     if spec["carry_only"]:
         step("carried only", lambda b: b["book"] in carried, "the carried lists' books alone")

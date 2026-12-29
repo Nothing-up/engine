@@ -194,8 +194,11 @@ def multi_turn_rollout_torch(
     """
     end_ids = set(tok.encode("<end>")) if hasattr(tok, "encode") else set()
     stop_end_id = next(iter(end_ids)) if len(end_ids) == 1 else None
-    close_tool_ids = tok.encode("</tool_call>") if hasattr(tok, "encode") else []
-    stop_tool_id = close_tool_ids[-1] if close_tool_ids else None
+    close_tool_ids = list(tok.encode("</tool_call>")) if hasattr(tok, "encode") else []
+    stop_tool_id = close_tool_ids[0] if len(close_tool_ids) == 1 else None
+    stop_sequences: tuple[tuple[int, ...], ...] = (
+        (tuple(close_tool_ids),) if len(close_tool_ids) > 1 else ()
+    )
     stop_ids = {s for s in (stop_end_id, stop_tool_id) if s is not None}
 
     G = max(1, int(group_size))
@@ -237,6 +240,7 @@ def multi_turn_rollout_torch(
                 rem_budget,
                 context,
                 stop_ids=stop_ids,
+                stop_sequences=stop_sequences,
                 temperature=temperature,
                 seed=seed,
                 pad_id=pad_id,
@@ -251,6 +255,7 @@ def multi_turn_rollout_torch(
                 rem_budget,
                 context,
                 stop_ids=stop_ids,
+                stop_sequences=stop_sequences,
                 temperature=temperature,
                 seed=seed + turn * 997,
                 pad_id=pad_id,
@@ -265,6 +270,7 @@ def multi_turn_rollout_torch(
                 rem_budget,
                 context,
                 stop_ids=stop_ids,
+                stop_sequences=stop_sequences,
                 temperature=temperature,
                 seed=seed + turn * 997,
                 pad_id=pad_id,

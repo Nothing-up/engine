@@ -56,6 +56,7 @@ class Sandbox:
         cmd = [node(), "--permission", f"--allow-fs-read={SCRIPT}", f"--allow-fs-read={UNITS}",
                f"--max-old-space-size={HEAP_MB}", str(SCRIPT)]  # fmt: skip
         return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env={"PATH": "/usr/local/bin:/usr/bin:/bin", "NO_COLOR": "1"},
                                 text=True, encoding="utf-8", bufsize=1)  # fmt: skip
 
     def run(self, code: str, now: dt.datetime | None = None, seed: int = 1, page: dict | None = None) -> Result:

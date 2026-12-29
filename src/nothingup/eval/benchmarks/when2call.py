@@ -199,26 +199,51 @@ def render_outside(
     if tokenizer is not None and use_chat_template and getattr(tokenizer, "chat_template", None):
         system_text = f"{OUTSIDE_SYSTEM}\n{OUTSIDE_USE}".strip()
         user_text = f"{tools}\n\n{q['question']}" if tools else str(q["question"])
+        msgs = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": user_text},
+        ]
         try:
             head = tokenizer.apply_chat_template(
-                [
-                    {"role": "system", "content": system_text},
-                    {"role": "user", "content": user_text},
-                ],
+                msgs,
                 tokenize=False,
                 add_generation_prompt=True,
+                enable_thinking=False,
             )
             return head, list(q["replies"])
-        except Exception:
+        except TypeError:
             try:
                 head = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": f"{system_text}\n\n{user_text}"}],
+                    msgs,
                     tokenize=False,
                     add_generation_prompt=True,
                 )
                 return head, list(q["replies"])
             except Exception:
                 pass
+        except Exception:
+            pass
+        folded = [{"role": "user", "content": f"{system_text}\n\n{user_text}"}]
+        try:
+            head = tokenizer.apply_chat_template(
+                folded,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            return head, list(q["replies"])
+        except TypeError:
+            try:
+                head = tokenizer.apply_chat_template(
+                    folded,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                return head, list(q["replies"])
+            except Exception:
+                pass
+        except Exception:
+            pass
     return f"{OUTSIDE_SYSTEM}\n{OUTSIDE_USE}\n\n{tools}\n\n{q['question']}", list(q["replies"])
 
 

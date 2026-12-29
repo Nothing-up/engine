@@ -186,6 +186,7 @@ def fused_linear_split(
         if (
             type(m) is not nn.Linear
             or type(m.weight.data) is not torch.Tensor
+            or "forward" in m.__dict__
             or m.bias is not None
             or m._forward_pre_hooks
             or m._forward_hooks

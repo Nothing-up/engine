@@ -32,10 +32,17 @@ async def parse_json_obj(
     *,
     max_bytes: int = 65_536,
 ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    """Read and parse a bounded JSON object body, returning `(obj, None)` or `(None, error_response)`."""
-    raw = await request.body()
-    if len(raw) > max_bytes:
-        return None, json_response(413, {"error": f"request body exceeds {max_bytes} bytes"})
+    """Stream and parse a bounded JSON object body, returning `(obj, None)` or `(None, error_response)`."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            return None, json_response(413, {"error": f"request body exceeds {max_bytes} bytes"})
+        chunks.append(chunk)
+    raw = b"".join(chunks)
     try:
         got = json.loads(raw or b"{}")
     except ValueError as exc:

@@ -559,7 +559,14 @@ def _norm(v):
     if isinstance(v, (int, float)):
         return float(v)
     if isinstance(v, str):
-        return re.sub(r"[ ,./\-_*^]", "", v.lower())
+        s = v.strip().lower()
+        # Preserve sign and decimal point for numeric strings so "-5" != "5", "1.5" != "15", and "-5" == -5.
+        cleaned_num = s.replace(",", "")
+        try:
+            return float(cleaned_num)
+        except ValueError:
+            pass
+        return re.sub(r"[ ,/*^_]", "", s)
     if isinstance(v, (list, tuple)):
         return [_norm(x) for x in v]
     if isinstance(v, dict):
@@ -581,7 +588,14 @@ def _same(got, want) -> bool:
             if not any(_same(got[k], o) for o in opts):
                 return False
         return True
-    return _norm(got) == _norm(want)
+    if isinstance(got, bool) != isinstance(want, bool):
+        return False
+    ng, nw = _norm(got), _norm(want)
+    if isinstance(ng, bool) != isinstance(nw, bool):
+        return False
+    if isinstance(ng, list) and isinstance(nw, list):
+        return len(ng) == len(nw) and all(_same(a, b) for a, b in zip(got, want, strict=True))
+    return ng == nw
 
 
 def check(call: dict, want: dict, functions: list[dict]) -> tuple[bool, str]:

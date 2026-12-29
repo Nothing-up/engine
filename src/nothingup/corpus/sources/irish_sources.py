@@ -29,6 +29,9 @@ from typing import Any
 
 from nothingup.corpus.sources import plain_knowledge as pk
 from nothingup.corpus.sources.bulk import BulkBook, register_bulk, safe_id
+from nothingup.corpus.sources.licence_gates import (
+    DISALLOWED_COMMERCIAL_RE as _DISALLOWED_LICENCE_RE,
+)
 from nothingup.kernel import paths
 
 SNAPSHOT = "2026-12-21"
@@ -184,11 +187,6 @@ _GA_STOPWORDS = frozenset(
 )
 _FADA_CHARS = frozenset("áéíóúÁÉÍÓÚ")
 
-_DISALLOWED_LICENCE_RE = re.compile(
-    r"non[\s-]?commercial|\bby[\s_-]*nc\b|no[\s-]?deriv|\bby[\s_-]*nd\b|\bgpl\b|\blgpl\b|"
-    r"\bgfdl\b|all\s+rights\s+reserved|research\s+only|as[\s-]?is\s+only|nc[\s-]?sa|nc[\s-]?nd",
-    re.I,
-)
 _ALLOWED_LICENCE_RE = re.compile(
     r"\bcc0\b|public[\s-]?domain|\bodc[\s-]?by\b|\bapache[\s-]?2\.0\b|\bmit\b|\bbsd\b|"
     r"\bcc[\s-]?by(?:[\s-]?sa)?(?:[\s-]?[234]\.0)?\b|creative\s+commons\s+(?:attribution|zero)|"

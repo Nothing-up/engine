@@ -178,7 +178,9 @@ def unpack_batch(vctx: VoyageContext, loader_item: Any) -> UnpackedBatch:
             y = torch.where(m_t_dyn, y, torch.full_like(y, -100))
     if dist_ctx is not None and dist_ctx.is_distributed and not sp.pre_sharded:
         x, y = res.distributed_mod.shard_batch(x, y, dist_ctx)
-        if res.bg_loss_mask_fn is not None:
+        if res.bg_loss_mask_fn is not None or (
+            cur.active_phase_loss_mask == "assistant" and res.phase_span_ids is not None
+        ):
             valid_count = float((y != -100).sum().item())
     return UnpackedBatch(batch=batch, x=x, y=y, doc_meta=doc_meta, valid_count=valid_count)
 
@@ -292,7 +294,11 @@ def prepare_auxiliary_batches(
     is_dist = bool(dist_ctx is not None and dist_ctx.is_distributed)
     local_w = (
         float(unpacked.valid_count)
-        if (res.bg_loss_mask_fn is not None and unpacked.valid_count is not None and is_dist)
+        if (
+            (res.bg_loss_mask_fn is not None or vctx.cursor.active_phase_loss_mask == "assistant")
+            and unpacked.valid_count is not None
+            and is_dist
+        )
         else None
     )
     use_zero1_overlap = (
@@ -345,6 +351,11 @@ def forward_backward_microbatches(
     def _oom_reset() -> None:
         import gc
 
+        from nothingup.kernel import quant_train as _qt
+
+        _qt.restore_qat_weights(res.raw_model)
+        if res.zero1_opt is not None and hasattr(res.zero1_opt, "_clear_overlap_hooks"):
+            res.zero1_opt._clear_overlap_hooks()
         if res.cuda_graph_runner is not None:
             res.cuda_graph_runner.reset()
         if res.grad_buffer is not None:
@@ -389,7 +400,21 @@ def forward_backward_microbatches(
         n_micro_try = max(1, x.shape[0] // mr_try)
         dm_active = doc_meta
         if isinstance(dm_active, list) and len(dm_active) != n_micro_try:
-            dm_active = None
+            # Preserve document boundaries after OOM halving by splitting concatenated/list doc_meta
+            # into per-microbatch tuples instead of silently dropping to quadratic dense fallback.
+            if all(isinstance(el, tuple) and len(el) >= 4 for el in dm_active):
+                total_rows_dm = sum(int(el[2].shape[0]) for el in dm_active if el[2] is not None)
+                if total_rows_dm == x.shape[0] and sp.bg_doc_eos is not None:
+                    d_cat = torch.cat([el[2] for el in dm_active], dim=0)
+                    p_cat = torch.cat([el[3] for el in dm_active], dim=0)
+                    dm_active = [
+                        (None, None, d_cat[j * mr_try : (j + 1) * mr_try], p_cat[j * mr_try : (j + 1) * mr_try])
+                        for j in range(n_micro_try)
+                    ]
+                else:
+                    dm_active = None
+            else:
+                dm_active = None
         if aux.split:
             dm_split = dm_active[0] if isinstance(dm_active, list) else (dm_active if mr_try >= x.shape[0] else None)
             with _fp8_ctx():
@@ -445,12 +470,17 @@ def forward_backward_microbatches(
                     dm_j = (None, None, dm_active[2][s], dm_active[3][s])
                 else:
                     dm_j = None
+                on_sig = (
+                    tuple(bool(v) for v in sched.on.detach().cpu().tolist())
+                    if isinstance(sched.on, torch.Tensor)
+                    else sched.on
+                )
                 l_d, pw_d, sl_d = res.cuda_graph_runner.run_micro_step(
                     _cg_micro,
                     x[s],
                     y[s],
                     dm_j,
-                    extra_sig=(n_micro, cur.fp8_active, cur.fp8_recipe, cur.mtp_weight, sched.on, sched.idle),
+                    extra_sig=(n_micro, cur.fp8_active, cur.fp8_recipe, cur.mtp_weight, on_sig, sched.idle),
                 )
                 tot_l = tot_l + l_d
                 pws.append(pw_d)
@@ -481,6 +511,12 @@ def forward_backward_microbatches(
             rows = x.shape[0]
             n_micro = max(1, rows // mr_try)
             tot_l, pws, sls = 0.0, [], []
+            # When assistant masking is active, weight each microbatch by its valid token share
+            # so sparse assistant microbatches are never up-weighted relative to dense ones.
+            mask_active = cur.active_phase_loss_mask == "assistant" or res.bg_loss_mask_fn is not None
+            total_valid_tokens = float((y != -100).sum().item()) if mask_active else 0.0
+            dtk_ce_acc = None
+            dtk_kl_acc = None
             for j in range(n_micro):
                 s = slice(j * mr_try, (j + 1) * mr_try) if n_micro > 1 else slice(None)
                 tk_j = (aux.tk_batch[0][s], aux.tk_batch[1][s]) if aux.tk_batch is not None else None
@@ -493,7 +529,7 @@ def forward_backward_microbatches(
                 else:
                     dm_j = None
                 if aux.use_zero1_overlap and res.zero1_opt is not None and j == n_micro - 1:
-                    res.zero1_opt.arm_backward_hooks(local_weight=aux.local_w)
+                    res.zero1_opt.arm_backward_hooks(into=acc_grads_try, local_weight=aux.local_w)
                 with _fp8_ctx():
                     l_j, pw_j, sl_j = cast(
                         tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -509,15 +545,34 @@ def forward_backward_microbatches(
                             doc_meta=dm_j,
                         ),
                     )
-                    (l_j / n_micro).backward()
+                    if mask_active and total_valid_tokens > 0.0:
+                        mb_valid = float((y[s] != -100).sum().item())
+                        mb_weight = mb_valid / total_valid_tokens
+                    else:
+                        mb_weight = 1.0 / n_micro
+                    if res.dtk_reader is not None and "ce_t" in cur.dtk_last and "kl_t" in cur.dtk_last:
+                        dtk_ce_acc = (
+                            cur.dtk_last["ce_t"] * mb_weight
+                            if dtk_ce_acc is None
+                            else dtk_ce_acc + cur.dtk_last["ce_t"] * mb_weight
+                        )
+                        dtk_kl_acc = (
+                            cur.dtk_last["kl_t"] * mb_weight
+                            if dtk_kl_acc is None
+                            else dtk_kl_acc + cur.dtk_last["kl_t"] * mb_weight
+                        )
+                    (l_j * mb_weight).backward()
                 if use_flat:
                     res.grad_buffer.drain_from(params)
-                elif not aux.use_zero1_overlap:
+                elif not aux.use_zero1_overlap or j < n_micro - 1:
                     drain_grads(params, acc_grads_try)
-                tot_l = tot_l + l_j.detach()
+                tot_l = tot_l + l_j.detach() * mb_weight
                 pws.append(pw_j.detach())
                 sls.append(sl_j.detach())
-            lm_t, pw_t, sl_t = cast(torch.Tensor, tot_l / n_micro), torch.cat(pws), torch.stack(sls).mean(dim=0)
+            if dtk_ce_acc is not None and dtk_kl_acc is not None:
+                cur.dtk_last["ce_t"] = dtk_ce_acc.detach()
+                cur.dtk_last["kl_t"] = dtk_kl_acc.detach()
+            lm_t, pw_t, sl_t = cast(torch.Tensor, tot_l), torch.cat(pws), torch.stack(sls).mean(dim=0)
         return lm_t, pw_t, sl_t, acc_grads_try, g_pull_try
 
     from nothingup.kernel.train_helpers import run_with_oom_backoff
@@ -847,6 +902,13 @@ def record_step_telemetry(
             if (sp.cw and sp.cw.get("alpha")) or sp.teach or sp.sc
             else opt_res.loss_all_v
         )
+    if res.dtk_reader is not None and cur.dtk_last:
+        ce_val = float(cur.dtk_last["ce_t"].item()) if "ce_t" in cur.dtk_last else float(cur.dtk_last["ce"])
+        kl_val = float(cur.dtk_last["kl_t"].item()) if "kl_t" in cur.dtk_last else float(cur.dtk_last["kl"])
+        loss_v = ce_val
+        vals_dtk = (ce_val, kl_val)
+    else:
+        vals_dtk = None
     if res.dev is not None and res.dev.type == "cuda" and (step % T.METRICS_EVERY == 0 or step == 1):
         torch.cuda.synchronize(res.dev)
     dt = time.time() - t0
@@ -855,9 +917,10 @@ def record_step_telemetry(
     if not math.isfinite(loss_v):
         raise FloatingPointError(f"loss is {loss_v} at step {step}")
     vals = T.step_vals(loss_v, sched.lr, dt, used, cur.tokens_seen)
-    if res.dtk_reader is not None and cur.dtk_last:
-        vals["distill/ce"] = cur.dtk_last["ce"]
-        vals["distill/kl"] = cur.dtk_last["kl"]
+    if vals_dtk is not None:
+        vals["distill/ce"] = vals_dtk[0]
+        vals["distill/kl"] = vals_dtk[1]
+        vals["loss/total"] = opt_res.loss_all_v
     if opt_res.mtp_v is not None:
         vals["mtp/loss"] = opt_res.mtp_v
     if opt_res.mtp_v is not None or sp.has_aux:
@@ -1155,36 +1218,8 @@ def _train_body(
         if (use_zero1 or exec_profile.ema_device == "cpu")
         else None
     )
-    zero1_opt: Zero1ShardedOptimizer | None = None
-    if use_zero1:
-        z1: Zero1ShardedOptimizer = distributed.Zero1ShardedOptimizer(
-            dict(raw_model.named_parameters()),
-            dist_ctx,
-            initial_master=master,
-            lr=float(o["lr"]),
-            betas=tuple(o["betas"]),
-            weight_decay=float(o["weight_decay"]),
-            grad_clip=float(o["grad_clip"]),
-            muon_keys=muon_keys,
-            muon_lr=float(muon.learning_rate) if muon is not None else 0.02,
-            muon_momentum=float(muon.momentum) if muon is not None else 0.95,
-            muon_weight_decay=float(muon.weight_decay) if muon is not None else 0.01,
-            muon_nesterov=bool(muon.nesterov) if muon is not None else True,
-            muon_ns_steps=int(muon.ns_steps) if muon is not None else 5,
-            muon_rms_match=bool(muon.rms_match) if muon is not None else False,
-            muon_decoupled_wd=bool(muon.decoupled_wd) if muon is not None else False,
-            muon_ortho=exec_profile.muon_ortho,
-            fused_optimizer=exec_profile.fused_optimizer,
-        )
-        if flat_ckpt is not None:
-            z1.load_flat_np(flat_ckpt, dev)
-        master = z1.master  # free unowned FP32 master weights on every rank
-        log(
-            f"ZeRO-1 sharded optimizer enabled: rank {dist_ctx.rank}/{dist_ctx.world_size} owns "
-            f"{len(z1.owned_keys)}/{len(z1.all_keys)} tensors"
-        )
-        zero1_opt = z1
     raw_model.train()
+    # Enable FP8 *before* Zero1ShardedOptimizer construction so ZeRO-1 binds final parameter objects.
     init_fp8_recipe: str | None = None
     if o.get("fp8"):
         from nothingup.kernel import quant_train
@@ -1206,6 +1241,36 @@ def _train_body(
                 f"WARNING: FP8 coverage on {m.get('preset')} is {share:.1%} (< 99%); ensure width and SwiGLU "
                 f"intermediate dim (ffn_ratio, e.g. 2.7 or 2.75) are multiples of 16/64/128 for Tensor Core saturation"
             )
+    zero1_opt: Zero1ShardedOptimizer | None = None
+    if use_zero1:
+        z1: Zero1ShardedOptimizer = distributed.Zero1ShardedOptimizer(
+            dict(raw_model.named_parameters()),
+            dist_ctx,
+            initial_master=master,
+            lr=float(o["lr"]),
+            betas=tuple(o["betas"]),
+            weight_decay=float(o["weight_decay"]),
+            grad_clip=float(o["grad_clip"]),
+            muon_keys=muon_keys,
+            muon_lr=float(muon.learning_rate) if muon is not None else 0.02,
+            muon_momentum=float(muon.momentum) if muon is not None else 0.95,
+            muon_weight_decay=float(muon.weight_decay) if muon is not None else 0.01,
+            muon_nesterov=bool(muon.nesterov) if muon is not None else True,
+            muon_ns_steps=int(muon.ns_steps) if muon is not None else 5,
+            muon_rms_match=bool(muon.rms_match) if muon is not None else False,
+            muon_decoupled_wd=bool(muon.decoupled_wd) if muon is not None else False,
+            muon_ortho=exec_profile.muon_ortho,
+            fused_optimizer=exec_profile.fused_optimizer,
+            owner_model=raw_model,
+        )
+        if flat_ckpt is not None:
+            z1.load_flat_np(flat_ckpt, dev)
+        master = z1.master  # free unowned FP32 master weights on every rank
+        log(
+            f"ZeRO-1 sharded optimizer enabled: rank {dist_ctx.rank}/{dist_ctx.world_size} owns "
+            f"{len(z1.owned_keys)}/{len(z1.all_keys)} tensors"
+        )
+        zero1_opt = z1
     qat_cfg = o.get("qat")
     qat_enabled = False
     qat_start_step = (
@@ -1334,11 +1399,11 @@ def _train_body(
     dtk_reader = None
     dtk_alpha, dtk_temp = 0.5, 1.0
     dtk_kl_mode, dtk_jsd_beta = "forward", 0.5
-    dtk_last: dict[str, float] = {}
+    dtk_last: dict[str, Any] = {}
     if dtk_cfg:
         from nothingup.kernel import distill
 
-        dtk_reader = distill.TopKLogitReader(paths.resolve(dtk_cfg["path"]))
+        dtk_reader = distill.TopKLogitReader(distill.resolve_topk_path(dtk_cfg["path"]))
         dtk_alpha = float(dtk_cfg.get("alpha", 0.5))
         dtk_temp = float(dtk_cfg.get("temperature", 1.0))
         dtk_kl_mode = str(dtk_cfg.get("kl_mode") or "forward")
@@ -1464,11 +1529,18 @@ def _train_body(
     mtp_last: dict[str, torch.Tensor] = {}
     if mtp_depth > 0 and mtp_weight > 0:
         log(f"Multi-Token Prediction (MTP): depth={mtp_depth}, weight={mtp_weight} (zero inference params)")
-    plateau_step = (
-        train_common.wsd_plateau_step(total, o)
-        if spec.get("checkpoint", {}).get("save_plateau", o.get("schedule") in ("wsd", "wsd-slope"))
-        else None
-    )
+    if curriculum_ctrl is not None and curriculum_ctrl.phases and any(p.save_plateau for p in curriculum_ctrl.phases):
+        plateau_step = next(p.end_step for p in curriculum_ctrl.phases if p.save_plateau)
+    elif curriculum_ctrl is not None and len(curriculum_ctrl.phases) > 1 and any(
+        p.schedule in ("wsd", "wsd-slope") for p in curriculum_ctrl.phases
+    ):
+        plateau_step = next(p.end_step for p in curriculum_ctrl.phases if p.schedule in ("wsd", "wsd-slope"))
+    else:
+        plateau_step = (
+            train_common.wsd_plateau_step(total, o)
+            if spec.get("checkpoint", {}).get("save_plateau", o.get("schedule") in ("wsd", "wsd-slope"))
+            else None
+        )
     stretch_cfg = train_common.stretch_schedule(spec, total)
     stretch_applied = False
 
@@ -1584,7 +1656,7 @@ def _train_body(
         head_last=head_last,
     )
 
-    def _call_fwd(x_in, *, return_hidden: bool = False, doc_meta=None):
+    def _call_fwd(x_in, *, return_hidden: bool = False, apply_embed_down: bool = True, doc_meta=None):
         from nothingup.kernel.train_helpers import call_model_forward
 
         return call_model_forward(
@@ -1595,6 +1667,7 @@ def _train_body(
             doc_eos_id=doc_eos_id,
             want_compile=want_compile,
             return_hidden=return_hidden,
+            apply_embed_down=apply_embed_down,
             doc_meta=doc_meta,
             mark_dynamic_fn=torch._dynamo.mark_dynamic,
         )
@@ -1644,7 +1717,13 @@ def _train_body(
         if tk is not None and hasattr(raw_model, "forward_hidden") and hasattr(raw_model, "output_weight"):
             from nothingup.kernel import distill as _distill
 
-            h = _call_fwd(x, return_hidden=True, doc_meta=doc_meta)
+            need_pre_down = bool(
+                mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None and getattr(raw_model, "factorised", False)
+            )
+            h_width = _call_fwd(
+                x, return_hidden=True, doc_meta=doc_meta, apply_embed_down=not need_pre_down
+            )
+            h = raw_model.embed_down(h_width) if need_pre_down else h_width
             scale = raw_model.logits_scale() if hasattr(raw_model, "logits_scale") else 1.0
             base, ce_m, kl_m = _distill.chunked_topk_kl_ce_loss(
                 h,
@@ -1659,12 +1738,52 @@ def _train_body(
                 kl_mode=dtk_kl_mode,
                 jsd_beta=dtk_jsd_beta,
             )
-            dtk_last["ce"] = float(ce_m.item())
-            dtk_last["kl"] = float(kl_m.item())
+            # Store tensors (no per-microbatch .item() host sync); flushed once per step when logging.
+            dtk_last["ce_t"] = ce_m.detach()
+            dtk_last["kl_t"] = kl_m.detach()
+            if z > 0.0:
+                w_out_z = raw_model.output_weight()
+                fh_z = h.reshape(-1, h.shape[-1])
+                z_acc = zero
+                for zi in range(0, fh_z.shape[0], 4096):
+                    lc_z = F.linear(fh_z[zi : zi + 4096], w_out_z)
+                    if scale != 1.0:
+                        lc_z = lc_z * scale
+                    z_acc = z_acc + torch.logsumexp(lc_z.float(), dim=-1).pow(2).sum()
+                base = base + z * (z_acc / max(1, fh_z.shape[0]))
             if mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None:
-                ml = mtp_fn(h, y, loss_mask=lmask)
+                ml = mtp_fn(h_width, y, loss_mask=lmask)
                 cursor.mtp_last["t"] = ml.detach()
                 base = base + cursor.mtp_weight * ml
+            if decision_slots:
+                dl_tot = zero
+                dl_ce_sum = zero
+                dl_emd_sum = zero
+                dl_trig_sum = zero
+                w_out_dl = raw_model.output_weight()
+                for dslot in decision_slots:
+                    sl_loss, sl_st = structured_decision_loss(
+                        h,
+                        w_out_dl,
+                        x,
+                        y,
+                        trigger_id=dslot["trigger_id"],
+                        class_ids=dslot["class_ids"],
+                        ordered=dslot["ordered"],
+                        emd_weight=dslot["emd_weight"],
+                        label_smoothing=dslot["label_smoothing"],
+                        class_weights=dslot["class_weights"],
+                        scale=scale,
+                        sync_stats=False,
+                    )
+                    dl_tot = dl_tot + sl_loss
+                    dl_ce_sum = dl_ce_sum + cast(torch.Tensor, sl_st["ce"])
+                    dl_emd_sum = dl_emd_sum + cast(torch.Tensor, sl_st["emd"])
+                    dl_trig_sum = dl_trig_sum + cast(torch.Tensor, sl_st["n_triggers"])
+                base = base + dl_weight * dl_tot
+                decision_last["ce"] = dl_ce_sum / len(decision_slots)
+                decision_last["emd"] = dl_emd_sum / len(decision_slots)
+                decision_last["n_triggers"] = dl_trig_sum
             per_window = ce_m.expand(x.shape[0])
             parts = [zero, zero, zero]
             return base, per_window, torch.stack([p.float() for p in parts])
@@ -1675,14 +1794,20 @@ def _train_body(
             or bool(decision_slots)
         ):
             # Zero-materialization Linear-CE + z-loss (+ optional MTP & StructuredDecisionLoss!)
-            h = _call_fwd(x, return_hidden=True, doc_meta=doc_meta)
+            need_pre_down = bool(
+                mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None and getattr(raw_model, "factorised", False)
+            )
+            h_width = _call_fwd(
+                x, return_hidden=True, doc_meta=doc_meta, apply_embed_down=not need_pre_down
+            )
+            h = raw_model.embed_down(h_width) if need_pre_down else h_width
             scale = raw_model.logits_scale() if hasattr(raw_model, "logits_scale") else 1.0
             base, per_window = fused_head_fn(
                 h, raw_model.output_weight(), y, z_loss=z, scale=scale, loss_mask=lmask,
                 **({"need_per_window": False} if liger_on else {}),
             )
             if mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None:
-                ml = mtp_fn(h, y, loss_mask=lmask)
+                ml = mtp_fn(h_width, y, loss_mask=lmask)
                 cursor.mtp_last["t"] = ml.detach()
                 base = base + cursor.mtp_weight * ml
             if decision_slots:

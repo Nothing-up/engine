@@ -329,6 +329,18 @@ def starter_spec_for_class(model_class: str, *, name: str | None = None, target:
     return doc
 
 
+_SAFE_SIF_PATH_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,256}$")
+
+
+def _clean_sif_path(sif_path: str) -> str:
+    val = str(sif_path or "").strip()
+    if not val:
+        return ""
+    if ".." in val.split("/") or not _SAFE_SIF_PATH_RE.fullmatch(val):
+        raise ValueError(f"invalid sif_path {sif_path!r}: use safe path characters only")
+    return val
+
+
 def _clean_project(project: str, default: str) -> str:
     val = str(project or "").strip() or default
     if not _SAFE_PROJECT.match(val):
@@ -411,13 +423,14 @@ def render_job_pack(
     wall_str, clamped_hours = _format_walltime(walltime_hours, max_hours=_max_walltime(qmeta, total_devs))
     est_su = round(total_devs * clamped_hours * float(qmeta["su_per_device_hour"]), 1)
 
+    clean_sif = _clean_sif_path(sif_path)
     if tkey == "gadi":
         ncpus = total_devs * int(qmeta["cpus_per_device"])
         mem_gb = total_devs * int(qmeta["mem_gb_per_device"])
         jobfs_gb = max(100, min(400, devs_per_node * 50))
         work_root = f"/scratch/{proj}/$USER/thorp"
         run_dir = f"{work_root}/runs/{rid}"
-        default_sif = sif_path.strip() or f"{work_root}/containers/thorp-box.sif"
+        default_sif = clean_sif or f"{work_root}/containers/thorp-box.sif"
         if nodes == 1:
             launch_block = (
                 f'singularity exec --nv \\\n'
@@ -542,7 +555,7 @@ echo "  cd $RUN_DIR && qsub voyage.pbs"
         )
         work_root = f"/scratch/{base_proj}/$USER/thorp"
         run_dir = f"{work_root}/runs/{rid}"
-        default_sif = sif_path.strip() or f"{work_root}/containers/thorp-rocm.sif"
+        default_sif = clean_sif or f"{work_root}/containers/thorp-rocm.sif"
 
         job_script = f"""#!/bin/bash -l
 # Nothing Up · Pawsey Setonix HPE Cray EX Slurm Voyage Script (AMD Instinct MI250X · ROCm)
