@@ -332,7 +332,7 @@ class TrainerEngine:
                         else ("plateau_checkpoint" if is_plateau else "checkpoint")
                     )
                     self.rec.artifact(rid, step, art_kind, str(ckpt_path), "", "")
-                    if self.ckpt_uploader is not None:
+                    if self.ckpt_uploader is not None and not getattr(self.engine, "handles_async_upload", False):
                         self.ckpt_uploader.enqueue(ckpt_path)
                     if self.retain_fn is not None:
                         self.retain_fn()

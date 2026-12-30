@@ -29,9 +29,11 @@ import time
 HEADROOM = 0.5
 HEADROOM_DEFERRED_LARGE = 0.76  # >=30 GB cards (RTX 5090 / H100): leaves ~8 GB free for AdamW+Muon & Inductor
 HEADROOM_EAGER_LARGE = 0.82  # >=30 GB cards in eager VRAM probe mode (leaves ~6.1 GB free on 34 GB RTX 5090)
+HEADROOM_EAGER_BORDERLINE = 0.94  # non-OOM eager peaks in (0.82, 0.94] on >=30 GB cards get a compiled rescue check
 KEEP_WITHIN = 0.03  # the spec's own pass size is kept unless another is more than 3% faster
 STEPS, WARM = 6, 2
 EAGER_STEPS, EAGER_WARM = 2, 1
+EAGER_MAX_MICRO_STEPS = 4  # peak VRAM stabilizes by micro-step 2; capping avoids 192-pass eager trials
 
 
 def eager_mode_enabled() -> bool:
@@ -44,6 +46,36 @@ def compile_timing_requested() -> bool:
     """Whether to additionally time the winning micro-batch under torch.compile."""
     raw = os.environ.get("NOTHINGUP_PASS_TRIAL_COMPILE", "0").strip().lower()
     return raw in ("1", "true", "yes", "on")
+
+
+def rescue_borderline_enabled() -> bool:
+    """Whether eager pass_trial re-checks the largest non-OOM borderline candidate under torch.compile."""
+    raw = os.environ.get("NOTHINGUP_PASS_TRIAL_RESCUE_BORDERLINE", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def borderline_candidate(
+    results: list[dict],
+    choice: int | None,
+    card_gb: float,
+    *,
+    defer_generative_evals: bool = False,
+) -> int | None:
+    """Largest non-OOM candidate above `choice` whose eager peak sits in the borderline rescue band on >=30 GB GPUs."""
+    if card_gb < 30.0 or choice is None:
+        return None
+    eager_cap = headroom_for(card_gb, defer_generative_evals=defer_generative_evals, eager=True)
+    lo = card_gb * eager_cap
+    hi = card_gb * HEADROOM_EAGER_BORDERLINE
+    cands = [
+        int(r["tokens"])
+        for r in results
+        if r.get("ms")
+        and r.get("peak_gb") is not None
+        and int(r["tokens"]) > int(choice)
+        and lo < float(r["peak_gb"]) <= hi
+    ]
+    return max(cands) if cands else None
 
 
 def candidates(spec: dict, cards: int = 1) -> list[int]:
@@ -125,9 +157,11 @@ def time_pass(
     warm: int | None = None,
     *,
     eager: bool = False,
+    max_micro_steps: int | None = None,
 ) -> dict:
     """One card's forward and backward over its share of a step at `tokens` a pass: the median ms and the peak GB.
-    When `eager=True`, skips `torch.compile` and uses short sizing steps (`EAGER_STEPS=2, EAGER_WARM=1`)."""
+    When `eager=True`, skips `torch.compile` and uses short sizing steps (`EAGER_STEPS=2, EAGER_WARM=1`,
+    capped at `EAGER_MAX_MICRO_STEPS` micro-steps scaled linearly to full-step `ms`)."""
     import numpy as np
     import torch
 
@@ -137,12 +171,23 @@ def time_pass(
         steps = EAGER_STEPS if eager else STEPS
     if warm is None:
         warm = EAGER_WARM if eager else WARM
+    if max_micro_steps is None and eager:
+        max_micro_steps = EAGER_MAX_MICRO_STEPS
 
     m, o = spec["model"], spec["optim"]
     dev = distributed.device_for(distributed.DistContext())
     exec_profile = execution.resolve_execution_profile(spec, world_size=max(1, int(cards)), total_params=0)
     ctx = int(m["context"])
     rows = int(o["batch_tokens"]) // ctx // max(1, cards)
+    per_pass = max(1, tokens // ctx)
+    n_micro = max(1, rows // per_pass)
+    if max_micro_steps is not None and max_micro_steps > 0 and n_micro > int(max_micro_steps):
+        run_micro = int(max_micro_steps)
+        run_rows = run_micro * per_pass
+        scale_ms = float(n_micro) / float(run_micro)
+    else:
+        run_rows = rows
+        scale_ms = 1.0
     vocab = int((spec.get("tokeniser") or {}).get("vocab") or 16384)
     prof_tok = execution._ACTIVE_PROFILE.set(exec_profile)
     try:
@@ -222,18 +267,18 @@ def time_pass(
         times = []
         try:
             for i in range(warm + steps):
-                arr = rng.integers(2 if doc_eos_id is not None else 0, vocab, (rows, ctx + 1))
+                arr = rng.integers(2 if doc_eos_id is not None else 0, vocab, (run_rows, ctx + 1))
                 if doc_eos_id is not None and ctx >= 16:
                     stride = max(8, min(512, ctx // 3))
                     arr[:, stride : ctx : stride] = doc_eos_id
                 t = torch.as_tensor(arr, dtype=torch.long, device=dev)
                 acc: dict = {}
                 t0 = time.time()
-                train_torch.backward_accumulated(loss_fn, t[:, :-1], t[:, 1:], tokens // ctx, params=params, into=acc)
+                train_torch.backward_accumulated(loss_fn, t[:, :-1], t[:, 1:], per_pass, params=params, into=acc)
                 if dev.type == "cuda":
                     torch.cuda.synchronize(dev)
                 if i >= warm:
-                    times.append((time.time() - t0) * 1000)
+                    times.append((time.time() - t0) * 1000.0 * scale_ms)
         except torch.OutOfMemoryError:
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
@@ -314,36 +359,61 @@ def main(argv: list[str]) -> int:
         eager=eager,
     )
     batch_tokens = int((spec.get("optim") or {}).get("batch_tokens") or 0)
+    rescued_compiled: dict | None = None
+    borderline_checked: dict | None = None
+    if eager and rescue_borderline_enabled():
+        cand = borderline_candidate(results, choice, cgb, defer_generative_evals=defer_gen)
+        if cand is not None:
+            from nothingup.kernel import compile_cache
+
+            compile_cache.load(lambda *_a: None)
+            checked = time_pass(
+                spec,
+                int(cand),
+                cards,
+                steps=EAGER_STEPS,
+                warm=EAGER_WARM,
+                eager=False,
+                max_micro_steps=EAGER_MAX_MICRO_STEPS,
+            )
+            compiled_cap = headroom_for(cgb, defer_generative_evals=defer_gen, eager=False)
+            if checked.get("ms") and float(checked.get("peak_gb") or 0.0) <= cgb * compiled_cap:
+                choice = int(cand)
+                rescued_compiled = checked
+            else:
+                borderline_checked = checked
     if eager and not want_compile_timing:
         eager_tps = step_rate(results, choice, batch_tokens)
-        print(
-            json.dumps(
-                {
-                    "choice": choice,
-                    "card_gb": round(cgb, 1),
-                    "eager": True,
-                    "tokens_per_s": None,
-                    "eager_tokens_per_s": eager_tps,
-                    "results": results,
-                }
-            )
-        )
+        payload: dict = {
+            "choice": choice,
+            "card_gb": round(cgb, 1),
+            "eager": True,
+            "tokens_per_s": step_rate([rescued_compiled], choice, batch_tokens) if rescued_compiled else None,
+            "eager_tokens_per_s": eager_tps,
+            "results": results,
+        }
+        if rescued_compiled is not None:
+            payload["rescued_compiled"] = rescued_compiled
+        if borderline_checked is not None:
+            payload["borderline_checked"] = borderline_checked
+        print(json.dumps(payload))
         return 0
     if eager and want_compile_timing and choice is not None:
-        compiled = time_pass(spec, int(choice), cards, eager=False)
+        compiled = rescued_compiled if (rescued_compiled and rescued_compiled.get("tokens") == choice) else time_pass(spec, int(choice), cards, eager=False)
         tps = step_rate([compiled], choice, batch_tokens)
-        print(
-            json.dumps(
-                {
-                    "choice": choice,
-                    "card_gb": round(cgb, 1),
-                    "eager": True,
-                    "compiled_choice": compiled,
-                    "tokens_per_s": tps,
-                    "results": results,
-                }
-            )
-        )
+        payload = {
+            "choice": choice,
+            "card_gb": round(cgb, 1),
+            "eager": True,
+            "compiled_choice": compiled,
+            "tokens_per_s": tps,
+            "results": results,
+        }
+        if rescued_compiled is not None:
+            payload["rescued_compiled"] = rescued_compiled
+        if borderline_checked is not None:
+            payload["borderline_checked"] = borderline_checked
+        print(json.dumps(payload))
         return 0
     tps = step_rate(results, choice, batch_tokens)
     print(json.dumps({"choice": choice, "card_gb": round(cgb, 1), "eager": False, "tokens_per_s": tps, "results": results}))

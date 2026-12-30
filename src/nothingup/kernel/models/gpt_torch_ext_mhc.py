@@ -235,15 +235,30 @@ class MHCSublayer(nn.Module):
             )
             nn.init.normal_(self.proj.weight, mean=0.0, std=1e-3)
 
-    def coeffs(self, X: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def coeffs(
+        self, X: torch.Tensor, *, _force_torch: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute FP32 `(pre, post, mixing)` coefficients for stream tensor `X: (..., N, C)`."""
         lead = X.shape[:-2]
         n = self.streams
         if self.dynamic:
-            flat = self.norm(X.reshape(*lead, n * self.width))
-            if flat.dtype != self.proj.weight.dtype and not torch.is_autocast_enabled():
-                flat = flat.to(self.proj.weight.dtype)
-            dyn = self.proj(flat).float()
+            flat_in = X.reshape(*lead, n * self.width)
+            if (
+                not _force_torch
+                and X.is_cuda
+                and _is_rmsnorm_compatible(self.norm)
+                and _mhc_kernel_enabled()
+                and triton_kernels.has_triton()
+                and int(self.proj.out_features) <= 128
+            ):
+                dyn = triton_kernels.triton_mhc_rmsnorm_linear(
+                    flat_in, self.norm.weight, self.proj.weight, float(self.norm.eps)
+                )
+            else:
+                flat = self.norm(flat_in)
+                if flat.dtype != self.proj.weight.dtype and not torch.is_autocast_enabled():
+                    flat = flat.to(self.proj.weight.dtype)
+                dyn = self.proj(flat).float()
             d_pre, d_post, d_res = dyn.split([n, n, n * n], dim=-1)
             h_pre = self.alpha_pre.float() * d_pre + self.b_pre.float()
             h_post = self.alpha_post.float() * d_post + self.b_post.float()
@@ -254,7 +269,7 @@ class MHCSublayer(nn.Module):
             h_res = self.b_res.float().expand(*lead, n, n)
         pre = torch.sigmoid(h_pre)
         post = 2.0 * torch.sigmoid(h_post)
-        mixing = sinkhorn_knopp(h_res, iters=self.sinkhorn_iters)
+        mixing = sinkhorn_knopp(h_res, iters=self.sinkhorn_iters, _force_torch=_force_torch)
         return pre, post, mixing
 
     def read(

@@ -761,6 +761,103 @@ def _get_triton_kernels() -> dict[str, object]:
             tl.store(dw_part_ptr + pid_g * C + offs_c, acc_dw, mask=mask_c)
 
     @triton.jit
+    def _mhc_rmsnorm_linear_fwd_kernel(
+        x_ptr,
+        weff_ptr,
+        y_ptr,
+        inv_rms_ptr,
+        M,
+        D,
+        K,
+        eps,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Single-pass fused RMSNorm(D) + Linear(D -> K) for mHC dynamic routing (zero (M, D) HBM intermediate)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        mask_m = offs_m < M
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        mask_k = offs_k < K
+
+        sum_sq = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
+
+        for d_start in range(0, D, BLOCK_D):
+            offs_d = d_start + tl.arange(0, BLOCK_D).to(tl.int64)
+            mask_d = offs_d < D
+            x_tile = tl.load(
+                x_ptr + offs_m[:, None] * D + offs_d[None, :],
+                mask=mask_m[:, None] & mask_d[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            sum_sq += tl.sum(x_tile * x_tile, axis=1)
+            w_tile = tl.load(
+                weff_ptr + offs_k[None, :] * D + offs_d[:, None],
+                mask=mask_k[None, :] & mask_d[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.dot(x_tile, w_tile, input_precision="ieee")
+
+        r = tl.rsqrt(sum_sq / D + eps)
+        tl.store(inv_rms_ptr + offs_m, r, mask=mask_m)
+        y_tile = acc * r[:, None]
+        tl.store(
+            y_ptr + offs_m[:, None] * K + offs_k[None, :],
+            y_tile,
+            mask=mask_m[:, None] & mask_k[None, :],
+        )
+
+    @triton.jit
+    def _mhc_rmsnorm_linear_dx_kernel(
+        g_scaled_ptr,
+        weff_ptr,
+        x_ptr,
+        coeff_ptr,
+        dx_ptr,
+        M,
+        D,
+        K,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused analytical dx = (r*g) @ W_eff - ((r^2/D) * <g, y>) * x with zero (M, D) intermediate."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_d = tl.program_id(1).to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        mask_m = offs_m < M
+        mask_d = offs_d < D
+        mask_k = offs_k < K
+
+        g_tile = tl.load(
+            g_scaled_ptr + offs_m[:, None] * K + offs_k[None, :],
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        w_tile = tl.load(
+            weff_ptr + offs_k[:, None] * D + offs_d[None, :],
+            mask=mask_k[:, None] & mask_d[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        x_tile = tl.load(
+            x_ptr + offs_m[:, None] * D + offs_d[None, :],
+            mask=mask_m[:, None] & mask_d[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        c_vec = tl.load(coeff_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+
+        dx_tile = tl.dot(g_tile, w_tile, input_precision="ieee") - c_vec[:, None] * x_tile
+        tl.store(
+            dx_ptr + offs_m[:, None] * D + offs_d[None, :],
+            dx_tile.to(dx_ptr.dtype.element_ty),
+            mask=mask_m[:, None] & mask_d[None, :],
+        )
+
+    @triton.jit
     def _mhc_read_fwd_kernel(
         x_ptr,
         pre_ptr,
@@ -991,6 +1088,8 @@ def _get_triton_kernels() -> dict[str, object]:
         "mhc_read_bwd": _mhc_read_bwd_kernel,
         "mhc_read_rmsnorm_fwd": _mhc_read_rmsnorm_fwd_kernel,
         "mhc_read_rmsnorm_bwd": _mhc_read_rmsnorm_bwd_kernel,
+        "mhc_rmsnorm_linear_fwd": _mhc_rmsnorm_linear_fwd_kernel,
+        "mhc_rmsnorm_linear_dx": _mhc_rmsnorm_linear_dx_kernel,
         "mhc_write_fwd": _mhc_write_fwd_kernel,
         "mhc_write_bwd": _mhc_write_bwd_kernel,
     }
@@ -1928,6 +2027,159 @@ def _mhc_read_rmsnorm_torch_ref(
     return (h * r * weight.float()).to(x.dtype)
 
 
+def _mhc_rmsnorm_linear_torch_ref(
+    x: torch.Tensor, norm_weight: torch.Tensor, proj_weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    D = int(x.shape[-1])
+    K = int(proj_weight.shape[0])
+    lead = x.shape[:-1]
+    x_f = x.reshape(-1, D).float()
+    r = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    w_eff = proj_weight.float() * norm_weight.float().unsqueeze(0)
+    y = (x_f @ w_eff.t()) * r
+    return y.reshape(*lead, K), r.reshape(-1)
+
+
+def _mhc_rmsnorm_linear_bwd_torch_ref(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    norm_weight: torch.Tensor,
+    proj_weight: torch.Tensor,
+    inv_rms: torch.Tensor,
+    need_dx: bool,
+    need_dnorm: bool,
+    need_dproj: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    D = int(x.shape[-1])
+    K = int(proj_weight.shape[0])
+    x_c = x.reshape(-1, D)
+    M = int(x_c.shape[0])
+    if M == 0 or D == 0 or K == 0 or not (need_dx or need_dnorm or need_dproj):
+        return (
+            torch.zeros_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device),
+            torch.zeros_like(norm_weight) if need_dnorm else torch.empty(0, dtype=norm_weight.dtype, device=norm_weight.device),
+            torch.zeros_like(proj_weight) if need_dproj else torch.empty(0, dtype=proj_weight.dtype, device=proj_weight.device),
+        )
+    g_c = grad_out.reshape(M, K).float()
+    y_c = y.reshape(M, K).float()
+    ir_c = inv_rms.reshape(M).float()
+    nw_f = norm_weight.float()
+    pw_f = proj_weight.float()
+    g_scaled = g_c * ir_c.unsqueeze(1)
+    if need_dx:
+        w_eff = pw_f * nw_f.unsqueeze(0)
+        coeff = (ir_c * ir_c / float(D)) * (g_c * y_c).sum(dim=-1)
+        dx = (g_scaled @ w_eff - coeff.unsqueeze(1) * x_c.float()).to(x.dtype).reshape(x.shape)
+    else:
+        dx = torch.empty(0, dtype=x.dtype, device=x.device)
+    if need_dnorm or need_dproj:
+        acc = torch.mm(g_scaled.to(x_c.dtype).t(), x_c).float()
+        dproj = (acc * nw_f.unsqueeze(0)).to(proj_weight.dtype) if need_dproj else torch.empty(0, dtype=proj_weight.dtype, device=proj_weight.device)
+        dnorm = (acc * pw_f).sum(dim=0).to(norm_weight.dtype) if need_dnorm else torch.empty(0, dtype=norm_weight.dtype, device=norm_weight.device)
+    else:
+        dproj = torch.empty(0, dtype=proj_weight.dtype, device=proj_weight.device)
+        dnorm = torch.empty(0, dtype=norm_weight.dtype, device=norm_weight.device)
+    return dx, dnorm, dproj
+
+
+def _triton_mhc_rmsnorm_linear_fwd_impl(
+    x: torch.Tensor, norm_weight: torch.Tensor, proj_weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    triton = _TRITON_MOD
+    assert triton is not None
+    D = int(x.shape[-1])
+    K = int(proj_weight.shape[0])
+    lead = x.shape[:-1]
+    x_c = x.reshape(-1, D).contiguous()
+    M = int(x_c.shape[0])
+    y = torch.empty((M, K), dtype=torch.float32, device=x.device)
+    inv_rms = torch.empty((M,), dtype=torch.float32, device=x.device)
+    if M > 0 and D > 0 and K > 0:
+        weff = (proj_weight.float() * norm_weight.float().unsqueeze(0)).contiguous()
+        block_m = 32
+        block_d = 128
+        block_k = max(16, 1 << (K - 1).bit_length())
+        ks = _get_triton_kernels()
+        ks["mhc_rmsnorm_linear_fwd"][(triton.cdiv(M, block_m),)](  # type: ignore[index]
+            x_c,
+            weff,
+            y,
+            inv_rms,
+            M,
+            D,
+            K,
+            float(eps),
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            BLOCK_K=block_k,
+        )
+    return y.reshape(*lead, K), inv_rms
+
+
+def _triton_mhc_rmsnorm_linear_bwd_impl(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    norm_weight: torch.Tensor,
+    proj_weight: torch.Tensor,
+    inv_rms: torch.Tensor,
+    need_dx: bool,
+    need_dnorm: bool,
+    need_dproj: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    triton = _TRITON_MOD
+    assert triton is not None
+    D = int(x.shape[-1])
+    K = int(proj_weight.shape[0])
+    x_c = x.reshape(-1, D).contiguous()
+    M = int(x_c.shape[0])
+    if M == 0 or D == 0 or K == 0 or not (need_dx or need_dnorm or need_dproj):
+        return (
+            torch.zeros_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device),
+            torch.zeros_like(norm_weight) if need_dnorm else torch.empty(0, dtype=norm_weight.dtype, device=norm_weight.device),
+            torch.zeros_like(proj_weight) if need_dproj else torch.empty(0, dtype=proj_weight.dtype, device=proj_weight.device),
+        )
+    g_c = grad_out.reshape(M, K).float()
+    y_c = y.reshape(M, K).float()
+    ir_c = inv_rms.reshape(M).float()
+    nw_f = norm_weight.float()
+    pw_f = proj_weight.float()
+    g_scaled = (g_c * ir_c.unsqueeze(1)).contiguous()
+    if need_dx:
+        weff = (pw_f * nw_f.unsqueeze(0)).contiguous()
+        coeff = ((ir_c * ir_c / float(D)) * (g_c * y_c).sum(dim=-1)).contiguous()
+        dx = torch.empty((M, D), dtype=x.dtype, device=x.device)
+        block_m = 32
+        block_d = 128
+        block_k = max(16, 1 << (K - 1).bit_length())
+        ks = _get_triton_kernels()
+        ks["mhc_rmsnorm_linear_dx"][(triton.cdiv(M, block_m), triton.cdiv(D, block_d))](  # type: ignore[index]
+            g_scaled,
+            weff,
+            x_c,
+            coeff,
+            dx,
+            M,
+            D,
+            K,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            BLOCK_K=block_k,
+        )
+        dx_out = dx.reshape(x.shape)
+    else:
+        dx_out = torch.empty(0, dtype=x.dtype, device=x.device)
+    if need_dnorm or need_dproj:
+        acc = torch.mm(g_scaled.to(x_c.dtype).t(), x_c).float()
+        dproj = (acc * nw_f.unsqueeze(0)).to(proj_weight.dtype) if need_dproj else torch.empty(0, dtype=proj_weight.dtype, device=proj_weight.device)
+        dnorm = (acc * pw_f).sum(dim=0).to(norm_weight.dtype) if need_dnorm else torch.empty(0, dtype=norm_weight.dtype, device=norm_weight.device)
+    else:
+        dproj = torch.empty(0, dtype=proj_weight.dtype, device=proj_weight.device)
+        dnorm = torch.empty(0, dtype=norm_weight.dtype, device=norm_weight.device)
+    return dx_out, dnorm, dproj
+
+
 def _triton_mhc_read_rmsnorm_fwd_impl(
     x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2413,6 +2665,100 @@ def _ensure_mhc_custom_ops() -> tuple[object, object, object]:
 
         _rd_norm_state_op.register_autograd(_rd_norm_backward, setup_context=_rd_norm_setup)
 
+        # ---- 1c. Fused mHC Dynamic Routing: RMSNorm(N*C) + Linear(N*C -> K) ----
+        @torch.library.custom_op("nothingup::mhc_rmsnorm_linear_triton_state", mutates_args=())
+        def _rn_lin_state_op(
+            x: torch.Tensor, norm_weight: torch.Tensor, proj_weight: torch.Tensor, eps: float
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            K = int(proj_weight.shape[0])
+            if x.is_cuda and has_triton() and _TRITON_MOD is not None and 1 <= K <= 128:
+                return _triton_mhc_rmsnorm_linear_fwd_impl(x, norm_weight, proj_weight, eps)
+            return _mhc_rmsnorm_linear_torch_ref(x, norm_weight, proj_weight, eps)
+
+        @_rn_lin_state_op.register_fake
+        def _rn_lin_state_fake(
+            x: torch.Tensor, norm_weight: torch.Tensor, proj_weight: torch.Tensor, eps: float
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            del norm_weight, eps
+            D = int(x.shape[-1])
+            K = int(proj_weight.shape[0])
+            lead = x.shape[:-1]
+            M = x.numel() // max(1, D)
+            return (
+                torch.empty((*lead, K), dtype=torch.float32, device=x.device),
+                torch.empty((M,), dtype=torch.float32, device=x.device),
+            )
+
+        @torch.library.custom_op("nothingup::mhc_rmsnorm_linear_triton_bwd", mutates_args=())
+        def _rn_lin_bwd_op(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            norm_weight: torch.Tensor,
+            proj_weight: torch.Tensor,
+            inv_rms: torch.Tensor,
+            need_dx: bool,
+            need_dnorm: bool,
+            need_dproj: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            K = int(proj_weight.shape[0])
+            if x.is_cuda and has_triton() and _TRITON_MOD is not None and 1 <= K <= 128:
+                return _triton_mhc_rmsnorm_linear_bwd_impl(
+                    grad_out, x, y, norm_weight, proj_weight, inv_rms, need_dx, need_dnorm, need_dproj
+                )
+            return _mhc_rmsnorm_linear_bwd_torch_ref(
+                grad_out, x, y, norm_weight, proj_weight, inv_rms, need_dx, need_dnorm, need_dproj
+            )
+
+        @_rn_lin_bwd_op.register_fake
+        def _rn_lin_bwd_fake(
+            grad_out: torch.Tensor,
+            x: torch.Tensor,
+            y: torch.Tensor,
+            norm_weight: torch.Tensor,
+            proj_weight: torch.Tensor,
+            inv_rms: torch.Tensor,
+            need_dx: bool,
+            need_dnorm: bool,
+            need_dproj: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            del grad_out, y, inv_rms
+            return (
+                torch.empty_like(x) if need_dx else torch.empty(0, dtype=x.dtype, device=x.device),
+                torch.empty_like(norm_weight)
+                if need_dnorm
+                else torch.empty(0, dtype=norm_weight.dtype, device=norm_weight.device),
+                torch.empty_like(proj_weight)
+                if need_dproj
+                else torch.empty(0, dtype=proj_weight.dtype, device=proj_weight.device),
+            )
+
+        def _rn_lin_setup(ctx, inputs, output):
+            x, norm_weight, proj_weight, _eps = inputs
+            y, inv_rms = output
+            ctx.save_for_backward(x, y, norm_weight, proj_weight, inv_rms)
+            ctx.mark_non_differentiable(inv_rms)
+
+        def _rn_lin_backward(ctx, grad_y: torch.Tensor, grad_ir):
+            del grad_ir
+            x, y, norm_weight, proj_weight, inv_rms = ctx.saved_tensors
+            need_dx = bool(ctx.needs_input_grad[0])
+            need_dnorm = bool(ctx.needs_input_grad[1])
+            need_dproj = bool(ctx.needs_input_grad[2])
+            if not (need_dx or need_dnorm or need_dproj) or grad_y is None:
+                return None, None, None, None
+            dx, dnorm, dproj = torch.ops.nothingup.mhc_rmsnorm_linear_triton_bwd(
+                grad_y, x, y, norm_weight, proj_weight, inv_rms, need_dx, need_dnorm, need_dproj
+            )
+            return (
+                dx if need_dx else None,
+                dnorm if need_dnorm else None,
+                dproj if need_dproj else None,
+                None,
+            )
+
+        _rn_lin_state_op.register_autograd(_rn_lin_backward, setup_context=_rn_lin_setup)
+
         def _sk_compat_entry(logits: torch.Tensor, iters: int) -> torch.Tensor:
             return _sk_wrapper(logits, iters)
 
@@ -2603,6 +2949,24 @@ def triton_mhc_read_rmsnorm(
         _ensure_mhc_custom_ops()
         return torch.ops.nothingup.mhc_read_rmsnorm_triton_state(x, pre, weight, float(eps))[0]
     return _mhc_read_rmsnorm_torch_ref(x, pre, weight, float(eps))
+
+
+def triton_mhc_rmsnorm_linear(
+    x: torch.Tensor, norm_weight: torch.Tensor, proj_weight: torch.Tensor, eps: float = 1e-5
+) -> torch.Tensor:
+    """Fused Triton RMSNorm(D) + Linear(D -> K) returning FP32 `(..., K)` with zero `(M, D)` HBM intermediate."""
+    K = int(proj_weight.shape[0])
+    if (
+        x.is_cuda
+        and has_triton()
+        and 1 <= K <= 128
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and norm_weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and proj_weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        _ensure_mhc_custom_ops()
+        return torch.ops.nothingup.mhc_rmsnorm_linear_triton_state(x, norm_weight, proj_weight, float(eps))[0]
+    return _mhc_rmsnorm_linear_torch_ref(x, norm_weight, proj_weight, float(eps))[0]
 
 
 def triton_sinkhorn_knopp(logits: torch.Tensor, iters: int = 20) -> torch.Tensor:

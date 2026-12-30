@@ -2445,6 +2445,11 @@ def _train_body(
         def verify_checkpoint(self, path):
             return verify_torch_checkpoint(vctx, path)
 
+        @property
+        def handles_async_upload(self) -> bool:
+            """True when `save_torch_checkpoint` enqueues `ckpt_uploader` via async writer's `on_complete`."""
+            return bool(vctx.resources.async_ckpt_writer is not None and vctx.resources.zero1_opt is None)
+
         def save_checkpoint(
             self,
             step_idx: int,

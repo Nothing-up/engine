@@ -103,3 +103,65 @@ def test_eager_mode_defaults_on_and_applies_conservative_headroom(monkeypatch):
     assert pass_trial.eager_mode_enabled() is False
     monkeypatch.setenv("NOTHINGUP_PASS_TRIAL_COMPILE", "1")
     assert pass_trial.compile_timing_requested() is True
+
+
+def test_borderline_candidate_and_compiled_rescue(monkeypatch, capsys):
+    import json
+
+    monkeypatch.delenv("NOTHINGUP_PASS_TRIAL_EAGER", raising=False)
+    monkeypatch.delenv("NOTHINGUP_PASS_TRIAL_COMPILE", raising=False)
+    monkeypatch.delenv("NOTHINGUP_PASS_TRIAL_RESCUE_BORDERLINE", raising=False)
+    assert pass_trial.rescue_borderline_enabled() is True
+
+    # RTX 5090 = 34.2 GB: eager cap 0.82 = 28.04 GB, borderline cap 0.94 = 32.15 GB
+    eager_results = [
+        {"tokens": 32768, "ms": None, "peak_gb": None, "why": "out of memory"},
+        {"tokens": 16384, "ms": 20000.0, "peak_gb": 29.1},
+        {"tokens": 8192, "ms": 24000.0, "peak_gb": 24.5},
+    ]
+    assert pass_trial.borderline_candidate(eager_results, 8192, 34.2, defer_generative_evals=True) == 16384
+    # Not triggered on <30 GB cards (e.g. 24 GB RTX 4090)
+    assert pass_trial.borderline_candidate(eager_results, 8192, 24.0, defer_generative_evals=True) is None
+    # Not triggered when eager peak exceeds 0.94 * card_gb
+    too_hot = [{"tokens": 16384, "ms": 20000.0, "peak_gb": 33.0}, {"tokens": 8192, "ms": 24000.0, "peak_gb": 24.5}]
+    assert pass_trial.borderline_candidate(too_hot, 8192, 34.2, defer_generative_evals=True) is None
+
+    # End-to-end main() rescue test: promotes 16384 when compiled peak <= 0.76 * 34.2 (25.99 GB)
+    spec = {
+        "model": {"context": 2048},
+        "optim": {"batch_tokens": 524288},
+        "execution": {"defer_generative_evals": True},
+    }
+    monkeypatch.setattr("nothingup.kernel.train_mlx.load_spec", lambda _p: spec)
+    monkeypatch.setattr("nothingup.kernel.compile_cache.load", lambda *_a: None)
+    monkeypatch.setattr(pass_trial, "card_gb", lambda: 34.2)
+
+    def _fake_time_pass(_spec, tokens, _cards=1, steps=None, warm=None, *, eager=False, max_micro_steps=None):
+        del steps, warm, max_micro_steps
+        if eager:
+            if tokens > 16384:
+                return {"tokens": tokens, "ms": None, "peak_gb": None, "why": "out of memory"}
+            if tokens == 16384:
+                return {"tokens": 16384, "ms": 20000.0, "peak_gb": 29.1}
+            return {"tokens": 8192, "ms": 24000.0, "peak_gb": 24.5}
+        return {"tokens": tokens, "ms": 14500.0, "peak_gb": 24.8}
+
+    monkeypatch.setattr(pass_trial, "time_pass", _fake_time_pass)
+    assert pass_trial.main(["dummy.yaml"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["choice"] == 16384
+    assert out["rescued_compiled"]["peak_gb"] == 24.8
+    assert out["tokens_per_s"] is not None
+
+    # Keeps safe 8192 if compiled verification still exceeds 0.76 * 34.2 (25.99 GB)
+    def _fake_time_pass_too_big(_spec, tokens, _cards=1, steps=None, warm=None, *, eager=False, max_micro_steps=None):
+        if not eager:
+            return {"tokens": tokens, "ms": 14500.0, "peak_gb": 28.5}
+        return _fake_time_pass(_spec, tokens, _cards, eager=True)
+
+    monkeypatch.setattr(pass_trial, "time_pass", _fake_time_pass_too_big)
+    assert pass_trial.main(["dummy.yaml"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["choice"] == 8192
+    assert out2["borderline_checked"]["peak_gb"] == 28.5
+    assert "rescued_compiled" not in out2

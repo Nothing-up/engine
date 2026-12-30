@@ -370,3 +370,99 @@ def test_s3_delete_of_nothing_makes_no_call_and_a_missing_key_is_no_error():
     c.fail = {"Code": "AccessDenied", "Message": "no"}
     with pytest.raises(OSError, match="AccessDenied"):
         s3_store(c).delete_keys(["a"])
+
+
+def test_async_uploader_deduplicates_concurrent_and_post_commit_enqueues(home, rec):
+    """Duplicate enqueues of the same checkpoint step (e.g. async writer + trainer loop) must upload once."""
+    root = T.checkpoint_root(RID)
+    d = write_ckpt(root, 100)
+    up = O.AsyncCheckpointUploader(rec, RID, log=lambda *_: None, sleep=lambda _s: None)
+    up.enqueue(d)
+    up.enqueue(d)  # duplicate while queued/in-flight
+    assert up.flush(timeout=20) is True
+    assert up.committed == ["step-100"]
+    uploads_after_first = len(rec.calls)
+    # Re-enqueuing an already-committed step on the same uploader must no-op (zero extra egress)
+    up.enqueue(d)
+    assert up.flush(timeout=20) is True
+    assert up.committed == ["step-100"]
+    assert len(rec.calls) == uploads_after_first
+    up.close()
+
+
+def test_trainer_skips_duplicate_upload_when_engine_handles_async_upload(tmp_path):
+    """When StepEngine.handles_async_upload is True, TrainerEngine must not double-enqueue before async save finishes."""
+    from nothingup.kernel.trainer import StepResult, TrainerEngine, TrainerRuntime
+
+    enqueued: list[Path] = []
+
+    class _Uploader:
+        def enqueue(self, p: Path) -> None:
+            enqueued.append(p)
+
+        def flush(self) -> bool:
+            return True
+
+    class _Rec:
+        def artifact(self, *_a, **_kw) -> None:
+            pass
+
+        def run(self, *_a, **_kw) -> None:
+            pass
+
+        def event(self, *_a, **_kw) -> None:
+            pass
+
+    class _Engine:
+        def __init__(self, async_upload: bool) -> None:
+            self.handles_async_upload = async_upload
+
+        def step_item(self, _item) -> StepResult:
+            return StepResult(loss=1.0, tokens=16, lr=1e-3, extras={"step": 1, "tokens_seen": 16})
+
+        def run_eval(self, _step: int) -> dict[str, float]:
+            return {}
+
+        def save_checkpoint(self, step: int, _toks: int, _wall: float, **_kw) -> Path:
+            return tmp_path / f"step-{step}"
+
+    spec = {"checkpoint": {"every_steps": 1}, "optim": {"batch_tokens": 16}, "eval": {}}
+    # Async writer owns upload -> TrainerEngine must NOT double-enqueue
+    rt = TrainerRuntime(
+        loader=[object()],
+        rec=_Rec(),
+        log=lambda _s: None,
+        ckpt_uploader=_Uploader(),
+        is_main=True,
+    )
+    TrainerEngine(
+        run_id="r1",
+        spec=spec,
+        engine=_Engine(async_upload=True),
+        total_steps=1,
+        start_step=0,
+        tokens_seen=0,
+        wall_before=0.0,
+        runtime=rt,
+    ).run()
+    assert enqueued == []
+
+    # Sync writer -> TrainerEngine MUST still enqueue
+    rt_sync = TrainerRuntime(
+        loader=[object()],
+        rec=_Rec(),
+        log=lambda _s: None,
+        ckpt_uploader=_Uploader(),
+        is_main=True,
+    )
+    TrainerEngine(
+        run_id="r2",
+        spec=spec,
+        engine=_Engine(async_upload=False),
+        total_steps=1,
+        start_step=0,
+        tokens_seen=0,
+        wall_before=0.0,
+        runtime=rt_sync,
+    ).run()
+    assert enqueued == [tmp_path / "step-1"]

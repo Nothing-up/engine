@@ -712,3 +712,99 @@ def test_ws6_hargrave_flagship_hulls_two_stage_mtp_and_budget_plan() -> None:
             assert t["kd_7b_tokens_B"] > 0
             assert (t["kd_32b_tokens_B"] > 0) == (tmode == "olmo3-7b-32b-persona")
             assert abs((t["week_1_usd"] + t["week_2_usd"]) - t["total_usd"]) < 0.02
+
+
+@pytest.mark.parametrize("streams,c_dim", [(4, 64), (4, 128), (2, 48)])
+def test_mhc_rmsnorm_linear_exact_fwd_bwd_and_meta(streams: int, c_dim: int) -> None:
+    torch.manual_seed(101 + streams * 17 + c_dim)
+    B, T = 2, 5
+    D = streams * c_dim
+    K = 2 * streams + streams * streams
+    x = torch.randn(B, T, D, dtype=torch.float32)
+    norm = RMSNorm(D)
+    proj = nn.Linear(D, K, bias=False)
+
+    # Reference: proj(RMSNorm(x))
+    xr = x.clone().requires_grad_(True)
+    nwr = norm.weight.detach().clone().requires_grad_(True)
+    pwr = proj.weight.detach().clone().requires_grad_(True)
+    flat_r = F.rms_norm(xr, (D,), nwr, norm.eps)
+    yr = F.linear(flat_r, pwr)
+    gy = torch.randn_like(yr)
+    dx_r, dnw_r, dpw_r = torch.autograd.grad(yr, (xr, nwr, pwr), grad_outputs=gy)
+
+    # Candidate via custom_op
+    triton_kernels._ensure_mhc_custom_ops()
+    xo = x.clone().requires_grad_(True)
+    nwo = norm.weight.detach().clone().requires_grad_(True)
+    pwo = proj.weight.detach().clone().requires_grad_(True)
+    yo = torch.ops.nothingup.mhc_rmsnorm_linear_triton_state(xo, nwo, pwo, float(norm.eps))[0]
+    dx_o, dnw_o, dpw_o = torch.autograd.grad(yo, (xo, nwo, pwo), grad_outputs=gy)
+
+    assert torch.allclose(yo, yr, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(dx_o, dx_r, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(dnw_o, dnw_r, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(dpw_o, dpw_r, atol=1e-5, rtol=1e-5)
+
+    # BF16 numerical parity
+    xb = x.to(torch.bfloat16).clone().requires_grad_(True)
+    nwb = norm.weight.detach().to(torch.bfloat16).clone().requires_grad_(True)
+    pwb = proj.weight.detach().to(torch.bfloat16).clone().requires_grad_(True)
+    yb = torch.ops.nothingup.mhc_rmsnorm_linear_triton_state(xb, nwb, pwb, float(norm.eps))[0]
+    dx_b, dnw_b, dpw_b = torch.autograd.grad(yb, (xb, nwb, pwb), grad_outputs=gy)
+    assert yb.dtype == torch.float32
+    assert torch.allclose(yb, yr, atol=2e-2, rtol=2e-2)
+    assert torch.allclose(dx_b.float(), dx_r, atol=3e-2, rtol=3e-2)
+    assert torch.allclose(dnw_b.float(), dnw_r, atol=5e-2, rtol=5e-2)
+    assert torch.allclose(dpw_b.float(), dpw_r, atol=5e-2, rtol=5e-2)
+
+    # Meta fake-tensor shapes
+    with torch.device("meta"):
+        ym, irm = torch.ops.nothingup.mhc_rmsnorm_linear_triton_state(
+            torch.empty(B, T, D), torch.empty(D), torch.empty(K, D), 1e-5
+        )
+        assert ym.shape == (B, T, K) and ym.dtype == torch.float32
+        assert irm.shape == (B * T,) and irm.dtype == torch.float32
+
+
+def test_mhc_sublayer_coeffs_dispatches_to_fused_rmsnorm_linear_and_preserves_state_dict(monkeypatch) -> None:
+    sub = mhc_mod.MHCSublayer(32, streams=4, sinkhorn_iters=5, dynamic=True)
+    # State dict keys & shapes must remain 100% compatible with existing Phase B checkpoints
+    sd = sub.state_dict()
+    assert set(sd.keys()) == {
+        "b_pre",
+        "b_post",
+        "b_res",
+        "alpha_pre",
+        "alpha_post",
+        "alpha_res",
+        "norm.weight",
+        "proj.weight",
+    }
+    assert tuple(sd["norm.weight"].shape) == (128,)
+    assert tuple(sd["proj.weight"].shape) == (24, 128)
+
+    X = torch.randn(2, 4, 4, 32)
+    pre_ref, post_ref, mix_ref = sub.coeffs(X, _force_torch=True)
+
+    hits: list[str] = []
+
+    def _fake_fused(x_arg, nw_arg, pw_arg, eps):
+        hits.append("fused_coeffs")
+        return triton_kernels._mhc_rmsnorm_linear_torch_ref(x_arg, nw_arg, pw_arg, eps)[0]
+
+    monkeypatch.setenv("NOTHINGUP_KERNELS", "mhc")
+    monkeypatch.setattr(triton_kernels, "has_triton", lambda: True)
+    monkeypatch.setattr(triton_kernels, "triton_mhc_rmsnorm_linear", _fake_fused)
+    monkeypatch.setattr(
+        triton_kernels,
+        "triton_sinkhorn_knopp",
+        lambda logits, iters=20: mhc_mod.sinkhorn_knopp(logits, iters=iters, _force_torch=True),
+    )
+
+    with patch.object(torch.Tensor, "is_cuda", new_callable=lambda: property(lambda _self: True)):
+        pre_f, post_f, mix_f = sub.coeffs(X)
+    assert hits == ["fused_coeffs"]
+    assert torch.allclose(pre_f, pre_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(post_f, post_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(mix_f, mix_ref, atol=1e-5, rtol=1e-5)

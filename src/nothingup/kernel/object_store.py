@@ -711,6 +711,8 @@ class AsyncCheckpointUploader:
         self._q: queue.Queue[tuple[Path, str] | None] = queue.Queue()
         self._cv = threading.Condition()
         self._inflight = 0  # queued or uploading
+        self._active_names: set[str] = set()  # currently queued or uploading (dedup guard)
+        self._committed_names: set[str] = set()  # already committed by this uploader instance
         self._failed: dict[str, Path] = {}  # out of retries; queued again on the next enqueue
         self.errors: list[str] = []
         self.committed: list[str] = []
@@ -735,7 +737,9 @@ class AsyncCheckpointUploader:
             finally:
                 with self._cv:
                     self._inflight -= 1
+                    self._active_names.discard(name)
                     if ok:
+                        self._committed_names.add(name)
                         self._failed.pop(name, None)
                         self._forget(name)
                     else:
@@ -835,14 +839,26 @@ class AsyncCheckpointUploader:
 
     def enqueue(self, ckpt_dir: Path) -> None:
         ckpt_dir = Path(ckpt_dir)
+        name = ckpt_dir.name
+        to_put: list[tuple[Path, str]] = []
         with self._cv:
-            again = [(d, n) for n, d in self._failed.items() if n != ckpt_dir.name and d.is_dir()]
+            again = [
+                (d, n)
+                for n, d in self._failed.items()
+                if n != name and n not in self._active_names and n not in self._committed_names and d.is_dir()
+            ]
             self._failed.clear()
-        for d, n in [*again, (ckpt_dir, ckpt_dir.name)]:
+            for d, n in again:
+                self._active_names.add(n)
+                self._inflight += 1
+                to_put.append((d, n))
+            if name not in self._active_names and name not in self._committed_names:
+                self._active_names.add(name)
+                self._inflight += 1
+                to_put.append((ckpt_dir, name))
+        for d, n in to_put:
             with _UNCONFIRMED_LOCK:
                 _UNCONFIRMED.setdefault(self.run_id, {})[n] = d
-            with self._cv:
-                self._inflight += 1
             self._q.put((d, n))
 
     def pending_bytes(self) -> int:
