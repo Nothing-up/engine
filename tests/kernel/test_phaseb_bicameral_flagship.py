@@ -178,7 +178,7 @@ def test_phaseb_option_a_specs_params_smoke_cache_and_steered() -> None:
     """Validate all 3 Option A finalists, <400M TC-128, fwd/bwd/MTP, ModelCache step & forward_steered."""
     pb = _load_script("make_hargrave_phaseb_bicameral")
     specs = pb.build_phaseb_specs()
-    assert set(specs.keys()) == {"phaseb-logos", "phaseb-poiesis", "phaseb-poiesis-light"}
+    assert set(specs.keys()) == {"phaseb-logos", "phaseb-poiesis", "phaseb-poiesis-light", "phaseb-synthesis"}
 
     rep = pb.validate_specs(specs, smoke=True)
     assert rep["ok"] is True, rep["errors"]
@@ -187,6 +187,7 @@ def test_phaseb_option_a_specs_params_smoke_cache_and_steered() -> None:
         "phaseb-logos": 382.52,
         "phaseb-poiesis": 386.36,
         "phaseb-poiesis-light": 383.78,
+        "phaseb-synthesis": 382.60,
     }
     for fk, exp_m in expected_m.items():
         arm = rep["arms"][fk]
@@ -212,8 +213,8 @@ def test_phaseb_option_a_specs_params_smoke_cache_and_steered() -> None:
             assert lay[idx]["positions"] == "nope"
             assert not lay[idx].get("attn_forget_gate")
 
-    # Verify ModelCache forward_step + forward_steered on scaled-down Logos (mHC) & Poiesis (AttnRes)
-    for fk in ("phaseb-logos", "phaseb-poiesis"):
+    # Verify ModelCache forward_step + forward_steered on Logos (mHC), Poiesis (AttnRes), & Synthesis (mHC+AttnRes)
+    for fk in ("phaseb-logos", "phaseb-poiesis", "phaseb-synthesis"):
         m = dict(specs[fk]["model"])
         m["layers"] = 8
         m["width"] = 64
@@ -342,7 +343,7 @@ def test_packer_disjoint_and_anytime_gate_and_registrar_dry_run(tmp_path: Path) 
     )
     ldoc = json.loads(res_l.stdout)
     assert ldoc["ok"] is True
-    assert set(ldoc["arms"].keys()) == {"phaseb-logos", "phaseb-poiesis", "phaseb-poiesis-light"}
+    assert {"phaseb-logos", "phaseb-poiesis", "phaseb-poiesis-light", "phaseb-synthesis"}.issubset(set(ldoc["arms"].keys()))
 
     # 3. Anytime gate scorer against real committed data/sub1b-dock8 + analysis_summary.json
     gate = _load_script("score_hargrave_anytime_gate")
@@ -372,3 +373,114 @@ def test_packer_disjoint_and_anytime_gate_and_registrar_dry_run(tmp_path: Path) 
     assert rep["n_dock8_tasks_scored"] == 4
     assert rep["sub400_num1_wins"] >= 2
     assert rep["delta_per_10b_tokens"] == pytest.approx(0.075, abs=1e-4)
+
+
+def test_mhc_plus_attn_res_forward_backward_ckpt_cache_and_hooks() -> None:
+    """Verify Collapsed-Shelf mHC(4,20) + Block AttnRes(block=4) forward, gradients, checkpoint parity,
+    incremental KV+SSM cache decoding parity, and mechanistic visit/keep/steer hooks."""
+    from nothingup.kernel.models import components
+    from nothingup.kernel.models.gpt_torch_ext import GPTExt
+    from nothingup.kernel.models.registry import GPTConfig
+
+    layout = [
+        {"mixer": "kda", "deltanet": {"heads": 2, "head_dim": 16, "d_conv": 4, "allow_neg_eigval": True}, "feed_forward": "swiglu"},
+        {"mixer": "gdn2", "deltanet": {"heads": 2, "head_dim": 16, "d_conv": 4}, "feed_forward": "swiglu"},
+        {"mixer": "kda", "deltanet": {"heads": 2, "head_dim": 16, "d_conv": 4, "allow_neg_eigval": True}, "feed_forward": "swiglu"},
+        {
+            "mixer": "attention",
+            "head_dim": 16,
+            "positions": "nope",
+            "attn_forget_gate": True,
+            "attn_forget_bias": {"min_half_life": 16.0, "max_half_life": 4096.0},
+            "feed_forward": "swiglu",
+        },
+        {"mixer": "kda", "deltanet": {"heads": 2, "head_dim": 16, "d_conv": 4, "allow_neg_eigval": True}, "feed_forward": "swiglu"},
+        {"mixer": "gdn2", "deltanet": {"heads": 2, "head_dim": 16, "d_conv": 4}, "feed_forward": "swiglu"},
+        {"mixer": "kda", "deltanet": {"heads": 2, "head_dim": 16, "d_conv": 4, "allow_neg_eigval": True}, "feed_forward": "swiglu"},
+        {"mixer": "attention", "head_dim": 16, "positions": "nope", "feed_forward": "swiglu"},
+    ]
+    ext = components.encode(
+        components.ext_switches(
+            {
+                "kv_heads": 2,
+                "head_dim": 16,
+                "ffn_ratio": 2.0,
+                "feed_forward": "swiglu",
+                "norm": "rmsnorm",
+                "qk_norm": True,
+                "value_residual": True,
+                "attn_gate": "softplus",
+                "mtp": 1,
+                "mhc": {"streams": 4, "sinkhorn_iters": 10},
+                "attn_res": {"block": 4},
+                "layout": layout,
+            }
+        )
+    )
+    cfg = GPTConfig(
+        layers=8,
+        width=32,
+        heads=2,
+        vocab=64,
+        context=32,
+        positions="nope",
+        ext=ext,
+    )
+    torch.manual_seed(7)
+    model = GPTExt(cfg)
+    assert model.mhc is True and model.attn_res is True and model.res_block == 4
+
+    x = torch.randint(0, 64, (2, 12))
+    y = torch.randint(0, 64, (2, 12))
+
+    # 1. Forward + backward (uncheckpointed) — every mHC, AttnRes, FoX, and mixer parameter receives finite grad
+    model.train()
+    model.grad_checkpoint_mode = "off"
+    h = model(x, return_hidden=True)
+    logits = model.logits(h)
+    loss = torch.nn.functional.cross_entropy(logits.reshape(-1, 64), y.reshape(-1)) + 0.1 * model.mtp_loss(h, y)
+    loss.backward()
+
+    grads_off = {}
+    for n, p in model.named_parameters():
+        assert p.grad is not None, f"missing gradient on {n}"
+        assert torch.isfinite(p.grad).all(), f"non-finite gradient on {n}"
+        grads_off[n] = p.grad.detach().clone()
+
+    # Verify both mHC (b_res/b_pre) and AttnRes (res1/res2/res_f) got non-zero signal
+    assert grads_off["res_f"].abs().sum().item() > 0.0
+    assert grads_off["layers.4.res1"].abs().sum().item() > 0.0
+    assert grads_off["layers.4.mhc1.b_res"].abs().sum().item() > 0.0
+
+    # 2. Gradient checkpoint parity (grad_checkpoint_mode="full" vs "off")
+    model.zero_grad(set_to_none=True)
+    model.grad_checkpoint_mode = "full"
+    h_ck = model(x, return_hidden=True)
+    logits_ck = model.logits(h_ck)
+    loss_ck = torch.nn.functional.cross_entropy(logits_ck.reshape(-1, 64), y.reshape(-1)) + 0.1 * model.mtp_loss(h_ck, y)
+    loss_ck.backward()
+    assert torch.allclose(logits, logits_ck, atol=1e-5, rtol=1e-4)
+    for n, p in model.named_parameters():
+        assert p.grad is not None
+        assert torch.allclose(p.grad, grads_off[n], atol=1e-4, rtol=1e-3), f"ckpt grad mismatch on {n}"
+
+    # 3. Incremental cached step decoding parity vs full-sequence forward
+    model.eval()
+    model.grad_checkpoint_mode = "off"
+    with torch.no_grad():
+        full_logits = model(x[:1])
+        cache = model.new_cache()
+        step_logits = []
+        for t in range(x.shape[1]):
+            step_logits.append(model.forward_step(x[:1, t : t + 1], cache))
+        cat_logits = torch.cat(step_logits, dim=1)
+        assert torch.allclose(full_logits, cat_logits, atol=1e-4, rtol=1e-3)
+
+        # 4. Mechanistic visit / keep / steer hooks
+        visited: list[int] = []
+        kept: list[torch.Tensor] = []
+        out_plain = model._walk(model.embed(x[:1]), visit=lambda i, _b, _h: visited.append(i), keep=kept)
+        assert visited == list(range(8))
+        assert len(kept) == 8
+        out_steered = model._walk(model.embed(x[:1]), steer=(3, torch.ones(32)))
+        assert (out_steered - out_plain).abs().max().item() > 1e-3

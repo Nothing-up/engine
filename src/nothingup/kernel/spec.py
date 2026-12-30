@@ -1381,7 +1381,7 @@ class RunSpec(SpecModel):
                 isinstance(streams, bool) or not isinstance(streams, int) or not (1 <= streams <= 8)
             ):
                 problems.append(f"model.mhc.streams ({streams!r}) must be an integer between 1 and 8")
-            clash = [k for k in ("attn_res", "unet_skips", "share") if getattr(self.model, k, None)] + (
+            clash = [k for k in ("unet_skips", "share") if getattr(self.model, k, None)] + (
                 ["norm_place"] if self.model.norm_place not in (None, "pre") else []
             )
             if clash:

@@ -287,6 +287,35 @@ class Block(nn.Module):
             X = self.mhc2.write(X, y2, post2, mix2)
         return X, own
 
+    def mhc_res_step(
+        self,
+        X: torch.Tensor,
+        shelves: list[torch.Tensor],
+        v1: torch.Tensor | None = None,
+        *,
+        aux: list | None = None,
+        **kw,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Combined DeepSeek mHC (N parallel doubly-stochastic streams) + Collapsed-Shelf Block AttnRes:
+        each sublayer reads its live N-stream collapse `h_live = mhc.read(X, pre)` and performs a learned
+        softmax depth-attention read over all earlier saved 1-stream block shelves `[*shelves, h_live]`
+        (fusing the trailing pre-RMSNorm via `fla.ops.attnres.fused_attnres` on CUDA), then writes the
+        sublayer output back into all N Sinkhorn-mixed streams."""
+        own = None
+        if self.kind != "ffn_only":
+            pre1, post1, mix1 = self.mhc1.coeffs(X)
+            h1_live = self.mhc1.read(X, pre1)
+            h1 = self.res_input(1, [*shelves, h1_live], output_norm=self.ln1)
+            y1, own = self._mix(h1, v1, aux=aux, **kw)
+            X = self.mhc1.write(X, y1, post1, mix1)
+        if self.mlp is not None:
+            pre2, post2, mix2 = self.mhc2.coeffs(X)
+            h2_live = self.mhc2.read(X, pre2)
+            h2 = self.res_input(2, [*shelves, h2_live], output_norm=self.ln2)
+            y2 = self.ffn_out(h2, aux)
+            X = self.mhc2.write(X, y2, post2, mix2)
+        return X, own
+
     def mix_input(self, x: torch.Tensor) -> torch.Tensor:
         return x if self.place == "post" else self.ln1(x)
 
@@ -539,7 +568,6 @@ class GPTExt(nn.Module):
             clash = [
                 name
                 for name, on in (
-                    ("attn_res", self.attn_res),
                     ("unet_skips", self.unet),
                     ("share", every > 1),
                     ("loop above 1", self.loop > 1),
@@ -767,6 +795,13 @@ class GPTExt(nn.Module):
     ) -> torch.Tensor:
         """The stack, block by block. `aux`, when given, collects each block's extra loss terms (a mixture of experts'
         balancing loss), returned through the checkpoint as an output so recomputation cannot lose them."""
+        if self.mhc and self.attn_res:
+            return self._walk_mhc_res(
+                x, visit=visit, keep=keep, cache=cache, aux=aux, attn_mask=attn_mask, position_ids=position_ids,
+                offset=offset, block_mask=block_mask, block_mask_by_window=block_mask_by_window,
+                flex_attn=flex_attn, doc_ids=doc_ids, cu_seqlens=cu_seqlens,
+                valid_mask=valid_mask, steer=steer,
+            )
         if self.attn_res:
             return self._walk_res(
                 x, visit=visit, keep=keep, cache=cache, aux=aux, attn_mask=attn_mask, position_ids=position_ids,
@@ -1011,6 +1046,94 @@ class GPTExt(nn.Module):
             if getattr(self, "break_between_blocks", False) and self.training:
                 torch._dynamo.graph_break()
         return X.mean(dim=-2)
+
+    def _walk_mhc_res(
+        self,
+        x: torch.Tensor,
+        *,
+        visit=None,
+        keep=None,
+        cache: ModelCache | None = None,
+        aux: list | None = None,
+        offset: int = 0,
+        valid_mask: torch.Tensor | None = None,
+        block_mask=None,
+        block_mask_by_window: dict[int | None, object] | None = None,
+        steer: tuple[int, torch.Tensor] | None = None,
+        **kw,
+    ) -> torch.Tensor:
+        """Combined DeepSeek mHC (N parallel doubly-stochastic streams) + Collapsed-Shelf Block AttnRes:
+        maintains N live streams `X: (B, T, N, C)` layer-to-layer while saving a collapsed 1-stream
+        block summary `X.mean(dim=-2)` every `res_block` layers into `shelves` (starting with Shelf 0 =
+        raw embeddings `x`). Every sublayer attends over `[*shelves, h_live]`, and the stack output
+        blends all shelves via `res_f` before `ln_f`."""
+        shelves: list[torch.Tensor] = [x]
+        X = x.unsqueeze(-2).expand(*x.shape[:-1], self.mhc_streams, x.shape[-1]).contiguous()
+        v1 = None
+        n = self.res_block
+        stack = self.stack()
+        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_kw: dict = {"use_reentrant": False}
+        if self.grad_checkpoint_mode == "selective":
+            ckpt_kw["context_fn"] = _selective_ckpt_context_fn
+        from nothingup.kernel import execution as _exec_mod
+
+        active_prof = _exec_mod.get_active_profile() if ckpt_on else None
+        for i, b in enumerate(stack):
+            if visit is not None:
+                if b.kind != "ffn_only":
+                    pre1, _, _ = b.mhc1.coeffs(X)
+                    h1_live = b.mhc1.read(X, pre1)
+                    visit(i, b, b.res_input(1, [*shelves, h1_live]))
+                else:
+                    visit(i, b, X.mean(dim=-2))
+            lc = cache.layers[i] if cache is not None else None
+            b_bm = (
+                block_mask_by_window.get(b.attn.window if b.attn is not None else None, block_mask)
+                if block_mask_by_window is not None
+                else block_mask
+            )
+            if ckpt_on and cache is None:
+
+                def run(streams_in, first, *srcs, blk=b, bm=b_bm, prof=active_prof):
+                    acc: list = []
+                    with _exec_mod.activate_profile(prof):
+                        out, own_ = blk.mhc_res_step(streams_in, list(srcs), first, aux=acc, block_mask=bm, **kw)
+                    return out, own_, (torch.stack(acc).sum() if acc else None)
+
+                X, own, extra = grad_ckpt(run, X, v1, *shelves, **ckpt_kw)
+                if extra is not None and aux is not None:
+                    aux.append(extra)
+            else:
+                step_aux = [] if aux is not None else None
+                X, own = b.mhc_res_step(
+                    X,
+                    shelves,
+                    v1,
+                    aux=step_aux,
+                    cache=lc,
+                    offset=offset,
+                    valid_mask=valid_mask,
+                    block_mask=b_bm,
+                    **kw,
+                )
+                if step_aux:
+                    assert aux is not None
+                    aux.extend(step_aux)
+            if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
+                v1 = own
+            if steer is not None and i == steer[0]:
+                X = X + steer[1].to(device=X.device, dtype=X.dtype)
+            closed_shelf = (i + 1) % n == 0
+            if closed_shelf:
+                shelves.append(X.mean(dim=-2))
+            if keep is not None:
+                final_srcs = shelves if closed_shelf else [*shelves, X.mean(dim=-2)]
+                keep.append(res_mix(self.res_f, self.res_f_norm, final_srcs))
+            if getattr(self, "break_between_blocks", False) and self.training:
+                torch._dynamo.graph_break()
+        final_srcs = shelves if (len(stack) % n == 0) else [*shelves, X.mean(dim=-2)]
+        return res_mix(self.res_f, self.res_f_norm, final_srcs)
 
     def forward_hidden(
         self,

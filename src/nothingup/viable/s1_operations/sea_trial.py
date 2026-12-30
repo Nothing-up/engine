@@ -406,6 +406,7 @@ def rate(spec: dict, gpu: str, rec) -> tuple[float, str] | None:
     want_arch = _arch_class(m)
     want_ffn = str(m.get("feed_forward") or "gelu")
     same_arch_slowest = None
+    same_mhc_slowest = None
     slowest = None
     for r in charter._cuda_runs(rec, m.get("preset")):
         if r["spec"].get("rl"):
@@ -414,9 +415,19 @@ def rate(spec: dict, gpu: str, rec) -> tuple[float, str] | None:
             continue
         rm = r["spec"].get("model") or {}
         their_ctx = int(rm.get("context") or 0)
-        same_arch = want_arch is not None and _arch_class(rm) == want_arch
+        their_arch = _arch_class(rm)
+        same_arch = want_arch is not None and their_arch == want_arch
+        same_mhc_family = (
+            isinstance(want_arch, tuple)
+            and isinstance(their_arch, tuple)
+            and len(want_arch) == 5
+            and len(their_arch) == 5
+            and want_arch[0] == "layout"
+            and their_arch[0] == "layout"
+            and want_arch[:4] == their_arch[:4]  # same (has_moe, has_path, has_mhc), e.g. mHC+AttnRes -> mHC
+        )
         same_ffn = str(rm.get("feed_forward") or "gelu") == want_ffn
-        ctx_same = their_ctx == want_ctx or (want_ctx > 0 and their_ctx >= want_ctx and same_arch and same_ffn)
+        ctx_same = their_ctx == want_ctx or (want_ctx > 0 and their_ctx >= want_ctx and (same_arch or same_mhc_family) and same_ffn)
         their = int(rm.get("layers") or 0)
         v = _median_rate(rec, r["run_id"]) if ctx_same and their and layers else None
         if v:
@@ -428,10 +439,14 @@ def rate(spec: dict, gpu: str, rec) -> tuple[float, str] | None:
                     arch_cand = (scaled, f"shape unmeasured: {r.get('name')}'s {v:,.0f} tokens/s x {their}/{layers} layers")
                 if same_arch_slowest is None or scaled < same_arch_slowest[0]:
                     same_arch_slowest = arch_cand
+            elif same_mhc_family and same_ffn and their == layers and their_ctx == want_ctx:
+                fam_cand = (scaled, f"measured {scaled:,.0f} tokens/s on this arch ({r.get('name')})")
+                if same_mhc_slowest is None or scaled < same_mhc_slowest[0]:
+                    same_mhc_slowest = fam_cand
             cand = (scaled, f"shape unmeasured: {r.get('name')}'s {v:,.0f} tokens/s x {their}/{layers} layers")
             if slowest is None or scaled < slowest[0]:
                 slowest = cand
-    return same_arch_slowest or slowest
+    return same_arch_slowest or same_mhc_slowest or slowest
 
 
 def reprice(q: dict, spec: dict, rec, disk_gb: float = 0.0) -> dict:

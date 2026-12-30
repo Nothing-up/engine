@@ -93,9 +93,13 @@ def test_components_new_switches_valid_and_invalid() -> None:
     with pytest.raises(ValueError, match="positive"):
         components.ext_switches({"mhc": {"streams": 0}})
 
+    # mhc + attn_res is now supported (Collapsed-Shelf mHC + Block AttnRes)
+    combo = components.ext_switches({"mhc": {"streams": 4, "sinkhorn_iters": 20}, "attn_res": {"block": 2}})
+    assert combo["mhc"]["streams"] == 4
+    assert combo["attn_res"]["block"] == 2
+
     # mhc mutual exclusions
     for clash in (
-        {"mhc": {"streams": 4}, "attn_res": {"block": 2}},
         {"mhc": {"streams": 4}, "unet_skips": True},
         {"mhc": {"streams": 4}, "share": {"every": 2}},
         {"mhc": {"streams": 4}, "norm_place": "post"},

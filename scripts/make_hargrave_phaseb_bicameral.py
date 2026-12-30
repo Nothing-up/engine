@@ -108,6 +108,16 @@ PHASEB_FINALISTS: dict[str, dict[str, Any]] = {
         "lr_mult": 1.0,      # AdamW 0.00065 / Muon 0.00160
         "est_5090_tok_s": 62_000.0,
     },
+    "phaseb-synthesis": {
+        "display_name": "Hargrave-Synthesis",
+        "short_key": "synthesis-384m",
+        "role": "Collapsed-Shelf mHC(4,20) + Block AttnRes(4) hybrid (4 parallel lanes + 5 depth shelves, 10x KDA + 5x GDN-2).",
+        "residual": "mhc+attn_res",
+        "linear_block": ("kda", "gdn2", "kda"),
+        "ffn_ratio": 2.375,  # h=2432 (128-aligned) -> 382.60M deploy / 384.70M train
+        "lr_mult": 1.2,      # AdamW 0.00078 / Muon 0.00192 (balanced mHC + AttnRes sweet spot)
+        "est_5090_tok_s": 28_000.0,
+    },
 }
 
 SHORT_KEY_TO_FINALIST: dict[str, str] = {
@@ -237,6 +247,9 @@ def build_option_a_model_cfg(
     if meta["residual"] == "mhc":
         model["mhc"] = {"streams": 4, "sinkhorn_iters": 20}
     elif meta["residual"] == "attn_res":
+        model["attn_res"] = {"block": 4}
+    elif meta["residual"] == "mhc+attn_res":
+        model["mhc"] = {"streams": 4, "sinkhorn_iters": 20}
         model["attn_res"] = {"block": 4}
     else:
         raise ValueError(f"unsupported residual {meta['residual']!r}")

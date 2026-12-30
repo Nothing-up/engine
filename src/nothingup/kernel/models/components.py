@@ -461,7 +461,7 @@ def ext_switches(model_spec: dict) -> dict:
         mhc_cfg = out["mhc"]
         if "streams" in mhc_cfg and not (1 <= int(mhc_cfg["streams"]) <= 8):
             raise ValueError(f"model.mhc.streams must be between 1 and 8, not {mhc_cfg['streams']!r}")
-        clash = [k for k in ("attn_res", "unet_skips", "share") if out.get(k)] + (
+        clash = [k for k in ("unet_skips", "share") if out.get(k)] + (
             ["norm_place"] if out.get("norm_place") else []
         )
         if clash:

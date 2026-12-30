@@ -217,7 +217,9 @@ def register_phaseb_charter(
                 {"c": CHARTER_KEY, "v": version},
             )
 
-        for idx, (fk, sp) in enumerate(specs.items(), 1):
+        all_keys = list(pb.PHASEB_FINALISTS.keys())
+        for fk, sp in specs.items():
+            idx = all_keys.index(fk) + 1
             meta = pb.PHASEB_FINALISTS[fk]
             delta: dict[str, Any] = {
                 "model.layout": sp["model"]["layout"],
@@ -334,14 +336,22 @@ def main() -> int:
     ap.add_argument("--launch", action="store_true", help="Create launch rows & enqueue onto Vast queue (requires --register or existing v4).")
     ap.add_argument("--dry-run", action="store_true", help="Validate specs without writing to Postgres or enqueueing (default when neither --register nor --launch is set).")
     ap.add_argument("--skip-gate", action="store_true", help="Skip Postgres-backed liberty_machine.gate during offline dry-run.")
+    ap.add_argument("--arms", nargs="*", default=None, help="Optional subset of Phase B arm keys to register/launch (e.g. phaseb-synthesis).")
     ap.add_argument("--said", default="launch Hargrave Phase B Option A bicameral finalists")
     args = ap.parse_args()
 
-    specs = pb.build_phaseb_specs(
+    all_specs = pb.build_phaseb_specs(
         seed=args.seed,
         megashard_uri=args.megashard_uri,
         charter_version=args.version,
     )
+    if args.arms:
+        unknown = [a for a in args.arms if a not in all_specs]
+        if unknown:
+            raise SystemExit(f"unknown --arms: {unknown}; valid: {sorted(all_specs)}")
+        specs = {a: all_specs[a] for a in args.arms}
+    else:
+        specs = all_specs
     do_dry_run = args.dry_run or (not args.register and not args.launch)
 
     if do_dry_run and not args.register and not args.launch:
