@@ -380,3 +380,127 @@ def test_release_writer_does_not_stamp_stale_tokens_per_s(monkeypatch) -> None:
     assert len(queries) == 1
     assert "ts>=:since_ts" in queries[0][0]
     assert queries[0][1]["since_ts"] == pytest.approx(4_000.0)
+
+
+def test_recalled_or_unfinished_run_stale_tokens_seen_does_not_poison_wall_rate(monkeypatch) -> None:
+    """Regression (30 Dec Phase B quote incident): SIGTERM-recalled 333m runs keep `run.status='sailing'`
+    with a stale earlier `tokens_seen` (131M) while `train_s` covers 12.3h (44,363s). `_wall_rate()`
+    must return None for non-`home` releases or non-`finished` runs so `131M / 44,363s = 2,955 tok/s`
+    never overrides the real measured step rate (38,137 tok/s)."""
+    recalled = {
+        **_rel("arm5", "333m@c3-s1-arm5-loglinear-lookouts-s42", 38_136.66, preset="333m"),
+        "status": "recalled (SIGTERM)",
+        "train_s": 44_363.4,
+    }
+    finished = {
+        **_rel("arm1", "333m@c3-s1-arm1-kda-attnres-s42", 44_999.30, preset="333m"),
+        "status": "home",
+        "train_s": 63_086.1,
+    }
+    runs = {
+        "arm5": {
+            "run_id": "arm5",
+            "name": "333m@c3-s1-arm5-loglinear-lookouts-s42",
+            "status": "sailing",
+            "tokens_seen": 131_072_000,
+            "spec_json": "{}",
+        },
+        "arm1": {
+            "run_id": "arm1",
+            "name": "333m@c3-s1-arm1-kda-attnres-s42",
+            "status": "finished",
+            "tokens_seen": 2_999_975_936,
+            "spec_json": "{}",
+        },
+    }
+    monkeypatch.setattr(s3, "log", lambda: [finished, recalled])
+    monkeypatch.setattr(ledger, "reader", _fake_reader(runs))
+    monkeypatch.setattr(hires, "train_seconds", lambda r: r["train_s"])
+
+    assert market._wall_rate(recalled, run=runs["arm5"]) is None
+    assert market._wall_rate(finished, run=runs["arm1"]) == pytest.approx(2_999_975_936 / 63_086.1)
+    assert market.throughput("RTX 5090", "333m") == pytest.approx(38_136.66)
+
+
+def test_sea_trial_rate_and_reprice_match_layout_arch_class(monkeypatch) -> None:
+    """Layout-based 333m specs (no legacy `model.pattern`) must match their own architecture class
+    (mHC / Block AttnRes / dense non-PaTH) instead of falling back to an unrelated PaTH (12.5k) or
+    MoE (19.4k) hull."""
+    from nothingup.viable.s1_operations import charter, sea_trial
+
+    def _layout(mixer: str, ffn: str = "swiglu", pos: str = "nope") -> list[dict]:
+        return [{"mixer": mixer, "feed_forward": ffn, "positions": pos} for _ in range(20)]
+
+    hist_runs = [
+        {
+            "run_id": "arm4-path",
+            "name": "333m@c3-s1-arm4-path-fox-gdn-s42",
+            "hardware": "NVIDIA GeForce RTX 5090",
+            "spec": {"model": {"preset": "333m", "context": 2048, "layers": 20, "feed_forward": "swiglu", "layout": _layout("deltanet", pos="path")}},
+        },
+        {
+            "run_id": "arm3-moe",
+            "name": "333m@c3-s1-arm3-latentmoe-gdn-s42",
+            "hardware": "NVIDIA GeForce RTX 5090",
+            "spec": {"model": {"preset": "333m", "context": 2048, "layers": 20, "feed_forward": "swiglu", "moe": {"experts": 15}, "layout": _layout("deltanet", ffn="moe")}},
+        },
+        {
+            "run_id": "arm2-mhc",
+            "name": "333m@c3-s1-arm2-mhc-kda-s42",
+            "hardware": "NVIDIA GeForce RTX 5090",
+            "spec": {"model": {"preset": "333m", "context": 2048, "layers": 20, "feed_forward": "swiglu", "mhc": {"streams": 4}, "layout": _layout("kda")}},
+        },
+        {
+            "run_id": "arm1-attnres",
+            "name": "333m@c3-s1-arm1-kda-attnres-s42",
+            "hardware": "NVIDIA GeForce RTX 5090",
+            "spec": {"model": {"preset": "333m", "context": 2048, "layers": 20, "feed_forward": "swiglu", "attn_res": {"block": 4}, "layout": _layout("kda")}},
+        },
+    ]
+    rates_by_rid = {
+        "arm4-path": 12_467.0,
+        "arm3-moe": 19_447.0,
+        "arm2-mhc": 35_704.0,
+        "arm1-attnres": 44_996.0,
+    }
+    monkeypatch.setattr(charter, "_cuda_runs", lambda _rec, _preset: hist_runs)
+    monkeypatch.setattr(sea_trial, "_median_rate", lambda _rec, rid: rates_by_rid.get(rid))
+    monkeypatch.setattr(sea_trial, "measured", lambda *_a, **_kw: [])
+
+    logos_spec = {
+        "model": {"preset": "333m", "context": 2048, "layers": 20, "feed_forward": "swiglu", "mhc": {"streams": 4}, "layout": _layout("kda")},
+        "optim": {"batch_tokens": 524_288},
+    }
+    poiesis_spec = {
+        "model": {"preset": "333m", "context": 2048, "layers": 20, "feed_forward": "swiglu", "attn_res": {"block": 4}, "layout": _layout("kda")},
+        "optim": {"batch_tokens": 524_288},
+    }
+    path_spec = {
+        "model": {"preset": "333m", "context": 2048, "layers": 20, "feed_forward": "swiglu", "layout": _layout("deltanet", pos="path")},
+        "optim": {"batch_tokens": 524_288},
+    }
+
+    r_logos = sea_trial.rate(logos_spec, "RTX 5090", object())
+    r_poiesis = sea_trial.rate(poiesis_spec, "RTX 5090", object())
+    r_path = sea_trial.rate(path_spec, "RTX 5090", object())
+
+    assert r_logos is not None and r_logos[0] == pytest.approx(35_704.0)
+    assert r_logos[1].startswith("measured 35,704 tokens/s on this arch")
+    assert r_poiesis is not None and r_poiesis[0] == pytest.approx(44_996.0)
+    assert r_poiesis[1].startswith("measured 44,996 tokens/s on this arch")
+    assert r_path is not None and r_path[0] == pytest.approx(12_467.0)
+
+    # Reprice must adopt the measured same-arch rate even when market.throughput() was dragged down to 12.5k by PaTH.
+    slow_market_q = {
+        "gpu": "RTX 5090",
+        "dph": 0.40,
+        "hours": 67.0,
+        "cost": 27.5,
+        "gpu_cost": 26.8,
+        "setup_hours": 0.14,
+        "tokens": 3_000_000_000,
+        "speed": "measured 12,469 tokens/s",
+    }
+    repriced = sea_trial.reprice(slow_market_q, logos_spec, object(), disk_gb=80.0)
+    assert repriced["hours"] == pytest.approx(3_000_000_000 / 35_704.0 / 3600 + 0.14)
+    assert repriced["cost"] < 12.0

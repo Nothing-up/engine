@@ -116,13 +116,24 @@ def _is_non_pretrain_rate(r: dict, run: dict | None | object = _UNSET) -> bool:
 def _wall_rate(r: dict, run: dict | None | object = _UNSET) -> float | None:
     """A released voyage's rate at sea (tokens a second): the run's tokens over its time hired, less the set-up
     allowance, so the readings between steps count (8 November: P1's steps ran at 648k tokens a second, but its
-    readings brought the voyage to about 126k; a quote at the steps' rate gives a deadline it cannot meet)."""
+    readings brought the voyage to about 126k; a quote at the steps' rate gives a deadline it cannot meet).
+
+    Only valid when this hire finished the run cleanly: on a recalled/failed/interrupted hire (or a run still
+    marked `sailing` / non-`finished`), `run["tokens_seen"]` reflects an older checkpoint snapshot rather than
+    the tokens trained during `train_s`, which produced 13x-too-slow bogus wall rates (e.g. 2,955 tok/s on a
+    38k tok/s SIGTERM-recalled 333m run). Missing status fields stay permissive for minimal synthetic records."""
     with contextlib.suppress(Exception):
         from nothingup.viable.s4_intelligence import hires
 
+        rel_status = str(r.get("status") or "").strip().lower()
+        if rel_status and rel_status != "home":
+            return None
         if run is _UNSET:
             run = _load_run(r)
         if not isinstance(run, dict) or not run:
+            return None
+        run_status = str(run.get("status") or "").strip().lower()
+        if run_status and run_status != "finished":
             return None
         if (run.get("tokens_seen") or 0) < SPEED_TEST_TOKENS:
             return None  # a speed test: its time at sea is its compile and its last readings, not a rate

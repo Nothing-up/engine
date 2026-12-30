@@ -353,12 +353,36 @@ def best(spec: dict, gpu: str, rec, cards: int | None = None) -> tuple[float, st
     return v, name
 
 
+def _arch_class(m: dict) -> tuple | None:
+    """Architecture-family throughput signature for pre-hire `rate()` matching: distinguishes
+    architectures with dramatically different step costs (PaTH attention, MoE FFN, mHC,
+    Block AttnRes) when `model.layout` is used instead of legacy `model.pattern`."""
+    layout = m.get("layout")
+    if isinstance(layout, list) and layout:
+        has_moe = bool(m.get("moe")) or any(
+            isinstance(layer, dict) and str(layer.get("feed_forward") or "").strip().lower() == "moe"
+            for layer in layout
+        )
+        has_path = any(
+            isinstance(layer, dict) and str(layer.get("positions") or "").strip().lower() == "path"
+            for layer in layout
+        )
+        has_mhc = bool(m.get("mhc"))
+        has_attn_res = bool(m.get("attn_res"))
+        return ("layout", has_moe, has_path, has_mhc, has_attn_res)
+    pat = str(m.get("pattern") or "").strip()
+    if pat:
+        return ("pattern", pat)
+    return None
+
+
 def rate(spec: dict, gpu: str, rec) -> tuple[float, str] | None:
     """The rate to quote this voyage at on this class: the slowest of the last three voyages of its own shape (as the
     market's `throughput` is for a size); else the same hull at a different batch size on the same card count; a box of
     several cards that none has sailed, one card's times the cards times MULTI_CARD_GUESS; an unmeasured shape of a
-    measured size, that size's rate scaled by the layers (the 50m's hulls stepped at 7-12 ms a window a layer whatever
-    their width), and then the trial re-sets it. None: the market's own figure stands."""
+    measured size, its matching architecture family at the same depth and context when one has sailed, else that size's
+    rate scaled by the layers (the 50m's hulls stepped at 7-12 ms a window a layer whatever their width), and then the
+    trial re-sets it. None: the market's own figure stands."""
     n = cards_of(spec)
     got = measured(spec, gpu, rec, n)
     if got:
@@ -379,7 +403,7 @@ def rate(spec: dict, gpu: str, rec) -> tuple[float, str] | None:
     m = spec.get("model") or {}
     layers = int(m.get("layers") or 0)
     want_ctx = int(m.get("context") or 0)
-    want_pat = str(m.get("pattern") or "")
+    want_arch = _arch_class(m)
     want_ffn = str(m.get("feed_forward") or "gelu")
     same_arch_slowest = None
     slowest = None
@@ -390,17 +414,21 @@ def rate(spec: dict, gpu: str, rec) -> tuple[float, str] | None:
             continue
         rm = r["spec"].get("model") or {}
         their_ctx = int(rm.get("context") or 0)
-        same_pat = bool(want_pat) and str(rm.get("pattern") or "") == want_pat
+        same_arch = want_arch is not None and _arch_class(rm) == want_arch
         same_ffn = str(rm.get("feed_forward") or "gelu") == want_ffn
-        ctx_same = their_ctx == want_ctx or (want_ctx > 0 and their_ctx >= want_ctx and same_pat and same_ffn)
+        ctx_same = their_ctx == want_ctx or (want_ctx > 0 and their_ctx >= want_ctx and same_arch and same_ffn)
         their = int(rm.get("layers") or 0)
         v = _median_rate(rec, r["run_id"]) if ctx_same and their and layers else None
         if v:
             scaled = v * min(1.0, their / layers)
-            cand = (scaled, f"shape unmeasured: {r.get('name')}'s {v:,.0f} tokens/s x {their}/{layers} layers")
-            if same_pat and same_ffn and their == layers:
+            if same_arch and same_ffn and their == layers:
+                if their_ctx == want_ctx:
+                    arch_cand = (scaled, f"measured {scaled:,.0f} tokens/s on this arch ({r.get('name')})")
+                else:
+                    arch_cand = (scaled, f"shape unmeasured: {r.get('name')}'s {v:,.0f} tokens/s x {their}/{layers} layers")
                 if same_arch_slowest is None or scaled < same_arch_slowest[0]:
-                    same_arch_slowest = cand
+                    same_arch_slowest = arch_cand
+            cand = (scaled, f"shape unmeasured: {r.get('name')}'s {v:,.0f} tokens/s x {their}/{layers} layers")
             if slowest is None or scaled < slowest[0]:
                 slowest = cand
     return same_arch_slowest or slowest
