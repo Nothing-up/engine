@@ -252,6 +252,7 @@ def _optim_block(
     mtp_weight: float,
     fp8: bool | str = "auto",
     distill_topk: dict[str, Any] | None = None,
+    micro_batch: int | None = None,
 ) -> dict[str, Any]:
     optim: dict[str, Any] = {
         "name": "adamw+muon",
@@ -275,6 +276,8 @@ def _optim_block(
             "rms_match": True,
         },
     }
+    if micro_batch is not None:
+        optim["micro_batch"] = int(micro_batch)
     if distill_topk is not None:
         optim["distill_topk"] = dict(distill_topk)
     return optim
@@ -435,6 +438,7 @@ def build_continue_leg_spec(
             batch_tokens=batch_tokens,
             mtp_weight=mtp_weight,
             fp8="auto",
+            micro_batch=16384 if (meta["residual"] == "attn_res" and int(context) <= 2048) else None,
         ),
         "phases": [
             {
@@ -524,6 +528,7 @@ def build_cooldown_probe_spec(
             mtp_weight=0.0,
             fp8=False,  # exact bf16 cooldown (no FP8 quantization noise in final weights)
             distill_topk=dtk,
+            micro_batch=16384 if (meta["residual"] == "attn_res" and int(context) <= 2048) else None,
         ),
         "phases": [
             {

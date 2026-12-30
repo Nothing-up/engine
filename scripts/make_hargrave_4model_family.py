@@ -335,6 +335,8 @@ def _base_run_spec(
             "rms_match": True,
         },
     }
+    if scale == "333m" and hull == "poiesis-384m":
+        optim["micro_batch"] = 16384
     if distill_topk is not None:
         optim["distill_topk"] = dict(distill_topk)
 
