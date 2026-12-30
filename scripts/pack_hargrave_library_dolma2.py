@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""Commercial-Clean Raw-Library `dolma2-100352` Modular 5.0B-Leg Megashard Packer for Hargrave Flagship.
+
+Reads directly from `az://library-private/v1/<source>/part-*.parquet` (indexed in `library.text_files`)
+and packs strictly commercial-clean `uint32` megashards in AI2's Apache-2.0 `dolma2` vocabulary
+(`1b815cdc15994019db0576be7484787a100e2253`, `vocab=100,352`, `eos_id=100,257`).
+
+Design guarantees:
+  1. Double-lock commercial licence enforcement: validates BOTH source-level licence (`library.sources`)
+     AND every parquet row's `licence` column against `nothingup.corpus.licences`
+     (`commercial_allowed=True`, `no_derivatives=False`, `posture in {"commercial_clean", "commercial_attributed"}`),
+     plus an explicit hard denylist blocking NC/ND/unprovenanced/pending-legal-read sources.
+  2. Modular 5.0B-token legs (`--leg N --tokens 5000000000 --regime 1a|1b|2`) with deterministic
+     per-source cursor state (`cursor_state.json`) so consecutive 5B legs never repeat documents unless a
+     small curated source wraps within its `max_epochs` ceiling.
+  3. Live 5B review-gate adaptability via `--mix-override` (JSON string or file path overriding any
+     pillar weight or source share for the next leg, while preserving hard safety caps).
+  4. Retains the locked `0.5%` commercial-clean Australian factual slice (`australian-web-5b`, `cc-by-4.0`)
+     inside the Web/English pillar while anchoring prose register on Enlightenment / classic / UK parliamentary
+     literature for Hargrave's Commonwealth/UK Voltaire/Swift voice.
+  5. Strictly `--pack-only` (completely decoupled from Vast queueing), resumable Azure shard uploads,
+     built-in `verify_olmo3_id_parity`, and full provenance manifests (`pillar_tokens`, `source_tokens`,
+     `licence_tokens`, `cursor_before`, `cursor_after`).
+
+Examples:
+    # Offline dry-run preview of Leg 1 (5.0B, Stage 1A default mix):
+    .venv/bin/python scripts/pack_hargrave_library_dolma2.py --leg 1 --regime 1a --dry-run
+
+    # Dry-run Leg 3 with a 5B review adjustment (+4% Knowledge, -4% Web):
+    .venv/bin/python scripts/pack_hargrave_library_dolma2.py --leg 3 --regime 1a \
+        --mix-override '{"web_english": 0.26, "knowledge_science": 0.26}' --dry-run
+
+    # Verify live Postgres `library.text_files` coverage + commercial licences:
+    .venv/bin/python scripts/pack_hargrave_library_dolma2.py --leg 1 --regime 1a --check-pg --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import random
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from nothingup.corpus.licences import LICENCES_SEED, LicenceDef  # noqa: E402
+from nothingup.corpus.tokeniser_dolma2 import (  # noqa: E402
+    DOLMA2_EOS_ID_EXPECTED,
+    DOLMA2_TARGET_VOCAB,
+    load_dolma2_tokeniser,
+    verify_olmo3_id_parity,
+)
+
+DOLMA2_TOKENISER_ID = "1b815cdc15994019db0576be7484787a100e2253"
+LIBRARY_PRIVATE_URI = "az://library-private"
+SHARDS_CONTAINER_URI = "az://thorp-shards"
+DEFAULT_LEG_TOKENS = 5_000_000_000
+DEFAULT_SHARD_TOKENS = 250_000_000  # 20 shards per 5.0B leg (~1.0 GB uint32 each)
+COMMERCIAL_POSTURES: frozenset[str] = frozenset({"commercial_clean", "commercial_attributed"})
+
+_LICENCE_BY_ID: dict[str, LicenceDef] = {lic.id: lic for lic in LICENCES_SEED}
+
+# Explicit hard-blocked sources (NC, ND, mixed-nc, pending-legal-read, unprovenanced, or legacy AU persona).
+HARD_BLOCKED_SOURCES: frozenset[str] = frozenset(
+    {
+        "reasoning-traces",
+        "hansard",
+        "hansard-speech",
+        "hansard-qwn",
+        "open-australian-legal",
+        "kno-arc-corpus",
+        "arc-corpus",
+        "ratings-ncd",
+        "char-safety-pku-nc",
+        "au-localised",
+        "local",
+        "chat-open",
+        "chat-human",
+        "scottish-parliament",
+        "scotus-arguments",
+        "char-za-trc-hearings",
+        "char-za-trc-report",
+        "char-za-trc-decisions",
+        "nasa-oral-history",
+        "annomi",
+        "au-identity",
+        "au-ratings",
+        "pm-transcripts",
+        "nt-hansard",
+        "robodebt-hearings",
+        "gutenberg-australia",
+        "australian-web-1b",
+    }
+)
+
+# Explicit hard-blocked licence tokens (belt-and-suspenders on top of licences.py).
+HARD_BLOCKED_LICENCE_SUBSTRINGS: tuple[str, ...] = (
+    "-nc",
+    "-nd",
+    "noncommercial",
+    "mixed-nc",
+    "pending-legal",
+    "unprovenanced",
+    "academic-nc",
+)
+
+# Hard maximum share caps for noisy/regional sources across any leg (expressed as fraction of total leg tokens).
+HARD_SOURCE_CAPS: dict[str, float] = {
+    "australian-web-5b": 0.01,        # Target 0.5% factual AU slice; never exceed 1.0%
+    "common-pile-github-threads": 0.02,
+    "common-pile-stackexchange": 0.015,
+    "wikipedia-talk": 0.005,
+}
+
+# Canonical 8 Flagship Content Pillars mapped to verified commercial-clean `library.sources` with intra-pillar weights.
+# All 95 sources verified present in `library.text_files` (1,114.82 GB raw text, 676 zstd parquet parts, 0 bad licences).
+PILLAR_SOURCES: dict[str, dict[str, float]] = {
+    "web_english": {
+        "dolma3-mix-150b": 0.720,
+        "fineweb-edu": 0.235,
+        "australian-web-5b": 0.0167,  # 0.0167 * 0.30 = 0.50% in Stage 1A (explicitly pinned to 0.50% globally below!)
+        "us-pd-news": 0.0123,
+        "common-pile-news": 0.008,
+        "common-pile-loc": 0.008,
+    },
+    "knowledge_science": {
+        "dolma3-nemotron-qa": 0.18,
+        "dolma3-nemotron-qa-c37": 0.08,
+        "dolma3-wiki-rcqa": 0.14,
+        "dolma3-wiki-rcqa-c37": 0.05,
+        "wikipedia-en-2026": 0.13,
+        "physics-arxiv-cc-by": 0.10,
+        "common-pile-doab": 0.08,
+        "common-pile-arxiv": 0.035,
+        "common-pile-pubmed": 0.035,
+        "common-pile-pes2o": 0.035,
+        "common-pile-wikimedia-extra": 0.025,
+        "common-pile-bhl": 0.020,
+        "common-pile-usgpo": 0.020,
+        "common-pile-regulations": 0.015,
+        "common-pile-uspto": 0.015,
+        "common-pile-caselaw": 0.015,
+        "physics-arxiv-cc0": 0.005,
+        "physics-arxiv-cc-by-sa": 0.005,
+        "vert-health-openfda": 0.005,
+        "kno-openstax": 0.006,
+        "sci-nasa-ntrs": 0.002,
+        "sci-nist-pubs": 0.002,
+    },
+    "math_reasoning": {
+        "finemath-3": 0.28,
+        "finemath": 0.12,
+        "dolma3-cranemath": 0.14,
+        "dolma3-cranemath-c37": 0.06,
+        "dolma3-math-books": 0.12,
+        "dolma3-math-books-c37": 0.05,
+        "dolma3-qwq-traces": 0.08,
+        "dolma3-qwq-traces-c37": 0.04,
+        "dolma3-megamatt": 0.04,
+        "openmathreasoning": 0.045,
+        "for-se-maths-logic": 0.018,
+        "tinygsm": 0.004,
+        "maths-oeis": 0.003,
+    },
+    "code_engineering": {
+        "dolma3-cranecode": 0.30,
+        "dolma3-cranecode-c37": 0.12,
+        "common-pile-code-python": 0.18,
+        "common-pile-code-javascript": 0.12,
+        "stack-edu-python": 0.05,
+        "stack-edu-javascript": 0.05,
+        "stack-edu-c": 0.025,
+        "stack-edu-cpp": 0.025,
+        "stack-edu-rust": 0.025,
+        "stack-edu-shell": 0.015,
+        "stack-edu-sql": 0.015,
+        "mcp-swe-smith": 0.015,
+        "mcp-apis-guru-openapi": 0.010,
+        "tool-mcp-sdks": 0.010,
+        "tool-mcp-spec": 0.005,
+        "tool-mcp-docs": 0.005,
+        "common-pile-peps": 0.005,
+        "tool-rust-rfcs": 0.005,
+        "common-pile-github-threads": 0.020,  # Hard-capped <= 2.0% of total leg
+    },
+    "enlightenment_prose": {
+        "common-pile-pre-1929": 0.32,
+        "common-corpus-english": 0.28,
+        "blbooks": 0.16,
+        "common-pile-uk-hansard": 0.11,
+        "gutenberg": 0.06,
+        "uk-committee-evidence": 0.04,
+        "faded-page": 0.010,
+        "incunabula": 0.010,
+        "standard-ebooks": 0.005,
+        "uk-hansard-lords-russell": 0.005,
+    },
+    "long_context": {
+        "dolma3-longmino-synth": 0.50,
+        "mcp-synth-longctx-4k8k": 0.10,
+        "blbooks": 0.12,
+        "physics-arxiv-cc-by": 0.10,
+        "common-pile-uk-hansard": 0.08,
+        "govinfo-chrg": 0.06,
+        "gutenberg": 0.04,
+    },
+    "tool_agent_seeds": {
+        "mcp-toucan-qwen3": 0.34,
+        "mcp-toucan-kimi": 0.28,
+        "mcp-toucan-sft": 0.14,
+        "mcp-synth-universal": 0.08,
+        "mcp-synth-longctx-4k8k": 0.06,
+        "mcp-glaive-v2": 0.03,
+        "mcp-hermes-reasoning": 0.025,
+        "mcp-apigen-60k": 0.02,
+        "function-calling-open": 0.015,
+        "mcp-toolace": 0.005,
+        "mcp-nestful": 0.005,
+    },
+    "character_ethics": {
+        "char-se-character-forums": 0.26,
+        "common-pile-stackexchange": 0.25,  # Capped <= 1.5% of total leg
+        "wikipedia-talk": 0.10,             # Capped <= 0.5% of total leg
+        "smol-smoltalk": 0.12,
+        "char-us-tribunals-oversight": 0.07,
+        "char-open-philosophy-books": 0.06,
+        "char-oa-ethics-philosophy": 0.04,
+        "char-uk-inquiries": 0.03,
+        "oa-bertrand-russell": 0.025,
+        "char-intl-human-rights": 0.015,
+        "char-moral-reasoning": 0.015,
+        "char-authors-explained": 0.015,
+    },
+}
+
+# Locked default pillar mixes per Flagship regime (sums to 1.000).
+# Every 5.0B review gate can pass `--mix-override` to adapt any pillar cleanly for the next leg.
+REGIME_MIXES: dict[str, dict[str, float]] = {
+    "1a": {
+        "web_english": 0.30,          # 29.5% global + 0.5% australian-web-5b
+        "knowledge_science": 0.22,
+        "math_reasoning": 0.18,
+        "code_engineering": 0.15,
+        "enlightenment_prose": 0.12,
+        "long_context": 0.00,
+        "tool_agent_seeds": 0.00,     # Keep Stage 1A pure (no narrow tool trajectories)
+        "character_ethics": 0.03,
+    },
+    "1b": {
+        "web_english": 0.07,          # 6.5% global + 0.5% australian-web-5b
+        "knowledge_science": 0.24,
+        "math_reasoning": 0.25,
+        "code_engineering": 0.18,
+        "enlightenment_prose": 0.10,
+        "long_context": 0.00,         # 4K native long-doc packing across Knowledge/Code/Prose
+        "tool_agent_seeds": 0.10,
+        "character_ethics": 0.06,
+    },
+    "2": {
+        "web_english": 0.05,          # 4.5% global + 0.5% australian-web-5b
+        "knowledge_science": 0.25,
+        "math_reasoning": 0.15,
+        "code_engineering": 0.10,
+        "enlightenment_prose": 0.15,
+        "long_context": 0.15,         # Dedicated 8K NoPE synthesis & retrieval boost
+        "tool_agent_seeds": 0.10,
+        "character_ethics": 0.05,
+    },
+}
+
+REGIME_DEFAULT_CONTEXT: dict[str, int] = {"1a": 2048, "1b": 4096, "2": 8192}
+REGIME_DEFAULT_AU_WEB_SHARE: float = 0.005  # Locked 0.5% commercial-clean Australian factual slice
+
+# Verified licence_id map for offline validation when Postgres is not queried.
+# Live `--check-pg` or packing runs always re-verify against `library.sources` + `library.licences`.
+VERIFIED_SOURCE_LICENCES: dict[str, str] = {
+    "dolma3-mix-150b": "odc-by-1.0",
+    "fineweb-edu": "odc-by-1.0",
+    "australian-web-5b": "cc-by-4.0",
+    "us-pd-news": "public-domain-us",
+    "common-pile-news": "cc-by",
+    "common-pile-loc": "cc-by-4.0",
+    "dolma3-nemotron-qa": "odc-by-1.0",
+    "dolma3-nemotron-qa-c37": "odc-by-1.0",
+    "dolma3-wiki-rcqa": "cc-by-sa-4.0",
+    "dolma3-wiki-rcqa-c37": "cc-by-sa-4.0",
+    "wikipedia-en-2026": "cc-by-sa-4.0",
+    "physics-arxiv-cc-by": "cc-by",
+    "physics-arxiv-cc0": "cc0-1.0",
+    "physics-arxiv-cc-by-sa": "cc-by-sa",
+    "common-pile-doab": "cc-by-sa",
+    "common-pile-arxiv": "cc-by-sa",
+    "common-pile-pubmed": "cc-by",
+    "common-pile-pes2o": "cc-by-sa",
+    "common-pile-wikimedia-extra": "cc-by-sa-4.0",
+    "common-pile-bhl": "cc-by",
+    "common-pile-usgpo": "public-domain-us-gov",
+    "common-pile-regulations": "public-domain-us-gov",
+    "common-pile-uspto": "public-domain-us-gov",
+    "common-pile-caselaw": "public-domain-us",
+    "vert-health-openfda": "public-domain-us-gov",
+    "kno-openstax": "cc-by-4.0",
+    "sci-nasa-ntrs": "public-domain-us-gov",
+    "sci-nist-pubs": "public-domain-us-gov",
+    "finemath-3": "odc-by-1.0",
+    "finemath": "odc-by-1.0",
+    "dolma3-cranemath": "odc-by-1.0",
+    "dolma3-cranemath-c37": "odc-by-1.0",
+    "dolma3-math-books": "odc-by-1.0",
+    "dolma3-math-books-c37": "odc-by-1.0",
+    "dolma3-qwq-traces": "odc-by-1.0",
+    "dolma3-qwq-traces-c37": "odc-by-1.0",
+    "dolma3-megamatt": "odc-by-1.0",
+    "openmathreasoning": "cc-by-4.0",
+    "for-se-maths-logic": "cc-by-sa",
+    "tinygsm": "mit",
+    "maths-oeis": "cc-by-sa-4.0",
+    "dolma3-cranecode": "permissive-per-file",
+    "dolma3-cranecode-c37": "permissive-per-file",
+    "common-pile-code-python": "permissive-per-file",
+    "common-pile-code-javascript": "permissive-per-file",
+    "stack-edu-python": "permissive-per-file",
+    "stack-edu-javascript": "permissive-per-file",
+    "stack-edu-c": "permissive-per-file",
+    "stack-edu-cpp": "permissive-per-file",
+    "stack-edu-rust": "permissive-per-file",
+    "stack-edu-shell": "permissive-per-file",
+    "stack-edu-sql": "permissive-per-file",
+    "mcp-swe-smith": "mit",
+    "mcp-apis-guru-openapi": "cc0-1.0",
+    "tool-mcp-sdks": "permissive-per-file",
+    "tool-mcp-spec": "apache-2.0",
+    "tool-mcp-docs": "cc-by-4.0",
+    "common-pile-peps": "cc0-1.0",
+    "tool-rust-rfcs": "apache-2.0",
+    "common-pile-github-threads": "permissive-per-file",
+    "common-pile-pre-1929": "public-domain-us",
+    "common-corpus-english": "public-domain-us",
+    "blbooks": "cc0-1.0",
+    "common-pile-uk-hansard": "open-parliament-licence-3.0",
+    "gutenberg": "public-domain-us",
+    "uk-committee-evidence": "open-parliament-licence-3.0",
+    "faded-page": "public-domain-ca",
+    "incunabula": "public-domain",
+    "standard-ebooks": "cc0-1.0",
+    "uk-hansard-lords-russell": "open-parliament-licence-3.0",
+    "dolma3-longmino-synth": "odc-by-1.0",
+    "mcp-synth-longctx-4k8k": "apache-2.0",
+    "govinfo-chrg": "public-domain-us-gov",
+    "mcp-toucan-qwen3": "apache-2.0",
+    "mcp-toucan-kimi": "apache-2.0",
+    "mcp-toucan-sft": "apache-2.0",
+    "mcp-synth-universal": "apache-2.0",
+    "mcp-glaive-v2": "apache-2.0",
+    "mcp-hermes-reasoning": "apache-2.0",
+    "mcp-apigen-60k": "cc-by-4.0",
+    "function-calling-open": "cc-by-4.0",
+    "mcp-toolace": "apache-2.0",
+    "mcp-nestful": "apache-2.0",
+    "char-se-character-forums": "cc-by-sa",
+    "common-pile-stackexchange": "cc-by-sa",
+    "wikipedia-talk": "cc-by-sa-4.0",
+    "smol-smoltalk": "apache-2.0",
+    "char-us-tribunals-oversight": "public-domain-us-gov",
+    "char-open-philosophy-books": "cc-by-4.0",
+    "char-oa-ethics-philosophy": "cc-by",
+    "char-uk-inquiries": "ogl-3.0",
+    "oa-bertrand-russell": "cc-by",
+    "char-intl-human-rights": "public-domain",
+    "char-moral-reasoning": "apache-2.0",
+    "char-authors-explained": "apache-2.0",
+}
+
+
+def is_licence_commercial_clean(licence_id: str | None) -> tuple[bool, str]:
+    """Fail-closed commercial licence gate checking both `licences.py` seed and explicit NC/ND substrings."""
+    lid = str(licence_id or "").strip().lower()
+    if not lid:
+        return False, "empty licence_id"
+    for bad in HARD_BLOCKED_LICENCE_SUBSTRINGS:
+        if bad in lid:
+            return False, f"blocked licence substring {bad!r} in {lid!r}"
+    ldef = _LICENCE_BY_ID.get(lid)
+    if ldef is None:
+        return False, f"unknown licence_id {lid!r} (fail-closed)"
+    if not ldef.commercial_allowed:
+        return False, f"licence {lid!r} has commercial_allowed=False"
+    if ldef.no_derivatives:
+        return False, f"licence {lid!r} has no_derivatives=True"
+    if ldef.posture not in COMMERCIAL_POSTURES:
+        return False, f"licence {lid!r} posture={ldef.posture!r} not in {sorted(COMMERCIAL_POSTURES)}"
+    return True, "ok"
+
+
+def validate_source_commercial(source_id: str, licence_id: str | None) -> tuple[bool, str]:
+    """Double-lock validation for a source: explicit denylist + commercial licence check."""
+    if source_id in HARD_BLOCKED_SOURCES:
+        return False, f"source {source_id!r} is on HARD_BLOCKED_SOURCES"
+    return is_licence_commercial_clean(licence_id)
+
+
+def default_build_id(leg: int, regime: str, tag: str = "") -> str:
+    suffix = f"-{tag.strip()}" if tag.strip() else ""
+    return f"hargrave-flagship-leg{int(leg):02d}-{regime}{suffix}-dolma2-v1"
+
+
+def resolve_pillar_mix(
+    regime: str,
+    *,
+    mix_override: dict[str, float] | None = None,
+    normalize: bool = True,
+) -> dict[str, float]:
+    """Resolve pillar weights for a regime, applying optional 5B review-gate overrides."""
+    if regime not in REGIME_MIXES:
+        raise ValueError(f"unknown regime {regime!r}; choose from {sorted(REGIME_MIXES)}")
+    mix = dict(REGIME_MIXES[regime])
+    if mix_override:
+        for k, v in mix_override.items():
+            if k not in PILLAR_SOURCES:
+                raise ValueError(f"unknown pillar in mix_override: {k!r}; valid: {sorted(PILLAR_SOURCES)}")
+            vf = float(v)
+            if vf < 0.0 or not math.isfinite(vf):
+                raise ValueError(f"pillar weight must be finite >= 0, got {k}={v}")
+            mix[k] = vf
+    total = sum(mix.values())
+    if total <= 0.0:
+        raise ValueError("pillar mix total must be > 0")
+    if abs(total - 1.0) > 1e-4:
+        if not normalize:
+            raise ValueError(f"pillar mix sums to {total:.6f} != 1.0 (pass --normalize-mix to rescale)")
+        mix = {k: v / total for k, v in mix.items()}
+    return mix
+
+
+def compute_source_token_plan(
+    regime: str,
+    total_tokens: int,
+    *,
+    mix_override: dict[str, float] | None = None,
+    au_web_share: float = REGIME_DEFAULT_AU_WEB_SHARE,
+    normalize_mix: bool = True,
+    source_licences: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compute exact per-source token budgets, pinning `australian-web-5b` and enforcing all caps & licences."""
+    if total_tokens <= 0:
+        raise ValueError(f"total_tokens must be > 0, got {total_tokens}")
+    if not (0.0 <= au_web_share <= HARD_SOURCE_CAPS["australian-web-5b"]):
+        raise ValueError(
+            f"au_web_share ({au_web_share}) must be in [0.0, {HARD_SOURCE_CAPS['australian-web-5b']}]"
+        )
+
+    pillars = resolve_pillar_mix(regime, mix_override=mix_override, normalize=normalize_mix)
+    lic_map = source_licences if source_licences is not None else VERIFIED_SOURCE_LICENCES
+
+    # Compute raw global share per source across all active pillars.
+    raw_shares: dict[str, float] = {}
+    pillar_breakdown: dict[str, dict[str, Any]] = {}
+    for pname, pw in pillars.items():
+        if pw <= 0.0:
+            pillar_breakdown[pname] = {"weight": 0.0, "tokens": 0, "sources": {}}
+            continue
+        src_map = dict(PILLAR_SOURCES[pname])
+        # In web_english, pin `australian-web-5b` cleanly to exact global `au_web_share`!
+        if pname == "web_english":
+            au_local = min(1.0, au_web_share / pw) if pw > 0 else 0.0
+            other_keys = [k for k in src_map if k != "australian-web-5b"]
+            other_sum = sum(src_map[k] for k in other_keys)
+            rem = max(0.0, 1.0 - au_local)
+            src_map = {k: (src_map[k] / other_sum) * rem for k in other_keys}
+            if au_local > 0.0:
+                src_map["australian-web-5b"] = au_local
+        else:
+            s_sum = sum(src_map.values())
+            src_map = {k: v / s_sum for k, v in src_map.items()}
+
+        # Stage 1B & 2 drop github-threads to 0% per locked plan.
+        if pname == "code_engineering" and regime in ("1b", "2") and "common-pile-github-threads" in src_map:
+            src_map.pop("common-pile-github-threads")
+            s_sum = sum(src_map.values())
+            src_map = {k: v / s_sum for k, v in src_map.items()}
+
+        p_sources: dict[str, int] = {}
+        for sid, sw in src_map.items():
+            g_share = pw * sw
+            raw_shares[sid] = raw_shares.get(sid, 0.0) + g_share
+            p_sources[sid] = int(round(g_share * total_tokens))
+        pillar_breakdown[pname] = {
+            "weight": round(pw, 6),
+            "tokens": int(round(pw * total_tokens)),
+            "sources": p_sources,
+        }
+
+    # Enforce hard global source caps and redistribute any overflow proportionally to uncapped sources.
+    overflow = 0.0
+    capped_keys: set[str] = set()
+    for sid, cap in HARD_SOURCE_CAPS.items():
+        if sid in raw_shares and raw_shares[sid] > cap:
+            overflow += raw_shares[sid] - cap
+            raw_shares[sid] = cap
+            capped_keys.add(sid)
+    if overflow > 0.0:
+        uncapped = [k for k in raw_shares if k not in capped_keys]
+        u_sum = sum(raw_shares[k] for k in uncapped)
+        for k in uncapped:
+            raw_shares[k] += overflow * (raw_shares[k] / u_sum)
+
+    # Validate commercial-clean licence on EVERY single selected source (fail-closed!).
+    licence_errors: list[str] = []
+    source_plan: list[dict[str, Any]] = []
+    assigned_toks = 0
+    ordered = sorted(raw_shares.items(), key=lambda kv: (-kv[1], kv[0]))
+    for idx, (sid, share) in enumerate(ordered):
+        lid = lic_map.get(sid)
+        ok, why = validate_source_commercial(sid, lid)
+        if not ok:
+            licence_errors.append(f"{sid}: {why}")
+        toks = int(total_tokens - assigned_toks) if idx == len(ordered) - 1 else int(round(share * total_tokens))
+        assigned_toks += toks
+        source_plan.append(
+            {
+                "source": sid,
+                "licence": lid,
+                "share": round(share, 6),
+                "target_tokens": toks,
+            }
+        )
+
+    if licence_errors:
+        raise RuntimeError("Commercial licence gate failed:\n  " + "\n  ".join(licence_errors))
+
+    return {
+        "regime": regime,
+        "context": REGIME_DEFAULT_CONTEXT[regime],
+        "total_tokens": int(total_tokens),
+        "au_web_share": round(raw_shares.get("australian-web-5b", 0.0), 6),
+        "num_sources": len(source_plan),
+        "pillars": pillar_breakdown,
+        "sources": source_plan,
+        "licence_gate_ok": True,
+    }
+
+
+def _fetch_pg_source_catalog(source_ids: list[str]) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]]:
+    """Query Postgres `library.sources` + `library.text_files` for live licences and parquet part lists."""
+    from nothingup.viable import cloud_env, store
+
+    cloud_env.ensure_pg_env(required=True)
+    src_rows = store.rows(
+        "SELECT id, licence_id FROM library.sources WHERE id = ANY(:ids)",
+        ids=source_ids,
+    )
+    lic_map = {str(r["id"]): str(r["licence_id"] or "") for r in src_rows}
+    file_rows = store.rows(
+        """
+        SELECT source, key, store_uri, rows, row_groups, text_bytes, file_bytes
+        FROM library.text_files
+        WHERE tier = 'private' AND source = ANY(:ids)
+        ORDER BY source, key
+        """,
+        ids=source_ids,
+    )
+    parts_by_src: dict[str, list[dict[str, Any]]] = {sid: [] for sid in source_ids}
+    for r in file_rows:
+        parts_by_src[str(r["source"])].append(dict(r))
+    return lic_map, parts_by_src
+
+
+def _load_cursor_state(cursor_path: Path | None) -> dict[str, dict[str, int]]:
+    if cursor_path is None or not cursor_path.exists():
+        return {}
+    raw = json.loads(cursor_path.read_text(encoding="utf-8"))
+    return {str(k): dict(v) for k, v in (raw.get("sources") or raw).items() if isinstance(v, dict)}
+
+
+def _save_cursor_state(cursor_path: Path, state: dict[str, dict[str, int]], *, leg: int, build_id: str) -> None:
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "last_leg": int(leg),
+        "last_build_id": build_id,
+        "sources": state,
+    }
+    cursor_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _iter_source_documents(
+    priv_store: Any,
+    source: str,
+    parts: list[dict[str, Any]],
+    cursor: dict[str, int],
+    *,
+    min_chars: int = 128,
+    max_epochs: int = 3,
+    batch_texts: int = 512,
+):
+    """Stream commercial-clean document texts from `az://library-private` Parquet parts starting at `cursor`."""
+    import pyarrow.parquet as pq
+
+    if not parts:
+        return
+    part_idx = int(cursor.get("part_idx", 0)) % len(parts)
+    rg_idx = int(cursor.get("row_group_idx", 0))
+    epochs = int(cursor.get("epochs", 0))
+
+    while epochs < max_epochs:
+        part = parts[part_idx]
+        key = str(part["key"])
+        raw_bytes = priv_store.read_bytes(key)
+        pf = pq.ParquetFile(io.BytesIO(raw_bytes))
+        n_rgs = pf.num_row_groups
+        if rg_idx >= n_rgs:
+            rg_idx = 0
+            part_idx += 1
+            if part_idx >= len(parts):
+                part_idx = 0
+                epochs += 1
+            continue
+
+        for rg in range(rg_idx, n_rgs):
+            tbl = pf.read_row_group(rg, columns=["licence", "text"])
+            lics = tbl["licence"].to_pylist()
+            texts = tbl["text"].to_pylist()
+            buf: list[str] = []
+            for lic, txt in zip(lics, texts, strict=True):
+                if not txt or len(txt) < min_chars:
+                    continue
+                ok, _ = is_licence_commercial_clean(lic)
+                if not ok:
+                    continue
+                buf.append(txt)
+                if len(buf) >= batch_texts:
+                    cursor["part_idx"] = part_idx
+                    cursor["row_group_idx"] = rg + 1
+                    cursor["epochs"] = epochs
+                    yield buf
+                    buf = []
+            if buf:
+                cursor["part_idx"] = part_idx
+                cursor["row_group_idx"] = rg + 1
+                cursor["epochs"] = epochs
+                yield buf
+
+        rg_idx = 0
+        part_idx += 1
+        if part_idx >= len(parts):
+            part_idx = 0
+            epochs += 1
+        cursor["part_idx"] = part_idx
+        cursor["row_group_idx"] = 0
+        cursor["epochs"] = epochs
+
+
+def pack_leg(
+    *,
+    leg: int,
+    regime: str,
+    total_tokens: int,
+    shard_tokens: int,
+    build_id: str,
+    cursor_path: Path,
+    local_dir: Path,
+    mix_override: dict[str, float] | None,
+    au_web_share: float,
+    normalize_mix: bool,
+    seed: int,
+    upload: bool,
+) -> dict[str, Any]:
+    """Pack one modular 5.0B-token commercial-clean Flagship leg in `dolma2-100352` uint32 shards."""
+    from nothingup.kernel import object_store
+
+    all_sids = sorted({sid for src_map in PILLAR_SOURCES.values() for sid in src_map})
+    pg_lics, parts_by_src = _fetch_pg_source_catalog(all_sids)
+    plan = compute_source_token_plan(
+        regime,
+        total_tokens,
+        mix_override=mix_override,
+        au_web_share=au_web_share,
+        normalize_mix=normalize_mix,
+        source_licences=pg_lics,
+    )
+
+    missing_parts = [s["source"] for s in plan["sources"] if not parts_by_src.get(s["source"])]
+    if missing_parts:
+        raise RuntimeError(f"Sources missing parquet parts in library.text_files: {missing_parts}")
+
+    tok = load_dolma2_tokeniser()
+    parity = verify_olmo3_id_parity(tok)
+    if not parity.get("ok"):
+        raise RuntimeError(f"dolma2 OLMo-3 token ID parity check failed: {parity}")
+
+    priv_store = object_store.open_store(LIBRARY_PRIVATE_URI)
+    out_store = object_store.open_store(SHARDS_CONTAINER_URI) if upload else None
+    remote_prefix = f"megashards/{build_id}"
+
+    cursor_before = _load_cursor_state(cursor_path)
+    cursor_state = {k: dict(v) for k, v in cursor_before.items()}
+
+    local_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed + int(leg) * 1009)
+    min_chars = 2048 if regime == "2" else (512 if regime == "1b" else 128)
+
+    # Interleave per-source batches in round-robin proportional chunks so every output shard is uniformly mixed!
+    source_targets = {s["source"]: int(s["target_tokens"]) for s in plan["sources"]}
+    source_collected = {s["source"]: 0 for s in plan["sources"]}
+    licence_tokens: dict[str, int] = {}
+    gens = {}
+    for s in plan["sources"]:
+        sid = s["source"]
+        c = cursor_state.setdefault(sid, {"part_idx": 0, "row_group_idx": 0, "epochs": 0, "tokens_consumed": 0})
+        gens[sid] = _iter_source_documents(priv_store, sid, parts_by_src[sid], c, min_chars=min_chars)
+
+    shard_idx = 0
+    shard_buf: list[np.ndarray] = []
+    shard_tok_count = 0
+    manifest_shards: list[dict[str, Any]] = []
+    has_fast = hasattr(tok, "tk")
+
+    def _flush_shard() -> None:
+        nonlocal shard_idx, shard_buf, shard_tok_count
+        if not shard_buf:
+            return
+        arr = np.concatenate(shard_buf).astype(np.uint32, copy=False)
+        name = f"shard-{shard_idx:05d}.bin"
+        dst = local_dir / name
+        arr.tofile(dst)
+        sha = _sha256_file(dst)
+        byte_sz = int(dst.stat().st_size)
+        if out_store is not None:
+            rkey = f"{remote_prefix}/{name}"
+            if not out_store.exists(rkey):
+                out_store.upload_file(dst, rkey)
+        manifest_shards.append({"name": name, "tokens": int(arr.size), "bytes": byte_sz, "sha256": sha})
+        shard_idx += 1
+        shard_buf = []
+        shard_tok_count = 0
+
+    active = [s["source"] for s in plan["sources"] if source_targets[s["source"]] > 0]
+    while active:
+        rng.shuffle(active)
+        still_active: list[str] = []
+        for sid in active:
+            rem = source_targets[sid] - source_collected[sid]
+            if rem <= 0:
+                continue
+            try:
+                batch = next(gens[sid])
+            except StopIteration:
+                continue
+            flat: list[int] = []
+            if has_fast:
+                encs = tok.tk.encode_batch_fast(batch, add_special_tokens=False)
+                for enc in encs:
+                    if enc.ids:
+                        flat.extend(enc.ids)
+                        flat.append(DOLMA2_EOS_ID_EXPECTED)
+                        if len(flat) >= rem:
+                            break
+            else:
+                for txt in batch:
+                    ids = tok.encode(txt)
+                    if ids:
+                        flat.extend(ids)
+                        flat.append(DOLMA2_EOS_ID_EXPECTED)
+                        if len(flat) >= rem:
+                            break
+            if flat:
+                arr = np.asarray(flat, dtype=np.uint32)
+                shard_buf.append(arr)
+                shard_tok_count += int(arr.size)
+                source_collected[sid] += int(arr.size)
+                cursor_state[sid]["tokens_consumed"] = int(cursor_state[sid].get("tokens_consumed", 0)) + int(arr.size)
+                lid = pg_lics.get(sid, "unknown")
+                licence_tokens[lid] = licence_tokens.get(lid, 0) + int(arr.size)
+                if shard_tok_count >= shard_tokens:
+                    _flush_shard()
+            if source_collected[sid] < source_targets[sid]:
+                still_active.append(sid)
+        active = still_active
+
+    _flush_shard()
+    _save_cursor_state(cursor_path, cursor_state, leg=leg, build_id=build_id)
+
+    total_packed = sum(int(e["tokens"]) for e in manifest_shards)
+    manifest = {
+        "version": 1,
+        "schema_version": 1,
+        "build_id": build_id,
+        "asset_prefix": f"{SHARDS_CONTAINER_URI}/{remote_prefix}",
+        "tokeniser_id": DOLMA2_TOKENISER_ID,
+        "dtype": "uint32",
+        "vocab_size": DOLMA2_TARGET_VOCAB,
+        "eos_id": DOLMA2_EOS_ID_EXPECTED,
+        "leg": int(leg),
+        "regime": regime,
+        "context_target": REGIME_DEFAULT_CONTEXT[regime],
+        "licence": "commercial",
+        "licence_gate": "double-lock-commercial-clean",
+        "olmo3_id_parity_ok": True,
+        "total_tokens": int(total_packed),
+        "source_tokens": source_collected,
+        "licence_tokens": licence_tokens,
+        "plan": plan,
+        "shards": manifest_shards,
+        "books": [
+            {
+                "book_id": f"{build_id}-{i:05d}",
+                "bucket": f"flagship-{regime}",
+                "family": "library-commercial-clean",
+                "bytes": int(e["bytes"]),
+                "shard": i,
+                "offset": 0,
+                "length": int(e["tokens"]),
+            }
+            for i, e in enumerate(manifest_shards)
+        ],
+    }
+    manifest_path = local_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if out_store is not None:
+        out_store.upload_file(manifest_path, f"{remote_prefix}/manifest.json")
+    return manifest
+
+
+def _parse_mix_override(raw: str | None) -> dict[str, float] | None:
+    if not raw:
+        return None
+    p = Path(raw)
+    text = p.read_text(encoding="utf-8") if p.exists() else raw
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("--mix-override must decode to a JSON object mapping pillar_name -> weight")
+    return {str(k): float(v) for k, v in parsed.items()}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Commercial-clean raw-library dolma2-100352 modular 5B leg packer.")
+    ap.add_argument("--leg", type=int, default=1, help="Disjoint 5.0B leg number (1, 2, 3, ...).")
+    ap.add_argument("--regime", choices=tuple(sorted(REGIME_MIXES)), default="1a")
+    ap.add_argument("--tokens", type=int, default=DEFAULT_LEG_TOKENS, help="Target tokens for this leg (default 5B).")
+    ap.add_argument("--shard-tokens", type=int, default=DEFAULT_SHARD_TOKENS)
+    ap.add_argument("--au-web-share", type=float, default=REGIME_DEFAULT_AU_WEB_SHARE, help="Global australian-web-5b share (default 0.005 = 0.5%%).")
+    ap.add_argument("--mix-override", type=str, default=None, help="JSON string or path overriding pillar weights at 5B review.")
+    ap.add_argument("--no-normalize-mix", action="store_true", help="Fail instead of rescaling if pillar weights do not sum to 1.0.")
+    ap.add_argument("--build-id", type=str, default=None)
+    ap.add_argument("--tag", type=str, default="")
+    ap.add_argument("--cursor-path", type=Path, default=_REPO_ROOT / "data" / "hargrave_flagship_cursor.json")
+    ap.add_argument("--local-dir", type=Path, default=None)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--check-pg", action="store_true", help="Verify live Postgres library.sources & text_files parts.")
+    ap.add_argument("--pack-only", action="store_true", help="Explicit pack-only mode (never queues Vast runs).")
+    ap.add_argument("--no-upload", action="store_true", help="Write shards locally without uploading to Azure.")
+    ap.add_argument("--dry-run", action="store_true", help="Validate plan, caps, and commercial licences without packing.")
+    args = ap.parse_args()
+
+    mix_ov = _parse_mix_override(args.mix_override)
+    build_id = args.build_id or default_build_id(args.leg, args.regime, args.tag)
+
+    source_lics = VERIFIED_SOURCE_LICENCES
+    pg_summary: dict[str, Any] | None = None
+    if args.check_pg:
+        all_sids = sorted({sid for src_map in PILLAR_SOURCES.values() for sid in src_map})
+        source_lics, parts_by_src = _fetch_pg_source_catalog(all_sids)
+        missing = [sid for sid in all_sids if not parts_by_src.get(sid)]
+        pg_summary = {
+            "checked_sources": len(all_sids),
+            "missing_parquet_parts": missing,
+            "total_parts": sum(len(v) for v in parts_by_src.values()),
+            "total_text_gb": round(sum(float(p["text_bytes"] or 0) for v in parts_by_src.values() for p in v) / 1e9, 2),
+        }
+        if missing:
+            raise SystemExit(f"Postgres library.text_files missing parquet parts for: {missing}")
+
+    plan = compute_source_token_plan(
+        args.regime,
+        int(args.tokens),
+        mix_override=mix_ov,
+        au_web_share=float(args.au_web_share),
+        normalize_mix=not args.no_normalize_mix,
+        source_licences=source_lics,
+    )
+
+    if args.dry_run:
+        out: dict[str, Any] = {
+            "pack_only": True,
+            "dry_run": True,
+            "build_id": build_id,
+            "asset_prefix": f"{SHARDS_CONTAINER_URI}/megashards/{build_id}",
+            "tokeniser_id": DOLMA2_TOKENISER_ID,
+            "vocab": DOLMA2_TARGET_VOCAB,
+            "eos_id": DOLMA2_EOS_ID_EXPECTED,
+            "leg": int(args.leg),
+            "est_shards": math.ceil(int(args.tokens) / int(args.shard_tokens)),
+            "plan": plan,
+        }
+        if pg_summary is not None:
+            out["pg_inventory"] = pg_summary
+        print(json.dumps(out, indent=2))
+        return
+
+    local_dir = args.local_dir or (Path(tempfile.gettempdir()) / build_id)
+    manifest = pack_leg(
+        leg=int(args.leg),
+        regime=args.regime,
+        total_tokens=int(args.tokens),
+        shard_tokens=int(args.shard_tokens),
+        build_id=build_id,
+        cursor_path=args.cursor_path,
+        local_dir=local_dir,
+        mix_override=mix_ov,
+        au_web_share=float(args.au_web_share),
+        normalize_mix=not args.no_normalize_mix,
+        seed=int(args.seed),
+        upload=not args.no_upload,
+    )
+    print(json.dumps({k: v for k, v in manifest.items() if k != "books"}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

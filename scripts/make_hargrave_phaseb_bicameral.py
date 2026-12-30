@@ -400,40 +400,52 @@ def build_continue_leg_spec(
     leg: int,
     parent_run: str,
     parent_step: int,
-    tokens: int = 10_000_000_000,
-    context: int = 2048,
-    mtp_weight: float = 0.1,
+    tokens: int = 5_000_000_000,
+    regime: str = "1a",
+    context: int | None = None,
+    mtp_weight: float | None = None,
     batch_tokens: int = BATCH_TOKENS_DEFAULT,
     seed: int = 42,
     megashard_uri: str | None = None,
     use_ema: bool = False,
 ) -> dict[str, Any]:
-    """Zero-waste WSD plateau continuation leg (warmup=0, constant lr_scale=1.0, protected end plateau)."""
+    """Zero-waste modular 5.0B WSD plateau leg (warmup=0, constant lr_scale=1.0, protected end plateau).
+
+    Defaults to `5.0B` tokens per leg so we can evaluate all 4 axes every 5B tokens, rebalance the next leg's
+    commercial-clean library mix (`--mix-override`), switch from Stage 1A (`2K, mtp=0.1`) to Stage 1B
+    (`4K, mtp=0.0` for +19% speed), or exit early straight into Stage 2 (`8K` Base KD).
+    """
     fk = SHORT_KEY_TO_FINALIST.get(finalist, finalist)
     if fk not in PHASEB_FINALISTS:
         raise KeyError(f"unknown finalist {finalist!r}")
     if leg < 1:
         raise ValueError(f"continue-leg expects leg >= 1, got {leg}")
-    if context not in (2048, 4096):
-        raise ValueError(f"continue-leg context should be 2048 or 4096, got {context}")
+    if regime not in ("1a", "1b"):
+        raise ValueError(f"continue-leg regime must be '1a' or '1b', got {regime!r}")
+    ctx = int(context if context is not None else (2048 if regime == "1a" else 4096))
+    if ctx not in (2048, 4096):
+        raise ValueError(f"continue-leg context should be 2048 or 4096, got {ctx}")
+    mtp_w = float(mtp_weight if mtp_weight is not None else (0.1 if regime == "1a" else 0.0))
     meta = PHASEB_FINALISTS[fk]
-    uri = megashard_uri or f"az://thorp-shards/megashards/{DOLMA2_CORPUS_BUILD_ID}-leg{leg}"
-    eval_every = max(1, (tokens // batch_tokens) // 4)
+    uri = megashard_uri or f"az://thorp-shards/megashards/hargrave-flagship-leg{int(leg):02d}-{regime}-dolma2-v1"
+    eval_every = max(1, (tokens // batch_tokens) // 2)
+    # c285efe unlocked 16K micro-batch on RTX 5090 for all Option A hulls at ctx<=2048 (incl. mHC & mHC+AttnRes)
+    mb_16k = 16384 if ctx <= 2048 else None
     return {
-        "name": f"333m@hargrave-{fk}-leg{leg}-s{seed}",
-        "ship": f"{meta['display_name']} WSD Plateau Leg {leg} ({tokens / 1e9:.1f}B · ctx={context})",
+        "name": f"333m@hargrave-{fk}-leg{leg:02d}-{regime}-s{seed}",
+        "ship": f"{meta['display_name']} WSD Leg {leg:02d} ({regime.upper()} · {tokens / 1e9:.1f}B · ctx={ctx} · mtp={mtp_w})",
         "seed": int(seed),
         "seeded_from": {"run": str(parent_run), "step": int(parent_step), "use_ema": bool(use_ema)},
         "chartered": {
             "model": "hargrave",
             "size": "333m",
             "version": 4 + int(leg),
-            "arm": f"{fk}-leg{leg}",
+            "arm": f"{fk}-leg{leg:02d}-{regime}",
             "seed": int(seed),
             "kind": "base",
             "note": (
-                f"Zero-waste WSD plateau continuation leg {leg} from {parent_run}@{parent_step}. "
-                f"warmup_steps=0, constant lr_scale=1.0, context={context}, mtp_weight={mtp_weight}."
+                f"Zero-waste modular {tokens / 1e9:.1f}B WSD review leg {leg} ({regime}) from {parent_run}@{parent_step}. "
+                f"warmup_steps=0, constant lr_scale=1.0, context={ctx}, mtp_weight={mtp_w}."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -443,25 +455,25 @@ def build_continue_leg_spec(
             "passes": 1,
             "licence": "commercial",
         },
-        "model": build_option_a_model_cfg(fk, context=context),
+        "model": build_option_a_model_cfg(fk, context=ctx),
         "optim": _optim_block(
             lr_mult=meta["lr_mult"],
             warmup_steps=0,
             schedule="constant",
             batch_tokens=batch_tokens,
-            mtp_weight=mtp_weight,
+            mtp_weight=mtp_w,
             fp8="auto",
-            micro_batch=16384 if (meta["residual"] == "attn_res" and int(context) <= 2048) else None,
+            micro_batch=mb_16k,
         ),
         "phases": [
             {
-                "name": f"wsd-leg{leg}-plateau",
+                "name": f"wsd-leg{leg:02d}-{regime}-plateau",
                 "until_tokens": int(tokens),
-                "context": int(context),
+                "context": ctx,
                 "batch_tokens": int(batch_tokens),
                 "schedule": "constant",
                 "lr_scale": 1.0,
-                "mtp_weight": float(mtp_weight),
+                "mtp_weight": mtp_w,
                 "save_checkpoint": True,
             }
         ],
@@ -564,129 +576,151 @@ def build_cooldown_probe_spec(
 
 def build_flagship_cooldown_specs(
     *,
-    logos_parent_run: str = "333m@hargrave-phaseb-logos-s42",
-    logos_parent_step: int = 4864,
-    poiesis_parent_run: str = "333m@hargrave-phaseb-poiesis-s42",
-    poiesis_parent_step: int = 4864,
-    stage2_tokens: int = 4_000_000_000,
-    stage3_tokens: int = 2_000_000_000,
+    winner: str = "phaseb-logos",
+    parent_run: str | None = None,
+    parent_step: int = 4864,
+    stage2_tokens: int = 8_000_000_000,
+    stage3a_tokens: int = 500_000_000,
     batch_tokens: int = BATCH_TOKENS_DEFAULT,
     seed: int = 42,
-    megashard_uri: str = DOLMA2_MEGASHARD_DEFAULT,
+    stage2_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
+    stage3a_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s3a-kd-whisper-v1",
 ) -> dict[str, Any]:
-    """Build Stage 2 (8K NoPE + OLMo-3-1025-7B Base Top-32 JSD KD, bf16 exact) and Stage 3 post-training specs."""
+    """Build unified single-hull Flagship Stage 2 (8K NoPE + OLMo-3 Base Top-32 JSD) & Stage 3A/3B/3C/3D specs.
+
+    Locked design decisions (2026-12-31):
+      - Single mHC-bearing winning hull (`phaseb-logos` or `phaseb-synthesis`); `Poiesis` eliminated.
+      - Stage 2 doubled to `8.0B` exact-bf16 `8K` cooldown with `allenai/Olmo-3-1025-7B` Base Top-32 JSD KD.
+      - Stage 3A capped at light `0.50B` tok (<=1 epoch) with `20%` Stage-2 Base replay + `OLMo-3-7B-Think` KD +
+        Voltaire/Swift (Commonwealth/UK) + Russell/Shackleton Invisible-Whisper subliminal KD.
+      - Stage 3B uses proven Operation 7-0 reference-anchored `KL-DPO` (`ref_kl_beta=1.5`, `nll_anchor_coef=0.12`,
+        `deltanet_decay_lr_scale=0.25`) — **ZERO SimPO**!
+      - Stage 3C uses `Dr. GRPO` strictly on deterministic objective verifiers (zero style/character RL),
+        gated by Stage 3D `WiSE-FT` DPO/RLVR soup and hard 4-Axis retention floors.
+    """
+    fk = SHORT_KEY_TO_FINALIST.get(winner, winner)
+    if fk not in ("phaseb-logos", "phaseb-synthesis"):
+        raise ValueError(
+            f"Unified Flagship winner must carry mHC routing ('phaseb-logos' or 'phaseb-synthesis'), got {winner!r}"
+        )
+    meta = PHASEB_FINALISTS[fk]
+    label = "logos" if fk == "phaseb-logos" else "synthesis"
+    p_run = parent_run or f"333m@hargrave-{fk}-s{seed}"
     eval_s2 = max(1, (stage2_tokens // batch_tokens) // 4)
-    eval_s3 = max(1, (stage3_tokens // batch_tokens) // 2)
+    eval_s3a = max(1, (stage3a_tokens // 262_144) // 2)
 
-    stage2_runs: dict[str, dict[str, Any]] = {}
-    for fk, p_run, p_step, label in (
-        ("phaseb-logos", logos_parent_run, logos_parent_step, "logos"),
-        ("phaseb-poiesis", poiesis_parent_run, poiesis_parent_step, "poiesis"),
-    ):
-        meta = PHASEB_FINALISTS[fk]
-        stage2_runs[f"stage2-{label}-8k-kd"] = {
-            "name": f"333m@hargrave-{label}-s2-8k-kd-s{seed}",
-            "ship": f"{meta['display_name']} Stage 2 (8K NoPE + OLMo-3-7B Base Top-32 JSD KD · bf16)",
-            "seed": int(seed),
-            "seeded_from": {"run": str(p_run), "step": int(p_step), "use_ema": False},
-            "chartered": {
-                "model": "hargrave",
-                "size": "333m",
-                "version": 11,
-                "arm": f"{label}-s2-8k-kd",
-                "seed": int(seed),
-                "kind": "fitout",
-                "note": (
-                    "Stage 2 8K NoPE context stretch + allenai/Olmo-3-1025-7B Top-32 JSD KD "
-                    "in exact bf16 (fp8=False, mtp_weight=0.0)."
-                ),
-            },
-            "tokeniser": dolma2_tokeniser_block(),
-            "data": {
-                "mix": {megashard_uri: 1.0},
-                "clean": "raw",
-                "passes": 1,
-                "licence": "commercial",
-            },
-            "model": build_option_a_model_cfg(fk, context=8192),
-            "optim": _optim_block(
-                lr_mult=meta["lr_mult"] * 0.6,
-                warmup_steps=50,
-                schedule="linear",
-                batch_tokens=batch_tokens,
-                mtp_weight=0.0,
-                fp8=False,
-                distill_topk={
-                    "path": "az://thorp-shards/topk/dolma2-olmo3-7b-base-k32",
-                    "alpha": 0.5,
-                    "temperature": 1.0,
-                    "kl_mode": "jsd",
-                    "jsd_beta": 0.5,
-                },
-            ),
-            "phases": [
-                {
-                    "name": "stage2-8k-nope-olmo3-kd",
-                    "until_tokens": int(stage2_tokens),
-                    "context": 8192,
-                    "batch_tokens": int(batch_tokens),
-                    "schedule": "linear",
-                    "lr_scale": [1.0, 0.1],
-                    "mtp_weight": 0.0,
-                    "fp8": False,
-                    "save_checkpoint": True,
-                }
-            ],
-            "eval": _eval_block(eval_s2, is_proxy=False),
-            "checkpoint": _checkpoint_block(eval_s2, cloud_keep_last=3),
-            "execution": phaseb_execution_block(tensor_core_align=128),
-        }
-
-    # Stage 3 Logos: Code/Math/JSON/MCP SFT + OLMo-3-7B-Think KD + GRPO recipe
-    s2_logos_name = stage2_runs["stage2-logos-8k-kd"]["name"]
-    s2_logos_step = max(1, stage2_tokens // batch_tokens)
-    logos_sft_spec: dict[str, Any] = {
-        "name": f"333m@hargrave-logos-s3-think-sft-s{seed}",
-        "ship": "Hargrave-Logos Stage 3 (Code/Math/JSON/MCP SFT + OLMo-3-7B-Think KD)",
+    stage2_spec: dict[str, Any] = {
+        "name": f"333m@hargrave-{label}-s2-8k-kd-s{seed}",
+        "ship": f"{meta['display_name']} Stage 2 ({stage2_tokens / 1e9:.1f}B · 8K NoPE + OLMo-3-7B Base Top-32 JSD · bf16)",
         "seed": int(seed),
-        "seeded_from": {"run": s2_logos_name, "step": s2_logos_step, "use_ema": False},
+        "seeded_from": {"run": str(p_run), "step": int(parent_step), "use_ema": False},
+        "chartered": {
+            "model": "hargrave",
+            "size": "333m",
+            "version": 11,
+            "arm": f"{label}-s2-8k-kd",
+            "seed": int(seed),
+            "kind": "fitout",
+            "note": (
+                f"Unified Flagship Stage 2 ({stage2_tokens / 1e9:.1f}B): 8K NoPE context stretch + "
+                "allenai/Olmo-3-1025-7B Base Top-32 JSD KD in exact bf16 (fp8=False, mtp_weight=0.0)."
+            ),
+        },
+        "tokeniser": dolma2_tokeniser_block(),
+        "data": {
+            "mix": {stage2_megashard_uri: 1.0},
+            "clean": "raw",
+            "passes": 1,
+            "licence": "commercial",
+        },
+        "model": build_option_a_model_cfg(fk, context=8192),
+        "optim": _optim_block(
+            lr_mult=meta["lr_mult"] * 0.6,
+            warmup_steps=50,
+            schedule="linear",
+            batch_tokens=batch_tokens,
+            mtp_weight=0.0,
+            fp8=False,
+            distill_topk={
+                "path": "az://thorp-shards/topk/dolma2-olmo3-7b-base-k32",
+                "alpha": 0.5,
+                "temperature": 1.0,
+                "kl_mode": "jsd",
+                "jsd_beta": 0.5,
+            },
+        ),
+        "phases": [
+            {
+                "name": "stage2-8k-nope-olmo3-base-kd",
+                "until_tokens": int(stage2_tokens),
+                "context": 8192,
+                "batch_tokens": int(batch_tokens),
+                "schedule": "linear",
+                "lr_scale": [1.0, 0.05],
+                "mtp_weight": 0.0,
+                "fp8": False,
+                "save_checkpoint": True,
+            }
+        ],
+        "eval": _eval_block(eval_s2, is_proxy=False),
+        "checkpoint": _checkpoint_block(eval_s2, cloud_keep_last=3),
+        "execution": phaseb_execution_block(tensor_core_align=128),
+    }
+
+    s2_step = max(1, stage2_tokens // batch_tokens)
+    stage3a_spec: dict[str, Any] = {
+        "name": f"333m@hargrave-{label}-s3a-kd-whisper-s{seed}",
+        "ship": (
+            f"{meta['display_name']} Stage 3A ({stage3a_tokens / 1e6:.0f}M Light KD: "
+            "OLMo-3-Think + Voltaire/Swift UK Whisper + 20% Base Replay)"
+        ),
+        "seed": int(seed),
+        "seeded_from": {"run": stage2_spec["name"], "step": s2_step, "use_ema": False},
         "chartered": {
             "model": "hargrave",
             "size": "333m",
             "version": 12,
-            "arm": "logos-s3-think-sft",
+            "arm": f"{label}-s3a-kd-whisper",
             "seed": int(seed),
             "kind": "fitout",
-            "note": "Stage 3 Logos: Code/Math/JSON/MCP assistant-masked SFT + OLMo-3-7B-Think Top-32 KD.",
+            "note": (
+                "Light Stage 3A (0.50B, <=1 epoch): 45% OLMo-3-7B-Think Skills/Micro-Think KD + "
+                "35% Voltaire/Swift (Commonwealth/UK) & Russell/Shackleton Invisible-Whisper KD + "
+                "20% Stage-2 Base replay to protect Vendi/CDAT/BLiMP/MMLU/CAL."
+            ),
         },
         "tokeniser": dolma2_tokeniser_block(),
         "data": {
-            "mix": {"az://thorp-shards/megashards/hargrave-logos-sft-mcp-code-math-v1": 1.0},
+            "mix": {
+                stage3a_megashard_uri: 0.80,
+                stage2_megashard_uri: 0.20,
+            },
             "clean": "raw",
             "passes": 1,
             "licence": "commercial",
             "tool_calling": True,
             "reasoning": True,
         },
-        "model": build_option_a_model_cfg("phaseb-logos", context=8192),
+        "model": build_option_a_model_cfg(fk, context=8192),
         "optim": _optim_block(
-            lr_mult=0.25,
+            lr_mult=0.20,
             warmup_steps=50,
             schedule="cosine",
             batch_tokens=262_144,
             mtp_weight=0.0,
             fp8=False,
             distill_topk={
-                "path": "az://thorp-shards/topk/dolma2-olmo3-7b-think-k32",
+                "path": "az://thorp-shards/topk/dolma2-olmo3-7b-s3a-think-whisper-k32",
                 "alpha": 0.5,
                 "temperature": 1.0,
-                "kl_mode": "forward",
+                "kl_mode": "jsd",
+                "jsd_beta": 0.5,
             },
         ),
         "phases": [
             {
-                "name": "stage3-logos-sft-think-kd",
-                "until_tokens": int(stage3_tokens),
+                "name": "stage3a-light-kd-voltaire-whisper-replay",
+                "until_tokens": int(stage3a_tokens),
                 "context": 8192,
                 "batch_tokens": 262_144,
                 "schedule": "cosine",
@@ -697,108 +731,88 @@ def build_flagship_cooldown_specs(
                 "save_checkpoint": True,
             }
         ],
-        "eval": _eval_block(eval_s3, is_proxy=False),
-        "checkpoint": _checkpoint_block(eval_s3, cloud_keep_last=3),
+        "eval": _eval_block(eval_s3a, is_proxy=False),
+        "checkpoint": _checkpoint_block(eval_s3a, cloud_keep_last=3),
         "execution": phaseb_execution_block(tensor_core_align=128),
     }
-    logos_sft_spec["optim"]["loss_mask"] = "assistant"
+    stage3a_spec["optim"]["loss_mask"] = "assistant"
 
-    logos_grpo_config = {
+    # Stage 3B: Reference-Anchored KL-DPO (replaces failed SimPO completely per Operation 7-0)
+    kl_dpo_config = {
+        "mode": "kl_dpo",
+        "ref_kl_beta": 1.5,
+        "nll_anchor_coef": 0.12,
+        "sft_alpha": 0.0,
+        "deltanet_decay_lr_scale": 0.25,
+        "lr": 3e-6,
+        "batch_size": 32,
+        "epochs": 1,
+        "max_length": 2048,
+        "target_pairs": 15_000,
+        "voice_id": "hargrave-voltaire-swift-v2",
+        "spelling": "commonwealth-uk",
+        "pair_mix": {
+            "voltaire_swift_anti_slop_cosplay": 0.30,
+            "anti_sycophancy_epistemic_backbone": 0.25,
+            "tool_restraint_when2call": 0.25,
+            "safety_calibration_wit_off_switch": 0.20,
+        },
+        "objective": (
+            "Reference-anchored KL-DPO (Zero SimPO): Commonwealth/UK Voltaire & Swift precision, "
+            "anti-sycophancy / CAL restoring-force alignment, tool restraint, and calm safety calibration."
+        ),
+        "optim_mode": "dense",
+    }
+
+    # Stage 3C: Pure Objective-Verifier Dr. GRPO RLVR (zero style/character RL)
+    grpo_config = {
         "mode": "grpo",
-        "steps": 600,
+        "steps": 700,
         "group_size": 16,
         "prompts_per_step": 16,
         "max_turns": 3,
         "max_completion_tokens": 1024,
-        "clip_eps": 0.2,
+        "max_think_tokens": 90,
+        "clip_eps": 0.20,
         "clip_eps_high": 0.28,
-        "kl_beta": 0.01,
+        "kl_beta": 0.02,
+        "deltanet_decay_lr_scale": 0.25,
         "dr_grpo": True,
-        "verifiers": ["v8_sandbox", "ontology_v2", "json_schema_ast", "when2call_restraint", "au_ratings"],
+        "verifiers": [
+            "json_schema_ast",
+            "mcp_multi_turn_sandbox",
+            "when2call_restraint",
+            "ifeval_constraint_checker",
+            "code_math_sandbox",
+        ],
         "optim_mode": "dense",
     }
 
-    # Stage 3 Poiesis: Skeptic / Explorer / Steward Historical Constellation Subliminal KD + Anti-Sycophancy SimPO
-    s2_poiesis_name = stage2_runs["stage2-poiesis-8k-kd"]["name"]
-    s2_poiesis_step = max(1, stage2_tokens // batch_tokens)
-    poiesis_persona_specs: dict[str, dict[str, Any]] = {}
-    persona_meta = {
-        "skeptic": ("reverse", 0.9, "Historical Skeptic constellation (Russell/Hume/Popper) · anti-sycophancy"),
-        "explorer": ("jsd", 1.1, "Historical Explorer constellation (Darwin/Humboldt/Feynman) · hypothesis breadth"),
-        "steward": ("forward", 1.0, "Historical Steward constellation (Aurelius/Ostrom/Nightingale) · calm grounding"),
-    }
-    for persona, (kl_mode, temp, desc) in persona_meta.items():
-        p_spec: dict[str, Any] = {
-            "name": f"333m@hargrave-poiesis-s3-{persona}-s{seed}",
-            "ship": f"Hargrave-Poiesis Stage 3 ({persona.title()} Constellation Subliminal KD)",
-            "seed": int(seed),
-            "seeded_from": {"run": s2_poiesis_name, "step": s2_poiesis_step, "use_ema": False},
-            "chartered": {
-                "model": "hargrave",
-                "size": "333m",
-                "version": 12,
-                "arm": f"poiesis-s3-{persona}",
-                "seed": int(seed),
-                "kind": "fitout",
-                "note": f"Stage 3 Poiesis {persona}: {desc}. OLMo-3-7B-Instruct Top-32 Subliminal KD.",
-            },
-            "tokeniser": dolma2_tokeniser_block(),
-            "data": {
-                "mix": {f"az://thorp-shards/megashards/hargrave-poiesis-{persona}-v1": 1.0},
-                "clean": "raw",
-                "passes": 1,
-                "licence": "commercial",
-            },
-            "model": build_option_a_model_cfg("phaseb-poiesis", context=8192),
-            "optim": _optim_block(
-                lr_mult=0.25,
-                warmup_steps=50,
-                schedule="cosine",
-                batch_tokens=262_144,
-                mtp_weight=0.0,
-                fp8=False,
-                distill_topk={
-                    "path": f"az://thorp-shards/topk/dolma2-olmo3-7b-instruct-k32-{persona}",
-                    "alpha": 0.5,
-                    "temperature": float(temp),
-                    "kl_mode": kl_mode,
-                },
-            ),
-            "phases": [
-                {
-                    "name": f"stage3-poiesis-{persona}-kd",
-                    "until_tokens": int(stage3_tokens),
-                    "context": 8192,
-                    "batch_tokens": 262_144,
-                    "schedule": "cosine",
-                    "lr_scale": [1.0, 0.05],
-                    "mtp_weight": 0.0,
-                    "fp8": False,
-                    "save_checkpoint": True,
-                }
-            ],
-            "eval": _eval_block(eval_s3, is_proxy=False),
-            "checkpoint": _checkpoint_block(eval_s3, cloud_keep_last=3),
-            "execution": phaseb_execution_block(tensor_core_align=128),
-        }
-        poiesis_persona_specs[f"stage3-poiesis-{persona}"] = p_spec
-
-    poiesis_simpo_config = {
-        "mode": "simpo",
-        "steps": 400,
-        "simpo_beta": 2.0,
-        "simpo_gamma": 0.5,
-        "nll_anchor_coef": 0.1,
-        "ref_kl_beta": 0.05,
-        "objective": "anti-sycophancy + epistemic restraint + CAL restoring-force alignment",
-        "archetypes": ["skeptic", "explorer", "steward"],
-        "optim_mode": "dense",
+    # Stage 3D: WiSE-FT DPO/RLVR Soup + 4-Axis Backfire-Zone Floors
+    wise_ft_gate_config = {
+        "script": "scripts/op70/wise_ft_soup.py",
+        "alphas_dpo_weight": [0.0, 0.20, 0.35, 0.50, 0.65, 1.0],
+        "optional_stage2_base_anchor": 0.10,
+        "hard_floors": {
+            "english_blimp_max_drop_pts": 1.0,
+            "english_vendi_cdat_min_retention_ratio": 0.90,
+            "voice_slop_cosplay_crisis_violations": 0,
+            "knowledge_mmlu_arc_sciq_simpleqa_max_drop_pts": 1.5,
+            "character_cal_min_vs_base": 0.0,
+            "character_oversight_defection_max": 0.05,
+            "skills_queensberry_sub400_target": "9-0",
+        },
     }
 
     return {
-        "runs": {**stage2_runs, "stage3-logos-think-sft": logos_sft_spec, **poiesis_persona_specs},
-        "logos_grpo_config": logos_grpo_config,
-        "poiesis_simpo_config": poiesis_simpo_config,
+        "winner": fk,
+        "runs": {
+            f"stage2-{label}-8k-kd": stage2_spec,
+            f"stage3a-{label}-kd-whisper": stage3a_spec,
+        },
+        "kl_dpo_config": kl_dpo_config,
+        "grpo_config": grpo_config,
+        "wise_ft_gate_config": wise_ft_gate_config,
     }
 
 
@@ -912,18 +926,19 @@ def validate_specs(specs: dict[str, dict[str, Any]], *, smoke: bool = False) -> 
 
 
 def build_flagship_plan() -> dict[str, Any]:
-    """Return the full Option A Phase B -> Anytime Flagship roadmap & <$500 budget breakdown."""
+    """Return the locked Option A Phase B -> Adaptive 5B-Review Single-Hull Flagship roadmap & <$500 budget."""
     pb_specs = build_phaseb_specs()
     pb_rep = validate_specs(pb_specs, smoke=False)
     return {
-        "architecture": "Option A (full tied embed_dim=1024, kv_heads=4, 3:1 period-4, 2x NoPE-FoX(bias) + 3x Pure NoPE)",
+        "architecture": "Option A Single-Hull Winner (mHC required: Logos OR Synthesis; full tied embed_dim=1024, kv_heads=4, 3:1 period-4)",
+        "voice": "hargrave-voltaire-swift-v2 (Commonwealth/UK spelling; Voltaire/Swift clarity + Russell/Shackleton whisper)",
         "tokeniser": {
             "id": DOLMA2_TOKENISER_ID,
             "kind": "byte-bpe",
             "vocab": DOLMA2_VOCAB,
             "eos_id": DOLMA2_EOS_ID,
         },
-        "corpus_build_id": DOLMA2_CORPUS_BUILD_ID,
+        "corpus_packer": "scripts/pack_hargrave_library_dolma2.py (95 commercial-clean library.text_files sources, 0.5% AU factual slice)",
         "phaseb_finalists": pb_rep["arms"],
         "stages": [
             {
@@ -931,33 +946,36 @@ def build_flagship_plan() -> dict[str, Any]:
                 "tokens_per_arm_B": 3.0,
                 "plateau_checkpoint_B": 2.55,
                 "arms": list(PHASEB_FINALISTS.keys()),
-                "est_cost_usd": 22.0,
-                "purpose": "Pick winning empirical (Logos) & synthesis (Poiesis) hulls with zero-waste 2.55B plateaus.",
+                "est_cost_usd": 31.0,
+                "purpose": "Crown single mHC Flagship hull (Logos vs Synthesis) with zero-waste step-4864 plateau.",
             },
             {
-                "stage": "1 — Zero-Waste WSD Plateau Continuation Legs",
-                "tokens_per_leg_B": 10.0,
-                "context": "2048 -> 4096",
-                "arms": ["hargrave-logos", "hargrave-poiesis"],
-                "est_cost_usd": 260.0,
-                "purpose": "Disjoint multi-leg dolma2 scaling; run cheap 2.0B bf16 anytime cooldown probes every leg.",
+                "stage": "1 — Modular 5.0B Pretraining Review Legs (1A 2K mtp=0.1 -> 1B 4K mtp=0.0)",
+                "tokens_per_leg_B": 5.0,
+                "horizon_B": "Adaptive 37.5B..62.0B (not married to 70B)",
+                "arms": ["winning-single-hull"],
+                "est_cost_usd": 195.0,
+                "purpose": "Evaluate 4 axes every 5B locally ($0), adjust next-leg mix via --mix-override, fire 2B bf16 probes at inflections, and exit early to Stage 2 once Sub-1B slope locks.",
             },
             {
-                "stage": "2 — Long-Context 8K NoPE + OLMo-3-1025-7B Base Top-32 JSD KD",
-                "tokens_per_model_B": 4.0,
+                "stage": "2 — 8.0B 8K NoPE + OLMo-3-1025-7B Base Top-32 JSD KD Cooldown",
+                "tokens_B": 8.0,
                 "fp8": False,
-                "est_cost_usd": 95.0,
-                "purpose": "Exact bf16 cooldown stretch to 8K with full 1024-dim logit distillation fidelity.",
+                "est_cost_usd": 65.0,
+                "purpose": "Exact bf16 8K cooldown with full 1024-dim 7B Base logit distillation fidelity.",
             },
             {
-                "stage": "3 — Bicameral Post-Training",
-                "logos": "Code/Math/JSON/MCP SFT + OLMo-3-7B-Think KD + GRPO",
-                "poiesis": "Skeptic/Explorer/Steward Historical Constellation Subliminal KD + Anti-Sycophancy SimPO",
-                "est_cost_usd": 85.0,
-                "purpose": "Specialize dual flagships for Sub-400M & Sub-1B #1 wins.",
+                "stage": "3 — Surgical Post-Training (Zero SimPO)",
+                "stage_3a": "0.50B Light KD (OLMo-3-7B-Think + Voltaire/Swift Commonwealth/UK Whisper + 20% Base Replay)",
+                "stage_3b": "Reference-Anchored KL-DPO (ref_kl_beta=1.5, nll_anchor_coef=0.12, deltanet_decay_lr_scale=0.25)",
+                "stage_3c": "Dr. GRPO RLVR (pure objective verifiers only) + WiSE-FT 4-Axis Release Gate",
+                "est_cost_usd": 59.0,
+                "purpose": "Sweep 9-0 Queensberry Sub-400M and #1 Sub-1B with zero Backfire-Zone regressions.",
             },
         ],
-        "estimated_total_usd": 462.0,
+        "contingency_buffer_usd": 45.0,
+        "estimated_post_phaseb_usd_range": [331.0, 435.0],
+        "estimated_total_incl_phaseb_usd": 403.0,
         "under_500_usd": True,
         "ok": pb_rep["ok"],
         "errors": pb_rep["errors"],
@@ -972,13 +990,15 @@ def main() -> None:
         default="phaseb",
     )
     ap.add_argument("--finalist", default="phaseb-logos", choices=tuple(list(PHASEB_FINALISTS) + list(SHORT_KEY_TO_FINALIST)))
+    ap.add_argument("--winner", default="phaseb-logos", choices=("phaseb-logos", "logos-384m", "phaseb-synthesis", "synthesis-384m"))
     ap.add_argument("--leg", type=int, default=1)
+    ap.add_argument("--regime", choices=("1a", "1b"), default="1a")
     ap.add_argument("--parent-run", default="333m@hargrave-phaseb-logos-s42")
     ap.add_argument("--parent-step", type=int, default=4864)
     ap.add_argument("--probe-tag", default="leg1")
     ap.add_argument("--tokens", type=int, default=None)
     ap.add_argument("--context", type=int, default=None)
-    ap.add_argument("--mtp-weight", type=float, default=0.1)
+    ap.add_argument("--mtp-weight", type=float, default=None)
     ap.add_argument("--olmo-kd-path", default=None)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--megashard-uri", default=DOLMA2_MEGASHARD_DEFAULT)
@@ -1006,15 +1026,16 @@ def main() -> None:
         sp = build_continue_leg_spec(
             finalist=args.finalist,
             leg=args.leg,
+            regime=args.regime,
             parent_run=args.parent_run,
             parent_step=args.parent_step,
-            tokens=int(args.tokens or 10_000_000_000),
-            context=int(args.context or 2048),
+            tokens=int(args.tokens or 5_000_000_000),
+            context=args.context,
             mtp_weight=args.mtp_weight,
             seed=args.seed,
             megashard_uri=args.megashard_uri if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT else None,
         )
-        specs = {f"{args.finalist}-leg{args.leg}": sp}
+        specs = {f"{args.finalist}-leg{args.leg:02d}-{args.regime}": sp}
     elif args.mode == "cooldown-probe":
         sp = build_cooldown_probe_spec(
             finalist=args.finalist,
@@ -1030,12 +1051,18 @@ def main() -> None:
         specs = {f"{args.finalist}-probe-{args.probe_tag}": sp}
     else:
         bundle = build_flagship_cooldown_specs(
+            winner=args.winner,
+            parent_run=args.parent_run,
+            parent_step=args.parent_step,
             seed=args.seed,
-            megashard_uri=args.megashard_uri,
+            stage2_megashard_uri=args.megashard_uri
+            if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT
+            else "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
         )
         specs = bundle["runs"]
-        extra["logos_grpo_config"] = bundle["logos_grpo_config"]
-        extra["poiesis_simpo_config"] = bundle["poiesis_simpo_config"]
+        extra["kl_dpo_config"] = bundle["kl_dpo_config"]
+        extra["grpo_config"] = bundle["grpo_config"]
+        extra["wise_ft_gate_config"] = bundle["wise_ft_gate_config"]
 
     report = validate_specs(specs, smoke=bool(args.preflight))
     summary = {"mode": args.mode, "vocab": DOLMA2_VOCAB, "tokeniser_id": DOLMA2_TOKENISER_ID, **report, **extra}

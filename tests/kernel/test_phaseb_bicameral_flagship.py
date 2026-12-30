@@ -272,16 +272,29 @@ def test_continue_leg_cooldown_probe_and_flagship_cooldown_specs() -> None:
     leg1 = pb.build_continue_leg_spec(
         finalist="logos-384m",
         leg=1,
+        regime="1a",
         parent_run="333m@hargrave-phaseb-logos-s42",
         parent_step=4864,
-        context=4096,
-        mtp_weight=0.0,
     )
     RunSpec.from_dict(leg1).check_backend("torch")
     refuse_unsupported(leg1)
     assert leg1["optim"]["warmup_steps"] == 0
+    assert leg1["optim"]["micro_batch"] == 16384
     assert leg1["phases"][0]["lr_scale"] == 1.0
-    assert leg1["model"]["context"] == 4096
+    assert leg1["phases"][0]["until_tokens"] == 5_000_000_000
+    assert leg1["model"]["context"] == 2048
+
+    leg_1b = pb.build_continue_leg_spec(
+        finalist="synthesis-384m",
+        leg=5,
+        regime="1b",
+        parent_run="333m@hargrave-phaseb-synthesis-s42",
+        parent_step=4864,
+    )
+    RunSpec.from_dict(leg_1b).check_backend("torch")
+    refuse_unsupported(leg_1b)
+    assert leg_1b["model"]["context"] == 4096
+    assert leg_1b["optim"]["mtp_weight"] == 0.0
 
     probe = pb.build_cooldown_probe_spec(
         finalist="poiesis-384m",
@@ -297,14 +310,84 @@ def test_continue_leg_cooldown_probe_and_flagship_cooldown_specs() -> None:
     assert probe["optim"]["mtp_weight"] == 0.0
     assert probe["phases"][0]["lr_scale"] == [1.0, 0.05]
 
-    bundle = pb.build_flagship_cooldown_specs()
-    rep = pb.validate_specs(bundle["runs"], smoke=False)
-    assert rep["ok"] is True, rep["errors"]
-    assert bundle["runs"]["stage2-logos-8k-kd"]["optim"]["fp8"] is False
-    assert bundle["runs"]["stage2-logos-8k-kd"]["model"]["context"] == 8192
-    assert bundle["runs"]["stage3-poiesis-skeptic"]["optim"]["distill_topk"]["kl_mode"] == "reverse"
-    assert bundle["logos_grpo_config"]["mode"] == "grpo"
-    assert bundle["poiesis_simpo_config"]["mode"] == "simpo"
+    for winner, label in (("phaseb-logos", "logos"), ("phaseb-synthesis", "synthesis")):
+        bundle = pb.build_flagship_cooldown_specs(winner=winner)
+        rep = pb.validate_specs(bundle["runs"], smoke=False)
+        assert rep["ok"] is True, rep["errors"]
+        s2 = bundle["runs"][f"stage2-{label}-8k-kd"]
+        s3a = bundle["runs"][f"stage3a-{label}-kd-whisper"]
+        assert s2["optim"]["fp8"] is False
+        assert s2["model"]["context"] == 8192
+        assert s2["phases"][0]["until_tokens"] == 8_000_000_000
+        assert s3a["phases"][0]["until_tokens"] == 500_000_000
+        assert any(v == 0.20 for v in s3a["data"]["mix"].values())
+        assert "poiesis_simpo_config" not in bundle
+        assert bundle["kl_dpo_config"]["mode"] == "kl_dpo"
+        assert bundle["kl_dpo_config"]["ref_kl_beta"] == 1.5
+        assert bundle["kl_dpo_config"]["nll_anchor_coef"] == 0.12
+        assert bundle["kl_dpo_config"]["voice_id"] == "hargrave-voltaire-swift-v2"
+        assert bundle["kl_dpo_config"]["spelling"] == "commonwealth-uk"
+        assert bundle["grpo_config"]["mode"] == "grpo"
+        assert bundle["grpo_config"]["dr_grpo"] is True
+        assert bundle["wise_ft_gate_config"]["hard_floors"]["voice_slop_cosplay_crisis_violations"] == 0
+
+    # Poiesis (no mHC) is rejected as unified Flagship winner
+    with pytest.raises(ValueError, match="mHC"):
+        pb.build_flagship_cooldown_specs(winner="phaseb-poiesis")
+
+
+def test_raw_library_dolma2_modular_5b_packer_licences_au_slice_and_overrides() -> None:
+    """Verify commercial-clean double-lock licence gate, 0.5% AU web slice, and 5B mix overrides."""
+    lp = _load_script("pack_hargrave_library_dolma2")
+
+    # Double-lock licence rejection on NC / ND / unprovenanced / hard-blocked sources
+    for bad_src, bad_lic in (
+        ("reasoning-traces", "cc-by-nc-nd"),
+        ("reasoning-traces", "apache-2.0"),  # blocked even if row claims apache-2.0!
+        ("au-localised", "unprovenanced"),
+        ("open-australian-legal", "mixed-nc"),
+        ("hansard", "cc-by-nc-nd"),
+        ("some-new-source", "cc-by-nc-4.0"),
+        ("some-new-source", "pending-legal-read"),
+    ):
+        ok, _ = lp.validate_source_commercial(bad_src, bad_lic)
+        assert ok is False, (bad_src, bad_lic)
+
+    # All 3 regimes pass cleanly offline with exact 0.5% australian-web-5b slice
+    for reg in ("1a", "1b", "2"):
+        plan = lp.compute_source_token_plan(reg, 5_000_000_000)
+        assert plan["licence_gate_ok"] is True
+        assert plan["au_web_share"] == pytest.approx(0.005, abs=1e-4)
+        src_map = {s["source"]: s for s in plan["sources"]}
+        assert sum(s["target_tokens"] for s in plan["sources"]) == 5_000_000_000
+        assert src_map["australian-web-5b"]["share"] == pytest.approx(0.005, abs=1e-4)
+        assert src_map.get("common-pile-stackexchange", {"share": 0.0})["share"] <= 0.0151
+        assert src_map.get("wikipedia-talk", {"share": 0.0})["share"] <= 0.0051
+        if reg in ("1b", "2"):
+            assert "common-pile-github-threads" not in src_map
+
+    # Dynamic 5B review-gate CLI --mix-override --dry-run
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(_REPO_ROOT / "scripts" / "pack_hargrave_library_dolma2.py"),
+            "--leg",
+            "3",
+            "--regime",
+            "1a",
+            "--mix-override",
+            '{"web_english": 0.25, "knowledge_science": 0.27}',
+            "--dry-run",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    doc = json.loads(res.stdout)
+    assert doc["pack_only"] is True
+    assert doc["est_shards"] == 20
+    assert doc["plan"]["pillars"]["knowledge_science"]["weight"] == pytest.approx(0.27, abs=1e-4)
+    assert doc["plan"]["au_web_share"] == pytest.approx(0.005, abs=1e-4)
 
 
 def test_family_script_adds_logos_and_poiesis_384m() -> None:

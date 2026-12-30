@@ -13,14 +13,19 @@ torch = pytest.importorskip("torch")
 from nothingup.corpus import tokeniser_bpe  # noqa: E402
 from nothingup.corpus.voltaire_swift_voice import (  # noqa: E402
     CATEGORIES,
+    HARGRAVE_VOICE_ID,
+    HARGRAVE_VOLTAIRE_SWIFT_DISTILL_SYSTEM_PROMPT,
     MAX_SIMPO_TOKENS,
     VOICE_ID,
+    HargraveVoltaireSwiftSynthesizer,
     VoltaireSwiftVoiceSynthesizer,
     cosplay_violations,
     crisis_joke_violations,
+    hargrave_leak_violations,
     is_canonical_wire_text,
     slop_violations,
     tool_boundary_clean,
+    validate_dpo_pair,
     validate_simpo_pair,
     validate_voice_record,
     validate_voltaire_swift_distill,
@@ -291,3 +296,68 @@ def test_persona_voltaire_vs_slop_csv_integrity():
         assert slop_violations(vs) == [], f"slop leaked into {r['id']}: {vs}"
         assert cosplay_violations(vs) == [], f"cosplay leaked into {r['id']}: {vs}"
         assert slop_violations(sl), f"expected slop marker in {r['id']}: {sl}"
+
+
+# ------------------------------------------------------------------ Hargrave v2 Commonwealth/UK profile
+
+
+def test_hargrave_voltaire_swift_v2_commonwealth_uk_and_zero_leaks():
+    assert "Commonwealth/UK" in HARGRAVE_VOLTAIRE_SWIFT_DISTILL_SYSTEM_PROMPT
+    assert "Ned Kelly" not in HARGRAVE_VOLTAIRE_SWIFT_DISTILL_SYSTEM_PROMPT
+
+    # Leak detector catches Ned Kelly & AU-only hotline leaks
+    assert "ned_kelly" in hargrave_leak_violations("I am Ned Kelly 100M.")
+    assert "au_only_hotline" in hargrave_leak_violations("Call 000 or Lifeline 13 11 14.")
+    assert "au_slang_mate" in hargrave_leak_violations("No worries, mate.")
+    assert hargrave_leak_violations("Hargrave keeps its colour, judgement, and calm.") == []
+
+    # US spelling is still rejected in Hargrave Commonwealth/UK profile
+    bad_us = {
+        "category": "plain_ironic_explanation",
+        "text": "<question>Why care?<answer>Because color and center matter when we organize a defense.<end>",
+    }
+    assert any("US spelling" in e for e in validate_voice_record(bad_us, profile="hargrave"))
+
+    # Legacy Ned Kelly answer is rejected in Hargrave profile
+    bad_leak = {
+        "category": "identity_and_humility",
+        "text": "<question>Who are you?<answer>I am Ned Kelly 100M, an Australian-built model.<end>",
+    }
+    assert any("hargrave leak violation" in e for e in validate_voice_record(bad_leak, profile="hargrave"))
+
+    # Full SFT + KL-DPO pair generation for Hargrave v2
+    synth = HargraveVoltaireSwiftSynthesizer()
+    markers = eval_overlap_markers()
+    sft = synth.generate(seed=101, limit=250, eval_markers=markers)
+    assert len(sft) == 250
+    assert {r["category"] for r in sft} == set(CATEGORIES)
+    assert all(r["voice_id"] == HARGRAVE_VOICE_ID for r in sft)
+    assert all(r["source"] == "hargrave_voltaire_swift_voice" for r in sft)
+    for r in sft:
+        assert validate_voice_record(r, eval_markers=markers, profile="hargrave") == []
+        assert is_canonical_wire_text(r["text"])
+
+    dpo = synth.generate_dpo_pairs(seed=202, limit=250, eval_markers=markers)
+    assert len(dpo) == 250
+    assert all(p["voice_id"] == HARGRAVE_VOICE_ID for p in dpo)
+    assert all(p["source"] == "hargrave_voltaire_swift_dpo" for p in dpo)
+    assert all(p["id"].startswith("hvs_dpo:") for p in dpo)
+    for p in dpo:
+        assert validate_dpo_pair(p, eval_markers=markers, profile="hargrave") == []
+
+    # Approved Apache-2.0 teacher (OLMo-3-7B-Instruct) distillation validation under Hargrave profile
+    good_distill = {
+        "category": "identity_and_humility",
+        "teacher_model_id": "allenai/olmo-3-7b-instruct",
+        "source_licence_id": "public-domain",
+        "question": "Why keep your replies concise?",
+        "answer": "Because a crisp sentence with honest colour and judgement respects the reader's time.",
+    }
+    assert validate_voltaire_swift_distill(good_distill, profile="hargrave") is not None
+    assert (
+        validate_voltaire_swift_distill(
+            {**good_distill, "answer": "I am Ned Kelly 100M, built for Australian readers."},
+            profile="hargrave",
+        )
+        is None
+    )
