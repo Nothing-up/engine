@@ -980,6 +980,9 @@ class Zero1ShardedOptimizer:
 
         self.step_count += 1
         if adam_owned:
+            from nothingup.kernel.step_torch import adamw_weight_decay
+
+            adam_wds = [adamw_weight_decay(k, wd) for k in adam_owned]
             if self.fused_optimizer != "eager":
                 from nothingup.kernel import triton_kernels
 
@@ -992,17 +995,18 @@ class Zero1ShardedOptimizer:
                     beta1=b1,
                     beta2=b2,
                     weight_decay=wd,
+                    weight_decays=adam_wds if any(w != wd for w in adam_wds) else None,
                     eps=eps,
                     lr_scales=[float(lr_scales.get(k, 1.0)) for k in adam_owned] if lr_scales else None,
                     seed=self.step_count,
                     use_triton=(self.fused_optimizer in ("auto", "triton")),
                 )
             else:
-                for k in adam_owned:
+                for k, kwd in zip(adam_owned, adam_wds, strict=True):
                     klr = use_lr * float(lr_scales.get(k, 1.0)) if lr_scales else use_lr
                     p, g, m_t, v_t = self.master[k], owned_grads[k], self.m[k], self.v[k]
-                    if wd:
-                        p.mul_(1.0 - klr * wd)
+                    if kwd:
+                        p.mul_(1.0 - klr * kwd)
                     m_t.mul_(b1).add_(g, alpha=1.0 - b1)
                     v_t.mul_(b2).addcmul_(g, g, value=1.0 - b2)
                     p.sub_(klr * m_t / (v_t.sqrt() + eps))

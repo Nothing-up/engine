@@ -1053,6 +1053,7 @@ def fused_adamw_step(
     beta2: float,
     weight_decay: float,
     eps: float = 1e-8,
+    weight_decays: list[float] | None = None,
     lr_scales: list[float] | None = None,
     compute_params: list[torch.Tensor] | None = None,
     stochastic_rounding: bool = False,
@@ -1074,6 +1075,8 @@ def fused_adamw_step(
         raise ValueError("params_fp32, grads, ms, and vs must have identical lengths")
     if lr_scales is not None and len(lr_scales) != n_tensors:
         raise ValueError("lr_scales must match length of params_fp32")
+    if weight_decays is not None and len(weight_decays) != n_tensors:
+        raise ValueError("weight_decays must match length of params_fp32")
     if compute_params is not None and len(compute_params) != n_tensors:
         raise ValueError("compute_params must match length of params_fp32")
     if n_tensors == 0:
@@ -1084,10 +1087,12 @@ def fused_adamw_step(
     b2 = float(beta2)
     wd = float(weight_decay)
     eps_f = float(eps)
+    wds = [float(w) for w in weight_decays] if weight_decays is not None else [wd] * n_tensors
+    has_hetero_wd = any(w != wd for w in wds)
     scales = [float(s) for s in lr_scales] if lr_scales is not None else [1.0] * n_tensors
 
     # 1. Optional native CUDA C++ vectorized float4 extension
-    if use_triton and all(t.is_cuda for t in params_fp32):
+    if use_triton and not has_hetero_wd and all(t.is_cuda for t in params_fp32):
         from nothingup.kernel import cpp_ext
 
         if cpp_ext.fused_adamw_cast_cuda(
@@ -1146,12 +1151,12 @@ def fused_adamw_step(
         kernel = _get_triton_kernels()["adamw"]
         one_minus_b1 = 1.0 - b1
         one_minus_b2 = 1.0 - b2
-        for idx, (p, g, m, v, sc) in enumerate(zip(params_fp32, grads, ms, vs, scales, strict=True)):
+        for idx, (p, g, m, v, sc, wd_i) in enumerate(zip(params_fp32, grads, ms, vs, scales, wds, strict=True)):
             n_el = p.numel()
             if n_el == 0:
                 continue
             klr = lr_f * sc
-            decay = 1.0 - klr * wd
+            decay = 1.0 - klr * wd_i
             cp = compute_params[idx] if compute_params is not None else None
             has_cp = cp is not None and not (cp.data_ptr() == p.data_ptr() and cp.dtype == p.dtype)
             do_sr = bool(has_cp and stochastic_rounding and cp is not None and cp.dtype == torch.bfloat16)
@@ -1177,25 +1182,27 @@ def fused_adamw_step(
             )
         return "triton"
 
-    # 3. Grouped _foreach_* fallback (handles lr_scales without dropping to Python loop)
-    groups: dict[tuple[float, torch.device, torch.dtype, torch.dtype], list[int]] = {}
-    for idx, (p, g, sc) in enumerate(zip(params_fp32, grads, scales, strict=True)):
+    # 3. Grouped _foreach_* fallback (handles lr_scales and per-param weight_decays without dropping to Python loop)
+    groups: dict[tuple[float, float, torch.device, torch.dtype, torch.dtype], list[int]] = {}
+    for idx, (p, g, sc, wd_i) in enumerate(zip(params_fp32, grads, scales, wds, strict=True)):
         klr = lr_f * sc
-        groups.setdefault((klr, p.device, p.dtype, g.dtype), []).append(idx)
+        groups.setdefault((klr, wd_i, p.device, p.dtype, g.dtype), []).append(idx)
 
-    for (klr, _dev, p_dtype, g_dtype), idxs in groups.items():
+    for (klr, wd_i, _dev, p_dtype, g_dtype), idxs in groups.items():
         ps = [params_fp32[i] for i in idxs]
         gs = [grads[i] if g_dtype == p_dtype else grads[i].to(p_dtype) for i in idxs]
         m_list = [ms[i] for i in idxs]
         v_list = [vs[i] for i in idxs]
         if len(idxs) == 1:
             p0, g0, m0, v0 = ps[0], gs[0], m_list[0], v_list[0]
-            p0.mul_(1.0 - klr * wd)
+            if wd_i:
+                p0.mul_(1.0 - klr * wd_i)
             m0.mul_(b1).add_(g0, alpha=1.0 - b1)
             v0.mul_(b2).addcmul_(g0, g0, value=1.0 - b2)
             p0.sub_(klr * m0 / (v0.sqrt() + eps_f))
         else:
-            torch._foreach_mul_(ps, 1.0 - klr * wd)
+            if wd_i:
+                torch._foreach_mul_(ps, 1.0 - klr * wd_i)
             torch._foreach_mul_(m_list, b1)
             torch._foreach_add_(m_list, gs, alpha=1.0 - b1)
             torch._foreach_mul_(v_list, b2)

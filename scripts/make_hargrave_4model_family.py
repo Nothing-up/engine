@@ -60,6 +60,8 @@ HULL_TO_ARM: dict[str, str] = {
     "gdn2-lookouts": "arm6-gdn2-lookouts",
     "mhc-gdn2": "mhc-gdn2",
     "mhc-kda-gdn2": "mhc-kda-gdn2",
+    "logos-384m": "logos-384m",
+    "poiesis-384m": "poiesis-384m",
 }
 
 TEACHER_MODES: dict[str, dict[str, str]] = {
@@ -169,10 +171,70 @@ def _flagship_mhc_base_333m(hull: str) -> dict[str, Any]:
     raise KeyError(f"unsupported flagship hull {hull!r}")
 
 
+def _option_a_384m_hull(hull: str) -> dict[str, Any]:
+    """Build Option A full-width (embed_dim=1024 omitted/tied) <400M hulls for logos-384m / poiesis-384m."""
+    gdn2_base = copy.deepcopy(_bakeoff.hargrave_333m_models()["arm6-gdn2-lookouts"])
+    gdn2_base.pop("embed_dim", None)
+    gdn2_base["kv_heads"] = 4
+    fb_cfg = {"min_half_life": 16.0, "max_half_life": 4096.0}
+    kda_layer = {
+        "mixer": "kda",
+        "deltanet": {"heads": 8, "head_dim": 128, "d_conv": 4, "allow_neg_eigval": True},
+        "feed_forward": "swiglu",
+    }
+    gdn2_layer = {
+        "mixer": "gdn2",
+        "deltanet": {"heads": 8, "head_dim": 128, "d_conv": 4},
+        "feed_forward": "swiglu",
+    }
+    block_linear = (kda_layer, gdn2_layer, kda_layer)
+    layout: list[dict[str, Any]] = []
+    for i in range(20):
+        slot = i % 4
+        if slot == 3:
+            if i in (3, 11):
+                layout.append(
+                    {
+                        "mixer": "attention",
+                        "head_dim": 128,
+                        "positions": "nope",
+                        "attn_forget_gate": True,
+                        "attn_forget_bias": dict(fb_cfg),
+                        "feed_forward": "swiglu",
+                    }
+                )
+            else:
+                layout.append(
+                    {
+                        "mixer": "attention",
+                        "head_dim": 128,
+                        "positions": "nope",
+                        "feed_forward": "swiglu",
+                    }
+                )
+        else:
+            layout.append(copy.deepcopy(block_linear[slot]))
+    gdn2_base["layout"] = layout
+    if hull == "logos-384m":
+        gdn2_base["mhc"] = {"streams": 4, "sinkhorn_iters": 20}
+        gdn2_base["ffn_ratio"] = 2.375
+        return gdn2_base
+    if hull == "poiesis-384m":
+        gdn2_base["attn_res"] = {"block": 4}
+        gdn2_base["ffn_ratio"] = 2.50
+        return gdn2_base
+    raise KeyError(f"unsupported Option A hull {hull!r}")
+
+
 def _build_model_cfg(hull: str, scale: str) -> dict[str, Any]:
     if hull not in HULL_TO_ARM:
         raise KeyError(f"unknown hull {hull!r}; known: {sorted(HULL_TO_ARM)}")
-    if hull in ("mhc-gdn2", "mhc-kda-gdn2"):
+    if hull in ("logos-384m", "poiesis-384m"):
+        base_384 = _option_a_384m_hull(hull)
+        if scale == "333m":
+            return base_384
+        base_333m = base_384
+    elif hull in ("mhc-gdn2", "mhc-kda-gdn2"):
         base_333m = _flagship_mhc_base_333m(hull)
         if scale == "333m":
             return base_333m

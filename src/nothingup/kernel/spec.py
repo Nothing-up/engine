@@ -503,6 +503,11 @@ class ModelSpec(SpecModel):
         backends=("torch",),
         description="FoX forgetting-gate log decay on attention layers",
     )
+    attn_forget_bias: StrictBool | dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="Multi-scale FoX forgetting-gate logit bias: true or {min_half_life?, max_half_life?}",
+    )
     attn_res: dict[str, Any] | None = spec_field(
         None, backends=("torch",), description="block attention residuals: {block: layers in a block}"
     )
@@ -1403,6 +1408,8 @@ class RunSpec(SpecModel):
                     problems.append(f"model.{key} names a layer's own attn_sink (only supported on torch)")
                 if any(isinstance(en, dict) and en.get("attn_forget_gate") for en in items):
                     problems.append(f"model.{key} names attn_forget_gate (only supported on torch)")
+                if any(isinstance(en, dict) and en.get("attn_forget_bias") for en in items):
+                    problems.append(f"model.{key} names attn_forget_bias (only supported on torch)")
         if backend == "mlx":  # (3 December) the experts' CUDA-only routing choices, inside the model.moe block
             for key, off in (("scores", "softmax"), ("balance", "loss"), ("bias_rate", None), ("quantile_bins", None),
                              ("latent", None), ("latent_norm", False), ("expert", "gelu"), ("expert_hidden", None)):

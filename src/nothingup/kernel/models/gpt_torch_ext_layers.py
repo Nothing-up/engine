@@ -421,6 +421,19 @@ class AttnX(nn.Module):
             raise NotImplementedError("positions alibi is not built for CUDA")
         self.use_path = positions == "path"
         self.use_forget_gate = bool(e.get("attn_forget_gate", False))
+        fb = e.get("attn_forget_bias", getattr(cfg, "attn_forget_bias", False))
+        self.use_forget_bias = bool(self.use_forget_gate and fb)
+        if isinstance(fb, dict):
+            self.forget_bias_min_hl = float(fb.get("min_half_life", 16.0))
+            self.forget_bias_max_hl = float(fb.get("max_half_life", 4096.0))
+        else:
+            self.forget_bias_min_hl = 16.0
+            self.forget_bias_max_hl = 4096.0
+        if self.use_forget_bias and not (0.0 < self.forget_bias_min_hl <= self.forget_bias_max_hl):
+            raise ValueError(
+                f"attn_forget_bias requires 0 < min_half_life <= max_half_life, "
+                f"got ({self.forget_bias_min_hl}, {self.forget_bias_max_hl})"
+            )
         if self.kv_heads == cfg.heads:
             self.qkv = nn.Linear(cfg.width, 3 * cfg.heads * hd, bias=False)
         else:
@@ -432,7 +445,9 @@ class AttnX(nn.Module):
             self.w_proj = nn.Linear(cfg.width, self.kv_heads * hd, bias=False)
             self.beta_proj = nn.Linear(cfg.width, self.kv_heads, bias=False)
         if self.use_forget_gate:
-            self.forget_proj = nn.Linear(cfg.width, self.heads, bias=False)
+            self.forget_proj = nn.Linear(cfg.width, self.heads, bias=self.use_forget_bias)
+            if self.use_forget_bias:
+                self.init_forget_bias()
         self.proj = nn.Linear(cfg.heads * hd, cfg.width, bias=False)
         self.rope = RoPE(hd, base=float(e.get("rope_base", 10000.0))) if positions == "rope" else None
         if getattr(cfg, "qk_norm", False):
@@ -468,6 +483,32 @@ class AttnX(nn.Module):
 
     # the LayerCache fields this attention keeps: keys and values (latent attention keeps its note and RoPE key)
     CACHE = ("k", "v")
+
+    def init_forget_bias(self) -> None:
+        """Initialize `forget_proj.bias` to log-spaced half-lives across query heads.
+
+        Head `h in [0..H-1]` gets `hl_h = min_hl * (max_hl / min_hl) ** (h / max(1, H - 1))`,
+        keep probability `p_h = 2 ** (-1 / hl_h)`, and logit bias `log(p_h / (1 - p_h))` so
+        `F.logsigmoid(bias[h]) == -ln(2) / hl_h` exactly.
+        """
+        if (
+            not getattr(self, "use_forget_bias", False)
+            or self.forget_proj.bias is None
+            or self.forget_proj.bias.is_meta
+        ):
+            return
+        H = self.heads
+        min_hl, max_hl = self.forget_bias_min_hl, self.forget_bias_max_hl
+        vals: list[float] = []
+        for h in range(H):
+            frac = h / max(1, H - 1)
+            hl_h = min_hl * ((max_hl / min_hl) ** frac)
+            p_h = 2.0 ** (-1.0 / hl_h)
+            vals.append(math.log(p_h / (1.0 - p_h)))
+        with torch.no_grad():
+            self.forget_proj.bias.copy_(
+                torch.tensor(vals, dtype=self.forget_proj.bias.dtype, device=self.forget_proj.bias.device)
+            )
 
     def input_projs(self) -> list[nn.Linear]:
         """The matrices that read the layer's input (initialised at the hidden std; `proj` writes the residual)."""
@@ -771,6 +812,7 @@ class MLA(AttnX):
         self.value_residual = False
         self.use_path = False
         self.use_forget_gate = False
+        self.use_forget_bias = False
         self._gate_window_sink(cfg, e, score_dim=hd + r)
 
     def input_projs(self) -> list[nn.Linear]:

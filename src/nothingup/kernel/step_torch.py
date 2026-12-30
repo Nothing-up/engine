@@ -731,6 +731,17 @@ class FlatGradBuffer:
         return dict(self.views)
 
 
+def adamw_weight_decay(key: str, default_wd: float) -> float:
+    """Per-parameter AdamW weight decay override.
+
+    1-D `forget_proj.bias` stores multi-scale FoX half-life logits (e.g. +8.68 for 4096-token
+    half-life); decoupled weight decay must be 0.0 so they never shrink toward 0 (1-token half-life).
+    """
+    if key == "forget_proj.bias" or key.endswith(".forget_proj.bias"):
+        return 0.0
+    return float(default_wd)
+
+
 class AdamW:
     """mlx.optimizers.AdamW with its defaults (eps 1e-8, bias_correction False): w <- w (1 - lr wd), then
     m <- b1 m + (1 - b1) g, v <- b2 v + (1 - b2) g^2, w <- w - lr m / (sqrt(v) + eps). In place, fp32."""
@@ -777,6 +788,7 @@ class AdamW:
             from nothingup.kernel import triton_kernels
 
             lr, (b1, b2), eps, wd = self.learning_rate, self.betas, self.eps, self.weight_decay
+            wds = [adamw_weight_decay(k, wd) for k in keys]
             cp_all = compute_params is not None and all(k in compute_params for k in keys)
             triton_kernels.fused_adamw_step(
                 [master[k] for k in keys],
@@ -787,6 +799,7 @@ class AdamW:
                 beta1=b1,
                 beta2=b2,
                 weight_decay=wd,
+                weight_decays=wds if any(w != wd for w in wds) else None,
                 eps=eps,
                 lr_scales=[float(lr_scales.get(k, 1.0)) for k in keys] if lr_scales else None,
                 compute_params=[compute_params[k] for k in keys] if (cp_all and compute_params is not None) else None,
@@ -801,7 +814,9 @@ class AdamW:
         for k in keys:
             p, g, m, v = master[k], grads[k], self.m[k], self.v[k]
             klr = lr * float(lr_scales.get(k, 1.0)) if lr_scales else lr
-            p.mul_(1 - klr * wd)
+            kwd = adamw_weight_decay(k, wd)
+            if kwd:
+                p.mul_(1 - klr * kwd)
             m.mul_(b1).add_(g, alpha=1 - b1)
             v.mul_(b2).addcmul_(g, g, value=1 - b2)
             p.sub_(klr * m / (v.sqrt() + eps))

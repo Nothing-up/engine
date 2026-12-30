@@ -77,7 +77,7 @@ MIXER_NAMES = {
     "ffn_only": "ffn_only",
 }
 LAYER_KEYS = ("mixer", "feed_forward", "window", "positions", "head_dim", "moe", "mamba", "deltanet", "gdn2",
-              "log_linear", "branches", "attn_sink", "attn_forget_gate")
+              "log_linear", "branches", "attn_sink", "attn_forget_gate", "attn_forget_bias")
 NEW_FEED_FORWARD = ("geglu", "moe", "none")
 FFN_KINDS = ("gelu", "swiglu", "relu2", "geglu", "moe", "none")
 NEW_POSITIONS = ("alibi", "nope", "path")
@@ -88,6 +88,7 @@ OFF = {
     "mixer": "attention",
     "attn_gate": "none",
     "attn_forget_gate": False,
+    "attn_forget_bias": False,
     "attn_sink": False,
     "doc_mask": False,
     "mup": False,
@@ -122,6 +123,7 @@ SWITCHES: dict[str, tuple[str, object]] = {
     "log_linear": ("dict", {"heads": "int?", "kv_heads": "int?", "head_dim": "int?", "d_conv": "int?", "max_levels": "int?"}),
     "attn_gate": ("enum", ("none", "softplus", "sigmoid")),
     "attn_forget_gate": ("bool", (False, True)),
+    "attn_forget_bias": ("forget_bias", {"min_half_life": "float?", "max_half_life": "float?"}),
     "mla": ("dict", {"kv_rank": "int?", "q_rank": "int?", "rope_dim": "int?"}),
     "sparse_attn": ("dict", {"top_k": "int", "kind": "token|block?", "index_heads": "int?", "index_dim": "int?",
                              "block": "int?", "kl_weight": "float?"}),
@@ -214,6 +216,8 @@ def _entry(v, where: str) -> dict:
         out["attn_sink"] = _check("attn_sink", out["attn_sink"])
     if "attn_forget_gate" in out:
         out["attn_forget_gate"] = _check("attn_forget_gate", out["attn_forget_gate"])
+    if "attn_forget_bias" in out:
+        out["attn_forget_bias"] = _check("attn_forget_bias", out["attn_forget_bias"])
     return out
 
 
@@ -358,6 +362,30 @@ def _check(key: str, v):
         if not isinstance(v, bool):
             raise ValueError(f"model.{key} must be true or false, not {v!r}")
         return v
+    if kind == "forget_bias":
+        if isinstance(v, bool):
+            return v
+        if not isinstance(v, dict):
+            raise ValueError(
+                f"model.{key} must be true, false or a dict with optional min_half_life/max_half_life, not {v!r}"
+            )
+        unknown = [k for k in v if k not in ("min_half_life", "max_half_life")]
+        if unknown:
+            raise ValueError(
+                f"model.{key} has no setting {', '.join(unknown)} (it has min_half_life, max_half_life)"
+            )
+        out_fb: dict[str, float] = {}
+        for k, x in v.items():
+            if not isinstance(x, int | float) or isinstance(x, bool) or x <= 0:
+                raise ValueError(f"model.{key}.{k} must be a positive number, not {x!r}")
+            out_fb[k] = float(x)
+        min_hl = out_fb.get("min_half_life", 16.0)
+        max_hl = out_fb.get("max_half_life", 4096.0)
+        if min_hl > max_hl:
+            raise ValueError(
+                f"model.{key}: min_half_life ({min_hl}) must be <= max_half_life ({max_hl})"
+            )
+        return out_fb
     if kind == "list":
         if not isinstance(v, list) or not v or any(x not in allowed for x in v):  # type: ignore[operator]
             raise ValueError(f"model.{key} must be a list of {list(allowed)}, not {v!r}")  # type: ignore[arg-type]

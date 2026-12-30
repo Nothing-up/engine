@@ -160,6 +160,7 @@ class Block(nn.Module):
                         "branches",
                         "attn_sink",
                         "attn_forget_gate",
+                        "attn_forget_bias",
                         "mhc",
                     )
                 },
@@ -701,6 +702,9 @@ class GPTExt(nn.Module):
                     pairs.append((b.mlp.gate, hidden_std))
             for lin, s in pairs:
                 nn.init.normal_(lin.weight, std=s)
+            for a in attns:
+                if a.use_forget_gate and getattr(a, "use_forget_bias", False):
+                    a.init_forget_bias()
         if self.mtp > 0:
             for mh in self.mtp_heads:
                 nn.init.normal_(cast(MTPHead, mh).proj.weight, std=resid)
