@@ -138,7 +138,7 @@ def register_phaseb_charter(
     from nothingup.viable import cloud_env, store
 
     cloud_env.ensure_pg_env(required=True)
-    base_spec = specs["phaseb-poiesis"]
+    base_spec = specs.get("phaseb-poiesis") or next(iter(specs.values()))
     label = "Hargrave 333M — Phase B Bicameral Finalists · Option A dolma2 100K · 3.0B WSD"
     note = (
         "Option A full tied embed_dim=1024 (<400M), kv_heads=4, 3:1 period-4 aligned lookouts "
