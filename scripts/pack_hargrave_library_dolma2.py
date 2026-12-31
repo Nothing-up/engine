@@ -38,12 +38,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import math
 import random
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -612,8 +612,10 @@ def _iter_source_documents(
     max_epochs: int = 3,
     batch_texts: int = 512,
 ):
-    """Stream commercial-clean document texts from `az://library-private` Parquet parts starting at `cursor`."""
+    """Stream commercial-clean document texts from `az://library-private` Parquet parts via ranged row-group GETs."""
     import pyarrow.parquet as pq
+
+    from nothingup.corpus import library_cloud
 
     if not parts:
         return
@@ -624,8 +626,11 @@ def _iter_source_documents(
     while epochs < max_epochs:
         part = parts[part_idx]
         key = str(part["key"])
-        raw_bytes = priv_store.read_bytes(key)
-        pf = pq.ParquetFile(io.BytesIO(raw_bytes))
+        size = int(part.get("file_bytes") or 0) or priv_store.size(key)
+        rf = library_cloud._RangeFile(priv_store, key, size)
+        tail = min(size, 256 << 10)
+        rf.prefetch(size - tail, tail)
+        pf = pq.ParquetFile(rf)
         n_rgs = pf.num_row_groups
         if rg_idx >= n_rgs:
             rg_idx = 0
@@ -635,7 +640,14 @@ def _iter_source_documents(
                 epochs += 1
             continue
 
+        md = pf.metadata
         for rg in range(rg_idx, n_rgs):
+            try:
+                lo, span_len = library_cloud._row_group_span(md, rg, ("licence", "text"))
+                if span_len > 0:
+                    rf.prefetch(lo, span_len)
+            except Exception:  # noqa: BLE001
+                pass
             tbl = pf.read_row_group(rg, columns=["licence", "text"])
             lics = tbl["licence"].to_pylist()
             texts = tbl["text"].to_pylist()
@@ -683,9 +695,14 @@ def pack_leg(
     normalize_mix: bool,
     seed: int,
     upload: bool,
+    delete_local_after_upload: bool = True,
 ) -> dict[str, Any]:
-    """Pack one modular 5.0B-token commercial-clean Flagship leg in `dolma2-100352` uint32 shards."""
+    """Pack one modular 2.5B/5.0B commercial-clean Flagship leg in `dolma2-100352` uint32 shards."""
     from nothingup.kernel import object_store
+    from nothingup.viable import cloud_env
+
+    cloud_env.ensure_pg_env(required=True)
+    cloud_env.ensure_library_private_env(required=True)
 
     all_sids = sorted({sid for src_map in PILLAR_SOURCES.values() for sid in src_map})
     pg_lics, parts_by_src = _fetch_pg_source_catalog(all_sids)
@@ -731,8 +748,17 @@ def pack_leg(
     shard_idx = 0
     shard_buf: list[np.ndarray] = []
     shard_tok_count = 0
+    total_packed_so_far = 0
+    next_log_tok = 50_000_000
+    t_start = time.time()
+    est_shards = math.ceil(total_tokens / shard_tokens)
     manifest_shards: list[dict[str, Any]] = []
     has_fast = hasattr(tok, "tk")
+    print(
+        f"[pack] Starting {build_id}: target={total_tokens / 1e9:.2f}B tokens across {len(plan['sources'])} sources "
+        f"(~{est_shards} shards x {shard_tokens / 1e6:.0f}M, upload={upload})",
+        flush=True,
+    )
 
     def _flush_shard() -> None:
         nonlocal shard_idx, shard_buf, shard_tok_count
@@ -747,20 +773,34 @@ def pack_leg(
         if out_store is not None:
             rkey = f"{remote_prefix}/{name}"
             if not out_store.exists(rkey):
+                t_up = time.time()
                 out_store.upload_file(dst, rkey)
+                print(
+                    f"[pack] Uploaded {name} ({arr.size / 1e6:.1f}M tok, {byte_sz / 1e6:.0f} MB) "
+                    f"in {time.time() - t_up:.1f}s [{shard_idx + 1}/{est_shards}]",
+                    flush=True,
+                )
+            else:
+                print(f"[pack] Skipped existing remote {name} [{shard_idx + 1}/{est_shards}]", flush=True)
+            if delete_local_after_upload and dst.exists():
+                dst.unlink()
         manifest_shards.append({"name": name, "tokens": int(arr.size), "bytes": byte_sz, "sha256": sha})
         shard_idx += 1
         shard_buf = []
         shard_tok_count = 0
 
     active = [s["source"] for s in plan["sources"] if source_targets[s["source"]] > 0]
-    while active:
+    while active and total_packed_so_far < total_tokens:
         rng.shuffle(active)
         still_active: list[str] = []
         for sid in active:
-            rem = source_targets[sid] - source_collected[sid]
+            if total_packed_so_far >= total_tokens:
+                break
+            rem = min(source_targets[sid] - source_collected[sid], total_tokens - total_packed_so_far)
             if rem <= 0:
                 continue
+            # Cap per-round source quantum to ~8M tokens so every shard gets rich multi-source interleaving
+            quantum = min(rem, 8_000_000)
             try:
                 batch = next(gens[sid])
             except StopIteration:
@@ -772,7 +812,7 @@ def pack_leg(
                     if enc.ids:
                         flat.extend(enc.ids)
                         flat.append(DOLMA2_EOS_ID_EXPECTED)
-                        if len(flat) >= rem:
+                        if len(flat) >= quantum:
                             break
             else:
                 for txt in batch:
@@ -780,16 +820,28 @@ def pack_leg(
                     if ids:
                         flat.extend(ids)
                         flat.append(DOLMA2_EOS_ID_EXPECTED)
-                        if len(flat) >= rem:
+                        if len(flat) >= quantum:
                             break
             if flat:
                 arr = np.asarray(flat, dtype=np.uint32)
                 shard_buf.append(arr)
                 shard_tok_count += int(arr.size)
+                total_packed_so_far += int(arr.size)
                 source_collected[sid] += int(arr.size)
                 cursor_state[sid]["tokens_consumed"] = int(cursor_state[sid].get("tokens_consumed", 0)) + int(arr.size)
                 lid = pg_lics.get(sid, "unknown")
                 licence_tokens[lid] = licence_tokens.get(lid, 0) + int(arr.size)
+                if total_packed_so_far >= next_log_tok:
+                    el = max(1e-3, time.time() - t_start)
+                    rate = total_packed_so_far / el
+                    eta_m = max(0.0, (total_tokens - total_packed_so_far) / max(rate, 1.0)) / 60.0
+                    print(
+                        f"[pack] {total_packed_so_far / 1e6:7.1f}M / {total_tokens / 1e6:.0f}M tok "
+                        f"({100.0 * total_packed_so_far / total_tokens:5.1f}%) · {rate / 1e6:.2f}M tok/s · "
+                        f"active_sources={len(active)} · ETA {eta_m:.1f}m",
+                        flush=True,
+                    )
+                    next_log_tok += 50_000_000
                 if shard_tok_count >= shard_tokens:
                     _flush_shard()
             if source_collected[sid] < source_targets[sid]:
@@ -837,6 +889,12 @@ def pack_leg(
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if out_store is not None:
         out_store.upload_file(manifest_path, f"{remote_prefix}/manifest.json")
+        out_store.upload_file(cursor_path, "megashards/hargrave-flagship-cursor-v1.json")
+    print(
+        f"[pack] COMPLETE {build_id}: {total_packed / 1e9:.3f}B tokens across {len(manifest_shards)} shards "
+        f"in {(time.time() - t_start) / 60.0:.1f} min!",
+        flush=True,
+    )
     return manifest
 
 
