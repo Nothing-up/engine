@@ -1386,6 +1386,11 @@ def pack_leg(
     if out_store is not None:
         out_store.upload_file(manifest_path, f"{remote_prefix}/manifest.json")
         out_store.upload_file(cursor_path, "megashards/hargrave-flagship-cursor-v1.json")
+        tok_dir = _REPO_ROOT / "data" / "tokenisers" / DOLMA2_TOKENISER_ID
+        for tok_fname in ("settings.json", "tokenizer.json"):
+            tok_src = tok_dir / tok_fname
+            if tok_src.is_file():
+                out_store.upload_file(tok_src, f"{remote_prefix}/tokenizer/{tok_fname}")
     print(
         f"[pack] COMPLETE {build_id}: {total_packed / 1e9:.3f}B tokens across {len(manifest_shards)} shards "
         f"in {(time.time() - t_start) / 60.0:.1f} min!",
