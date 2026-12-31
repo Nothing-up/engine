@@ -67,6 +67,7 @@ DEFAULT_1B_MIX: dict[str, float] = {
 }
 
 EARLY_RAMP_CUTOFF_B = 12.5  # <= 12.5B uses 2.5B legs; > 12.5B transitions smoothly to 5.0B legs
+EARLY_MTP_SUNSET_B = 12.5   # Sunset MTP auxiliary head at 12.5B for +19% Stage 1A throughput thereafter
 
 
 def recommended_next_leg_tokens_b(current_tokens_b: float) -> float:
@@ -250,6 +251,14 @@ def evaluate_5q_gate(
 
     # --- Synthesize Single Concrete Action + Next-Leg Override ---
     next_regime = "1b" if (regime == "1b" or q3_shift_1b) else "1a"
+    early_mtp_sunset = bool(regime == "1a" and not q3_shift_1b and tokens_b >= EARLY_MTP_SUNSET_B - 1e-6)
+    recommended_mtp_weight = 0.0 if (next_regime == "1b" or early_mtp_sunset) else 0.1
+    recommended_mtp_token_frac = 1.0 if recommended_mtp_weight == 0.0 else 0.25
+    if early_mtp_sunset:
+        q3_reason += (
+            f" · Early MTP sunset triggered ({tokens_b:.2f}B >= {EARLY_MTP_SUNSET_B:.1f}B): "
+            "set mtp_weight=0.0 (+19% speed)"
+        )
     next_tokens_b = recommended_next_leg_tokens_b(tokens_b)
     mix_override: dict[str, float] | None = None
 
@@ -293,6 +302,8 @@ def evaluate_5q_gate(
         "next_leg": int(next_leg),
         "next_regime": next_regime,
         "next_leg_tokens_b": next_tokens_b,
+        "recommended_mtp_weight": recommended_mtp_weight,
+        "recommended_mtp_token_frac": recommended_mtp_token_frac,
         "mix_override": mix_override,
         "next_pack_command": pack_cmd,
         "axes": cur_axes,
@@ -305,7 +316,7 @@ def evaluate_5q_gate(
         "questions": {
             "Q1_character_redline": {"passed": q1_pass, "flags": q1_flags},
             "Q2_axis_balance": {"balanced": lagging_axis is None, "lagging_axis": lagging_axis, "slopes_pts_per_5b": slopes_per_5b},
-            "Q3_shift_1a_to_1b": {"shift": q3_shift_1b, "reason": q3_reason},
+            "Q3_shift_1a_to_1b": {"shift": q3_shift_1b, "early_mtp_sunset": early_mtp_sunset, "reason": q3_reason},
             "Q4_stage1b_readiness": {"ready": q4_ready, "notes": q4_notes},
             "Q5_exit_gate": {"probe_or_exit": q5_probe_or_exit, "kr_slope_pts_per_5b": kr_composite_slope, "reason": q5_reason},
         },
@@ -319,7 +330,7 @@ def format_gate_markdown(rep: dict[str, Any]) -> str:
     lines = [
         f"# Hargrave Pretraining Review Gate — `{rep['tokens_b']:.2f}B` (`Stage {rep['regime'].upper()}`)",
         "",
-        f"**Recommended Action:** `{rep['recommended_action']}` · **Next Leg:** `Leg {rep['next_leg']:02d}` (`{rep['next_leg_tokens_b']:.1f}B`, `Stage {rep['next_regime'].upper()}`)",
+        f"**Recommended Action:** `{rep['recommended_action']}` · **Next Leg:** `Leg {rep['next_leg']:02d}` (`{rep['next_leg_tokens_b']:.1f}B`, `Stage {rep['next_regime'].upper()}`, `mtp_weight={rep['recommended_mtp_weight']}`, `mtp_token_frac={rep['recommended_mtp_token_frac']}`)",
         "",
         "## 4-Axis Snapshot & Per-5B Slope",
         "| Axis | Score | Slope (`pts / 5B`) |",

@@ -494,7 +494,7 @@ def forward_backward_microbatches(
                     x[s],
                     y[s],
                     dm_j,
-                    extra_sig=(n_micro, cur.fp8_active, cur.fp8_recipe, cur.mtp_weight, on_sig, sched.idle),
+                    extra_sig=(n_micro, cur.fp8_active, cur.fp8_recipe, cur.mtp_weight, cur.mtp_token_frac, on_sig, sched.idle),
                 )
                 tot_l = tot_l + l_d
                 pws.append(pw_d)
@@ -1638,9 +1638,13 @@ def _train_body(
     doc_eos_id = int(tok.eos_id) if getattr(raw_model, "doc_mask", False) else None
     mtp_depth = int(getattr(raw_model, "mtp", 0) or 0)
     mtp_weight = float(o.get("mtp_weight", 0.3)) if mtp_depth > 0 else 0.0
+    mtp_token_frac = float(o.get("mtp_token_frac", 1.0)) if o.get("mtp_token_frac") is not None else 1.0
     mtp_last: dict[str, torch.Tensor] = {}
     if mtp_depth > 0 and mtp_weight > 0:
-        log(f"Multi-Token Prediction (MTP): depth={mtp_depth}, weight={mtp_weight} (zero inference params)")
+        log(
+            f"Multi-Token Prediction (MTP): depth={mtp_depth}, weight={mtp_weight}, "
+            f"token_frac={mtp_token_frac:g} (zero inference params)"
+        )
     if curriculum_ctrl is not None and curriculum_ctrl.phases and any(p.save_plateau for p in curriculum_ctrl.phases):
         plateau_step = next(p.end_step for p in curriculum_ctrl.phases if p.save_plateau)
     elif curriculum_ctrl is not None and len(curriculum_ctrl.phases) > 1 and any(
@@ -1757,6 +1761,7 @@ def _train_body(
         ema_updates=ema_updates,
         ema_weights=ema_weights,
         mtp_weight=mtp_weight,
+        mtp_token_frac=mtp_token_frac,
         active_phase_loss_mask=loss_mask_mode,
         base_o_pass=o_pass,
         active_o_pass=o_pass,
@@ -1806,7 +1811,7 @@ def _train_body(
                     h_w = _call_fwd(dummy_x, return_hidden=True, doc_meta=w_doc_meta)
                     w_loss, _ = fused_head_fn(h_w, raw_model.output_weight(), dummy_y, z_loss=w_z, scale=w_scale, need_per_window=False)
                     if mtp_depth > 0 and mtp_weight > 0 and mtp_fn is not None:
-                        w_loss = w_loss + mtp_weight * mtp_fn(h_w, dummy_y)
+                        w_loss = w_loss + mtp_weight * mtp_fn(h_w, dummy_y, token_frac=mtp_token_frac, step_offset=0)
                 else:
                     logits_w = _call_fwd(dummy_x, return_hidden=False, doc_meta=w_doc_meta)
                     w_loss = F.cross_entropy(logits_w.float().reshape(-1, logits_w.shape[-1]), dummy_y.reshape(-1))
@@ -1885,7 +1890,13 @@ def _train_body(
             dtk_last["ce_t"] = ce_m.detach()
             dtk_last["kl_t"] = kl_m.detach()
             if mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None:
-                ml = mtp_fn(h_width, y, loss_mask=lmask)
+                ml = mtp_fn(
+                    h_width,
+                    y,
+                    loss_mask=lmask,
+                    token_frac=cursor.mtp_token_frac,
+                    step_offset=cursor.step,
+                )
                 cursor.mtp_last["t"] = ml.detach()
                 base = base + cursor.mtp_weight * ml
             if decision_slots:
@@ -1943,7 +1954,13 @@ def _train_body(
                 **({"need_per_window": False} if liger_on else {}),
             )
             if mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None:
-                ml = mtp_fn(h_width, y, loss_mask=lmask)
+                ml = mtp_fn(
+                    h_width,
+                    y,
+                    loss_mask=lmask,
+                    token_frac=cursor.mtp_token_frac,
+                    step_offset=cursor.step,
+                )
                 cursor.mtp_last["t"] = ml.detach()
                 base = base + cursor.mtp_weight * ml
             if decision_slots:
@@ -2366,6 +2383,9 @@ def _train_body(
                 if mtp_depth > 0:  # a phase's own, else the spec's: the same on a resume as straight through
                     own = activated.mtp_weight
                     cursor.mtp_weight = float(own if own is not None else o.get("mtp_weight", 0.3))
+                    own_tf = activated.mtp_token_frac
+                    raw_tf = own_tf if own_tf is not None else o.get("mtp_token_frac", 1.0)
+                    cursor.mtp_token_frac = float(raw_tf if raw_tf is not None else 1.0)
                 # Live per-phase FP8 <-> BF16 toggle (`fp8: "auto"/true` in Stage 1 -> `fp8: false` in cooldown)
                 want_fp8 = activated.fp8
                 if want_fp8 and not cursor.fp8_active:
@@ -2399,7 +2419,7 @@ def _train_body(
                 log(
                     f"curriculum phase[{activated.index}] '{activated.name}' at step {at_step}: "
                     f"ctx={activated.context} pos={activated.positions} fp8={cursor.fp8_active} "
-                    f"mtp_w={cursor.mtp_weight:.3g} sched={activated.schedule} loss_mask={activated.loss_mask}"
+                    f"mtp_w={cursor.mtp_weight:.3g} mtp_frac={cursor.mtp_token_frac:g} sched={activated.schedule} loss_mask={activated.loss_mask}"
                 )
                 if activated.sparse is not None and hasattr(raw_model, "set_sparse_mode"):
                     raw_model.set_sparse_mode(activated.sparse)

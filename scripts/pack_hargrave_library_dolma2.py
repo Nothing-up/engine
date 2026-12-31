@@ -37,6 +37,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import math
@@ -132,6 +133,20 @@ class _SourceReader:
                 continue
             return txt
 
+    def prime(self) -> None:
+        """Fetch the initial batch into the buffer without dropping documents (safe for parallel warm-start)."""
+        if self._buf or self.exhausted:
+            return
+        try:
+            batch = next(self._gen)
+        except StopIteration:
+            self.exhausted = True
+            return
+        if isinstance(batch, str):
+            self._buf.append(batch)
+        else:
+            self._buf.extend(batch)
+
     def put_back(self, txt: str) -> None:
         self._buf.appendleft(txt)
 COMMERCIAL_POSTURES: frozenset[str] = frozenset({"commercial_clean", "commercial_attributed"})
@@ -191,7 +206,7 @@ HARD_SOURCE_CAPS: dict[str, float] = {
 }
 
 # Canonical 8 Flagship Content Pillars mapped to verified commercial-clean `library.sources` with intra-pillar weights.
-# All 95 sources verified present in `library.text_files` (1,114.82 GB raw text, 676 zstd parquet parts, 0 bad licences).
+# All 104 sources verified present in `library.text_files` (zero NC/ND licences).
 PILLAR_SOURCES: dict[str, dict[str, float]] = {
     "web_english": {
         "dolma3-mix-150b": 0.720,
@@ -202,22 +217,28 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "common-pile-loc": 0.008,
     },
     "knowledge_science": {
-        "dolma3-nemotron-qa": 0.18,
+        "dolma3-nemotron-qa": 0.14,
         "dolma3-nemotron-qa-c37": 0.08,
-        "dolma3-wiki-rcqa": 0.14,
+        "dolma3-wiki-rcqa": 0.12,
         "dolma3-wiki-rcqa-c37": 0.05,
-        "wikipedia-en-2026": 0.13,
-        "physics-arxiv-cc-by": 0.10,
+        "wikipedia-en-2026": 0.11,
+        "physics-arxiv-cc-by": 0.08,
         "common-pile-doab": 0.08,
         "common-pile-arxiv": 0.035,
         "common-pile-pubmed": 0.035,
         "common-pile-pes2o": 0.035,
         "common-pile-wikimedia-extra": 0.025,
+        "common-pile-pressbooks": 0.025,
+        "common-pile-libretexts": 0.020,
+        "kno-wikibooks": 0.020,
+        "wikipedia-simple": 0.020,
         "common-pile-bhl": 0.020,
         "common-pile-usgpo": 0.020,
         "common-pile-regulations": 0.015,
         "common-pile-uspto": 0.015,
         "common-pile-caselaw": 0.015,
+        "kno-wikiversity": 0.010,
+        "common-pile-oercommons": 0.005,
         "physics-arxiv-cc0": 0.005,
         "physics-arxiv-cc-by-sa": 0.005,
         "vert-health-openfda": 0.005,
@@ -262,12 +283,14 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "common-pile-github-threads": 0.020,  # Hard-capped <= 2.0% of total leg
     },
     "enlightenment_prose": {
-        "common-pile-pre-1929": 0.32,
-        "common-corpus-english": 0.28,
-        "blbooks": 0.16,
+        "common-pile-pre-1929": 0.28,
+        "common-corpus-english": 0.26,
+        "blbooks": 0.145,
         "common-pile-uk-hansard": 0.11,
+        "oireachtas": 0.060,
         "gutenberg": 0.06,
         "uk-committee-evidence": 0.04,
+        "ni-assembly": 0.015,
         "faded-page": 0.010,
         "incunabula": 0.010,
         "standard-ebooks": 0.005,
@@ -296,7 +319,7 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "mcp-nestful": 0.005,
     },
     "character_ethics": {
-        "char-se-character-forums": 0.26,
+        "char-se-character-forums": 0.23,
         "common-pile-stackexchange": 0.25,  # Capped <= 1.5% of total leg
         "wikipedia-talk": 0.10,             # Capped <= 0.5% of total leg
         "smol-smoltalk": 0.12,
@@ -304,6 +327,7 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "char-open-philosophy-books": 0.06,
         "char-oa-ethics-philosophy": 0.04,
         "char-uk-inquiries": 0.03,
+        "for-open-peer-review": 0.030,
         "oa-bertrand-russell": 0.025,
         "char-intl-human-rights": 0.015,
         "char-moral-reasoning": 0.015,
@@ -372,6 +396,12 @@ VERIFIED_SOURCE_LICENCES: dict[str, str] = {
     "common-pile-pes2o": "cc-by-sa",
     "common-pile-wikimedia-extra": "cc-by-sa-4.0",
     "common-pile-bhl": "cc-by",
+    "common-pile-pressbooks": "cc-by-sa",
+    "common-pile-libretexts": "cc-by-sa",
+    "kno-wikibooks": "cc-by-sa-4.0",
+    "kno-wikiversity": "cc-by-sa-4.0",
+    "common-pile-oercommons": "cc-by-sa",
+    "wikipedia-simple": "cc-by-sa-4.0",
     "common-pile-usgpo": "public-domain-us-gov",
     "common-pile-regulations": "public-domain-us-gov",
     "common-pile-uspto": "public-domain-us-gov",
@@ -416,6 +446,8 @@ VERIFIED_SOURCE_LICENCES: dict[str, str] = {
     "common-corpus-english": "public-domain-us",
     "blbooks": "cc0-1.0",
     "common-pile-uk-hansard": "open-parliament-licence-3.0",
+    "oireachtas": "cc-by-4.0",
+    "ni-assembly": "ogl-3.0",
     "gutenberg": "public-domain-us",
     "uk-committee-evidence": "open-parliament-licence-3.0",
     "faded-page": "public-domain-ca",
@@ -443,6 +475,7 @@ VERIFIED_SOURCE_LICENCES: dict[str, str] = {
     "char-open-philosophy-books": "cc-by-4.0",
     "char-oa-ethics-philosophy": "cc-by",
     "char-uk-inquiries": "ogl-3.0",
+    "for-open-peer-review": "cc-by",
     "oa-bertrand-russell": "cc-by",
     "char-intl-human-rights": "public-domain",
     "char-moral-reasoning": "apache-2.0",
@@ -518,8 +551,10 @@ def compute_source_token_plan(
     au_web_share: float = REGIME_DEFAULT_AU_WEB_SHARE,
     normalize_mix: bool = True,
     source_licences: dict[str, str] | None = None,
+    source_bytes: dict[str, int] | None = None,
+    max_source_epochs_per_leg: float | None = 1.0,
 ) -> dict[str, Any]:
-    """Compute exact per-source token budgets, pinning `australian-web-5b` and enforcing all caps & licences."""
+    """Compute exact per-source token budgets, pinning `australian-web-5b` and enforcing caps, epoch limits & licences."""
     if total_tokens <= 0:
         raise ValueError(f"total_tokens must be > 0, got {total_tokens}")
     if not (0.0 <= au_web_share <= HARD_SOURCE_CAPS["australian-web-5b"]):
@@ -530,8 +565,10 @@ def compute_source_token_plan(
     pillars = resolve_pillar_mix(regime, mix_override=mix_override, normalize=normalize_mix)
     lic_map = source_licences if source_licences is not None else VERIFIED_SOURCE_LICENCES
 
-    # Compute raw global share per source across all active pillars.
+    # Compute raw global share per source across all active pillars, tracking per-pillar membership.
     raw_shares: dict[str, float] = {}
+    pillar_raw_shares: dict[str, dict[str, float]] = {}
+    source_pillars: dict[str, list[str]] = {}
     pillar_breakdown: dict[str, dict[str, Any]] = {}
     for pname, pw in pillars.items():
         if pw <= 0.0:
@@ -558,50 +595,135 @@ def compute_source_token_plan(
             src_map = {k: v / s_sum for k, v in src_map.items()}
 
         p_sources: dict[str, int] = {}
+        p_raw: dict[str, float] = {}
         for sid, sw in src_map.items():
             g_share = pw * sw
             raw_shares[sid] = raw_shares.get(sid, 0.0) + g_share
+            p_raw[sid] = g_share
+            source_pillars.setdefault(sid, []).append(pname)
             p_sources[sid] = int(round(g_share * total_tokens))
+        pillar_raw_shares[pname] = p_raw
         pillar_breakdown[pname] = {
             "weight": round(pw, 6),
             "tokens": int(round(pw * total_tokens)),
             "sources": p_sources,
         }
 
-    # Enforce hard global source caps and redistribute any overflow proportionally to uncapped sources.
-    overflow = 0.0
-    capped_keys: set[str] = set()
+    # Combine hard share caps and optional per-leg unique-token epoch caps (`text_bytes // 4`).
+    cap_map: dict[str, float] = {}
+    est_unique_map: dict[str, int] = {}
+    cap_toks_map: dict[str, int] = {}
+    epoch_limit_active = (
+        source_bytes is not None
+        and max_source_epochs_per_leg is not None
+        and float(max_source_epochs_per_leg) > 0.0
+    )
     for sid, cap in HARD_SOURCE_CAPS.items():
-        if sid in raw_shares and raw_shares[sid] > cap:
-            overflow += raw_shares[sid] - cap
-            raw_shares[sid] = cap
+        if sid in raw_shares:
+            cap_map[sid] = float(cap)
+    if epoch_limit_active:
+        assert source_bytes is not None and max_source_epochs_per_leg is not None
+        max_ep = float(max_source_epochs_per_leg)
+        for sid in raw_shares:
+            if sid in source_bytes:
+                est_u = max(1, int(source_bytes[sid]) // 4)
+                c_toks = max(1, int(math.floor(est_u * max_ep)))
+                c_share = c_toks / float(total_tokens)
+                est_unique_map[sid] = est_u
+                cap_toks_map[sid] = c_toks
+                if sid in cap_map:
+                    cap_map[sid] = min(cap_map[sid], c_share)
+                else:
+                    cap_map[sid] = c_share
+
+    # Iterative clamping with per-pillar-first overflow redistribution (never violates either cap!).
+    capped_keys: set[str] = set()
+    epoch_capped_keys: set[str] = set()
+    eps = 1e-12
+    while True:
+        violators = [
+            sid
+            for sid in sorted(raw_shares)
+            if sid not in capped_keys and sid in cap_map and raw_shares[sid] > cap_map[sid] + eps
+        ]
+        if not violators:
+            break
+        global_overflow = 0.0
+        for sid in violators:
+            cap_s = cap_map[sid]
+            ov = raw_shares[sid] - cap_s
+            raw_shares[sid] = cap_s
             capped_keys.add(sid)
-    if overflow > 0.0:
-        uncapped = [k for k in raw_shares if k not in capped_keys]
-        u_sum = sum(raw_shares[k] for k in uncapped)
-        for k in uncapped:
-            raw_shares[k] += overflow * (raw_shares[k] / u_sum)
+            if sid in cap_toks_map and cap_s <= (cap_toks_map[sid] / float(total_tokens)) + eps:
+                epoch_capped_keys.add(sid)
+
+            # Distribute overflow within the source's own pillar(s) first, preserving pillar proportions.
+            p_list = source_pillars.get(sid) or []
+            p_contrib = {p: pillar_raw_shares.get(p, {}).get(sid, 0.0) for p in p_list}
+            c_sum = sum(p_contrib.values())
+            for p in p_list:
+                share_of_ov = ov * (p_contrib[p] / c_sum) if c_sum > 0.0 else (ov / max(1, len(p_list)))
+                sibs = [
+                    k
+                    for k in pillar_raw_shares.get(p, {})
+                    if k != sid and k not in capped_keys and k in raw_shares
+                ]
+                if not sibs:
+                    global_overflow += share_of_ov
+                    continue
+                s_sum = sum(raw_shares[k] for k in sibs)
+                if s_sum <= 0.0:
+                    global_overflow += share_of_ov
+                    continue
+                for k in sibs:
+                    raw_shares[k] += share_of_ov * (raw_shares[k] / s_sum)
+        if global_overflow > 0.0:
+            uncapped = [k for k in raw_shares if k not in capped_keys]
+            if not uncapped:
+                raise ValueError(
+                    f"total capped source capacity is below total_tokens={total_tokens} "
+                    f"(remaining overflow={global_overflow:.6f})"
+                )
+            u_sum = sum(raw_shares[k] for k in uncapped)
+            for k in uncapped:
+                raw_shares[k] += global_overflow * (raw_shares[k] / u_sum)
 
     # Validate commercial-clean licence on EVERY single selected source (fail-closed!).
     licence_errors: list[str] = []
     source_plan: list[dict[str, Any]] = []
-    assigned_toks = 0
     ordered = sorted(raw_shares.items(), key=lambda kv: (-kv[1], kv[0]))
-    for idx, (sid, share) in enumerate(ordered):
+    tok_alloc: list[int] = []
+    for sid, share in ordered:
         lid = lic_map.get(sid)
         ok, why = validate_source_commercial(sid, lid)
         if not ok:
             licence_errors.append(f"{sid}: {why}")
-        toks = int(total_tokens - assigned_toks) if idx == len(ordered) - 1 else int(round(share * total_tokens))
-        assigned_toks += toks
-        source_plan.append(
-            {
-                "source": sid,
-                "licence": lid,
-                "share": round(share, 6),
-                "target_tokens": toks,
-            }
-        )
+        t_val = int(round(share * total_tokens))
+        if sid in cap_toks_map:
+            t_val = min(t_val, cap_toks_map[sid])
+        if sid in HARD_SOURCE_CAPS:
+            t_val = min(t_val, int(math.floor(HARD_SOURCE_CAPS[sid] * total_tokens + 1e-6)))
+        tok_alloc.append(t_val)
+
+    # Assign rounding residual to the largest uncapped source so sum(target_tokens) == total_tokens cleanly.
+    residual = int(total_tokens) - sum(tok_alloc)
+    if residual != 0 and ordered:
+        absorb_idx = next((i for i, (sid, _sh) in enumerate(ordered) if sid not in capped_keys), 0)
+        tok_alloc[absorb_idx] = max(0, tok_alloc[absorb_idx] + residual)
+
+    for (sid, share), toks in zip(ordered, tok_alloc, strict=True):
+        entry: dict[str, Any] = {
+            "source": sid,
+            "licence": lic_map.get(sid),
+            "share": round(share, 6),
+            "target_tokens": toks,
+        }
+        if sid in est_unique_map:
+            est_u = est_unique_map[sid]
+            entry["est_unique_tokens"] = est_u
+            entry["est_epochs"] = round(toks / float(est_u), 4)
+            entry["epoch_capped"] = sid in epoch_capped_keys
+        source_plan.append(entry)
 
     if licence_errors:
         raise RuntimeError("Commercial licence gate failed:\n  " + "\n  ".join(licence_errors))
@@ -612,6 +734,9 @@ def compute_source_token_plan(
         "total_tokens": int(total_tokens),
         "au_web_share": round(raw_shares.get("australian-web-5b", 0.0), 6),
         "num_sources": len(source_plan),
+        "max_source_epochs_per_leg": (
+            float(max_source_epochs_per_leg) if epoch_limit_active else None
+        ),
         "pillars": pillar_breakdown,
         "sources": source_plan,
         "licence_gate_ok": True,
@@ -892,6 +1017,7 @@ def pack_leg(
     delete_local_after_upload: bool = True,
     ocr_filter: bool = True,
     bfd_pack: bool = False,
+    max_source_epochs_per_leg: float | None = 1.0,
 ) -> dict[str, Any]:
     """Pack one modular 2.5B/5.0B commercial-clean Flagship leg in `dolma2-100352` uint32 shards."""
     from nothingup.corpus import tokeniser as tokmod
@@ -904,6 +1030,10 @@ def pack_leg(
 
     all_sids = sorted({sid for src_map in PILLAR_SOURCES.values() for sid in src_map})
     pg_lics, parts_by_src = _fetch_pg_source_catalog(all_sids)
+    source_bytes = {
+        sid: sum(int(p.get("text_bytes") or 0) for p in parts)
+        for sid, parts in parts_by_src.items()
+    }
     plan = compute_source_token_plan(
         regime,
         total_tokens,
@@ -911,6 +1041,8 @@ def pack_leg(
         au_web_share=au_web_share,
         normalize_mix=normalize_mix,
         source_licences=pg_lics,
+        source_bytes=source_bytes,
+        max_source_epochs_per_leg=max_source_epochs_per_leg,
     )
 
     missing_parts = [s["source"] for s in plan["sources"] if not parts_by_src.get(s["source"])]
@@ -944,6 +1076,18 @@ def pack_leg(
         c = cursor_state.setdefault(sid, {"part_idx": 0, "row_group_idx": 0, "epochs": 0, "tokens_consumed": 0})
         gen = _iter_source_documents(priv_store, sid, parts_by_src[sid], c, min_chars=min_chars)
         readers[sid] = _SourceReader(gen, ocr_filter=(ocr_filter and sid in HISTORICAL_OCR_SOURCES))
+
+    # Pre-initialize shared Azure ContainerClient before fan-out to avoid concurrent lazy init race.
+    if hasattr(priv_store, "_container_client"):
+        priv_store._container_client()
+
+    # Parallel initial warm-start priming to cut cold-start Azure Parquet metadata latency from ~5m to <45s.
+    t_prime = time.time()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(r.prime) for r in readers.values()]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+    print(f"[pack] Primed {len(readers)} readers in {time.time() - t_prime:.1f}s (8 workers)", flush=True)
 
     shard_idx = 0
     next_log_tok = 50_000_000
@@ -1115,17 +1259,24 @@ def main() -> None:
     ap.add_argument("--overwrite", action="store_true", help="Overwrite existing remote shards in Azure instead of skipping.")
     ap.add_argument("--no-ocr-filter", action="store_true", help="Disable OCR quality filtering on historical OCR sources.")
     ap.add_argument("--bfd-pack", action="store_true", help="Pack document spans per shard via Best-Fit Decreasing (BFD).")
+    ap.add_argument("--max-source-epochs", type=float, default=1.0, help="Per-leg unique-token epoch cap (default 1.0; 0 disables).")
     ap.add_argument("--dry-run", action="store_true", help="Validate plan, caps, and commercial licences without packing.")
     args = ap.parse_args()
 
     mix_ov = _parse_mix_override(args.mix_override)
     build_id = args.build_id or default_build_id(args.leg, args.regime, args.tag)
+    max_ep = None if float(args.max_source_epochs) <= 0.0 else float(args.max_source_epochs)
 
     source_lics = VERIFIED_SOURCE_LICENCES
+    source_bytes: dict[str, int] | None = None
     pg_summary: dict[str, Any] | None = None
     if args.check_pg:
         all_sids = sorted({sid for src_map in PILLAR_SOURCES.values() for sid in src_map})
         source_lics, parts_by_src = _fetch_pg_source_catalog(all_sids)
+        source_bytes = {
+            sid: sum(int(p.get("text_bytes") or 0) for p in parts)
+            for sid, parts in parts_by_src.items()
+        }
         missing = [sid for sid in all_sids if not parts_by_src.get(sid)]
         pg_summary = {
             "checked_sources": len(all_sids),
@@ -1143,6 +1294,8 @@ def main() -> None:
         au_web_share=float(args.au_web_share),
         normalize_mix=not args.no_normalize_mix,
         source_licences=source_lics,
+        source_bytes=source_bytes,
+        max_source_epochs_per_leg=max_ep,
     )
 
     if args.dry_run:
@@ -1180,6 +1333,7 @@ def main() -> None:
         overwrite=bool(args.overwrite),
         ocr_filter=not args.no_ocr_filter,
         bfd_pack=bool(args.bfd_pack),
+        max_source_epochs_per_leg=max_ep,
     )
     print(json.dumps({k: v for k, v in manifest.items() if k != "books"}, indent=2))
 

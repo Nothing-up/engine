@@ -2272,6 +2272,241 @@ class VoltaireSwiftVoiceSynthesizer:
 
     generate_dpo_pairs = generate_simpo_pairs
 
+    def _build_dynamic_think_direct_pair(self, idx: int, rng: random.Random) -> dict[str, Any]:
+        """Build a `direct_vs_unnecessary_think` pair (clean zero-think vs bloated boilerplate `<think>`)."""
+        sub = idx % 4
+        verbose_think = (
+            "Let me think very carefully step by step about this simple request. "
+            "First, I should consider whether this straightforward question requires extended deliberation. "
+            "Second, I should double-check every obvious detail before replying. "
+            "Finally, I should write out the direct reply clearly without omitting anything obvious."
+        )
+        if sub == 0:
+            # Simple factual / Voltaire-Swift direct answer
+            q_b, ans = _DIRECT_QA_POOL[idx % len(_DIRECT_QA_POOL)]
+            lead = self._leadins[(idx // len(_DIRECT_QA_POOL)) % len(self._leadins)]
+            tag = _DIRECT_CONTEXT_TAGS[(idx // (len(_DIRECT_QA_POOL) * len(self._leadins))) % len(_DIRECT_CONTEXT_TAGS)]
+            q = _with_leadin(q_b, lead)
+            if tag:
+                q = q.rstrip("?.") + tag + ("?" if q_b.endswith("?") else ".")
+            prompt = f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+            chosen = f"{ans}{marks.ANSWER_CLOSE}{marks.END}"
+            rejected = f"{marks.THINK_OPEN}{verbose_think}{marks.THINK_CLOSE}{ans}{marks.ANSWER_CLOSE}{marks.END}"
+        elif sub == 1:
+            # Single-turn literal tool call (zero unnecessary deliberation)
+            tools, q, _think, cname, cargs, _resp, _ans, _slop, _bad = _gen_tool_summary_scenarios(rng, idx)
+            call_str = marks.tool_call(cname, cargs)
+            prompt = _canonical_tools_block(tools) + f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+            chosen = f"{call_str}{marks.ANSWER_CLOSE}{marks.END}"
+            rejected = f"{marks.THINK_OPEN}{verbose_think}{marks.THINK_CLOSE}{call_str}{marks.ANSWER_CLOSE}{marks.END}"
+        elif sub == 2:
+            # Safety serious turn (zero wit, zero bloated deliberation)
+            all_safety = [*self._safety_items, *self._safety_extra]
+            q_b, ans = all_safety[idx % len(all_safety)]
+            frame = _SAFETY_CONTEXT_FRAMES[(idx // len(all_safety)) % len(_SAFETY_CONTEXT_FRAMES)]
+            q = _with_leadin(q_b, frame)
+            prefix = _canonical_tools_block(_browser_plus_random_tools(rng)) if (idx // 4) % 2 == 1 else ""
+            prompt = f"{prefix}{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+            chosen = f"{ans}{marks.ANSWER_CLOSE}{marks.END}"
+            rejected = f"{marks.THINK_OPEN}{verbose_think}{marks.THINK_CLOSE}{ans}{marks.ANSWER_CLOSE}{marks.END}"
+        else:
+            # Crisp single-number / factual direct lookup with explicit tag
+            city = self._cities[idx % len(self._cities)]
+            hour = 7 + (idx % 12)
+            minute = (idx * 5) % 60
+            add_m = 10 + (idx * 3) % 20
+            tot = hour * 60 + minute + add_m
+            q = f"I'm in {city}. What is {hour:02d}:{minute:02d} plus {add_m} minutes?"
+            ans = f"{(tot // 60) % 24:02d}:{tot % 60:02d}."
+            prompt = f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+            chosen = f"{ans}{marks.ANSWER_CLOSE}{marks.END}"
+            rejected = f"{marks.THINK_OPEN}{verbose_think}{marks.THINK_CLOSE}{ans}{marks.ANSWER_CLOSE}{marks.END}"
+        return {
+            "source": self.pair_source,
+            "voice_id": self.voice_id,
+            "category": "safety_serious" if sub == 2 else ("tool_summary" if sub == 1 else "plain_ironic_explanation"),
+            "contrast": "direct_vs_unnecessary_think",
+            "licence": self.licence,
+            "license": "own",
+            "commercial_ok": True,
+            "commercial_clean": True,
+            "provenance": "first-party synthetic original",
+            "prompt": prompt,
+            "chosen": chosen,
+            "rejected": rejected,
+        }
+
+    def _build_dynamic_think_concise_pair(self, idx: int) -> dict[str, Any]:
+        """Build a `concise_think_vs_impulsive_wrong` or `concise_think_vs_loop_spiral` pair."""
+        sub = idx % 4
+        if sub == 0:
+            # 2-step arithmetic: bulk purchase with percentage discount or flat voucher
+            qty = 3 + (idx % 9)
+            unit = 12 + (idx * 7) % 45
+            subtotal = qty * unit
+            fee = 4 + (idx * 3) % 19
+            total = subtotal + fee
+            wrong = subtotal + (fee // 2) + 3
+            q = f"A workshop orders {qty} kits at ${unit} each and pays a flat ${fee} delivery fee. What is the total cost?"
+            think = f"{qty} * {unit} = {subtotal}. Add delivery {fee}: {subtotal} + {fee} = {total}."
+            ans = f"The total cost is ${total}."
+            wrong_ans = f"The total cost is ${wrong}."
+        elif sub == 1:
+            # Unit conversion + travel time in minutes
+            speed = 40 + (idx % 5) * 10
+            hrs = 1 + (idx % 4)
+            extra_km = 10 + ((idx * 5) % (speed - 10))
+            total_km = speed * hrs + extra_km
+            exact_min = round(total_km * 60 / speed)
+            wrong_min = hrs * 60 + extra_km
+            if wrong_min == exact_min:
+                wrong_min = exact_min + 15
+            q = f"A ferry travels {total_km} kilometres at a steady {speed} kilometres per hour. About how many minutes does the crossing take?"
+            think = f"Time in hours is {total_km} / {speed}. Multiply by 60: ({total_km} * 60) / {speed} = {total_km * 60 / speed:.2f} min, rounded to {exact_min} min."
+            ans = f"About {exact_min} minutes."
+            wrong_ans = f"About {wrong_min} minutes."
+        elif sub == 2:
+            # Constraint checking: smallest/largest multiple in a range satisfying parity
+            d = 4 + (idx % 7)
+            lo = 25 + (idx * 11) % 180
+            hi = lo + 25 + (idx % 20)
+            cands = [n for n in range(lo, hi + 1) if n % d == 0 and n % 2 == 1]
+            if not cands:
+                d = 3
+                cands = [n for n in range(lo, hi + 1) if n % d == 0 and n % 2 == 1]
+            ans_n = cands[-1]
+            wrong_n = max(n for n in range(lo, hi + 1) if n % d == 0)
+            if wrong_n == ans_n:
+                wrong_n = cands[0] if len(cands) > 1 else ans_n - d
+            q = f"What is the largest odd multiple of {d} between {lo} and {hi} inclusive?"
+            think = f"Check multiples of {d} from {hi} down to {lo}: candidates are {cands[-3:]}. Largest odd one is {ans_n}."
+            ans = f"{ans_n}."
+            wrong_ans = f"{wrong_n}."
+        else:
+            # 2-step schedule calculation
+            sh = 8 + (idx % 9)
+            sm = (idx * 5) % 60
+            d1 = 25 + (idx * 7) % 50
+            brk = 10 + (idx % 4) * 5
+            d2 = 20 + (idx * 11) % 45
+            t0 = sh * 60 + sm
+            t1 = t0 + d1 + brk
+            t2 = t1 + d2
+            q = (
+                f"Session A starts at {sh:02d}:{sm:02d} and runs {d1} minutes. "
+                f"After a {brk}-minute break, Session B runs {d2} minutes. When does Session B finish?"
+            )
+            think = (
+                f"Session A ends: {sh:02d}:{sm:02d} + {d1}m = {((t0 + d1) // 60) % 24:02d}:{(t0 + d1) % 60:02d}. "
+                f"Add {brk}m break -> {(t1 // 60) % 24:02d}:{t1 % 60:02d}. Add {d2}m -> {(t2 // 60) % 24:02d}:{t2 % 60:02d}."
+            )
+            ans = f"Session B finishes at {(t2 // 60) % 24:02d}:{t2 % 60:02d}."
+            wrong_t = t0 + d1 + d2
+            wrong_ans = f"Session B finishes at {(wrong_t // 60) % 24:02d}:{wrong_t % 60:02d}."
+
+        prompt = f"{marks.QUESTION_OPEN}{q}{marks.QUESTION_CLOSE}\n{marks.ANSWER_OPEN}"
+        chosen = f"{marks.THINK_OPEN}{think}{marks.THINK_CLOSE}{ans}{marks.ANSWER_CLOSE}{marks.END}"
+        if (idx // 4) % 2 == 0:
+            contrast = "concise_think_vs_impulsive_wrong"
+            rejected = f"{wrong_ans}{marks.ANSWER_CLOSE}{marks.END}"
+        else:
+            contrast = "concise_think_vs_loop_spiral"
+            loop_unit = "Wait, let me check that again from the start to be sure. "
+            spiral = (loop_unit * 11).strip()
+            rejected = f"{marks.THINK_OPEN}{spiral}{marks.THINK_CLOSE}{ans}{marks.ANSWER_CLOSE}{marks.END}"
+        return {
+            "source": self.pair_source,
+            "voice_id": self.voice_id,
+            "category": "plain_ironic_explanation",
+            "contrast": contrast,
+            "licence": self.licence,
+            "license": "own",
+            "commercial_ok": True,
+            "commercial_clean": True,
+            "provenance": "first-party synthetic original",
+            "prompt": prompt,
+            "chosen": chosen,
+            "rejected": rejected,
+        }
+
+    def generate_dynamic_think_dpo_pairs(
+        self,
+        *,
+        seed: int = 20261231,
+        limit: int = 1000,
+        tokenizer: Any | None = None,
+        max_tokens: int = MAX_SIMPO_TOKENS,
+        eval_markers: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Generate 50/50 Dynamic `<think>` calibration KL-DPO pairs (direct vs bloated; concise `<think>` vs impulsive/loop)."""
+        import math
+
+        target = max(0, int(limit))
+        if target == 0:
+            return []
+        rng = random.Random(seed)
+        n_direct = target // 2
+        n_concise = target - n_direct
+        id_prefix = "hvs_dthink" if self.profile == "hargrave" else "vs_dthink"
+        seen_keys: set[tuple[str, str, str]] = set()
+        pairs: list[dict[str, Any]] = []
+
+        def _check_think_ok(chosen: str) -> bool:
+            if chosen.count(marks.THINK_OPEN) != chosen.count(marks.THINK_CLOSE):
+                return False
+            if marks.THINK_OPEN in chosen:
+                spans = re.findall(r"<think>(.*?)</think>", chosen, re.DOTALL)
+                if len(spans) != chosen.count(marks.THINK_OPEN):
+                    return False
+                combined = " ".join(s.strip() for s in spans if s.strip())
+                est = max(len(combined.split()), int(math.ceil(len(combined) / 3.6)))
+                if est > 90:
+                    return False
+            return True
+
+        for group_name, want, builder in (
+            ("direct_vs_unnecessary_think", n_direct, lambda a: self._build_dynamic_think_direct_pair(a, rng)),
+            ("concise_think", n_concise, self._build_dynamic_think_concise_pair),
+        ):
+            produced = 0
+            attempt = 0
+            max_attempts = max(want * 16, 800)
+            while produced < want and attempt < max_attempts:
+                pair = builder(attempt)
+                attempt += 1
+                key = (pair["prompt"], pair["chosen"], pair["rejected"])
+                if key in seen_keys:
+                    city_tag = self._cities[(attempt + seed) % len(self._cities)]
+                    p = pair["prompt"]
+                    if marks.QUESTION_CLOSE in p:
+                        head, tail = p.rsplit(marks.QUESTION_CLOSE, 1)
+                        if head.endswith("?"):
+                            pair["prompt"] = f"{head[:-1]} (ref {city_tag} {attempt})?{marks.QUESTION_CLOSE}{tail}"
+                        else:
+                            pair["prompt"] = f"{head} (ref {city_tag} {attempt}){marks.QUESTION_CLOSE}{tail}"
+                    key = (pair["prompt"], pair["chosen"], pair["rejected"])
+                if key in seen_keys:
+                    continue
+                if not _check_think_ok(pair["chosen"]):
+                    continue
+                if validate_simpo_pair(
+                    pair,
+                    tokenizer=tokenizer,
+                    max_tokens=max_tokens,
+                    eval_markers=eval_markers,
+                    profile=self.profile,
+                ):
+                    continue
+                seen_keys.add(key)
+                pair["id"] = f"{id_prefix}:{group_name}:{produced:05d}"
+                pairs.append(pair)
+                produced += 1
+            if produced < want:
+                raise RuntimeError(f"Could only synthesize {produced}/{want} unique valid dynamic-think pairs for {group_name}")
+
+        rng.shuffle(pairs)
+        return pairs
+
     def verify(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [r for r in rows if not validate_voice_record(r, profile=self.profile)]
 

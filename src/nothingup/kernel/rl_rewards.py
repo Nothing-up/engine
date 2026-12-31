@@ -129,6 +129,91 @@ def _node_supports_permission(node_exe: str) -> bool:
         return False
 
 
+THINK_MODES: tuple[str, ...] = ("auto", "never", "adaptive", "concise")
+_EXPLICIT_THINK_MODES: frozenset[str] = frozenset({"never", "adaptive", "concise"})
+
+DEFAULT_TASK_THINK_MODE: dict[str, str] = {
+    "json_schema_strict": "never",
+    "structured_extract": "never",
+    "ratings": "never",
+    "restraint": "never",
+    "tools": "never",
+    "if_constraints": "adaptive",
+    "exact": "adaptive",
+    "auto": "adaptive",
+    "multi_turn_tools": "adaptive",
+    "math_boxed": "concise",
+    "js_assisted_math": "concise",
+    "python_exec": "concise",
+    "js_exec_unit": "concise",
+    "js": "concise",
+    "grid_2d": "concise",
+    "policy_stateful_tools": "concise",
+    "stateful_multiturn_env": "concise",
+}
+
+
+def resolve_think_mode(item: dict[str, Any], resolved_task: str, default_mode: str = "auto") -> str:
+    """Resolve effective Dynamic `<think>` routing mode (`'never' | 'adaptive' | 'concise'`)."""
+    raw_item = item.get("think_mode")
+    if isinstance(raw_item, str):
+        cand = raw_item.strip().lower()
+        if cand in _EXPLICIT_THINK_MODES:
+            return cand
+    if isinstance(default_mode, str):
+        dm = default_mode.strip().lower()
+        if dm in _EXPLICIT_THINK_MODES:
+            return dm
+    if resolved_task == "multi_turn_tools":
+        exp_calls = item.get("expected_calls")
+        if isinstance(exp_calls, list) and len(exp_calls) <= 1:
+            return "never"
+        return "adaptive"
+    return DEFAULT_TASK_THINK_MODE.get(resolved_task, "adaptive")
+
+
+def reward_dynamic_think(
+    text: str,
+    *,
+    base_score: float,
+    think_mode: str = "adaptive",
+    max_think_tokens: int = 96,
+    overflow_penalty: float = 0.25,
+    loop_penalty: float = 0.35,
+    unnecessary_think_penalty: float = 0.12,
+    concise_efficiency_bonus: float = 0.04,
+) -> float:
+    """Return a saturation-safe Dynamic `<think>` adjustment `<= 0.0` added to `score_pre in [0, 1]`.
+
+    - `"never"`: direct zero-think gets `0.0` (full `1.00`); any `<think>` pays `budget_pen - unnecessary_think_penalty`.
+    - `"adaptive"`: direct zero-think gets `0.0` (full `1.00`); `<think>` pays `budget_pen - concise_efficiency_bonus`
+      so easy prompts prefer zero-think (`1.00 > 0.96`) without `[0, 1]` clamp saturation while hard prompts
+      where `<think>` fixes accuracy overwhelmingly prefer concise `<think>` (`0.96 >> 0.10`).
+    - `"concise"`: direct zero-think gets `0.0`; concise `<= max_think_tokens` `<think>` gets `0.0`; overflow/looping pays `budget_pen`.
+    """
+    _ = base_score
+    mode = str(think_mode or "adaptive").strip().lower()
+    if mode == "auto":
+        mode = "adaptive"
+    if mode not in _EXPLICIT_THINK_MODES:
+        raise ValueError(f"unknown think_mode {think_mode!r}; expected one of {THINK_MODES}")
+
+    has_think = (marks.THINK_OPEN in text) or (marks.THINK_CLOSE in text)
+    if not has_think:
+        return 0.0
+    budget_pen = reward_think_budget(
+        text,
+        max_think_tokens=max_think_tokens,
+        overflow_penalty=overflow_penalty,
+        loop_penalty=loop_penalty,
+    )
+    if mode == "never":
+        return max(-0.6, budget_pen - float(unnecessary_think_penalty))
+    if mode == "adaptive":
+        return max(-0.6, budget_pen - float(concise_efficiency_bonus))
+    return budget_pen
+
+
 def reward_think_budget(
     text: str,
     *,
@@ -2384,6 +2469,9 @@ def composite_reward(
     max_think_tokens: int | None = None,
     think_overflow_penalty: float = 0.25,
     think_loop_penalty: float = 0.35,
+    think_mode: str | None = None,
+    unnecessary_think_penalty: float = 0.12,
+    concise_efficiency_bonus: float = 0.04,
 ) -> float:
     """Unified verifiable reward across Thorp & industry aims: multi-turn tools, JS, Python,
     IF/IFBench/Multi-IF, math, grids, restraint, ratings, structured JSON extraction,
@@ -2409,7 +2497,22 @@ def composite_reward(
         think_cap = 90
     else:
         think_cap = None
-    if think_cap is not None and int(think_cap) > 0:
+
+    use_dynamic = (think_mode is not None) or (item.get("think_mode") is not None)
+    if use_dynamic:
+        eff_mode = resolve_think_mode(item, resolved, think_mode or "auto")
+        eff_cap = int(think_cap) if (think_cap is not None and int(think_cap) > 0) else 96
+        score = max(0.0, min(1.0, score)) + reward_dynamic_think(
+            text,
+            base_score=base,
+            think_mode=eff_mode,
+            max_think_tokens=eff_cap,
+            overflow_penalty=think_overflow_penalty,
+            loop_penalty=think_loop_penalty,
+            unnecessary_think_penalty=unnecessary_think_penalty,
+            concise_efficiency_bonus=concise_efficiency_bonus,
+        )
+    elif think_cap is not None and int(think_cap) > 0:
         score = max(0.0, min(1.0, score)) + reward_think_budget(
             text,
             max_think_tokens=int(think_cap),

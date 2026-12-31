@@ -782,6 +782,14 @@ class OptimSpec(SpecModel):
     precision: Literal["bf16", "fp32"] | None = spec_field(None)
     z_loss: Number | None = spec_field(None)
     mtp_weight: Number | None = spec_field(None)
+    mtp_token_frac: Number | None = spec_field(
+        None,
+        gt=0.0,
+        le=1.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Deterministic strided fraction of sequence positions evaluated by MTP loss (e.g. 0.25 for 4x cheaper MTP).",
+    )
     fp8: StrictBool | Literal["auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8", "nvfp4"] | None = spec_field(None)
     zero1: StrictBool | None = spec_field(None, backends=("torch",))
     deltanet_decay_lr_scale: Number | None = spec_field(
@@ -929,6 +937,14 @@ class PhaseSpec(SpecModel):
     schedule: Literal["wsd-slope", "wsd", "cosine", "linear", "constant"] | None = spec_field(None)
     lr_scale: list[Number] | Number | None = spec_field(None)
     mtp_weight: Number | None = spec_field(None, ge=0.0)
+    mtp_token_frac: Number | None = spec_field(
+        None,
+        gt=0.0,
+        le=1.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Deterministic strided fraction of sequence positions evaluated by MTP loss (e.g. 0.25 for 4x cheaper MTP).",
+    )
     fp8: StrictBool | Literal["auto", "rowwise", "tensorwise", "rowwise_with_gw_hp", "mxfp8", "nvfp4"] | None = spec_field(None)
     qat: QATSpec | StrictBool | None = spec_field(None)
     loss_mask: Literal["assistant", "none"] | None = spec_field(None)
@@ -1060,6 +1076,16 @@ class RLSpec(SpecModel):
     prompts_sha256: str | None = spec_field(None, min_length=64)
     max_sequence_tokens: StrictInt | None = spec_field(None, ge=16)
     max_think_tokens: StrictInt | None = spec_field(None, ge=1)
+    think_mode: Literal["auto", "never", "adaptive", "concise"] | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Dynamic <think> routing mode: auto | never | adaptive | concise (None preserves legacy budget check).",
+    )
+    think_overflow_penalty: Number | None = spec_field(None, ge=0.0, le=1.0, backends=("torch",), tier=TIER_ADVANCED)
+    think_loop_penalty: Number | None = spec_field(None, ge=0.0, le=1.0, backends=("torch",), tier=TIER_ADVANCED)
+    unnecessary_think_penalty: Number | None = spec_field(None, ge=0.0, le=0.5, backends=("torch",), tier=TIER_ADVANCED)
+    concise_efficiency_bonus: Number | None = spec_field(None, ge=0.0, le=0.25, backends=("torch",), tier=TIER_ADVANCED)
     verifiers: list[str] = spec_field(
         default_factory=lambda: [
             "v8_sandbox",

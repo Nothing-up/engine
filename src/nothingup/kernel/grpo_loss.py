@@ -36,6 +36,9 @@ class GRPOConfig:
     max_think_tokens: int = 100  # hard micro-reasoning budget for 100M models
     think_overflow_penalty: float = 0.25  # max reward penalty when <think> exceeds budget
     think_loop_penalty: float = 0.35  # penalty when <think> degenerates into repetition loops
+    think_mode: str | None = None  # optional Dynamic <think> mode: None (legacy) | auto | never | adaptive | concise
+    unnecessary_think_penalty: float = 0.12  # penalty for <think> on think_mode='never' prompts
+    concise_efficiency_bonus: float = 0.04  # saturation-free direct zero-think preference on think_mode='adaptive'
     mhc_routing_lr_scale: float = 1.0  # LR scale for mHC Sinkhorn routing params (*.mhc1.*, *.mhc2.*, mhc*)
 
 

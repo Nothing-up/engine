@@ -145,6 +145,7 @@ class StepCursor:
     ema_updates: int = 0
     ema_weights: dict[str, Any] | None = None
     mtp_weight: float = 0.0
+    mtp_token_frac: float = 1.0
     last_xy: tuple[Any, Any] = (None, None)
     active_phase_loss_mask: str | None = None
     base_o_pass: dict[str, Any] = field(default_factory=dict)

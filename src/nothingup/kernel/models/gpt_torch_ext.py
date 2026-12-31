@@ -1545,12 +1545,24 @@ class GPTExt(nn.Module):
         loss_mask: torch.Tensor | None = None,
         chunk: int | None = None,
         ignore_index: int = -100,
+        token_frac: float = 1.0,
+        step_offset: int = 0,
     ) -> torch.Tensor:
-        """Zero-materialization Multi-Token Prediction auxiliary CE loss over horizons `1..self.mtp`."""
+        """Zero-materialization Multi-Token Prediction auxiliary CE loss over horizons `1..self.mtp`.
+
+        When `token_frac < 1.0`, evaluates a deterministic constant-shape strided subset of sequence
+        positions (rotated by `step_offset % stride`) to cut the MTP LM-head tax with zero Dynamo
+        recompiles. For `self.mtp == 1`, slices before `self.tok`, `head`, `embed_down`, and CE so
+        both MTPHead and LM-head FLOPs drop by `1 - 1/stride`.
+        """
+        tf = float(token_frac)
+        if not math.isfinite(tf) or tf <= 0.0 or tf > 1.0:
+            raise ValueError(f"token_frac must be in (0.0, 1.0], got {token_frac!r}")
         if self.mtp <= 0 or h.shape[1] <= 1:
             return torch.zeros((), dtype=torch.float32, device=h.device)
         if chunk is None:
             chunk = 2048
+        stride = 1 if tf >= 1.0 else max(1, int(round(1.0 / tf)))
         w_out = self.output_weight()
         scale = self.logits_scale()
         cur_h = h
@@ -1562,31 +1574,68 @@ class GPTExt(nn.Module):
         for k, head in enumerate(self.mtp_heads, 1):
             if T <= k:
                 break
+            T_k = T - k
+            use_stride = stride > 1 and T_k >= stride
+            if use_stride:
+                n_sub = T_k // stride
+                offset = int(step_offset) % stride
+                sl = slice(offset, offset + n_sub * stride, stride)
+            else:
+                sl = slice(None)
+                n_sub = T_k
+
             # Predict y[:, k:] given cur_h[:, :-1] and embedding of y[:, k-1 : T-1]
             prev_tok = y[:, k - 1 : T - 1].clamp(min=0)
             tgt = y[:, k:]
             if loss_mask is not None:
                 tgt = torch.where(loss_mask[:, k:] > 0, tgt, ignore_index)
-            emb = self.tok(prev_tok)
-            if self.factorised:
-                emb = self.embed_up(emb)
-            cur_h = head(cur_h[:, :-1], emb)
-            h_out = self.embed_down(cur_h) if self.factorised else cur_h
-            B_k, T_k, C_k = h_out.shape
-            fh = h_out.reshape(B_k * T_k, C_k)
-            fy = tgt.reshape(B_k * T_k)
+
+            if self.mtp == 1 and use_stride:
+                # Fast path: single horizon -> slice BEFORE tok, head, embed_down, and CE
+                prev_tok = prev_tok[:, sl]
+                tgt = tgt[:, sl]
+                h_in = cur_h[:, :-1][:, sl]
+                emb = self.tok(prev_tok)
+                if self.factorised:
+                    emb = self.embed_up(emb)
+                h_out = head(h_in, emb)
+                if self.factorised:
+                    h_out = self.embed_down(h_out)
+                B_k = h_out.shape[0]
+                T_eval = n_sub
+            else:
+                emb = self.tok(prev_tok)
+                if self.factorised:
+                    emb = self.embed_up(emb)
+                cur_h = head(cur_h[:, :-1], emb)
+                h_out = self.embed_down(cur_h) if self.factorised else cur_h
+                if use_stride:
+                    h_out = h_out[:, sl]
+                    tgt = tgt[:, sl]
+                B_k = h_out.shape[0]
+                T_eval = h_out.shape[1]
+
+            if tgt.numel() == 0:
+                continue
+
+            C_k = h_out.shape[-1]
+            fh = h_out.contiguous().reshape(B_k * T_eval, C_k)
+            fy = tgt.contiguous().reshape(B_k * T_eval)
             if flce is not None:
-                losses.append(liger.linear_ce(flce, fh, w_out, fy, scale=scale, ignore_index=ignore_index)[0].float())
+                l_k = liger.linear_ce(flce, fh, w_out, fy, scale=scale, ignore_index=ignore_index)[0].float()
+                if loss_mask is not None:
+                    l_k = torch.nan_to_num(l_k, nan=0.0)
+                losses.append(l_k)
                 continue
             ce_parts = []
-            for i in range(0, B_k * T_k, chunk):
+            for i in range(0, B_k * T_eval, chunk):
                 lc = F.linear(fh[i : i + chunk], w_out)
                 if scale != 1.0:
                     lc = lc * scale
                 ce_parts.append(
                     F.cross_entropy(lc.float(), fy[i : i + chunk], reduction="none", ignore_index=ignore_index)
                 )
-            ce_k = torch.cat(ce_parts).reshape(B_k, T_k)
+            ce_k = torch.cat(ce_parts).reshape(B_k, T_eval)
             valid = (tgt != ignore_index).to(ce_k.dtype)
             losses.append((ce_k * valid).sum() / torch.clamp(valid.sum(), min=1.0))
         if not losses:

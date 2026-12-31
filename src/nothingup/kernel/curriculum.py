@@ -41,6 +41,7 @@ class ResolvedPhase:
     short_replay_frac: float | None = None
     atomic_pack: bool | None = None
     mtp_weight: float | None = None
+    mtp_token_frac: float | None = None
     sparse: str | None = None  # (3 December) sparse attention's phase: off, warm or on; None leaves it as it was
     freeze_backbone: bool | None = None
     train_projectors: bool | None = None
@@ -168,6 +169,7 @@ class CurriculumController:
                         short_replay_frac=float(p["short_replay_frac"]) if p.get("short_replay_frac") is not None else None,
                         atomic_pack=bool(p["atomic_pack"]) if p.get("atomic_pack") is not None else None,
                         mtp_weight=float(p["mtp_weight"]) if p.get("mtp_weight") is not None else None,
+                        mtp_token_frac=float(p["mtp_token_frac"]) if p.get("mtp_token_frac") is not None else None,
                         sparse=str(p["sparse"]) if p.get("sparse") is not None else None,
                         freeze_backbone=bool(p["freeze_backbone"]) if p.get("freeze_backbone") is not None else None,
                         train_projectors=bool(p["train_projectors"]) if p.get("train_projectors") is not None else None,

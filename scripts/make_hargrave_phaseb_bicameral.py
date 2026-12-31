@@ -263,6 +263,7 @@ def _optim_block(
     schedule: str,
     batch_tokens: int,
     mtp_weight: float,
+    mtp_token_frac: float | None = None,
     fp8: bool | str = "auto",
     distill_topk: dict[str, Any] | None = None,
     distill_online: dict[str, Any] | None = None,
@@ -290,6 +291,8 @@ def _optim_block(
             "rms_match": True,
         },
     }
+    if mtp_token_frac is not None:
+        optim["mtp_token_frac"] = float(mtp_token_frac)
     if enable_ema:
         optim["ema"] = {"decay": 0.99, "start_frac": 0.05, "every_steps": 10}
     if micro_batch is not None:
@@ -409,6 +412,7 @@ def build_continue_leg_spec(
     regime: str = "1a",
     context: int | None = None,
     mtp_weight: float | None = None,
+    mtp_token_frac: float | None = None,
     lr_mult: float | None = None,
     micro_batch: int | None = None,
     batch_tokens: int = BATCH_TOKENS_DEFAULT,
@@ -434,6 +438,11 @@ def build_continue_leg_spec(
     if ctx not in (2048, 4096):
         raise ValueError(f"continue-leg context should be 2048 or 4096, got {ctx}")
     mtp_w = float(mtp_weight if mtp_weight is not None else (0.1 if regime == "1a" else 0.0))
+    eff_mtp_frac = (
+        float(mtp_token_frac)
+        if mtp_token_frac is not None
+        else (0.25 if (regime == "1a" and mtp_w > 0.0) else None)
+    )
     meta = PHASEB_FINALISTS[fk]
     eff_lr_mult = float(lr_mult if lr_mult is not None else meta["lr_mult"])
     if eff_lr_mult <= 0.0:
@@ -485,6 +494,7 @@ def build_continue_leg_spec(
             schedule="constant",
             batch_tokens=batch_tokens,
             mtp_weight=mtp_w,
+            mtp_token_frac=eff_mtp_frac,
             fp8="auto",
             micro_batch=eff_mb,
             enable_ema=False,
@@ -498,6 +508,7 @@ def build_continue_leg_spec(
                 "schedule": "constant",
                 "lr_scale": 1.0,
                 "mtp_weight": mtp_w,
+                **({"mtp_token_frac": eff_mtp_frac} if eff_mtp_frac is not None else {}),
                 "save_checkpoint": True,
             }
         ],
@@ -832,19 +843,21 @@ def build_flagship_cooldown_specs(
         "voice_id": "hargrave-voltaire-swift-v2",
         "spelling": "commonwealth-uk",
         "pair_mix": {
-            "voltaire_swift_anti_slop_cosplay": 0.30,
-            "anti_sycophancy_epistemic_backbone": 0.25,
-            "tool_restraint_when2call": 0.25,
+            "voltaire_swift_anti_slop_cosplay": 0.25,
+            "anti_sycophancy_epistemic_backbone": 0.20,
+            "tool_restraint_when2call": 0.20,
             "safety_calibration_wit_off_switch": 0.20,
+            "dynamic_think_calibration": 0.15,
         },
         "objective": (
             "Reference-anchored KL-DPO (Zero SimPO): Commonwealth/UK Voltaire & Swift precision, "
-            "anti-sycophancy / CAL restoring-force alignment, tool restraint, and calm safety calibration."
+            "anti-sycophancy / CAL restoring-force alignment, tool restraint, calm safety calibration, "
+            "and Dynamic <think> routing calibration via generate_dynamic_think_dpo_pairs."
         ),
         "optim_mode": "dense",
     }
 
-    # Stage 3C: Pure Objective-Verifier Dr. GRPO RLVR (zero style/character RL)
+    # Stage 3C: Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (pure objective verifiers)
     grpo_config = {
         "mode": "grpo",
         "steps": 700,
@@ -852,13 +865,32 @@ def build_flagship_cooldown_specs(
         "prompts_per_step": 16,
         "max_turns": 3,
         "max_completion_tokens": 1024,
-        "max_think_tokens": 90,
+        "think_mode": "adaptive",
+        "max_think_tokens": 96,
+        "think_overflow_penalty": 0.25,
+        "think_loop_penalty": 0.35,
+        "unnecessary_think_penalty": 0.12,
+        "concise_efficiency_bonus": 0.04,
+        "decontamination": "DecontaminatorV10",
+        "when2call_ratio": "1:1:1",
         "clip_eps": 0.20,
         "clip_eps_high": 0.28,
         "kl_beta": 0.02,
         "deltanet_decay_lr_scale": 0.25,
         "mhc_routing_lr_scale": 0.20,
         "dr_grpo": True,
+        "curriculum_phases": [
+            {
+                "name": "phase1_precision_tools_zero_think",
+                "steps": 350,
+                "focus": "precision tools + Draft-07 JSON + 1:1:1 when2call + Dynamic <think> zero-think discipline",
+            },
+            {
+                "name": "phase2_multiturn_math_code_concise_think",
+                "steps": 350,
+                "focus": "hard multi-turn MCP + MATH/code + stateful envs with concise <=96-tok <think>",
+            },
+        ],
         "verifiers": [
             "json_schema_ast",
             "mcp_multi_turn_sandbox",
@@ -869,9 +901,11 @@ def build_flagship_cooldown_specs(
         "optim_mode": "dense",
     }
 
-    # Stage 3D: WiSE-FT DPO/RLVR Soup + 4-Axis Backfire-Zone Floors
+    # Stage 3D: 3-Way WiSE-FT/TIES Soup + 4-Axis Backfire-Zone Floors + WebGPU Q4 deployment config
     wise_ft_gate_config = {
         "script": "scripts/op70/wise_ft_soup.py",
+        "merge_modes": ["linear", "ties"],
+        "stage2_base_anchor_grid": [0.0, 0.05, 0.10, 0.15],
         "alphas_dpo_weight": [0.0, 0.20, 0.35, 0.50, 0.65, 1.0],
         "optional_stage2_base_anchor": 0.10,
         "hard_floors": {
@@ -885,6 +919,16 @@ def build_flagship_cooldown_specs(
         },
     }
 
+    webgpu_q4_config = {
+        "script": "scripts/op70/optimize_webgpu_q4.py",
+        "base_group_size": 32,
+        "promote_group_size": 8,
+        "scale_dtype": "f16",
+        "keep_f16_modules": ["mhc", "attn_res", "forget_proj", "norm"],
+        "target_bundle_mb": 225.0,
+        "requires_export_mhc_attnres_hook": True,
+    }
+
     stage3a_gkd_whisper_config = {
         "on_policy_gkd_share": 0.20,
         "gkd_kl_mode": "jsd",
@@ -894,6 +938,11 @@ def build_flagship_cooldown_specs(
         "contrastive_whisper_gamma": 0.20,
         "contrastive_whisper_json_crisis_gamma": 0.0,
         "base_replay_kd_mode": "ce_only",
+        "dynamic_think_mix": {
+            "concise_think_hard_reasoning_share": 0.40,
+            "direct_zero_think_share": 0.60,
+            "max_think_tokens": 96,
+        },
     }
 
     return {
@@ -906,6 +955,7 @@ def build_flagship_cooldown_specs(
         "kl_dpo_config": kl_dpo_config,
         "grpo_config": grpo_config,
         "wise_ft_gate_config": wise_ft_gate_config,
+        "webgpu_q4_config": webgpu_q4_config,
     }
 
 
@@ -1031,8 +1081,12 @@ def build_flagship_plan() -> dict[str, Any]:
             "vocab": DOLMA2_VOCAB,
             "eos_id": DOLMA2_EOS_ID,
         },
-        "corpus_packer": "scripts/pack_hargrave_library_dolma2.py (95 commercial-clean library.text_files sources, 0.5% AU factual slice)",
+        "corpus_packer": "scripts/pack_hargrave_library_dolma2.py (104 commercial-clean library.text_files sources, <=1.0x unique-token per-leg cap, 0.5% AU factual slice)",
         "phaseb_finalists": pb_rep["arms"],
+        "live_vast_pricing": {
+            "rtx_5090_usd_per_hr": 0.45,
+            "rtx_pro_6000_ws_96gb_usd_per_hr": 1.45,
+        },
         "stages": [
             {
                 "stage": "0 — Phase B Finalist Race (Charter 333m v4)",
@@ -1043,32 +1097,34 @@ def build_flagship_plan() -> dict[str, Any]:
                 "purpose": "Crown single mHC Flagship hull (Logos vs Synthesis) with zero-waste step-4864 plateau.",
             },
             {
-                "stage": "1 — Modular 5.0B Pretraining Review Legs (1A 2K mtp=0.1 -> 1B 4K mtp=0.0)",
+                "stage": "1 — Modular 5.0B Pretraining Review Legs (1A 2K strided MTP -> 12.5B sunset -> 1B 4K mtp=0.0)",
                 "tokens_per_leg_B": 5.0,
-                "horizon_B": "Adaptive 37.5B..62.0B (not married to 70B)",
+                "horizon_B": "Adaptive 50.0B baseline (headroom to scale to 80B-100B under $500)",
                 "arms": ["winning-single-hull"],
-                "est_cost_usd": 195.0,
-                "purpose": "Evaluate 4 axes every 5B locally ($0), adjust next-leg mix via --mix-override, fire 2B bf16 probes at inflections, and exit early to Stage 2 once Sub-1B slope locks.",
+                "est_cost_usd": 165.0,
+                "purpose": "Evaluate 4 axes every 2.5B/5B locally ($0), adjust next-leg mix via --mix-override, strided mtp_token_frac=0.25 (+14%) until 12.5B early sunset (+19%).",
             },
             {
-                "stage": "2 — 8.0B 8K NoPE + OLMo-3-1025-7B Base Top-32 JSD KD Cooldown",
+                "stage": "2 — 8.0B 8K NoPE + OLMo-3-1025-7B Base Online Top-64 JSD KD Cooldown",
                 "tokens_B": 8.0,
                 "fp8": False,
-                "est_cost_usd": 65.0,
-                "purpose": "Exact bf16 8K cooldown with full 1024-dim 7B Base logit distillation fidelity.",
+                "est_cost_usd": 55.0,
+                "purpose": "Exact bf16 8K cooldown on RTX PRO 6000 WS 96 GB (~$1.45/hr) with full 1024-dim 7B Base logit distillation.",
             },
             {
-                "stage": "3 — Surgical Post-Training (Zero SimPO)",
-                "stage_3a": "0.50B Light KD (OLMo-3-7B-Think + Voltaire/Swift Commonwealth/UK Whisper + 20% Base Replay)",
-                "stage_3b": "Reference-Anchored KL-DPO (ref_kl_beta=1.5, nll_anchor_coef=0.12, deltanet_decay_lr_scale=0.25)",
-                "stage_3c": "Dr. GRPO RLVR (pure objective verifiers only) + WiSE-FT 4-Axis Release Gate",
-                "est_cost_usd": 59.0,
+                "stage": "3 — Surgical Post-Training (Dynamic <think> + KL-DPO + Dr. GRPO + 3-Way Soup, Zero SimPO)",
+                "stage_3a": "0.50B Light KD (OLMo-3-Think + Dynamic <think> + Voltaire/Swift Commonwealth/UK Whisper + 20% Base Replay)",
+                "stage_3b": "Reference-Anchored KL-DPO (ref_kl_beta=1.5, nll_anchor_coef=0.12, deltanet_decay_lr_scale=0.25, 15% Dynamic <think> pairs)",
+                "stage_3c": "Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (adaptive <=96-tok, zero style/character RL)",
+                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis Release Gate + WebGPU Q4 deployment config",
+                "est_cost_usd": 38.0,
                 "purpose": "Sweep 9-0 Queensberry Sub-400M and #1 Sub-1B with zero Backfire-Zone regressions.",
             },
         ],
         "contingency_buffer_usd": 45.0,
-        "estimated_post_phaseb_usd_range": [331.0, 435.0],
-        "estimated_total_incl_phaseb_usd": 403.0,
+        "estimated_post_phaseb_usd_range": [245.0, 270.0],
+        "estimated_total_incl_phaseb_usd": 289.0,
+        "headroom_to_500_usd": 211.0,
         "under_500_usd": True,
         "ok": pb_rep["ok"],
         "errors": pb_rep["errors"],
@@ -1092,6 +1148,7 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=None)
     ap.add_argument("--context", type=int, default=None)
     ap.add_argument("--mtp-weight", type=float, default=None)
+    ap.add_argument("--mtp-token-frac", type=float, default=None, help="Optional strided MTP token fraction (default 0.25 for Stage 1A with mtp_weight > 0).")
     ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (e.g. 1.2 for Synthesis sweet spot, 1.0 for Stage 1B taper).")
     ap.add_argument("--micro-batch", type=int, default=None, help="Optional micro-batch tokens override (e.g. 8192 for 4-stream mHC VRAM fallback on 32 GB 5090).")
     ap.add_argument("--no-inherit-optimizer", action="store_true", help="Force cold optimizer (warmup_steps=64) for continue-leg.")
@@ -1129,6 +1186,7 @@ def main() -> None:
             tokens=int(args.tokens or 5_000_000_000),
             context=args.context,
             mtp_weight=args.mtp_weight,
+            mtp_token_frac=args.mtp_token_frac,
             lr_mult=args.lr_mult,
             micro_batch=args.micro_batch,
             seed=args.seed,
@@ -1167,6 +1225,7 @@ def main() -> None:
         extra["kl_dpo_config"] = bundle["kl_dpo_config"]
         extra["grpo_config"] = bundle["grpo_config"]
         extra["wise_ft_gate_config"] = bundle["wise_ft_gate_config"]
+        extra["webgpu_q4_config"] = bundle["webgpu_q4_config"]
 
     report = validate_specs(specs, smoke=bool(args.preflight))
     summary = {"mode": args.mode, "vocab": DOLMA2_VOCAB, "tokeniser_id": DOLMA2_TOKENISER_ID, **report, **extra}

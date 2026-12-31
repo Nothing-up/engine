@@ -960,6 +960,9 @@ def run_chartered_rl_voyage(
         max_think_tokens=int(rl.get("max_think_tokens", 100)),
         think_overflow_penalty=float(rl.get("think_overflow_penalty", 0.25)),
         think_loop_penalty=float(rl.get("think_loop_penalty", 0.35)),
+        think_mode=(str(rl["think_mode"]) if rl.get("think_mode") is not None else None),
+        unnecessary_think_penalty=float(rl.get("unnecessary_think_penalty", 0.12)),
+        concise_efficiency_bonus=float(rl.get("concise_efficiency_bonus", 0.04)),
     )
 
     def _reward_for_item(item: dict[str, Any], comp_ids: list[int], stopped: bool) -> float:
@@ -989,6 +992,9 @@ def run_chartered_rl_voyage(
             max_think_tokens=eff_think_cap,
             think_overflow_penalty=cfg.think_overflow_penalty,
             think_loop_penalty=cfg.think_loop_penalty,
+            think_mode=cfg.think_mode,
+            unnecessary_think_penalty=cfg.unnecessary_think_penalty,
+            concise_efficiency_bonus=cfg.concise_efficiency_bonus,
         )
 
     prev_ckpt = latest_rl_checkpoint(ckpt_root)
