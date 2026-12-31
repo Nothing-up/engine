@@ -486,7 +486,11 @@ def prepare(
             mf_path = pack_dir / "manifest.json"
             manifest_only = os.environ.get("NOTHINGUP_MEGASHARD_MANIFEST_ONLY") == "1" or is_cloud_uri
             need_bins = (not manifest_only) and (not mf_path.is_file() or not any(pack_dir.glob("shard-*.bin")))
-            if not mf_path.is_file() or need_bins:
+            need_tok = (
+                spec.get("tokeniser", {}).get("kind") == "byte-bpe"
+                and not (pack_dir / "tokenizer" / "tokenizer.json").is_file()
+            )
+            if not mf_path.is_file() or need_bins or need_tok:
                 from nothingup.kernel import object_store
 
                 if is_cloud_uri or is_file_uri:
