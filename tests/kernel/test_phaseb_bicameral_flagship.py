@@ -657,3 +657,36 @@ def test_mhc_plus_attn_res_forward_backward_ckpt_cache_and_hooks() -> None:
         assert len(kept) == 8
         out_steered = model._walk(model.embed(x[:1]), steer=(3, torch.ones(32)))
         assert (out_steered - out_plain).abs().max().item() > 1e-3
+
+
+def test_continue_leg_lr_mult_and_micro_batch_overrides() -> None:
+    """Flagship continue-leg supports explicit --lr-mult (1B taper / sycophancy cool) & --micro-batch overrides."""
+    _pb = _load_script("make_hargrave_phaseb_bicameral")
+    sp_default = _pb.build_continue_leg_spec(
+        finalist="phaseb-synthesis",
+        leg=1,
+        parent_run="333m@c4-s1-phaseb-synthesis-s42",
+        parent_step=4864,
+        tokens=2_500_000_000,
+        regime="1a",
+    )
+    assert sp_default["optim"]["lr"] == round(_pb.BASE_ADAMW_LR * 1.2, 7)
+    assert sp_default["optim"]["muon"]["lr"] == round(_pb.BASE_MUON_LR * 1.2, 7)
+    assert sp_default["optim"]["warmup_steps"] == 0
+    assert sp_default["optim"]["micro_batch"] == 16384
+
+    sp_tapered = _pb.build_continue_leg_spec(
+        finalist="phaseb-logos",
+        leg=2,
+        parent_run="333m@hargrave-phaseb-logos-leg01-1a-s42",
+        parent_step=4766,
+        tokens=2_500_000_000,
+        regime="1a",
+        lr_mult=1.2,
+        micro_batch=8192,
+    )
+    assert sp_tapered["optim"]["lr"] == round(_pb.BASE_ADAMW_LR * 1.2, 7)
+    assert sp_tapered["optim"]["muon"]["lr"] == round(_pb.BASE_MUON_LR * 1.2, 7)
+    assert sp_tapered["optim"]["micro_batch"] == 8192
+    assert "lr_mult=1.2" in sp_tapered["chartered"]["note"]
+

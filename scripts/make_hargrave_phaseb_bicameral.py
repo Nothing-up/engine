@@ -404,16 +404,18 @@ def build_continue_leg_spec(
     regime: str = "1a",
     context: int | None = None,
     mtp_weight: float | None = None,
+    lr_mult: float | None = None,
+    micro_batch: int | None = None,
     batch_tokens: int = BATCH_TOKENS_DEFAULT,
     seed: int = 42,
     megashard_uri: str | None = None,
     use_ema: bool = False,
 ) -> dict[str, Any]:
-    """Zero-waste modular 5.0B WSD plateau leg (warmup=0, constant lr_scale=1.0, protected end plateau).
+    """Zero-waste modular 2.5B/5.0B WSD plateau leg (warmup=0, constant lr_scale=1.0, protected end plateau).
 
-    Defaults to `5.0B` tokens per leg so we can evaluate all 4 axes every 5B tokens, rebalance the next leg's
-    commercial-clean library mix (`--mix-override`), switch from Stage 1A (`2K, mtp=0.1`) to Stage 1B
-    (`4K, mtp=0.0` for +19% speed), or exit early straight into Stage 2 (`8K` Base KD).
+    Supports adaptive 2.5B-early -> 5.0B-cruise cadence, optional `--lr-mult` override (e.g. stepping Logos
+    from 1.4x -> 1.2x if sycophancy heads stay warm, or gentle 0.85x taper in Stage 1B), and `--micro-batch`
+    override (defaulting to 16K at ctx<=2048 with 8K fallback if 4-stream mHC VRAM is tight on 32 GB 5090).
     """
     fk = SHORT_KEY_TO_FINALIST.get(finalist, finalist)
     if fk not in PHASEB_FINALISTS:
@@ -427,10 +429,13 @@ def build_continue_leg_spec(
         raise ValueError(f"continue-leg context should be 2048 or 4096, got {ctx}")
     mtp_w = float(mtp_weight if mtp_weight is not None else (0.1 if regime == "1a" else 0.0))
     meta = PHASEB_FINALISTS[fk]
+    eff_lr_mult = float(lr_mult if lr_mult is not None else meta["lr_mult"])
+    if eff_lr_mult <= 0.0:
+        raise ValueError(f"lr_mult must be > 0, got {eff_lr_mult}")
     uri = megashard_uri or f"az://thorp-shards/megashards/hargrave-flagship-leg{int(leg):02d}-{regime}-dolma2-v1"
     eval_every = max(1, (tokens // batch_tokens) // 2)
-    # c285efe unlocked 16K micro-batch on RTX 5090 for all Option A hulls at ctx<=2048 (incl. mHC & mHC+AttnRes)
-    mb_16k = 16384 if ctx <= 2048 else None
+    # Default 16K micro-batch at ctx<=2048 (c285efe); allow explicit --micro-batch (e.g. 8192 for 4-stream mHC safety)
+    eff_mb = int(micro_batch) if micro_batch is not None else (16384 if ctx <= 2048 else None)
     return {
         "name": f"333m@hargrave-{fk}-leg{leg:02d}-{regime}-s{seed}",
         "ship": f"{meta['display_name']} WSD Leg {leg:02d} ({regime.upper()} · {tokens / 1e9:.1f}B · ctx={ctx} · mtp={mtp_w})",
@@ -445,7 +450,7 @@ def build_continue_leg_spec(
             "kind": "base",
             "note": (
                 f"Zero-waste modular {tokens / 1e9:.1f}B WSD review leg {leg} ({regime}) from {parent_run}@{parent_step}. "
-                f"warmup_steps=0, constant lr_scale=1.0, context={ctx}, mtp_weight={mtp_w}."
+                f"warmup_steps=0, constant lr_scale=1.0, lr_mult={eff_lr_mult:g}, context={ctx}, mtp_weight={mtp_w}."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -457,13 +462,13 @@ def build_continue_leg_spec(
         },
         "model": build_option_a_model_cfg(fk, context=ctx),
         "optim": _optim_block(
-            lr_mult=meta["lr_mult"],
+            lr_mult=eff_lr_mult,
             warmup_steps=0,
             schedule="constant",
             batch_tokens=batch_tokens,
             mtp_weight=mtp_w,
             fp8="auto",
-            micro_batch=mb_16k,
+            micro_batch=eff_mb,
         ),
         "phases": [
             {
@@ -491,6 +496,8 @@ def build_cooldown_probe_spec(
     parent_step: int,
     tokens: int = 2_000_000_000,
     context: int = 4096,
+    lr_mult: float | None = None,
+    micro_batch: int | None = None,
     batch_tokens: int = BATCH_TOKENS_DEFAULT,
     seed: int = 42,
     megashard_uri: str | None = None,
@@ -507,6 +514,12 @@ def build_cooldown_probe_spec(
     if context not in (2048, 4096, 8192):
         raise ValueError(f"cooldown-probe context must be 2048, 4096, or 8192, got {context}")
     meta = PHASEB_FINALISTS[fk]
+    eff_lr_mult = float(lr_mult if lr_mult is not None else meta["lr_mult"])
+    eff_mb = (
+        int(micro_batch)
+        if micro_batch is not None
+        else (16384 if (meta["residual"] == "attn_res" and int(context) <= 2048) else None)
+    )
     uri = megashard_uri or DOLMA2_MEGASHARD_DEFAULT
     eval_every = max(1, (tokens // batch_tokens) // 2)
     dtk = (
@@ -533,7 +546,7 @@ def build_cooldown_probe_spec(
             "kind": "experiment",
             "note": (
                 f"Anytime-stopping {tokens / 1e9:.1f}B linear decay probe from {parent_run}@{parent_step}. "
-                f"Exact bf16 (fp8=False), mtp_weight=0.0, context={context}"
+                f"Exact bf16 (fp8=False), mtp_weight=0.0, lr_mult={eff_lr_mult:g}, context={context}"
                 + (f", OLMo-3 KD={olmo_kd_path}." if olmo_kd_path else ".")
             ),
         },
@@ -546,14 +559,14 @@ def build_cooldown_probe_spec(
         },
         "model": build_option_a_model_cfg(fk, context=context),
         "optim": _optim_block(
-            lr_mult=meta["lr_mult"],
+            lr_mult=eff_lr_mult,
             warmup_steps=0,
             schedule="linear",
             batch_tokens=batch_tokens,
             mtp_weight=0.0,
             fp8=False,  # exact bf16 cooldown (no FP8 quantization noise in final weights)
             distill_topk=dtk,
-            micro_batch=16384 if (meta["residual"] == "attn_res" and int(context) <= 2048) else None,
+            micro_batch=eff_mb,
         ),
         "phases": [
             {
@@ -999,6 +1012,8 @@ def main() -> None:
     ap.add_argument("--tokens", type=int, default=None)
     ap.add_argument("--context", type=int, default=None)
     ap.add_argument("--mtp-weight", type=float, default=None)
+    ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (e.g. 1.2 for Synthesis sweet spot, 1.0 for Stage 1B taper).")
+    ap.add_argument("--micro-batch", type=int, default=None, help="Optional micro-batch tokens override (e.g. 8192 for 4-stream mHC VRAM fallback on 32 GB 5090).")
     ap.add_argument("--olmo-kd-path", default=None)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--megashard-uri", default=DOLMA2_MEGASHARD_DEFAULT)
@@ -1032,6 +1047,8 @@ def main() -> None:
             tokens=int(args.tokens or 5_000_000_000),
             context=args.context,
             mtp_weight=args.mtp_weight,
+            lr_mult=args.lr_mult,
+            micro_batch=args.micro_batch,
             seed=args.seed,
             megashard_uri=args.megashard_uri if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT else None,
         )
@@ -1044,6 +1061,8 @@ def main() -> None:
             parent_step=args.parent_step,
             tokens=int(args.tokens or 2_000_000_000),
             context=int(args.context or 4096),
+            lr_mult=args.lr_mult,
+            micro_batch=args.micro_batch,
             seed=args.seed,
             megashard_uri=args.megashard_uri,
             olmo_kd_path=args.olmo_kd_path,
