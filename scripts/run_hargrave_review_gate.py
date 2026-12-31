@@ -444,6 +444,9 @@ def _run_raw_evaluators(
     if "blimp/accuracy" in bl:
         metrics["blimp"] = float(bl["blimp/accuracy"])
 
+    if val_domain_jsonl is not None:
+        metrics.update(safe_call("domain_val_bpb", lambda: compute_domain_val_bpb(model, tok, val_domain_jsonl)))
+
     arc = safe_call("arc_ai2", lambda: _eval_mod(arc_eval))
     if "arc_easy/accuracy" in arc:
         metrics["arc_easy"] = float(arc["arc_easy/accuracy"])
@@ -475,8 +478,6 @@ def _run_raw_evaluators(
     if "kombine/gen_coherence_mean" in kmb:
         metrics["kombine_coherence"] = float(kmb["kombine/gen_coherence_mean"])
 
-    if val_domain_jsonl is not None:
-        metrics.update(safe_call("domain_val_bpb", lambda: compute_domain_val_bpb(model, tok, val_domain_jsonl)))
     return metrics
 
 
@@ -534,12 +535,12 @@ def compute_domain_val_bpb(
                 encoded.sort(key=lambda item: len(item[0]), reverse=True)
                 nll_nats = 0.0
                 total_bytes = sum(nb for _, _, nb in encoded)
-                for b0 in range(0, len(encoded), bs):
-                    batch = encoded[b0 : b0 + bs]
-                    t_max = max(len(x_ids) for x_ids, _, _ in batch)
-                    x_mat = torch.zeros((len(batch), t_max), dtype=torch.long, device=dev)
-                    y_mat = torch.full((len(batch), t_max), -100, dtype=torch.long, device=dev)
-                    for row_i, (x_ids, y_ids, _) in enumerate(batch):
+
+                def _batch_nll(sub: list[tuple[list[int], list[int], int]]) -> float:
+                    t_max = max(len(x_ids) for x_ids, _, _ in sub)
+                    x_mat = torch.zeros((len(sub), t_max), dtype=torch.long, device=dev)
+                    y_mat = torch.full((len(sub), t_max), -100, dtype=torch.long, device=dev)
+                    for row_i, (x_ids, y_ids, _) in enumerate(sub):
                         seq_len = len(x_ids)
                         x_mat[row_i, :seq_len] = torch.tensor(x_ids, dtype=torch.long, device=dev)
                         y_mat[row_i, :seq_len] = torch.tensor(y_ids, dtype=torch.long, device=dev)
@@ -552,24 +553,32 @@ def compute_domain_val_bpb(
                         h_valid = h_flat[valid]
                         y_valid = y_flat[valid]
                         n_tok = int(h_valid.shape[0])
+                        acc = 0.0
                         for start in range(0, n_tok, max(1, int(chunk_tokens))):
                             end = min(n_tok, start + max(1, int(chunk_tokens)))
                             lg = F.linear(h_valid[start:end], w)
                             if scale != 1.0:
                                 lg = lg * scale
-                            nll_nats += float(
+                            acc += float(
                                 F.cross_entropy(lg.float(), y_valid[start:end], reduction="sum").item()
                             )
-                    else:
-                        lg = model(x_mat)
-                        nll_nats += float(
-                            F.cross_entropy(
-                                lg.reshape(-1, lg.shape[-1]).float(),
-                                y_mat.reshape(-1),
-                                ignore_index=-100,
-                                reduction="sum",
-                            ).item()
-                        )
+                        return acc
+                    lg = model(x_mat)
+                    return float(
+                        F.cross_entropy(
+                            lg.reshape(-1, lg.shape[-1]).float(),
+                            y_mat.reshape(-1),
+                            ignore_index=-100,
+                            reduction="sum",
+                        ).item()
+                    )
+
+                for b0 in range(0, len(encoded), bs):
+                    batch = encoded[b0 : b0 + bs]
+                    bnll = _batch_nll(batch)
+                    if not math.isfinite(bnll) and len(batch) > 1:
+                        bnll = sum(_batch_nll([item]) for item in batch)
+                    nll_nats += bnll
                 if total_bytes > 0:
                     out[f"val_bpb_{dom}"] = round(nll_nats / (total_bytes * ln2), 6)
     finally:
