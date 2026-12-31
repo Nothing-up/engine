@@ -767,12 +767,16 @@ class GPTExt(nn.Module):
     def logits_scale(self) -> float:
         return (1.0 / self.width_mult) if self.mup else 1.0
 
+    def project_logits(self, h: torch.Tensor) -> torch.Tensor:
+        """Project post-`ln_f` (and post-`embed_down`) hidden states `h` into vocabulary logits."""
+        out = self.head(h) if self.untied else cast(TiedEmbedding, self.tok).as_linear(h)
+        return out * self.logits_scale() if self.mup else out
+
     def logits(self, x: torch.Tensor) -> torch.Tensor:
         x = self.ln_f(x)
         if self.factorised:
             x = self.embed_down(x)
-        out = self.head(x) if self.untied else cast(TiedEmbedding, self.tok).as_linear(x)
-        return out * self.logits_scale() if self.mup else out
+        return self.project_logits(x)
 
     def _walk(
         self,

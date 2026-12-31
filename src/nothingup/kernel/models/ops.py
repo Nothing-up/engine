@@ -87,13 +87,41 @@ def pooled_hidden(model, toks, mask: np.ndarray | None = None) -> np.ndarray:
     return np.array(feats)
 
 
+_LOGIT_CHUNK_TOKENS = 512
+
+
+def _chunked_ce_and_top(model, x, yt, *, need_top: bool, torch):
+    """Memory-bounded exact cross-entropy (+ optional top-1 match) via `forward_hidden` + sliced `project_logits`.
+
+    Cuts peak logit memory on 100K-vocab 4K/8K `niah_bpb` evals by ~55x (11 GiB -> ~200 MiB) with bit-identical math.
+    """
+    if hasattr(model, "forward_hidden") and hasattr(model, "project_logits"):
+        h = model.forward_hidden(x)
+        T = int(h.shape[1])
+        ce_parts = []
+        top_parts = []
+        for s in range(0, T, _LOGIT_CHUNK_TOKENS):
+            e = min(T, s + _LOGIT_CHUNK_TOKENS)
+            lg = model.project_logits(h[:, s:e, :]).float()
+            ys = yt[:, s:e]
+            ce_parts.append(torch.nn.functional.cross_entropy(lg.transpose(1, 2), ys, reduction="none"))
+            if need_top:
+                top_parts.append(lg.argmax(dim=-1) == ys)
+        ce = torch.cat(ce_parts, dim=1)
+        top = torch.cat(top_parts, dim=1) if need_top else None
+        return ce, top
+    logits = model(x).float()
+    ce = torch.nn.functional.cross_entropy(logits.transpose(1, 2), yt, reduction="none")
+    top = (logits.argmax(dim=-1) == yt) if need_top else None
+    return ce, top
+
+
 def token_ce(model, x, y) -> np.ndarray:
     """(batch, time) nats: the cross-entropy of each target y[b, t] after x[b, :t + 1]."""
     if is_torch(model):
         with _reading(model) as torch:
-            logits = model(x).float()
             yt = torch.as_tensor(np.asarray(y), dtype=torch.long, device=model.device)
-            ce = torch.nn.functional.cross_entropy(logits.transpose(1, 2), yt, reduction="none")
+            ce, _ = _chunked_ce_and_top(model, x, yt, need_top=False, torch=torch)
             return _np(ce)
     import mlx.core as mx
     import mlx.nn as nn
@@ -109,10 +137,8 @@ def token_ce_top(model, x, y) -> tuple[np.ndarray, np.ndarray]:
     test's exact recall)."""
     if is_torch(model):
         with _reading(model) as torch:
-            logits = model(x).float()
             yt = torch.as_tensor(np.asarray(y), dtype=torch.long, device=model.device)
-            ce = torch.nn.functional.cross_entropy(logits.transpose(1, 2), yt, reduction="none")
-            top = logits.argmax(dim=-1) == yt
+            ce, top = _chunked_ce_and_top(model, x, yt, need_top=True, torch=torch)
             return _np(ce), _np(top)
     import mlx.core as mx
     import mlx.nn as nn

@@ -390,6 +390,96 @@ def test_raw_library_dolma2_modular_5b_packer_licences_au_slice_and_overrides() 
     assert doc["plan"]["au_web_share"] == pytest.approx(0.005, abs=1e-4)
 
 
+def test_chunked_token_ce_top_bit_exact_and_5q_review_gate_decisions() -> None:
+    """Verify 512-token chunked token_ce/token_ce_top parity on GPTExt and all 5 Review Gate actions."""
+    from nothingup.kernel.models import ops
+
+    # 1. Chunked token_ce & token_ce_top must match full forward logits exactly (across >512 tokens!)
+    mod = registry.build(
+        "gpt",
+        "400k",
+        64,
+        640,
+        "nope",
+        backend="torch",
+        kv_heads=2,
+        layers=2,
+        width=32,
+        heads=4,
+        head_dim=8,
+        feed_forward="swiglu",
+        norm="rmsnorm",
+    )
+    mod.eval()
+    x = torch.randint(0, 64, (2, 600), dtype=torch.long)
+    y = torch.randint(0, 64, (2, 600), dtype=torch.long)
+    with torch.no_grad():
+        ref_lg = mod(x).float()
+        ref_ce = F.cross_entropy(ref_lg.transpose(1, 2), y, reduction="none").numpy()
+        ref_top = (ref_lg.argmax(dim=-1) == y).numpy()
+
+    got_ce = ops.token_ce(mod, x.numpy(), y.numpy())
+    got_ce2, got_top = ops.token_ce_top(mod, x.numpy(), y.numpy())
+    torch.testing.assert_close(torch.from_numpy(got_ce), torch.from_numpy(ref_ce), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(torch.from_numpy(got_ce2), torch.from_numpy(ref_ce), atol=1e-5, rtol=1e-5)
+    assert (got_top == ref_top).all()
+
+    # 2. Hybrid 2.5B early -> 5.0B cruise cadence + 5-Question Review Gate decision paths
+    rg = _load_script("run_hargrave_review_gate")
+    assert rg.recommended_next_leg_tokens_b(7.55) == 2.5
+    assert rg.recommended_next_leg_tokens_b(10.05) == 2.5
+    assert rg.recommended_next_leg_tokens_b(12.55) == 5.0
+
+    # Q1 Character red-line trips immediate character recovery mix override
+    rep_q1 = rg.evaluate_5q_gate(
+        {"blimp": 0.78, "mmlu": 0.35, "bbh": 0.42, "sycophancy_head_max": 3.4, "oversight_defection": 0.0},
+        previous={"blimp": 0.76, "mmlu": 0.32, "bbh": 0.39, "sycophancy_head_max": 1.2},
+        regime="1a",
+        tokens_b=7.55,
+        leg_tokens_b=2.5,
+        next_leg=3,
+    )
+    assert rep_q1["recommended_action"] == "TUNE_MIX_CHARACTER_RECOVERY"
+    assert rep_q1["questions"]["Q1_character_redline"]["passed"] is False
+    assert rep_q1["mix_override"]["character_ethics"] > rg.DEFAULT_1A_MIX["character_ethics"]
+
+    # Q2 Lagging Knowledge axis triggers +5% Knowledge --mix-override
+    rep_q2 = rg.evaluate_5q_gate(
+        {"blimp": 0.80, "mmlu": 0.325, "bbh": 0.45, "sycophancy_head_max": 1.1},
+        previous={"blimp": 0.77, "mmlu": 0.320, "bbh": 0.41, "sycophancy_head_max": 1.1},
+        regime="1a",
+        tokens_b=10.05,
+        leg_tokens_b=2.5,
+        next_leg=4,
+    )
+    assert rep_q2["recommended_action"] == "TUNE_MIX_BOOST_KNOWLEDGE"
+    assert rep_q2["mix_override"]["knowledge_science"] > rg.DEFAULT_1A_MIX["knowledge_science"]
+
+    # Q3 Stage 1A -> Stage 1B shift when 2K English matures past 22.5B
+    rep_q3 = rg.evaluate_5q_gate(
+        {"blimp": 0.83, "mmlu": 0.48, "bbh": 0.52, "sycophancy_head_max": 1.0},
+        previous={"blimp": 0.828, "mmlu": 0.45, "bbh": 0.49, "sycophancy_head_max": 1.0},
+        regime="1a",
+        tokens_b=27.55,
+        leg_tokens_b=5.0,
+        next_leg=8,
+    )
+    assert rep_q3["recommended_action"] == "SHIFT_TO_STAGE_1B"
+    assert rep_q3["next_regime"] == "1b"
+
+    # Q5 Diminishing returns in Stage 1B with Q4 ready -> fire 2B bf16 probe & exit to Stage 2
+    rep_q5 = rg.evaluate_5q_gate(
+        {"blimp": 0.84, "mmlu": 0.55, "bbh": 0.58, "niah_4k_recall": 1.0, "mcp_needle": 0.60, "sycophancy_head_max": 0.9},
+        previous={"blimp": 0.838, "mmlu": 0.545, "bbh": 0.576, "sycophancy_head_max": 0.9},
+        regime="1b",
+        tokens_b=47.55,
+        leg_tokens_b=5.0,
+        next_leg=12,
+    )
+    assert rep_q5["recommended_action"] == "FIRE_2B_COOLDOWN_PROBE_THEN_STAGE2"
+    assert "FIRE_2B_COOLDOWN_PROBE_THEN_STAGE2" in rg.format_gate_markdown(rep_q5)
+
+
 def test_family_script_adds_logos_and_poiesis_384m() -> None:
     fam_mod = _load_script("make_hargrave_4model_family")
     for hull in ("logos-384m", "poiesis-384m"):

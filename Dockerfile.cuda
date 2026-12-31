@@ -46,9 +46,10 @@ WORKDIR /root/thorp
 # Copy only dependency metadata so code-only commits never invalidate the heavy CUDA wheel layer.
 COPY pyproject.toml uv.lock ./
 
-# Pre-bake the full CUDA + cloud virtualenv (torch, triton, torchao, fla-core, liger-kernel,
-# azure-storage-blob, boto3, etc.) without installing the project itself (synced fresh per voyage).
-RUN uv sync --group cuda --group cloud --no-install-project --frozen \
+# Pre-bake the full CUDA + cloud + corpus/eval virtualenv (torch, triton, torchao, fla-core, liger-kernel,
+# azure-storage-blob, boto3, pyarrow for arc_ai2/blimp, absl-py/langdetect/nltk for IFEval) without installing
+# the project itself (synced fresh per voyage).
+RUN uv sync --group cuda --group cloud --group corpus --no-install-project --frozen \
     && sha256sum /root/thorp/uv.lock | awk '{print $1}' > /root/thorp/.venv/.baked-uv-lock.sha256
 
 # Optional pinnacle CUDA kernels (opt-in so default CI builds stay fast and resilient to PyPI wheel churn):
