@@ -8,7 +8,7 @@ to its own Git branch/revision on `nothing-up/ned-kelly-100m`.
 
 Press-embargo guardrail:
   - `publish_checkpoint_branch` defaults to `push=False` (local dry-run export & verification).
-  - Pushing before `DEFAULT_EMBARGO_UNTIL` (2027-01-06) raises `EmbargoActiveError` unless the caller
+  - Pushing before `DEFAULT_EMBARGO_UNTIL` (2027-01-12) raises `EmbargoActiveError` unless the caller
     explicitly passes `override_embargo=True`.
 """
 
@@ -27,7 +27,10 @@ from nothingup.viable import charter_store as S
 from nothingup.viable import store
 
 HF_FLAGSHIP_REPO = "nothing-up/ned-kelly-100m"
-DEFAULT_EMBARGO_UNTIL = "2027-01-06"
+DEFAULT_EMBARGO_UNTIL = "2027-01-12"
+CHAMPION_VARIANT = "nothing-up/ned-kelly-100m@c20:op70-soup"
+CHAMPION_TOKENS_B = 65.1
+CHAMPION_EXTERNAL_BENCHMARKS = 42
 MTP_PREFIXES = ("mtp.", "mtp_heads.")
 
 
@@ -340,8 +343,8 @@ def _render_revision_readme(manifest: dict[str, Any]) -> str:
             lines.append(f"| `{k}` | `{v}` |")
         lines.append("")
     lines.append(
-        "Full visual journey, architecture bake-off, and 37-standard receipts: "
-        "https://nothingup.org/factory/models/ned-kelly/checkpoints"
+        "Full visual journey, architecture bake-off, and 42-benchmark receipts: "
+        "https://nothingup.org/models/ned-kelly"
     )
     lines.append("")
     return "\n".join(lines)
@@ -360,7 +363,7 @@ def _default_export_hf(spec: dict[str, Any], weights_path: Path, out_dir: Path, 
         weights,
         out_dir,
         tok=tok,
-        model_name="Ned Kelly 100M (Charter v12)",
+        model_name="Ned Kelly 100M (Charter v20 op70-soup)",
         repo_id=repo_id,
         licence="apache-2.0",
     )
@@ -666,6 +669,9 @@ def checkpoints_payload(size: str = "100m") -> dict[str, Any]:
         "version": int(version) if version is not None else 12,
         "hf_repo": HF_FLAGSHIP_REPO,
         "embargo_until": DEFAULT_EMBARGO_UNTIL,
+        "champion_variant": CHAMPION_VARIANT,
+        "tokens_b": CHAMPION_TOKENS_B,
+        "external_benchmarks": CHAMPION_EXTERNAL_BENCHMARKS,
         "stages": stage_rows,
         "checkpoints": items,
     }

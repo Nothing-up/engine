@@ -2,7 +2,7 @@
 
 Version-controlled archive of the scripts that generated, souped, quantized, evaluated, and synced the **Ned Kelly 100M (Operation 7–0)** champion checkpoint.
 
-> **Press Embargo:** Public Hugging Face uploads remain strictly embargoed until **2027-01-06**. These scripts are local/archive tooling only and never push weights to Hugging Face or restart `thorp-coordinator`.
+> **Press Embargo:** Public Hugging Face uploads remain strictly embargoed until **2027-01-12**. These scripts are local/archive tooling only and never push weights to Hugging Face or restart `thorp-coordinator`.
 
 ## Champion Provenance
 

@@ -1033,7 +1033,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_cpc.add_argument("--no-ema", action="store_true", help="Export raw model.safetensors instead of ema.safetensors")
     s_cpc.add_argument("--include-optimizer", action="store_true", help="Also copy optimizer.safetensors into nothingup/")
     s_cpc.add_argument("--push", action="store_true", help="Push branch to Hugging Face (default: local dry-run export)")
-    s_cpc.add_argument("--embargo-until", default="2027-01-06", help="Press embargo cutoff ISO date (default: 2027-01-06)")
+    s_cpc.add_argument("--embargo-until", default="2027-01-12", help="Press embargo cutoff ISO date (default: 2027-01-12)")
     s_cpc.add_argument("--override-embargo", action="store_true", help="Override active press embargo check")
     s_cpc.set_defaults(fn=_cmd_charter)
 
@@ -1045,7 +1045,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_cpcs.add_argument("--repo-id", default="nothing-up/ned-kelly-100m", help="Target Hugging Face model repo ID")
     s_cpcs.add_argument("--out", default=None, help="Output root directory (default: releases/checkpoints)")
     s_cpcs.add_argument("--push", action="store_true", help="Push all branches to Hugging Face (default: local dry-run)")
-    s_cpcs.add_argument("--embargo-until", default="2027-01-06", help="Press embargo cutoff ISO date (default: 2027-01-06)")
+    s_cpcs.add_argument("--embargo-until", default="2027-01-12", help="Press embargo cutoff ISO date (default: 2027-01-12)")
     s_cpcs.add_argument("--override-embargo", action="store_true", help="Override active press embargo check")
     s_cpcs.set_defaults(fn=_cmd_charter)
 

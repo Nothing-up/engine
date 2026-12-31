@@ -25,23 +25,26 @@ RECORD_ID = "mcp-tool-caller"
 FLAGSHIP_KEY = "nothing-up/ned-kelly-100m"
 FLAGSHIP_NAME = "Ned Kelly 100M"
 FLAGSHIP_PARAMS = 103_093_157
-FLAGSHIP_STATUS = "in pre-training"
+FLAGSHIP_STATUS = "shipped (Charter v20 op70-soup)"
 
 CLASS = {
     "name": "Nothing Up",
     "title": "The MCP Tool-Calling Record",
     "tagline": "One record: the smallest model that passes our MCP tool-calling standard."
-    f" {FLAGSHIP_NAME}, our flagship, is being trained to take it.",
+    f" {FLAGSHIP_NAME}, our flagship, is {FLAGSHIP_STATUS} and openly posts its partial results.",
     "about": f"{FLAGSHIP_NAME} has {FLAGSHIP_PARAMS:,} parameters and is built to call MCP tools. She is"
-    f" {FLAGSHIP_STATUS}, so she has no readings yet.",
+    f" {FLAGSHIP_STATUS} (65.1B tokens, US$131.68 direct / US$229.84 all-in RTX 5090), going 9–0 on our"
+    " Queensberry MCP bouts while remaining short of the full 4-check Record Book standard (full-set multi-turn"
+    " reading still outstanding; nobody holds the record yet).",
     "sizes": [
         {
             "size": "100m",
             "ship": "Ned Kelly",
             "status": "sailing",
             "params": FLAGSHIP_PARAMS,
-            "role": f"{FLAGSHIP_NAME}: the flagship, built to call MCP tools. {FLAGSHIP_STATUS.capitalize()}, with no"
-            " readings yet.",
+            "role": f"{FLAGSHIP_NAME}: shipped flagship built for offline MCP tool calling and strict JSON."
+            " Pilot BFCL v4 readings: Live 15.0%, Multi-Turn 0.0%, Irrelevance 85.0%; 20-Tool Schema Needle 80.0%."
+            " Record remains open ('attempt').",
         },
     ],
 }
@@ -54,10 +57,13 @@ RECORDS = [
         "title": "The world's smallest model that passes the MCP tool-calling standard",
         "one_line": "It picks the right tool from a long list, fills in the arguments exactly, keeps going over several"
         " turns, and makes no call when no tool fits.",
-        "holder": f"Open. {FLAGSHIP_NAME} (103.1M parameters) is {FLAGSHIP_STATUS} and has not been read.",
+        "holder": f"Open. {FLAGSHIP_NAME} (103.1M parameters) is {FLAGSHIP_STATUS}; pilot readings clear Irrelevance"
+        " (85.0%) but fall short on Schema Needle (80.0%), Live (15.0%), and Multi-Turn (0.0%).",
         "status": "attempt",
-        "status_note": f"{FLAGSHIP_NAME} is {FLAGSHIP_STATUS}, so none of the four checks has been read on her. The"
-        " smaller models in the field have not been read on all four either, so nobody holds this record.",
+        "status_note": f"{FLAGSHIP_NAME} is {FLAGSHIP_STATUS} and posts 9–0 on Queensberry MCP bouts, but full-set"
+        " two-seed certification has not cleared all four Record Book checks (BFCL v4 pilot: Live 15.0%, Multi-Turn"
+        " 0.0%, Irrelevance 85.0%; Schema Needle 80.0%). Smaller models in the field have not passed all four either,"
+        " so nobody holds this record yet.",
         "why": "Small models that call tools already exist, from 26 million parameters up. Calling one tool is not the"
         " same as working an MCP server, which offers many tools at once and expects exact arguments, several turns and"
         " some restraint. This record is for the smallest model that does all of it.",
@@ -94,7 +100,7 @@ RECORDS = [
              "source": "https://huggingface.co/tiiuae/Falcon-H1-Tiny-Tool-Calling-90M"},
             {"name": "FunctionGemma 270M", "lab": "Google", "lab_key": "google", "params": 270_000_000,
              "note": "Google's small tool caller for phones",
-             "source": "https://huggingface.co/Cactus-Compute/functiongemma-270m-it"},
+             "source": "https://huggingface.co/google/functiongemma-270m-it"},
             {"name": "Granite 4.0 350M", "lab": "IBM", "params": 350_000_000,
              "note": "the smallest model on our board above 70% on single-turn tool calls (18 December 2026)",
              "source": "https://huggingface.co/ibm-granite/granite-4.0-350m"},
