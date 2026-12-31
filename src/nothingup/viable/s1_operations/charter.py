@@ -854,17 +854,52 @@ def _allow_for_cargo(box, mb: float, line_mb_s: float | None, log) -> None:
 from nothingup.viable.s5_policy.charter import BOX_ENV_KEYS  # noqa: E402  (S5 owns what a `box_env` term may set)
 
 
-def _carry_box_env(box, t: dict, log) -> None:
+def _spec_owned_box_env_keys(spec: dict | None) -> set[str]:
+    """Return `BOX_ENV_KEYS` explicitly declared under `spec['execution']` so fleet defaults defer to them."""
+    if not isinstance(spec, dict):
+        return set()
+    ex = spec.get("execution")
+    if hasattr(ex, "to_raw_dict"):
+        ex = ex.to_raw_dict()
+    if not isinstance(ex, dict):
+        return set()
+    owned: set[str] = set()
+    compile_mode = ex.get("compile_mode")
+    if isinstance(compile_mode, str) and compile_mode.strip():
+        owned.add("NOTHINGUP_TORCH_COMPILE_MODE")
+    grad_overlap = ex.get("grad_overlap")
+    if grad_overlap in ("on", "off"):
+        owned.add("NOTHINGUP_GRAD_OVERLAP")
+        if grad_overlap == "off":
+            owned.add("NOTHINGUP_COMPILE_BLOCKS")
+    if ex.get("grad_comm_dtype") in ("bf16", "fp32"):
+        owned.add("NOTHINGUP_GRAD_DTYPE")
+    if ex.get("dist_strategy") in ("ddp", "zero1"):
+        owned.add("NOTHINGUP_DIST_STRATEGY")
+    if ex.get("sync_every") is not None:
+        owned.add("NOTHINGUP_SYNC_EVERY")
+    if ex.get("ema_device") in ("cpu", "gpu"):
+        owned.add("NOTHINGUP_EMA_CPU")
+    return owned
+
+
+def _carry_box_env(box, t: dict, log, spec: dict | None = None) -> None:
     """S5's `box_env` term onto the box's settings, for the keys BOX_ENV_KEYS allows (26 November); others are named
-    and left off. Never raises."""
+    and left off. Keys explicitly declared in `spec['execution']` defer to the spec. Never raises."""
     want = t.get("box_env") or {}
     if not isinstance(want, dict) or not isinstance(getattr(box, "env", None), dict):
         return
-    kept = {k: str(v) for k, v in want.items() if k in BOX_ENV_KEYS}
+    owned = _spec_owned_box_env_keys(spec)
+    kept = {k: str(v) for k, v in want.items() if k in BOX_ENV_KEYS and k not in owned}
+    deferred = sorted(k for k in want if k in BOX_ENV_KEYS and k in owned)
     box.env.update(kept)
     left = sorted(set(want) - BOX_ENV_KEYS)
-    if kept or left:
-        log(f"charter: box settings from the terms: {kept or 'none'}" + (f"; not allowed, left off: {left}" if left else ""))
+    if kept or left or deferred:
+        log(
+            f"charter: box settings from the terms: {kept or 'none'}"
+            + (f"; deferred to spec.execution: {deferred}" if deferred else "")
+            + (f"; not allowed, left off: {left}" if left else "")
+        )
 
 
 def _carry_compile_cache(box, spec: dict, q: dict, log) -> None:
@@ -1156,7 +1191,7 @@ def provision_or_board_box(
         receipt.write_file_fingerprint(st / f"{rid}.yaml")
         box.put(st, [f"{rid}.yaml", f"{rid}.yaml.sha256", f"{rid}.json", f"{rid}.papers.json"], "data/charter")
         _carry_compile_cache(box, spec, q, log)
-        _carry_box_env(box, t, log)
+        _carry_box_env(box, t, log, spec=spec)
         if q.get("offer_type") == "bid" and isinstance(getattr(box, "env", None), dict):
             box.env.setdefault("NOTHINGUP_CHECKPOINT_EVERY_MIN", str(BID_CHECKPOINT_MIN))
 

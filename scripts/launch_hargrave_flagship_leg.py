@@ -199,6 +199,10 @@ def validate_leg_spec(
         "gpu": spec.get("gpu"),
         "dist_strategy": ex.get("dist_strategy"),
         "grad_comm_dtype": ex.get("grad_comm_dtype"),
+        "grad_overlap": ex.get("grad_overlap"),
+        "selective_ckpt": ex.get("selective_ckpt"),
+        "compile_mode": ex.get("compile_mode"),
+        "micro_batch": optim.get("micro_batch"),
         "inherit_optimizer": expected_inherit,
         "warmup_steps": int(optim.get("warmup_steps", 0)),
         "delta_keys": sorted(delta.keys()),
@@ -453,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--cards", type=int, default=2)
     ap.add_argument("--gpu", default="RTX 5090")
-    ap.add_argument("--max-usd-per-hr", type=float, default=0.75, help="Per-GPU USD/hr cap (stage stores round(rate * cards, 2)).")
+    ap.add_argument("--max-usd-per-hr", type=float, default=0.55, help="Per-GPU USD/hr cap (stage stores round(rate * cards, 2)).")
     ap.add_argument("--spend-cap-usd", type=float, default=25.0)
     ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (omit to keep inherit_optimizer=True).")
     ap.add_argument("--micro-batch", type=int, default=None)

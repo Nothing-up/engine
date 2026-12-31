@@ -494,6 +494,7 @@ class ExecutionProfile:
     fused_projections: bool = False
     grad_buffer: Literal["auto", "flat", "dict"] = "auto"
     selective_ckpt: Literal["off", "ffn_only", "cheap_ops", "full"] = "off"
+    grad_overlap: Literal["auto", "on", "off"] = "auto"
     fp8_backend: Literal["auto", "torchao", "transformer_engine"] = "auto"
 
     def to_machine_artifact(self) -> dict[str, Any]:
@@ -512,6 +513,7 @@ class ExecutionProfile:
             "fused_projections": self.fused_projections,
             "grad_buffer": self.grad_buffer,
             "selective_ckpt": self.selective_ckpt,
+            "grad_overlap": self.grad_overlap,
             "fp8_backend": self.fp8_backend,
             "kernels": dict(self.selected_kernels),
         }
@@ -700,6 +702,16 @@ def resolve_execution_profile(
         or (ex["selective_ckpt"] if ex.get("selective_ckpt") in _ckpt_modes else "off")
     )
 
+    env_goverlap = _env_bool("NOTHINGUP_GRAD_OVERLAP")
+    if env_goverlap is True:
+        grad_overlap: Literal["auto", "on", "off"] = "on"
+    elif env_goverlap is False:
+        grad_overlap = "off"
+    elif ex.get("grad_overlap") in ("auto", "on", "off"):
+        grad_overlap = ex["grad_overlap"]  # type: ignore[assignment]
+    else:
+        grad_overlap = "auto"
+
     _fp8_backends = ("auto", "torchao", "transformer_engine")
     fp8_backend: Literal["auto", "torchao", "transformer_engine"] = (
         _env_choice("NOTHINGUP_FP8_BACKEND", _fp8_backends)  # type: ignore[assignment]
@@ -726,6 +738,7 @@ def resolve_execution_profile(
         fused_projections=fused_projections,
         grad_buffer=grad_buffer,
         selective_ckpt=selective_ckpt,
+        grad_overlap=grad_overlap,
         fp8_backend=fp8_backend,
     )
 

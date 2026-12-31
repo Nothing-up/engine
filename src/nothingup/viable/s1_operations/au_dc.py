@@ -758,7 +758,7 @@ def sail_voyage(
             (st / f"{rid}.json").write_text(json.dumps(spec, sort_keys=False, ensure_ascii=False, indent=2) + "\n")
             (st / f"{rid}.papers.json").write_text(json.dumps(store.papers_for_box(), ensure_ascii=False, indent=1))
             box.put(st, [f"{rid}.yaml", f"{rid}.json", f"{rid}.papers.json"], "data/charter")
-            ch._carry_box_env(box, t, log)
+            ch._carry_box_env(box, t, log, spec=spec)
             box.sync_env()
             aboard = ch.data_cargo(spec, prep, rid, rec)
             box.put_tar(paths.data_dir(), aboard, "data", codec="zstd")

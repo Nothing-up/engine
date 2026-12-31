@@ -272,6 +272,12 @@ class ExecutionSpec(SpecModel):
         hashed=False,
         description="Activation checkpointing mode ('off', 'ffn_only' FFN-only recompute, 'cheap_ops' selective recompute, or 'full').",
     )
+    grad_overlap: Literal["auto", "on", "off"] = spec_field(
+        "auto",
+        backends=("torch",),
+        hashed=False,
+        description="Overlap bucketed gradient all-reduce with backward ('auto', 'on', or 'off').",
+    )
     fp8_backend: Literal["auto", "torchao", "transformer_engine"] = spec_field(
         "auto",
         backends=("torch",),

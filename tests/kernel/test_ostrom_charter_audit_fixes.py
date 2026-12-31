@@ -416,7 +416,8 @@ def test_ws_d_pass_trial_borderline_rescue_and_continue_leg_squeeze() -> None:
     prof = execution.resolve_execution_profile({"execution": {"selective_ckpt": "ffn_only"}})
     assert prof.selective_ckpt == "ffn_only"
 
-    # Continue-leg squeezes EMA & ckpt frequency & uses ffn_only; Phase B legacy unchanged
+    # Continue-leg squeezes EMA & ckpt frequency; mHC legs retain cheap_ops + grad_overlap=off + ema_device=cpu,
+    # non-mHC legs use ffn_only; Phase B legacy unchanged.
     pb = _load_script("make_hargrave_phaseb_bicameral")
     leg1 = pb.build_continue_leg_spec(
         finalist="phaseb-synthesis",
@@ -427,7 +428,22 @@ def test_ws_d_pass_trial_borderline_rescue_and_continue_leg_squeeze() -> None:
     )
     assert "ema" not in leg1["optim"]
     assert leg1["checkpoint"]["every_minutes"] == 45
-    assert leg1["execution"]["selective_ckpt"] == "ffn_only"
+    assert leg1["execution"]["selective_ckpt"] == "cheap_ops"
+    assert leg1["execution"]["grad_overlap"] == "off"
+    assert leg1["execution"]["ema_device"] == "cpu"
+    assert leg1["optim"]["micro_batch"] == 16384
+
+    leg_poiesis = pb.build_continue_leg_spec(
+        finalist="phaseb-poiesis",
+        leg=1,
+        regime="1a",
+        parent_run="333m@hargrave-phaseb-poiesis-s42",
+        parent_step=4864,
+    )
+    assert leg_poiesis["execution"]["selective_ckpt"] == "ffn_only"
+    assert leg_poiesis["execution"]["grad_overlap"] == "off"
+    assert leg_poiesis["execution"]["ema_device"] == "cpu"
+    assert leg_poiesis["optim"]["micro_batch"] == 16384
 
     pb_specs = pb.build_phaseb_specs()
     assert "ema" in pb_specs["phaseb-synthesis"]["optim"]

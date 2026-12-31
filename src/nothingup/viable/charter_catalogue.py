@@ -232,6 +232,7 @@ PARAMS: list[dict] = [
     _p("execution.fused_projections", "optimiser", "fused projections", "bool", "Fuse parallel SwiGLU/GQA/DeltaNet input projections into single GEMMs with zero state_dict change.", [False, True]),
     _p("execution.grad_buffer", "optimiser", "gradient buffer", "enum", "Single contiguous FP32 gradient accumulation buffer (flat) vs per-parameter dict.", ["auto", "flat", "dict"]),
     _p("execution.selective_ckpt", "optimiser", "selective checkpointing", "enum", "Activation checkpointing granularity (off, ffn_only FFN-only recompute, cheap_ops saving GEMM/attn/Triton outputs, or full).", ["off", "ffn_only", "cheap_ops", "full"]),
+    _p("execution.grad_overlap", "optimiser", "gradient overlap", "enum", "Overlap bucketed gradient all-reduce with backward on multi-GPU runs (auto, on, or off).", ["auto", "on", "off"]),
     _p("execution.fp8_backend", "optimiser", "FP8 / NVFP4 backend", "enum", "Low-precision linear GEMM backend on Hopper/Blackwell CUDA GPUs.", ["auto", "torchao", "transformer_engine"]),
     _p("optim.mtp_token_frac", "optimiser", "MTP token fraction", "float", "Fraction of sequence tokens scored by the auxiliary MTP head during training.", {"min": 0.01, "max": 1.0}),
     # ---- the schedule

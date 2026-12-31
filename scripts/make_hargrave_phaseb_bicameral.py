@@ -141,6 +141,8 @@ def phaseb_execution_block(
     tensor_core_align: int = 128,
     selective_ckpt: str = "cheap_ops",
     dist_strategy: str | None = None,
+    grad_overlap: str | None = None,
+    ema_device: str | None = None,
 ) -> dict[str, Any]:
     """Full 00257ff optimized CUDA execution profile."""
     blk = _bakeoff._execution_block(tensor_core_align=tensor_core_align)
@@ -159,6 +161,10 @@ def phaseb_execution_block(
     if dist_strategy is not None:
         blk["dist_strategy"] = str(dist_strategy)
         blk["grad_comm_dtype"] = "bf16"
+    if grad_overlap is not None:
+        blk["grad_overlap"] = str(grad_overlap)
+    if ema_device is not None:
+        blk["ema_device"] = str(ema_device)
     return blk
 
 
@@ -430,6 +436,8 @@ def build_continue_leg_spec(
     inherit_optimizer: bool | None = None,
     cards: int = 2,
     gpu: str | None = "RTX 5090",
+    selective_ckpt: str | None = None,
+    grad_overlap: str | None = None,
 ) -> dict[str, Any]:
     """Zero-waste modular 2.5B/5.0B WSD plateau leg (lossless optimizer inheritance + warmup guard).
 
@@ -467,12 +475,26 @@ def build_continue_leg_spec(
     eval_every = max(1, (tokens // batch_tokens) // 2)
     eff_cards = max(1, int(cards))
     model_cfg = build_option_a_model_cfg(fk, context=ctx)
-    # Default 16K micro-batch at ctx<=2048 (c285efe), except 8192 for multi-card 4-stream mHC
-    # (empirically OOMs by ~20 MB on 32 GB RTX 5090 with compile + 53 grad-overlap buckets).
+    eff_selective_ckpt = (
+        str(selective_ckpt)
+        if selective_ckpt is not None
+        else ("cheap_ops" if "mhc" in model_cfg else "ffn_only")
+    )
+    eff_grad_overlap = (
+        str(grad_overlap)
+        if grad_overlap is not None
+        else ("off" if eff_cards > 1 else None)
+    )
+    # Restore 16K micro-batch at ctx<=2048 when selective_ckpt saves cheap_ops/full activations;
+    # keep 8192 OOM guard ONLY for multi-card 4-stream mHC when selective_ckpt is off/ffn_only.
     if micro_batch is not None:
         eff_mb = int(micro_batch)
     elif ctx <= 2048:
-        eff_mb = 8192 if (eff_cards > 1 and "mhc" in model_cfg) else 16384
+        eff_mb = (
+            8192
+            if (eff_cards > 1 and "mhc" in model_cfg and eff_selective_ckpt in ("off", "ffn_only"))
+            else 16384
+        )
     else:
         eff_mb = None
     # Force explicit DDP (bf16 grad all-reduce) on multi-card 384M runs so ZeRO-1 auto-selection
@@ -540,8 +562,10 @@ def build_continue_leg_spec(
         "checkpoint": _checkpoint_block(eval_every, cloud_keep_last=3, every_minutes=45),
         "execution": phaseb_execution_block(
             tensor_core_align=128,
-            selective_ckpt="ffn_only",
+            selective_ckpt=eff_selective_ckpt,
             dist_strategy=eff_dist,
+            grad_overlap=eff_grad_overlap,
+            ema_device="cpu",
         ),
     }
     return spec
@@ -1264,13 +1288,15 @@ def build_flagship_plan() -> dict[str, Any]:
                 "purpose": "Crown single mHC Flagship hull (Logos vs Synthesis) with zero-waste step-4864 plateau.",
             },
             {
-                "stage": "1 — Modular 5.0B Pretraining Review Legs (1A 2K strided MTP -> 12.5B sunset -> 1B 4K mtp=0.0)",
+                "stage": "1 — Modular Pretraining Review Legs (2.5B early <=12.5B -> 5.0B cruise; 1A 2K strided MTP -> 12.5B sunset -> 1B 4K mtp=0.0)",
+                "early_ramp_tokens_per_leg_B": 2.5,
+                "early_ramp_cutoff_B": 12.5,
                 "tokens_per_leg_B": 5.0,
-                "horizon_B": "Adaptive 75B-85B (review-gated every 5B on local MPS)",
+                "horizon_B": "Adaptive 75B-85B (review-gated every 2.5B <=12.5B, then every 5.0B on local MPS)",
                 "arms": ["winning-single-hull"],
                 "est_cost_usd": 230.0,
                 "est_cost_range_usd": [225.0, 240.0],
-                "purpose": "Evaluate 4 axes every 5B locally ($0), adjust next-leg mix via --mix-override, scale cleanly to 75B-85B on 2x RTX 5090 DDP while stopping early if val_bpb saturates.",
+                "purpose": "Evaluate 4 axes every 2.5B during steep early ramp (<=12.5B) and every 5.0B in cruise locally ($0), adjust next-leg mix via --mix-override, scale cleanly to 75B-85B on 2x RTX 5090 DDP while stopping early if val_bpb saturates.",
             },
             {
                 "stage": "2 — 12.0B 8K NoPE + OLMo-3-1025-7B Base Online Top-64 JSD KD Cooldown",

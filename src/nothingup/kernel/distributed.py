@@ -284,8 +284,19 @@ BUCKET_MB = 25.0
 
 
 def overlap_wanted() -> bool:
-    """NOTHINGUP_GRAD_OVERLAP=1: the cards' gradients are sent while the backward pass is still running (GradOverlap)."""
-    return os.environ.get(OVERLAP_ENV, "0") == "1"
+    """NOTHINGUP_GRAD_OVERLAP=1 (or active `execution.grad_overlap == "on"`): send gradients while backward runs (GradOverlap)."""
+    raw = os.environ.get(OVERLAP_ENV)
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    from nothingup.kernel import execution
+
+    prof = execution.get_active_profile()
+    if prof is not None:
+        if prof.grad_overlap == "on":
+            return True
+        if prof.grad_overlap == "off":
+            return False
+    return False
 
 
 def zero1_overlap_wanted() -> bool:

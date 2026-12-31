@@ -145,6 +145,23 @@ def _sq(t: torch.Tensor) -> float:
     return float((t * t).sum())
 
 
+def _resolve_grad_overlap_on(
+    *,
+    is_distributed: bool,
+    use_zero1: bool,
+    grad_overlap: str,
+    env_overlap_wanted: bool,
+) -> bool:
+    """Resolve whether bucketed DDP GradOverlap should be enabled."""
+    if not is_distributed or use_zero1:
+        return False
+    if grad_overlap == "on":
+        return True
+    if grad_overlap == "off":
+        return False
+    return bool(env_overlap_wanted)
+
+
 def unpack_batch(vctx: VoyageContext, loader_item: Any) -> UnpackedBatch:
     """Unpack a loader item into `(batch, x, y, doc_meta, valid_count)` with optional dynamic masking and sharding."""
     sp = vctx.spec
@@ -1579,6 +1596,12 @@ def _train_body(
     wire_bf16 = dist_ctx.is_distributed and (
         distributed.grad_comm_dtype() != torch.float32 or exec_profile.grad_comm_dtype == "bf16"
     )
+    grad_overlap_on = _resolve_grad_overlap_on(
+        is_distributed=dist_ctx.is_distributed,
+        use_zero1=use_zero1,
+        grad_overlap=exec_profile.grad_overlap,
+        env_overlap_wanted=distributed.overlap_wanted(),
+    )
     muon_shared = muon is not None and distributed.muon_shard_wanted(dist_ctx) and not use_zero1
     if dist_ctx.is_distributed:
         log(f"{dist_ctx.world_size} cards, {rows_here} windows each a step; gradients averaged in float32"
@@ -1589,7 +1612,7 @@ def _train_body(
         rec.artifact(rid, start, "machine", "", "", json.dumps({
             "cards": dist_ctx.world_size, "micro_batch": o_pass.get("micro_batch"), "spec_micro_batch": o.get("micro_batch"),
             **exec_profile.to_machine_artifact(),
-            **({"grad_overlap": True} if dist_ctx.is_distributed and distributed.overlap_wanted() and not use_zero1 else {}),
+            **({"grad_overlap_active": True} if grad_overlap_on else {}),
             **({"grad_dtype": "bf16"} if wire_bf16 else {}), **({"muon_shard": True} if muon_shared else {})}))  # fmt: skip
 
     cw = o.get("copy_weight")
@@ -1878,10 +1901,9 @@ def _train_body(
         if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
             torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 64)
         compile_cache.load(log)  # the last box's compiled graphs for this class and shape (NOTHINGUP_COMPILE_CACHE, 26 November)
-    # NOTHINGUP_GRAD_OVERLAP=1 on several cards (26 November): the compiled forward is split into one graph a block, so
-    # GradOverlap can send a block's gradients while the block below is still in backward. Set before the first trace.
-    grad_overlap_on = dist_ctx.is_distributed and distributed.overlap_wanted() and not use_zero1
-    # NOTHINGUP_COMPILE_BLOCKS=0 (27 November) keeps the one whole graph: fusion across blocks, no overlap inside backward.
+    # NOTHINGUP_GRAD_OVERLAP=1 (or execution.grad_overlap="on") on several cards: split the compiled forward into one
+    # graph a block so GradOverlap can send a block's gradients while the block below is still in backward.
+    # NOTHINGUP_COMPILE_BLOCKS=0 keeps the one whole graph: fusion across blocks, no overlap inside backward.
     cut_blocks = grad_overlap_on and want_compile and distributed.compile_blocks_wanted()
     if cut_blocks:
         cast(Any, raw_model).break_between_blocks = True

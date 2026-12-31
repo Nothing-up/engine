@@ -54,7 +54,7 @@
    - **Tier 1 (`<= 96` tok, `adaptive`):** Multi-hop Forensic Watchdog (`ostrom_audit_v1`), Multi-turn MCP (`BFCL`/`LiveMCPBench`), and `multi_if` — preserves **`< 250 ms`** daemon responsiveness.
    - **Tier 2 (`<= 384–512` tok, `concise`):** `math_boxed`, `micro_swe_patch`, `python_exec`, `js_exec_unit`, `cruxeval_trace`, `logic`, `bbh` (retaining `think_loop_penalty=0.35` so reasoning stays tight and never loops).
 2. **Adaptive Budget Allocation (`~$412–$427 < US$500`, `$73–$88` Buffer):**
-   - Extends adaptive Stage 1 horizon from `50B` → **`75B–85B`** (`2× RTX 5090` DDP, review-gated every 5B via local MPS gate, **`~$225–$240`**).
+   - Extends adaptive Stage 1 horizon from `50B` → **`75B–85B`** (`2× RTX 5090` DDP, hybrid review cadence: **`2.5B` legs during steep early ramp `<= 12.5B`**, then **`5.0B` cruise legs `12.5B–85B`** via local MPS gate, **`~$225–$240`**).
    - Expands **Stage 2 `8K` `Olmo-3-1025-7B` Base Online Top-64 JSD KD** from `8.0B` → **`12.0B`** (**`$82`**), delivering `+50%` full-context dark-knowledge absorption over code, diffs, security corpora, and reasoning before Stage 3.
    - Stage 0 remains `$31`; Stage 3A/B/C/D totals **`$74`**. All-in estimate: **`$417` (`~$412–$427`, `$83` headroom under `US$500`)**.
 3. **Stage 3A `0.65B` Rebalanced Selective KD + Real-Library Megashard Builder:**
@@ -158,7 +158,7 @@ Preceded optionally by **Tier-1 `<= 96`-token `<think>...</think>`** *only* on m
 - Zero disruption to active Phase B runs. Protected `step-4864` (`2.55B`) plateau and cooled `3.00B` (`step-5722`) gate.
 
 ### Stage 1A (`2K`) & Stage 1B (`4K`) — Adaptive `75B–85B` Pretraining — `~$225–$240` (`$230` midpoint)
-- `2× RTX 5090` DDP (`bf16` grad all-reduce, `inherit_optimizer=True`), review-gated every `5B` locally on MPS (`$0`) so training stops early if `val_bpb` saturates.
+- `2× RTX 5090` DDP (`bf16` grad all-reduce, `inherit_optimizer=True`, `selective_ckpt="cheap_ops"`, `grad_overlap="off"`), review-gated locally on MPS (`$0`) on the hybrid cadence (**`2.5B` early ramp `<= 12.5B`**, then **`5.0B` cruise `12.5B–85B`**) so training adjusts mix early and stops if `val_bpb` saturates.
 - Stage 1A completely unchanged (Leg 1 & `data/hargrave_flagship_cursor.json` remain valid).
 - Stage 1B (`4K`, `mtp_weight=0.0`): `knowledge_science: 0.24`, `code_engineering: 0.20`, `math_reasoning: 0.18`, `web_english: 0.12` (retains `0.5%` `australian-web-5b`), `enlightenment_prose: 0.10`, `tool_agent_seeds: 0.10`, `character_ethics: 0.06`, with `cyber-arxiv-cc-by`, `cyber-papers-cc-by`, `for-mcp-discussions`, `tool-mcp-extensions`, and LIVE commercial-clean security corpora (`sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules` — **`331.22 MB` / `330,347` items**).
 - Compact-source pacing: `sci-nist-pubs: 0.003`, `tool-mcp-spec: 0.003`, `tool-mcp-docs: 0.003` in Stage 1B; elevated in Stage 2 `8K` cooldown.

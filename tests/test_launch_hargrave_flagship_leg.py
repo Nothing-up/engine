@@ -69,6 +69,9 @@ def test_build_leg_delta_keys_all_in_charter_catalogue() -> None:
         gpu="RTX 5090",
     )
     delta = mod.build_leg_delta(leg_spec, _PARENT_RUN_ID, 4864)
+    assert delta["execution.grad_overlap"] == "off"
+    assert delta["execution.selective_ckpt"] == "cheap_ops"
+    assert delta["execution.ema_device"] == "cpu"
     catalogue_keys = {p["key"] for p in charter_catalogue.PARAMS}
     missing = sorted(set(delta.keys()) - catalogue_keys)
     assert missing == [], f"delta keys missing from charter_catalogue.PARAMS: {missing}"
@@ -93,8 +96,13 @@ def test_launch_hargrave_flagship_leg_dry_run_skip_gate() -> None:
     data = json.loads(proc.stdout)
     assert data["ok"] is True
     assert data["cards"] == 2
+    assert data["max_usd_per_hr"] == 1.1
     assert data["dist_strategy"] == "ddp"
     assert data["grad_comm_dtype"] == "bf16"
+    assert data["grad_overlap"] == "off"
+    assert data["selective_ckpt"] == "cheap_ops"
+    assert data["compile_mode"] == "max-autotune-no-cudagraphs"
+    assert data["micro_batch"] == 16384
     assert data["inherit_optimizer"] is True
     assert data["warmup_steps"] == 0
     assert data["version"] == 5
@@ -111,21 +119,51 @@ def test_continue_leg_default_micro_batch_mhc_ddp() -> None:
         "regime": "1a",
         "context": 2048,
     }
-    # Multi-card 4-stream mHC defaults to 8192 to avoid 32 GB RTX 5090 DDP compile OOM
+    # Multi-card 4-stream mHC restores cheap_ops + grad_overlap=off + ema_device=cpu + 16384 micro_batch
     ddp_syn = mod.pb.build_continue_leg_spec(finalist="phaseb-synthesis", cards=2, **common)
-    assert ddp_syn["optim"]["micro_batch"] == 8192
+    assert ddp_syn["optim"]["micro_batch"] == 16384
+    assert ddp_syn["execution"]["selective_ckpt"] == "cheap_ops"
+    assert ddp_syn["execution"]["grad_overlap"] == "off"
+    assert ddp_syn["execution"]["ema_device"] == "cpu"
     ddp_logos = mod.pb.build_continue_leg_spec(finalist="phaseb-logos", cards=2, **common)
-    assert ddp_logos["optim"]["micro_batch"] == 8192
+    assert ddp_logos["optim"]["micro_batch"] == 16384
+    assert ddp_logos["execution"]["selective_ckpt"] == "cheap_ops"
+    assert ddp_logos["execution"]["grad_overlap"] == "off"
+    assert ddp_logos["execution"]["ema_device"] == "cpu"
+
+    # Explicit ffn_only/off on multi-card mHC keeps the 8192 OOM safety guard
+    ddp_syn_ffn = mod.pb.build_continue_leg_spec(
+        finalist="phaseb-synthesis", cards=2, selective_ckpt="ffn_only", **common
+    )
+    assert ddp_syn_ffn["execution"]["selective_ckpt"] == "ffn_only"
+    assert ddp_syn_ffn["optim"]["micro_batch"] == 8192
+    ddp_syn_off = mod.pb.build_continue_leg_spec(
+        finalist="phaseb-synthesis", cards=2, selective_ckpt="off", **common
+    )
+    assert ddp_syn_off["optim"]["micro_batch"] == 8192
 
     # Single-card mHC and multi-card non-mHC retain 16384 default at ctx<=2048
     single_syn = mod.pb.build_continue_leg_spec(finalist="phaseb-synthesis", cards=1, **common)
     assert single_syn["optim"]["micro_batch"] == 16384
+    assert single_syn["execution"]["selective_ckpt"] == "cheap_ops"
+    assert "grad_overlap" not in single_syn["execution"]
+    assert single_syn["execution"]["ema_device"] == "cpu"
     ddp_poiesis = mod.pb.build_continue_leg_spec(finalist="phaseb-poiesis", cards=2, **common)
     assert ddp_poiesis["optim"]["micro_batch"] == 16384
+    assert ddp_poiesis["execution"]["selective_ckpt"] == "ffn_only"
+    assert ddp_poiesis["execution"]["grad_overlap"] == "off"
+    assert ddp_poiesis["execution"]["ema_device"] == "cpu"
 
-    # Explicit override and ctx=4096 behavior are preserved
-    explicit = mod.pb.build_continue_leg_spec(finalist="phaseb-synthesis", cards=2, micro_batch=16384, **common)
-    assert explicit["optim"]["micro_batch"] == 16384
+    # Explicit overrides and ctx=4096 behavior are preserved
+    explicit = mod.pb.build_continue_leg_spec(
+        finalist="phaseb-synthesis",
+        cards=2,
+        micro_batch=8192,
+        grad_overlap="on",
+        **common,
+    )
+    assert explicit["optim"]["micro_batch"] == 8192
+    assert explicit["execution"]["grad_overlap"] == "on"
     ctx4k = mod.pb.build_continue_leg_spec(
         finalist="phaseb-synthesis",
         leg=2,
@@ -137,6 +175,136 @@ def test_continue_leg_default_micro_batch_mhc_ddp() -> None:
         cards=2,
     )
     assert "micro_batch" not in ctx4k["optim"]
+
+
+def test_grad_overlap_spec_profile_and_env_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nothingup.kernel.spec import ExecutionSpec
+
+    monkeypatch.delenv("NOTHINGUP_GRAD_OVERLAP", raising=False)
+    # Schema default is "auto" and valid values are "auto", "on", "off"
+    assert ExecutionSpec().grad_overlap == "auto"
+    assert ExecutionSpec(grad_overlap="on").grad_overlap == "on"
+    assert ExecutionSpec(grad_overlap="off").grad_overlap == "off"
+
+    # resolve_execution_profile + to_machine_artifact
+    prof_auto = execution.resolve_execution_profile({"execution": {}})
+    assert prof_auto.grad_overlap == "auto"
+    assert prof_auto.to_machine_artifact()["grad_overlap"] == "auto"
+
+    prof_off = execution.resolve_execution_profile({"execution": {"grad_overlap": "off"}})
+    assert prof_off.grad_overlap == "off"
+    assert prof_off.to_machine_artifact()["grad_overlap"] == "off"
+
+    prof_on = execution.resolve_execution_profile({"execution": {"grad_overlap": "on"}})
+    assert prof_on.grad_overlap == "on"
+    assert prof_on.to_machine_artifact()["grad_overlap"] == "on"
+
+    # Env override wins over spec
+    monkeypatch.setenv("NOTHINGUP_GRAD_OVERLAP", "1")
+    assert execution.resolve_execution_profile({"execution": {"grad_overlap": "off"}}).grad_overlap == "on"
+    monkeypatch.setenv("NOTHINGUP_GRAD_OVERLAP", "0")
+    assert execution.resolve_execution_profile({"execution": {"grad_overlap": "on"}}).grad_overlap == "off"
+
+
+def test_distributed_overlap_wanted_and_resolve_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("torch")
+    from nothingup.kernel import distributed, train_torch
+
+    monkeypatch.delenv("NOTHINGUP_GRAD_OVERLAP", raising=False)
+    with execution.activate_profile(execution.resolve_execution_profile({"execution": {"grad_overlap": "on"}})):
+        assert distributed.overlap_wanted() is True
+    with execution.activate_profile(execution.resolve_execution_profile({"execution": {"grad_overlap": "off"}})):
+        assert distributed.overlap_wanted() is False
+    with execution.activate_profile(execution.resolve_execution_profile({"execution": {"grad_overlap": "auto"}})):
+        assert distributed.overlap_wanted() is False
+
+    # Env var wins when set and non-empty
+    monkeypatch.setenv("NOTHINGUP_GRAD_OVERLAP", "1")
+    prof_off = execution.ExecutionProfile(
+        kernels_policy="auto",
+        dist_strategy="ddp",
+        grad_comm_dtype="bf16",
+        sync_every=16,
+        ema_device="cpu",
+        defer_generative_evals=True,
+        tensor_core_align=128,
+        grad_overlap="off",
+    )
+    with execution.activate_profile(prof_off):
+        assert distributed.overlap_wanted() is True
+
+    monkeypatch.setenv("NOTHINGUP_GRAD_OVERLAP", "0")
+    prof_on = execution.ExecutionProfile(
+        kernels_policy="auto",
+        dist_strategy="ddp",
+        grad_comm_dtype="bf16",
+        sync_every=16,
+        ema_device="cpu",
+        defer_generative_evals=True,
+        tensor_core_align=128,
+        grad_overlap="on",
+    )
+    with execution.activate_profile(prof_on):
+        assert distributed.overlap_wanted() is False
+
+    # Pure helper truth table
+    assert train_torch._resolve_grad_overlap_on(is_distributed=False, use_zero1=False, grad_overlap="on", env_overlap_wanted=True) is False
+    assert train_torch._resolve_grad_overlap_on(is_distributed=True, use_zero1=True, grad_overlap="on", env_overlap_wanted=True) is False
+    assert train_torch._resolve_grad_overlap_on(is_distributed=True, use_zero1=False, grad_overlap="off", env_overlap_wanted=True) is False
+    assert train_torch._resolve_grad_overlap_on(is_distributed=True, use_zero1=False, grad_overlap="on", env_overlap_wanted=False) is True
+    assert train_torch._resolve_grad_overlap_on(is_distributed=True, use_zero1=False, grad_overlap="auto", env_overlap_wanted=True) is True
+    assert train_torch._resolve_grad_overlap_on(is_distributed=True, use_zero1=False, grad_overlap="auto", env_overlap_wanted=False) is False
+
+
+def test_carry_box_env_defers_to_spec_execution() -> None:
+    from types import SimpleNamespace
+
+    from nothingup.viable.s1_operations import charter
+
+    full_terms = {
+        "box_env": {
+            "NOTHINGUP_TORCH_COMPILE_MODE": "default",
+            "NOTHINGUP_GRAD_OVERLAP": "1",
+            "NOTHINGUP_COMPILE_BLOCKS": "1",
+            "NOTHINGUP_GRAD_DTYPE": "fp32",
+            "NOTHINGUP_DIST_STRATEGY": "zero1",
+            "NOTHINGUP_SYNC_EVERY": "1",
+            "NOTHINGUP_EMA_CPU": "0",
+            "NOTHINGUP_LIGER": "1",
+            "NOTHINGUP_CHECKPOINT_EVERY_MIN": "12",
+            "NOT_ALLOWED": "1",
+        }
+    }
+    spec = {
+        "execution": {
+            "compile_mode": "max-autotune-no-cudagraphs",
+            "grad_overlap": "off",
+            "grad_comm_dtype": "bf16",
+            "dist_strategy": "ddp",
+            "sync_every": 16,
+            "ema_device": "cpu",
+        }
+    }
+    box = SimpleNamespace(env={})
+    logs: list[str] = []
+    charter._carry_box_env(box, full_terms, logs.append, spec=spec)
+    assert box.env == {"NOTHINGUP_LIGER": "1", "NOTHINGUP_CHECKPOINT_EVERY_MIN": "12"}
+    assert any("deferred to spec.execution" in m for m in logs)
+    assert any("not allowed, left off" in m for m in logs)
+
+    # grad_overlap="on" defers NOTHINGUP_GRAD_OVERLAP but NOT NOTHINGUP_COMPILE_BLOCKS
+    box_on = SimpleNamespace(env={})
+    charter._carry_box_env(box_on, full_terms, [].append, spec={"execution": {"grad_overlap": "on"}})
+    assert "NOTHINGUP_GRAD_OVERLAP" not in box_on.env
+    assert box_on.env["NOTHINGUP_COMPILE_BLOCKS"] == "1"
+
+    # 3-arg backwards compatibility (spec=None) keeps all allowed box_env keys
+    box_legacy = SimpleNamespace(env={})
+    charter._carry_box_env(box_legacy, full_terms, [].append)
+    assert box_legacy.env["NOTHINGUP_TORCH_COMPILE_MODE"] == "default"
+    assert box_legacy.env["NOTHINGUP_GRAD_OVERLAP"] == "1"
+    assert box_legacy.env["NOTHINGUP_COMPILE_BLOCKS"] == "1"
+    assert "NOT_ALLOWED" not in box_legacy.env
 
 
 def test_forward_backward_disables_oom_backoff_in_ddp(monkeypatch: pytest.MonkeyPatch) -> None:

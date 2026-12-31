@@ -279,7 +279,10 @@ def test_continue_leg_cooldown_probe_and_flagship_cooldown_specs() -> None:
     RunSpec.from_dict(leg1).check_backend("torch")
     refuse_unsupported(leg1)
     assert leg1["optim"]["warmup_steps"] == 0
-    assert leg1["optim"]["micro_batch"] == 8192
+    assert leg1["optim"]["micro_batch"] == 16384
+    assert leg1["execution"]["selective_ckpt"] == "cheap_ops"
+    assert leg1["execution"]["grad_overlap"] == "off"
+    assert leg1["execution"]["ema_device"] == "cpu"
     assert leg1["phases"][0]["lr_scale"] == 1.0
     assert leg1["phases"][0]["until_tokens"] == 5_000_000_000
     assert leg1["model"]["context"] == 2048
@@ -673,7 +676,10 @@ def test_continue_leg_lr_mult_and_micro_batch_overrides() -> None:
     assert sp_default["optim"]["lr"] == round(_pb.BASE_ADAMW_LR * 1.2, 7)
     assert sp_default["optim"]["muon"]["lr"] == round(_pb.BASE_MUON_LR * 1.2, 7)
     assert sp_default["optim"]["warmup_steps"] == 0
-    assert sp_default["optim"]["micro_batch"] == 8192
+    assert sp_default["optim"]["micro_batch"] == 16384
+    assert sp_default["execution"]["selective_ckpt"] == "cheap_ops"
+    assert sp_default["execution"]["grad_overlap"] == "off"
+    assert sp_default["execution"]["ema_device"] == "cpu"
 
     sp_tapered = _pb.build_continue_leg_spec(
         finalist="phaseb-logos",
