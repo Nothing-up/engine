@@ -8,7 +8,7 @@
     "version": 1,
     "arm": "unnamed-1b-x-v1",
     "seed": 42,
-    "kind": "flagship_blueprint",
+    "kind": "base",
     "note": "Full Synthesis-1B-X blueprint: 24L x 1792w (14H / 2KV / hd=128), KDA + Rank-4 DeltaProduct + DiffAttn/FoX Lookouts, mHC(4) + Per-Stream AttnRes(block=4, express_lane=0), Engram(L2,10,18, 131072x128), MoE(16E top-2 + 1 shared, ReLU2, eh=1536, sigmoid, bias), MTP=4, cooldown deadzone 0.02."
   },
   "tokeniser": {

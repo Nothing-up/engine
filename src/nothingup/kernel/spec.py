@@ -515,7 +515,34 @@ class ModelSpec(SpecModel):
         description="Multi-scale FoX forgetting-gate logit bias: true or {min_half_life?, max_half_life?}",
     )
     attn_res: dict[str, Any] | None = spec_field(
-        None, backends=("torch",), description="block attention residuals: {block: layers in a block}"
+        None,
+        backends=("torch",),
+        description="block attention residuals: {block: layers in a block, per_stream?, express_lane?}",
+    )
+    engram: dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="DeepSeek Engram O(1) hashed N-gram memory: {layers, table_size, ngram_orders?, num_heads?, embed_dim?, conv_kernel?}",
+    )
+    mor: dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="Mixture-of-Recursions looped core: {prelude, core, coda, max_loops, router?, capacity?, ponder_weight?, input_inject?}",
+    )
+    deltaproduct: dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="Rank-n_h Gated DeltaProduct settings: {heads?, head_dim?, n_householder?, d_conv?, allow_neg_eigval?}",
+    )
+    titans: dict[str, Any] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="Titans neural fast-weight memory settings: {heads?, head_dim?, mem_hidden?, d_conv?, chunk_size?}",
+    )
+    diff_attn: StrictBool | None = spec_field(
+        None,
+        backends=("torch",),
+        description="Differential Attention (DiffAttn) on attention layers",
     )
     mhc: dict[str, Any] | None = spec_field(
         None,
@@ -984,6 +1011,17 @@ class PhaseSpec(SpecModel):
         tier=TIER_INTERMEDIATE,
         description="Enable gradient updates on multimodal vision/audio projectors during this phase.",
     )
+    ffn_deadzone_tau: Number | None = spec_field(
+        None,
+        ge=0.0,
+        backends=("torch",),
+        description="Optional Cammarata cooldown FFN deadzone threshold (0.0 disables).",
+    )
+    ffn_deadzone_mode: Literal["soft", "hard_ste"] | None = spec_field(
+        None,
+        backends=("torch",),
+        description="FFN deadzone mode: 'soft' or 'hard_ste'.",
+    )
 
     @model_validator(mode="after")
     def _validate_span_bounds(self) -> PhaseSpec:
@@ -1230,8 +1268,8 @@ class ModalitiesSpec(SpecModel):
 BACKEND_VALUE_CONSTRAINTS: dict[str, dict[str, tuple[str, tuple[Any, ...]]]] = {
     "torch": {
         "model.mixer": (
-            "only attention, mamba2, deltanet, kda, gdn2, log_linear, parallel, branch and mla are built for CUDA (gpt_torch_ext)",
-            ("attention", "attn", "ssm", "mamba2", "deltanet", "kda", "gdn2", "log_linear", "log_linear_gdn", "parallel", "branch", "mla", "ffn_only", "none"),
+            "only attention, mamba2, deltanet, kda, gdn2, log_linear, deltaproduct, titans, titans_memory, parallel, branch and mla are built for CUDA (gpt_torch_ext)",
+            ("attention", "attn", "ssm", "mamba2", "deltanet", "kda", "gdn2", "log_linear", "log_linear_gdn", "deltaproduct", "titans", "titans_memory", "parallel", "branch", "mla", "ffn_only", "none"),
         ),
         "model.feed_forward": (
             "only gelu, swiglu, geglu, relu2, moe and none are built for CUDA",

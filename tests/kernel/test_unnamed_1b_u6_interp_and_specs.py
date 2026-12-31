@@ -33,6 +33,7 @@ from nothingup.interpretability import (
     train_mechanistic_shaping,
     train_sae,
 )
+from nothingup.kernel import step_torch
 from nothingup.kernel.curriculum import CurriculumController
 from nothingup.kernel.models import components
 from nothingup.kernel.models.gpt_torch_ext import GPTExt
@@ -153,6 +154,7 @@ def _make_tiny_synthesis_1bx() -> GPTExt:
 def test_all_unnamed_1b_specs_validate_on_meta(spec_path: Path) -> None:
     assert spec_path.exists(), f"Missing spec: {spec_path}"
     spec = json.loads(spec_path.read_text())
+    step_torch.refuse_unsupported(spec)
     ctrl = CurriculumController.from_spec(spec, total_steps=16000)
     assert len(ctrl.phases) >= 1
     model = _build_from_spec(spec_path, device="meta")
@@ -166,6 +168,124 @@ def test_all_unnamed_1b_specs_validate_on_meta(spec_path: Path) -> None:
         assert counts["inactive_engram"] > 0
         assert counts["mtp"] > 0
         assert ctrl.phases[-1].ffn_deadzone_tau == 0.02
+
+
+def test_unnamed_1b_arm1_core_tiny_cpu_muon_adamw_train_step() -> None:
+    """End-to-end 1-step CPU training smoke test for the Unnamed-1B core stack (AdamW+Muon+MTP=4+deadzone)."""
+    torch.manual_seed(42)
+    m = {
+        "layers": 4,
+        "width": 64,
+        "heads": 4,
+        "kv_heads": 2,
+        "head_dim": 16,
+        "context": 32,
+        "norm": "rmsnorm",
+        "qk_norm": True,
+        "doc_mask": True,
+        "value_residual": True,
+        "attn_gate": "softplus",
+        "positions": "nope",
+        "feed_forward": "moe",
+        "mtp": 4,
+        "mhc": {"streams": 4, "sinkhorn_iters": 8, "dynamic": True},
+        "attn_res": {"block": 4, "per_stream": True, "express_lane": 0},
+        "moe": {
+            "experts": 4,
+            "top_k": 2,
+            "shared_experts": 1,
+            "expert": "relu2",
+            "scores": "sigmoid",
+            "balance": "bias",
+            "bias_rate": 0.001,
+            "dispatch": "auto",
+        },
+        "engram": {
+            "layers": [2],
+            "table_size": 256,
+            "ngram_orders": [2, 3],
+            "num_heads": 4,
+            "embed_dim": 16,
+            "conv_kernel": 4,
+        },
+        "layout": [
+            {"mixer": "kda", "deltanet": {"heads": 4, "d_conv": 4, "head_dim": 16, "allow_neg_eigval": True}, "feed_forward": "moe"},
+            {"mixer": "gdn2", "deltanet": {"heads": 4, "d_conv": 4, "head_dim": 16}, "feed_forward": "moe"},
+            {"mixer": "kda", "deltanet": {"heads": 4, "d_conv": 4, "head_dim": 16, "allow_neg_eigval": True}, "feed_forward": "moe"},
+            {
+                "mixer": "attention",
+                "head_dim": 16,
+                "positions": "nope",
+                "feed_forward": "moe",
+                "attn_forget_gate": True,
+                "attn_forget_bias": {"min_half_life": 16.0, "max_half_life": 4096.0},
+                "diff_attn": True,
+            },
+        ],
+    }
+    ext = components.ext_switches(m)
+    cfg = SimpleNamespace(
+        vocab=128,
+        context=32,
+        layers=4,
+        width=64,
+        heads=4,
+        kv_heads=2,
+        head_dim=16,
+        norm="rmsnorm",
+        positions="nope",
+        feed_forward="moe",
+        qk_norm=True,
+        value_residual=True,
+        loop=1,
+        ext=components.encode(ext),
+    )
+    model = GPTExt(cfg).train()
+    model.set_ffn_deadzone(0.02, "soft")
+
+    optim_cfg = {
+        "name": "adamw+muon",
+        "lr": 7.8e-4,
+        "betas": [0.9, 0.95],
+        "weight_decay": 0.1,
+        "muon": {
+            "lr": 1.92e-3,
+            "momentum": 0.95,
+            "rms_match": True,
+            "decoupled_wd": True,
+            "weight_decay": 0.05,
+        },
+    }
+    master = {k: p.detach().float().clone() for k, p in model.named_parameters()}
+    logs: list[str] = []
+    muon, muon_keys = step_torch.make_muon(optim_cfg, master, logs.append)
+    assert muon is not None and len(muon_keys) > 0
+    for k in muon_keys:
+        assert "engrams." not in k
+        assert not k.endswith(("res1", "res2", "res_f", "router.weight", "lambda_q1", "lambda_k1", "lambda_q2", "lambda_k2"))
+
+    adamw_params = [p for k, p in model.named_parameters() if k not in muon_keys]
+    adamw = torch.optim.AdamW(adamw_params, lr=optim_cfg["lr"], betas=(0.9, 0.95), weight_decay=0.1)
+
+    tokens = torch.randint(3, 128, (2, 16))
+    h, aux = model.forward_hidden(tokens[:, :-1], eos_id=2, return_aux=True)
+    logits = model.project_logits(h)
+    ce = torch.nn.functional.cross_entropy(logits.reshape(-1, 128), tokens[:, 1:].reshape(-1))
+    mtp_l = model.mtp_loss(h, tokens[:, 1:], chunk=16)
+    loss = ce + 0.1 * mtp_l + aux
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    grads = {k: (p.grad.detach().float() if p.grad is not None else torch.zeros_like(master[k])) for k, p in model.named_parameters()}
+    assert all(torch.isfinite(g).all() for g in grads.values())
+    muon.apply(grads, master)
+    with torch.no_grad():
+        for k, p in model.named_parameters():
+            if k in muon_keys:
+                p.copy_(master[k].to(p.dtype))
+    adamw.step()
+    model.update_state()
+    assert all(torch.isfinite(p).all() for p in model.parameters())
 
 
 # ---------------------------------------------------------------------------
