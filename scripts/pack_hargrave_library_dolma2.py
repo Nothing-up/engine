@@ -42,6 +42,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import sys
 import tempfile
 import time
@@ -78,23 +79,24 @@ HISTORICAL_OCR_SOURCES: frozenset[str] = frozenset(
     }
 )
 
-_OCR_BASIC_PUNCT: frozenset[str] = frozenset(" \t\r\n.,;:!?'\"()-[]{}—–/0123456789&%$")
+_OCR_NONCLEAN_RE = re.compile(r"[^A-Za-z0-9 \t\r\n.,;:!?'\"()\[\]{}\-—–/&%$]")
 
 
 def _is_clean_historical_text(text: str) -> bool:
-    """Reject noisy OCR documents from historical archives while preserving clean classic prose."""
+    """Reject noisy OCR documents from historical archives while preserving clean classic prose.
+
+    Uses a bounded head+tail sample and C-speed regex so 4 MB concatenated rows validate in <1 ms.
+    """
     if not text or len(text) < 80:
         return False
-    n = len(text)
-    if text.count("\ufffd") / n > 0.002:
+    sample = text if len(text) <= 16_384 else (text[:8192] + "\n" + text[-8192:])
+    n = len(sample)
+    if sample.count("\ufffd") / n > 0.002:
         return False
-    clean_chars = 0
-    for ch in text:
-        if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or (ch in _OCR_BASIC_PUNCT):
-            clean_chars += 1
-    if clean_chars / n < 0.72:
+    bad_chars = len(_OCR_NONCLEAN_RE.findall(sample))
+    if (n - bad_chars) / n < 0.72:
         return False
-    toks = text.split()
+    toks = sample.split()
     if len(toks) >= 4:
         lone_ocr = sum(1 for tok in toks if len(tok) == 1 and tok.isalpha() and tok not in ("a", "A", "I"))
         if lone_ocr / len(toks) > 0.12:
@@ -945,18 +947,33 @@ def pack_from_readers(
             doc_spans: list[np.ndarray] = []
             collected_q = 0
             if encode_batch_fn is not None:
-                # Batch Rust tokenization while returning surplus unconsumed docs back to reader buffer
-                batch_sz = max(4, min(64, quantum // 1024 + 4))
+                # Char-budgeted Rust batch tokenization: never pull 64 x 4 MB mega-rows and re-tokenize surplus!
+                max_batch_docs = max(4, min(64, quantum // 1024 + 4))
                 while collected_q < quantum:
+                    char_budget = max(4096, (quantum - collected_q) * 4)
                     txts: list[str] = []
-                    for _ in range(batch_sz):
+                    sum_chars = 0
+                    for _ in range(max_batch_docs):
                         t = reader.next_doc()
                         if t is None:
                             break
                         txts.append(t)
+                        sum_chars += len(t)
+                        if sum_chars >= char_budget:
+                            break
                     if not txts:
                         break
-                    enc_list = encode_batch_fn(txts)
+                    # Fan out single mega-documents (>256 KB) across Rust tokenizer threads cleanly without extra EOS
+                    if len(txts) == 1 and len(txts[0]) > 262_144:
+                        big = txts[0]
+                        step_c = 131_072
+                        parts_c = [big[i : i + step_c] for i in range(0, len(big), step_c)]
+                        ids_flat: list[int] = []
+                        for part_ids in encode_batch_fn(parts_c):
+                            ids_flat.extend(part_ids)
+                        enc_list = [ids_flat]
+                    else:
+                        enc_list = encode_batch_fn(txts)
                     for idx_t, ids in enumerate(enc_list):
                         if collected_q >= quantum:
                             for back_t in reversed(txts[idx_t:]):

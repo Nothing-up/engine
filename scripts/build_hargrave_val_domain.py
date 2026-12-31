@@ -120,6 +120,44 @@ def ordered_sources_for_domain(domain: str, available_parts: dict[str, list[dict
     return [sid for sid in ordered if available_parts.get(sid)]
 
 
+def _slice_mega_text(text: str, *, lo: int, hi: int, max_passages: int = 24) -> list[str]:
+    """Slice mega-concatenated library-private parquet rows (>max_chars) into disjoint clean passages."""
+    if len(text) <= hi:
+        return [text] if len(text) >= lo else []
+    target = min(hi, max(lo, 6144 if lo >= DEFAULT_LONG_CONTEXT_MIN_CHARS else 4096))
+    # Sample evenly across the mega-row so passages span distinct documents/sections without overlap
+    n = len(text)
+    max_slots = min(max_passages, max(1, n // max(target, 1)))
+    stride = max(target, n // max_slots)
+    out: list[str] = []
+    pos = 0
+    while pos + lo <= n and len(out) < max_passages:
+        raw_end = min(n, pos + target)
+        chunk = text[pos:raw_end]
+        # Trim cleanly to paragraph/whitespace boundaries when possible
+        if pos > 0:
+            brk = chunk.find("\n\n")
+            if 0 < brk < len(chunk) - lo:
+                chunk = chunk[brk + 2 :]
+            else:
+                sp = chunk.find(" ")
+                if 0 < sp < 128 and len(chunk) - sp >= lo:
+                    chunk = chunk[sp + 1 :]
+        if raw_end < n:
+            rbrk = chunk.rfind("\n\n")
+            if rbrk >= lo:
+                chunk = chunk[:rbrk]
+            else:
+                rsp = chunk.rfind(" ")
+                if rsp >= lo:
+                    chunk = chunk[:rsp]
+        chunk = chunk.strip()
+        if lo <= len(chunk) <= hi:
+            out.append(chunk)
+        pos += stride
+    return out
+
+
 def filter_domain_candidates(
     rows: Iterable[dict[str, Any]],
     *,
@@ -131,7 +169,7 @@ def filter_domain_candidates(
     ocr_filter: bool = True,
     seen_hashes: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Apply double-lock commercial licence gate, OCR filter, length bounds, and dedup to tail rows."""
+    """Apply double-lock commercial licence gate, mega-row passage slicing, OCR filter, length bounds, and dedup."""
     stats = {
         "scanned": 0,
         "accepted": 0,
@@ -154,32 +192,37 @@ def filter_domain_candidates(
 
     for row in rows:
         stats["scanned"] += 1
-        text = str(row.get("text") or "").strip()
+        raw_text = str(row.get("text") or "").strip()
         row_lic = str(row.get("licence") or "").strip()
-        if not text or len(text) < lo or len(text) > hi:
+        if not raw_text or len(raw_text) < lo:
             stats["rejected_length"] += 1
             continue
         ok_row, _why_row = is_licence_commercial_clean(row_lic)
         if not ok_row:
             stats["rejected_row_licence"] += 1
             continue
-        if use_ocr and not _is_clean_historical_text(text):
-            stats["rejected_ocr"] += 1
+        passages = _slice_mega_text(raw_text, lo=lo, hi=hi)
+        if not passages:
+            stats["rejected_length"] += 1
             continue
-        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if digest in seen:
-            stats["rejected_duplicate"] += 1
-            continue
-        seen.add(digest)
-        accepted.append(
-            {
-                "domain": domain,
-                "source": source,
-                "licence": row_lic.lower(),
-                "text": text,
-            }
-        )
-        stats["accepted"] += 1
+        for text in passages:
+            if use_ocr and not _is_clean_historical_text(text):
+                stats["rejected_ocr"] += 1
+                continue
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if digest in seen:
+                stats["rejected_duplicate"] += 1
+                continue
+            seen.add(digest)
+            accepted.append(
+                {
+                    "domain": domain,
+                    "source": source,
+                    "licence": row_lic.lower(),
+                    "text": text,
+                }
+            )
+            stats["accepted"] += 1
 
     return accepted, stats
 
