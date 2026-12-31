@@ -618,6 +618,8 @@ def build_flagship_cooldown_specs(
     stage2_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
     stage3a_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s3a-kd-whisper-v1",
     stage2_offline_kd_path: str | None = None,
+    stage3a_teacher: str = "allenai/Olmo-3.1-32B-Instruct",
+    stage3a_offline_kd_path: str | None = None,
 ) -> dict[str, Any]:
     """Build unified single-hull Flagship Stage 2 (8K NoPE + OLMo-3 Base Top-32 JSD) & Stage 3A/3B/3C/3D specs.
 
@@ -644,7 +646,7 @@ def build_flagship_cooldown_specs(
 
     stage2_spec: dict[str, Any] = {
         "name": f"333m@hargrave-{label}-s2-8k-kd-s{seed}",
-        "ship": f"{meta['display_name']} Stage 2 ({stage2_tokens / 1e9:.1f}B · 8K NoPE + OLMo-3-7B Base Top-32 JSD · bf16)",
+        "ship": f"{meta['display_name']} Stage 2 ({stage2_tokens / 1e9:.1f}B · 8K NoPE + OLMo-3-7B Base Online Top-64 JSD · bf16)",
         "seed": int(seed),
         "seeded_from": {"run": str(p_run), "step": int(parent_step), "use_ema": False},
         "chartered": {
@@ -656,7 +658,8 @@ def build_flagship_cooldown_specs(
             "kind": "fitout",
             "note": (
                 f"Unified Flagship Stage 2 ({stage2_tokens / 1e9:.1f}B): 8K NoPE context stretch + "
-                "allenai/Olmo-3-1025-7B Base Top-32 JSD KD in exact bf16 (fp8=False, mtp_weight=0.0)."
+                "allenai/Olmo-3-1025-7B Base Online Top-64 JSD KD (T=1.5, alpha 0.65->0@75%, confidence-gated) "
+                "in exact bf16 (fp8=False, mtp_weight=0.0)."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -689,11 +692,17 @@ def build_flagship_cooldown_specs(
                     "distill_online": {
                         "teacher_model": "allenai/Olmo-3-1025-7B",
                         "k": 64,
-                        "alpha": 0.5,
-                        "temperature": 1.0,
+                        "alpha": 0.65,
+                        "alpha_end": 0.0,
+                        "anneal_end_frac": 0.75,
+                        "temperature": 1.5,
                         "kl_mode": "jsd",
                         "jsd_beta": 0.5,
+                        "confidence_gate": "teacher_beats_student",
+                        "teacher_vocab": 100278,
                         "dtype": "bf16",
+                        "attn_implementation": "flash_attention_2",
+                        "use_compile": True,
                     }
                 }
             ),
@@ -758,13 +767,34 @@ def build_flagship_cooldown_specs(
             batch_tokens=262_144,
             mtp_weight=0.0,
             fp8=False,
-            distill_topk={
-                "path": "az://thorp-shards/topk/dolma2-olmo3-7b-s3a-think-whisper-k32",
-                "alpha": 0.5,
-                "temperature": 1.0,
-                "kl_mode": "jsd",
-                "jsd_beta": 0.5,
-            },
+            **(
+                {
+                    "distill_topk": {
+                        "path": str(stage3a_offline_kd_path),
+                        "alpha": 0.5,
+                        "temperature": 1.2,
+                        "kl_mode": "jsd",
+                        "jsd_beta": 0.20,
+                        "confidence_gate": "teacher_beats_student",
+                    }
+                }
+                if stage3a_offline_kd_path
+                else {
+                    "distill_online": {
+                        "teacher_model": str(stage3a_teacher),
+                        "k": 64,
+                        "alpha": 0.5,
+                        "temperature": 1.2,
+                        "kl_mode": "jsd",
+                        "jsd_beta": 0.20,
+                        "confidence_gate": "teacher_beats_student",
+                        "teacher_vocab": 100278,
+                        "dtype": "bf16",
+                        "attn_implementation": "flash_attention_2",
+                        "use_compile": True,
+                    }
+                }
+            ),
         ),
         "phases": [
             {
@@ -855,12 +885,24 @@ def build_flagship_cooldown_specs(
         },
     }
 
+    stage3a_gkd_whisper_config = {
+        "on_policy_gkd_share": 0.20,
+        "gkd_kl_mode": "jsd",
+        "gkd_jsd_beta": 0.20,
+        "dual_view_chatml_alignment": True,
+        "remap_im_end_to_student_end": True,
+        "contrastive_whisper_gamma": 0.20,
+        "contrastive_whisper_json_crisis_gamma": 0.0,
+        "base_replay_kd_mode": "ce_only",
+    }
+
     return {
         "winner": fk,
         "runs": {
             f"stage2-{label}-8k-kd": stage2_spec,
             f"stage3a-{label}-kd-whisper": stage3a_spec,
         },
+        "stage3a_gkd_whisper_config": stage3a_gkd_whisper_config,
         "kl_dpo_config": kl_dpo_config,
         "grpo_config": grpo_config,
         "wise_ft_gate_config": wise_ft_gate_config,
@@ -1054,6 +1096,7 @@ def main() -> None:
     ap.add_argument("--micro-batch", type=int, default=None, help="Optional micro-batch tokens override (e.g. 8192 for 4-stream mHC VRAM fallback on 32 GB 5090).")
     ap.add_argument("--no-inherit-optimizer", action="store_true", help="Force cold optimizer (warmup_steps=64) for continue-leg.")
     ap.add_argument("--olmo-kd-path", default=None)
+    ap.add_argument("--stage3a-teacher", default="allenai/Olmo-3.1-32B-Instruct")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--megashard-uri", default=DOLMA2_MEGASHARD_DEFAULT)
     ap.add_argument("--out-dir", type=Path, default=None)
@@ -1117,8 +1160,10 @@ def main() -> None:
             stage2_megashard_uri=args.megashard_uri
             if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT
             else "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
+            stage3a_teacher=args.stage3a_teacher,
         )
         specs = bundle["runs"]
+        extra["stage3a_gkd_whisper_config"] = bundle["stage3a_gkd_whisper_config"]
         extra["kl_dpo_config"] = bundle["kl_dpo_config"]
         extra["grpo_config"] = bundle["grpo_config"]
         extra["wise_ft_gate_config"] = bundle["wise_ft_gate_config"]

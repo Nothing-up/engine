@@ -1473,7 +1473,10 @@ def _train_body(
     dtk_reader = None
     online_teacher = None
     dtk_alpha, dtk_temp = 0.5, 1.0
+    dtk_alpha_end: float | None = None
+    dtk_anneal_end_frac = 1.0
     dtk_kl_mode, dtk_jsd_beta = "forward", 0.5
+    dtk_conf_gate = "none"
     dtk_last: dict[str, Any] = {}
     if dtk_cfg:
         from nothingup.kernel import distill
@@ -1483,28 +1486,43 @@ def _train_body(
         dtk_temp = float(dtk_cfg.get("temperature", 1.0))
         dtk_kl_mode = str(dtk_cfg.get("kl_mode") or "forward")
         dtk_jsd_beta = float(dtk_cfg.get("jsd_beta", 0.5))
+        dtk_conf_gate = str(dtk_cfg.get("confidence_gate") or "none")
         log(
             f"offline top-K logit distillation: {dtk_cfg['path']} (teacher={dtk_reader.meta.get('teacher')}, "
-            f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta})"
+            f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp}, kl_mode={dtk_kl_mode}, "
+            f"jsd_beta={dtk_jsd_beta}, confidence_gate={dtk_conf_gate})"
         )
     elif dtk_online_cfg:
         from nothingup.kernel import distill
 
+        dtk_alpha = float(dtk_online_cfg.get("alpha", 0.5))
+        raw_alpha_end = dtk_online_cfg.get("alpha_end")
+        dtk_alpha_end = float(raw_alpha_end) if raw_alpha_end is not None else None
+        dtk_anneal_end_frac = float(dtk_online_cfg.get("anneal_end_frac", 1.0))
+        dtk_temp = float(dtk_online_cfg.get("temperature", 1.0))
+        dtk_kl_mode = str(dtk_online_cfg.get("kl_mode") or "jsd")
+        dtk_jsd_beta = float(dtk_online_cfg.get("jsd_beta", 0.5))
+        dtk_conf_gate = str(dtk_online_cfg.get("confidence_gate") or "none")
+        tok_eos = getattr(tok, "eos_id", None)
         online_teacher = distill.OnlineHFTeacher(
             str(dtk_online_cfg["teacher_model"]),
             device=dev,
             k=int(dtk_online_cfg.get("k", 64)),
             dtype=str(dtk_online_cfg.get("dtype") or "bf16"),
             chunk_tokens=dtk_online_cfg.get("chunk_tokens"),
+            temperature=dtk_temp,
+            eos_id=int(tok_eos) if tok_eos is not None else None,
+            teacher_vocab=dtk_online_cfg.get("teacher_vocab"),
+            student_vocab=int(tok.vocab_size),
+            attn_implementation=dtk_online_cfg.get("attn_implementation"),
+            use_compile=bool(dtk_online_cfg.get("use_compile", False)),
         )
-        dtk_alpha = float(dtk_online_cfg.get("alpha", 0.5))
-        dtk_temp = float(dtk_online_cfg.get("temperature", 1.0))
-        dtk_kl_mode = str(dtk_online_cfg.get("kl_mode") or "jsd")
-        dtk_jsd_beta = float(dtk_online_cfg.get("jsd_beta", 0.5))
         log(
             f"online HF top-K logit distillation: {dtk_online_cfg['teacher_model']} "
-            f"(K={online_teacher.k}, dtype={online_teacher.dtype_name}, alpha={dtk_alpha}, "
-            f"T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta})"
+            f"(K={online_teacher.k}, dtype={online_teacher.dtype_name}, alpha={dtk_alpha}"
+            + (f"->{dtk_alpha_end}@{dtk_anneal_end_frac}" if dtk_alpha_end is not None else "")
+            + f", T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta}, "
+            f"confidence_gate={dtk_conf_gate}, teacher_vocab={online_teacher.teacher_vocab})"
         )
 
     loss_mask_mode = o.get("loss_mask")
@@ -1808,11 +1826,33 @@ def _train_body(
         dist = []
         long = x.shape[1] > int(m["context"]) or not pull
         z = z_weight
-        if (tk is not None or online_teacher is not None) and hasattr(raw_model, "forward_hidden") and hasattr(raw_model, "output_weight"):
+        use_kd = (
+            (tk is not None or online_teacher is not None)
+            and hasattr(raw_model, "forward_hidden")
+            and hasattr(raw_model, "output_weight")
+        )
+        cur_dtk_alpha = dtk_alpha
+        kd_bypassed_to_ce = False
+        if use_kd and dtk_alpha_end is not None:
             from nothingup.kernel import distill as _distill
 
+            cur_dtk_alpha = _distill.effective_distill_alpha(
+                cursor.step, total, dtk_alpha, dtk_alpha_end, dtk_anneal_end_frac
+            )
+            if tk is None and online_teacher is not None and cur_dtk_alpha <= 1e-6:
+                dtk_last.pop("ce_t", None)
+                dtk_last.pop("kl_t", None)
+                use_kd = False
+                kd_bypassed_to_ce = True
+        if use_kd:
+            from nothingup.kernel import distill as _distill
+
+            kl_mask_t = None
+            teacher_scaled = False
             if tk is None and online_teacher is not None:
                 tk = online_teacher.topk_for_batch(x)
+                kl_mask_t = _distill.valid_teacher_token_mask(x, y, online_teacher.teacher_vocab)
+                teacher_scaled = True
             assert tk is not None
 
             need_pre_down = bool(
@@ -1829,10 +1869,13 @@ def _train_body(
                 y,
                 tk[0],
                 tk[1],
-                alpha=dtk_alpha,
+                alpha=cur_dtk_alpha,
                 temperature=dtk_temp,
                 scale=scale,
                 loss_mask=lmask,
+                kl_mask=kl_mask_t,
+                confidence_gate=dtk_conf_gate,
+                teacher_scaled=teacher_scaled,
                 kl_mode=dtk_kl_mode,
                 jsd_beta=dtk_jsd_beta,
                 z_loss=z,
@@ -1877,7 +1920,10 @@ def _train_body(
             per_window = ce_m.expand(x.shape[0])
             parts = [zero, zero, zero]
             return base, per_window, torch.stack([p.float() for p in parts])
-        if use_fused_head and (
+        if (
+            use_fused_head
+            or (kd_bypassed_to_ce and hasattr(raw_model, "forward_hidden") and hasattr(raw_model, "output_weight"))
+        ) and (
             os.environ.get("NOTHINGUP_FUSED_HEAD", "1") != "0"
             or long
             or (mtp_depth > 0 and cursor.mtp_weight > 0)
@@ -2218,9 +2264,12 @@ def _train_body(
             teach=teach,
             cw=cw,
             dtk_alpha=dtk_alpha,
+            dtk_alpha_end=dtk_alpha_end,
+            dtk_anneal_end_frac=dtk_anneal_end_frac,
             dtk_temp=dtk_temp,
             dtk_kl_mode=dtk_kl_mode,
             dtk_jsd_beta=dtk_jsd_beta,
+            dtk_conf_gate=dtk_conf_gate,
             dl_weight=dl_weight,
             decision_slots=decision_slots,
             doc_eos_id=doc_eos_id,

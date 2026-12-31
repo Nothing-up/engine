@@ -1089,6 +1089,8 @@ def run_chartered_rl_voyage(
             nll_anchor_coef = float(rl.get("nll_anchor_coef") or 0.0)
             raw_dn_scale = o.get("deltanet_decay_lr_scale")
             dn_scale = float(raw_dn_scale) if raw_dn_scale is not None else 1.0
+            raw_mhc_scale = o.get("mhc_routing_lr_scale")
+            mhc_scale = float(raw_mhc_scale) if raw_mhc_scale is not None else 1.0
             s_cfg = simpo_torch.SimPOConfig(
                 lr=cur_lr, max_length=limit, batch_size=len(pairs),
                 beta=float(rl.get("simpo_beta") or 2.0), gamma=float(rl.get("simpo_gamma", 0.5) or 0.0),
@@ -1096,6 +1098,7 @@ def run_chartered_rl_voyage(
                 nll_anchor_coef=nll_anchor_coef,
                 ref_kl_beta=simpo_ref_kl_beta,
                 deltanet_decay_lr_scale=dn_scale,
+                mhc_routing_lr_scale=mhc_scale,
             )  # fmt: skip
             # in micro-batches, each weighted by its share, so a large step fits in memory
             chunk = max(1, int(o.get("micro_batch") or 0) // limit) if o.get("micro_batch") else 8

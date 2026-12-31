@@ -199,8 +199,13 @@ def test_ws_b_flagship_stage2_uses_distill_online_spec() -> None:
     do = s2["optim"]["distill_online"]
     assert do["teacher_model"] == "allenai/Olmo-3-1025-7B"
     assert do["k"] == 64
-    assert do["alpha"] == 0.5
+    assert do["alpha"] == 0.65
+    assert do["alpha_end"] == 0.0
+    assert do["anneal_end_frac"] == 0.75
+    assert do["temperature"] == 1.5
     assert do["kl_mode"] == "jsd"
+    assert do["confidence_gate"] == "teacher_beats_student"
+    assert do["teacher_vocab"] == 100278
     assert do["dtype"] == "bf16"
 
     # Optional offline override still works cleanly

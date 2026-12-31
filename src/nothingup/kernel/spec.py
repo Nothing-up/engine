@@ -623,15 +623,22 @@ class DistillTopKSpec(SpecModel):
     temperature: Number | None = spec_field(None)
     kl_mode: Literal["forward", "reverse", "jsd"] | None = spec_field(None)
     jsd_beta: Number | None = spec_field(None, gt=0.0, lt=1.0)
+    confidence_gate: Literal["none", "teacher_beats_student", "soft_target_prob"] = spec_field("none")
 
 
 class DistillOnlineSpec(SpecModel):
     teacher_model: str = spec_field(..., min_length=1)
     k: StrictInt = spec_field(64, ge=4, le=256)
     alpha: Number = spec_field(0.5, ge=0.0, le=1.0)
+    alpha_end: Number | None = spec_field(None, ge=0.0, le=1.0)
+    anneal_end_frac: Number = spec_field(1.0, gt=0.0, le=1.0)
     temperature: Number = spec_field(1.0, gt=0.0)
     kl_mode: Literal["forward", "reverse", "jsd"] = spec_field("jsd")
     jsd_beta: Number = spec_field(0.5, gt=0.0, lt=1.0)
+    confidence_gate: Literal["none", "teacher_beats_student", "soft_target_prob"] = spec_field("none")
+    teacher_vocab: StrictInt | None = spec_field(None, ge=1)
+    attn_implementation: str | None = spec_field(None)
+    use_compile: StrictBool = spec_field(False)
     dtype: Literal["bf16", "fp16", "fp32"] = spec_field("bf16")
     chunk_tokens: StrictInt | None = spec_field(None, ge=256)
 
@@ -783,6 +790,13 @@ class OptimSpec(SpecModel):
         backends=("torch",),
         tier=TIER_ADVANCED,
         description="LR multiplier applied to DeltaNet/SSM decay parameters (*.A_log, *.dt_bias).",
+    )
+    mhc_routing_lr_scale: Number | None = spec_field(
+        None,
+        gt=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="LR multiplier applied to DeepSeek mHC Sinkhorn routing parameters (*.mhc1.*, *.mhc2.*).",
     )
     muon: MuonSpec | None = spec_field(None)
     qat: QATSpec | StrictBool | None = spec_field(None)

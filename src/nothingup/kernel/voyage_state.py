@@ -61,9 +61,12 @@ class VoyageSpec:
     teach: Any = None
     cw: Any = None
     dtk_alpha: float = 0.5
+    dtk_alpha_end: float | None = None
+    dtk_anneal_end_frac: float = 1.0
     dtk_temp: float = 1.0
     dtk_kl_mode: str = "forward"
     dtk_jsd_beta: float = 0.5
+    dtk_conf_gate: str = "none"
     dl_weight: float = 0.0
     decision_slots: list[dict[str, Any]] = field(default_factory=list)
     doc_eos_id: int | None = None

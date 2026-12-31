@@ -71,6 +71,51 @@ def resolve_topk_path(path_or_uri: str | Path, *, cache_root: Path | None = None
     return paths.resolve(raw)
 
 
+def build_packed_position_ids(input_ids: torch.Tensor, eos_id: int) -> torch.Tensor:
+    """Vectorized 0-based `position_ids` resetting to `0` immediately after every `eos_id` token."""
+    if input_ids.ndim != 2:
+        raise ValueError(f"expected 2-D input_ids (B, T), got shape {tuple(input_ids.shape)}")
+    _, T = input_ids.shape
+    is_new = torch.zeros_like(input_ids, dtype=torch.bool)
+    if T > 1:
+        is_new[:, 1:] = input_ids[:, :-1] == int(eos_id)
+    idx = torch.arange(T, device=input_ids.device, dtype=torch.long).unsqueeze(0).expand_as(input_ids)
+    reset_idx = torch.where(is_new, idx, torch.zeros_like(idx)).cummax(dim=1).values
+    return idx - reset_idx
+
+
+def valid_teacher_token_mask(
+    x: torch.Tensor, y: torch.Tensor, max_teacher_vocab: int | None
+) -> torch.Tensor | None:
+    """Float mask (`1.0` where `x < max_teacher_vocab` and `y == -100` or `y < max_teacher_vocab`)."""
+    if max_teacher_vocab is None:
+        return None
+    limit = int(max_teacher_vocab)
+    x_ok = x < limit
+    y_ok = (y == -100) | (y < limit)
+    return (x_ok & y_ok).to(torch.float32)
+
+
+def effective_distill_alpha(
+    step: int,
+    total_steps: int,
+    alpha_start: float,
+    alpha_end: float | None = None,
+    anneal_end_frac: float = 1.0,
+) -> float:
+    """Linearly anneal KD weight `alpha_start -> alpha_end` over `anneal_end_frac` of training."""
+    a0 = float(alpha_start)
+    if alpha_end is None:
+        return a0
+    a1 = float(alpha_end)
+    end_steps = max(1.0, float(total_steps) * float(anneal_end_frac))
+    frac = min(1.0, max(0.0, float(step) / end_steps))
+    return a0 + (a1 - a0) * frac
+
+
+_VALID_CONFIDENCE_GATES = ("none", "teacher_beats_student", "soft_target_prob")
+
+
 def _topk_divergence_per_token(
     student_logits_f: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -80,40 +125,62 @@ def _topk_divergence_per_token(
     jsd_beta: float,
     *,
     s_lse: torch.Tensor | None = None,
+    teacher_scaled: bool = False,
 ) -> torch.Tensor:
-    """Compute exact non-negative per-token divergence (`forward`, `reverse`, or `jsd`)
-    over the full-vocab `(K + 1)` distribution: top-K teacher support plus a tail-mass bucket
-    representing `1 - sum_k p`. By Gibbs' inequality every mode is strictly `>= 0`."""
-    s_scaled = student_logits_f if T_temp == 1.0 else (student_logits_f / T_temp)
-    if s_lse is None:
-        s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
-    elif s_lse.ndim < s_scaled.ndim:
-        s_lse = s_lse.unsqueeze(-1)
-    s_raw_tk = torch.gather(s_scaled, dim=-1, index=topk_ids.long())
-    s_topk_lp = s_raw_tk - s_lse
+    """Compute exact non-negative per-token divergence (`forward`, `reverse`, or `jsd`), scaled by `T^2`.
 
-    t_lp_raw = topk_logprobs_f / T_temp
-    t_lse_k = torch.logsumexp(t_lp_raw, dim=-1, keepdim=True)
-    if T_temp == 1.0:
-        t_lp_k = torch.where(t_lse_k > 1e-4, t_lp_raw - t_lse_k, t_lp_raw)
+    - Case A (`teacher_scaled=True`): `topk_logprobs_f` is already exact full-vocab `log_softmax(z_t / T)`,
+      giving exact `(K + 1)` tail mass at any temperature `T`.
+    - Case B (`teacher_scaled=False` and `T != 1.0`): offline `T=1.0` pack evaluated at `T > 1.0`; renormalize
+      both teacher and student over the shared Top-K support (no zero-vs-nonzero tail collapse!).
+    - Case C (`teacher_scaled=False` and `T == 1.0`): exact `(K + 1)` full-vocab tail bucket.
+    """
+    s_scaled = student_logits_f if T_temp == 1.0 else (student_logits_f / T_temp)
+    s_raw_tk = torch.gather(s_scaled, dim=-1, index=topk_ids.long())
+    eps = 1e-12
+
+    if not teacher_scaled and T_temp != 1.0:
+        # Case B: normalize both over identical Top-K support to avoid -27.63 * s_tail_p entropy collapse.
+        t_lp_raw = topk_logprobs_f / T_temp
+        t_lse_k = torch.logsumexp(t_lp_raw, dim=-1, keepdim=True)
+        t_p_all = torch.exp(t_lp_raw - t_lse_k)
+        t_p_all = t_p_all / torch.clamp(t_p_all.sum(dim=-1, keepdim=True), min=eps)
+        t_lp_all = torch.log(torch.clamp(t_p_all, min=eps))
+
+        s_lse_k = torch.logsumexp(s_raw_tk, dim=-1, keepdim=True)
+        s_p_all = torch.exp(s_raw_tk - s_lse_k)
+        s_p_all = s_p_all / torch.clamp(s_p_all.sum(dim=-1, keepdim=True), min=eps)
+        s_lp_all = torch.log(torch.clamp(s_p_all, min=eps))
+    else:
+        if s_lse is None:
+            s_lse = torch.logsumexp(s_scaled, dim=-1, keepdim=True)
+        elif s_lse.ndim < s_scaled.ndim:
+            s_lse = s_lse.unsqueeze(-1)
+        s_topk_lp = s_raw_tk - s_lse
+
+        if teacher_scaled:
+            # Case A: teacher logprobs are already full-vocab log_softmax(z_teacher / T).
+            t_lp_k = topk_logprobs_f
+        else:
+            # Case C: exact existing T == 1.0 behavior.
+            t_lp_raw = topk_logprobs_f / T_temp
+            t_lse_k = torch.logsumexp(t_lp_raw, dim=-1, keepdim=True)
+            t_lp_k = torch.where(t_lse_k > 1e-4, t_lp_raw - t_lse_k, t_lp_raw)
+
         t_mass_k = torch.exp(torch.logsumexp(t_lp_k, dim=-1, keepdim=True).clamp(max=0.0))
         t_tail_p = torch.clamp(1.0 - t_mass_k, min=0.0)
-    else:
-        t_lp_k = t_lp_raw - t_lse_k
-        t_tail_p = torch.zeros_like(t_lse_k)
 
-    # Full-vocab student tail probability outside top-K support
-    s_mass_k = torch.exp(torch.logsumexp(s_topk_lp, dim=-1, keepdim=True).clamp(max=0.0))
-    s_tail_p = torch.clamp(1.0 - s_mass_k, min=0.0)
+        # Full-vocab student tail probability outside top-K support
+        s_mass_k = torch.exp(torch.logsumexp(s_topk_lp, dim=-1, keepdim=True).clamp(max=0.0))
+        s_tail_p = torch.clamp(1.0 - s_mass_k, min=0.0)
 
-    eps = 1e-12
-    t_p_all = torch.cat([torch.exp(t_lp_k), t_tail_p], dim=-1)
-    t_p_all = t_p_all / torch.clamp(t_p_all.sum(dim=-1, keepdim=True), min=eps)
-    t_lp_all = torch.log(torch.clamp(t_p_all, min=eps))
+        t_p_all = torch.cat([torch.exp(t_lp_k), t_tail_p], dim=-1)
+        t_p_all = t_p_all / torch.clamp(t_p_all.sum(dim=-1, keepdim=True), min=eps)
+        t_lp_all = torch.log(torch.clamp(t_p_all, min=eps))
 
-    s_p_all = torch.cat([torch.exp(s_topk_lp), s_tail_p], dim=-1)
-    s_p_all = s_p_all / torch.clamp(s_p_all.sum(dim=-1, keepdim=True), min=eps)
-    s_lp_all = torch.log(torch.clamp(s_p_all, min=eps))
+        s_p_all = torch.cat([torch.exp(s_topk_lp), s_tail_p], dim=-1)
+        s_p_all = s_p_all / torch.clamp(s_p_all.sum(dim=-1, keepdim=True), min=eps)
+        s_lp_all = torch.log(torch.clamp(s_p_all, min=eps))
 
     if kl_mode == "forward":
         div = (t_p_all * (t_lp_all - s_lp_all)).sum(dim=-1)
@@ -194,6 +261,7 @@ def topk_kl_loss(
     loss_mask: torch.Tensor | None = None,
     kl_mode: str = "forward",
     jsd_beta: float = 0.5,
+    teacher_scaled: bool = False,
 ) -> torch.Tensor:
     """Divergence over top-K teacher support (`forward`, `reverse`, or `jsd`), scaled by `T^2`.
 
@@ -207,6 +275,7 @@ def topk_kl_loss(
         float(temperature),
         mode,
         beta,
+        teacher_scaled=teacher_scaled,
     )
     if loss_mask is not None:
         m = loss_mask.to(kl_tok.dtype)
@@ -225,13 +294,16 @@ def chunked_topk_kl_ce_loss(
     temperature: float = 1.0,
     scale: float = 1.0,
     loss_mask: torch.Tensor | None = None,
+    kl_mask: torch.Tensor | None = None,
+    confidence_gate: str = "none",
+    teacher_scaled: bool = False,
     chunk: int | None = None,
     kl_mode: str = "forward",
     jsd_beta: float = 0.5,
     z_loss: float = 0.0,
     checkpoint_chunks: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-materialization chunked `(1 - alpha) * CE + alpha * TopK-KL + z_loss` directly from hidden states.
+    """Zero-materialization chunked `(1 - alpha_t) * CE + alpha_t * TopK-KL + z_loss` directly from hidden states.
 
     Reuses the chunk's `F.linear` logits (and `s_lse` when `temperature == 1.0`) for `z_loss` with zero
     second `lm_head` matmul, casts `(topk_ids, topk_logprobs)` chunk-by-chunk (keeping compact `int32+fp16`
@@ -239,6 +311,11 @@ def chunked_topk_kl_ce_loss(
     are never retained across chunks. Returns `(total_loss, ce_mean, kl_mean)`.
     """
     mode, beta = _validate_kl_args(kl_mode, jsd_beta)
+    gate_mode = str(confidence_gate or "none").lower()
+    if gate_mode not in _VALID_CONFIDENCE_GATES:
+        raise ValueError(
+            f"unsupported confidence_gate {confidence_gate!r}; expected one of {_VALID_CONFIDENCE_GATES}"
+        )
     B, T, C = hidden.shape
     N = B * T
     K = topk_ids.shape[-1]
@@ -265,21 +342,38 @@ def chunked_topk_kl_ce_loss(
         lc_f = lc.float()
         s_lse = torch.logsumexp(lc_f, dim=-1, keepdim=True) if (T_temp == 1.0 or z_val > 0.0) else None
         ce_c = F.cross_entropy(lc_f, y_c, reduction="none", ignore_index=-100)
+        lp_f = lp_c.float()
         kl_c = _topk_divergence_per_token(
             lc_f,
             i_c.long(),
-            lp_c.float(),
+            lp_f,
             T_temp,
             mode,
             beta,
             s_lse=s_lse if T_temp == 1.0 else None,
+            teacher_scaled=teacher_scaled,
         )
+        outs: list[torch.Tensor] = [ce_c, kl_c]
         if z_val > 0.0:
             assert s_lse is not None
-            return ce_c, kl_c, s_lse.squeeze(-1).pow(2)
-        return ce_c, kl_c
+            outs.append(s_lse.squeeze(-1).pow(2))
+        if gate_mode != "none":
+            y_safe = y_c.clamp(min=0)
+            hit = i_c.long() == y_safe.unsqueeze(-1)
+            hit_any = hit.any(dim=-1)
+            t_lp_hit = torch.where(hit, lp_f, torch.full_like(lp_f, -1e9)).max(dim=-1).values
+            t_mass_k = torch.exp(torch.logsumexp(lp_f, dim=-1).clamp(max=0.0))
+            t_tail_p = torch.clamp(1.0 - t_mass_k, min=0.0)
+            t_lp_miss = torch.log(torch.clamp(t_tail_p, min=1e-12))
+            t_lp_y = torch.where(hit_any, t_lp_hit, t_lp_miss)
+            if gate_mode == "teacher_beats_student":
+                gate_c = ((-t_lp_y) < ce_c.detach()).to(ce_c.dtype)
+            else:  # "soft_target_prob"
+                gate_c = torch.clamp(torch.exp(t_lp_y) / 0.15, min=0.0, max=1.0).to(ce_c.dtype)
+            outs.append(gate_c.detach())
+        return tuple(outs)
 
-    ce_parts, kl_parts = [], []
+    ce_parts, kl_parts, gate_parts = [], [], []
     z_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
     for i in range(0, N, chunk_sz):
         h_c = fh[i : i + chunk_sz]
@@ -292,13 +386,14 @@ def chunked_topk_kl_ce_loss(
             )
         else:
             res = _chunk_eval(h_c, weight, y_c, i_c, lp_c)
+        ce_parts.append(res[0])
+        kl_parts.append(res[1])
+        pos = 2
         if z_val > 0.0:
-            ce_c, kl_c, z_c = res  # type: ignore[misc]
-            z_sum = z_sum + z_c.sum()
-        else:
-            ce_c, kl_c = res  # type: ignore[misc]
-        ce_parts.append(ce_c)
-        kl_parts.append(kl_c)
+            z_sum = z_sum + res[pos].sum()
+            pos += 1
+        if gate_mode != "none":
+            gate_parts.append(res[pos])
 
     ce = torch.cat(ce_parts).reshape(B, T)
     kl = torch.cat(kl_parts).reshape(B, T)
@@ -309,8 +404,21 @@ def chunked_topk_kl_ce_loss(
         m = valid
     denom = torch.clamp(m.sum(), min=1.0)
     ce_m = (ce * m).sum() / denom
-    kl_m = (kl * m).sum() / denom
-    total = (1.0 - alpha) * ce_m + alpha * kl_m
+    if gate_mode != "none" or kl_mask is not None:
+        kl_weight = torch.full_like(ce, float(alpha))
+        if gate_mode != "none":
+            kl_weight = kl_weight * torch.cat(gate_parts).reshape(B, T)
+        if kl_mask is not None:
+            km = kl_mask.to(ce.dtype)
+            kl_weight = kl_weight * km
+            kl_m = (kl * m * km).sum() / torch.clamp((m * km).sum(), min=1.0)
+        else:
+            kl_m = (kl * m).sum() / denom
+        total_tok = (1.0 - kl_weight) * ce + kl_weight * kl
+        total = (total_tok * m).sum() / denom
+    else:
+        kl_m = (kl * m).sum() / denom
+        total = (1.0 - alpha) * ce_m + alpha * kl_m
     if z_val > 0.0:
         total = total + z_val * (z_sum / max(1, N))
     return total, ce_m.detach(), kl_m.detach()
@@ -330,16 +438,21 @@ def gkd_step_torch(
     seed: int = 0,
     pad_id: int = 0,
     grad_clip: float = 1.0,
+    kl_mode: str = "forward",
+    jsd_beta: float = 0.20,
 ) -> dict[str, float]:
     """One on-policy Generalized Knowledge Distillation (GKD) step (Agarwal et al. 2024).
 
     1. Student generates on-policy completions via fast KV-cached `batched_generate_torch`.
-    2. Frozen teacher scores those exact student trajectories and provides top-K soft targets.
-    3. Student minimizes forward KL to teacher ONLY over the generated completion tokens.
+    2. Frozen teacher scores those exact student trajectories and provides temperature-scaled top-K logprobs.
+    3. Student minimizes KL/JSD to teacher ONLY over the generated completion tokens.
     """
+    t_temp = float(temperature)
+    if t_temp <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature!r}")
     student.eval()
     gen_res = ops.batched_generate_torch(
-        student, prompts, max_new, context, stop_ids=stop_ids, temperature=temperature, seed=seed, pad_id=pad_id
+        student, prompts, max_new, context, stop_ids=stop_ids, temperature=t_temp, seed=seed, pad_id=pad_id
     )
     completions = gen_res[0]
     seqs, comp_masks = [], []
@@ -361,12 +474,22 @@ def gkd_step_torch(
     with torch.no_grad():
         t_logits = teacher(inp)[:, :-1, :].float()
         k = min(int(top_k), t_logits.shape[-1])
-        t_vals, t_idx = torch.topk(t_logits, k=k, dim=-1)
+        t_lp = F.log_softmax(t_logits / t_temp, dim=-1)
+        t_vals, t_idx = torch.topk(t_lp, k=k, dim=-1)
 
     student.train()
     optimizer.zero_grad(set_to_none=True)
     s_logits = student(inp)[:, :-1, :]
-    loss = topk_kl_loss(s_logits, t_idx, t_vals, temperature=temperature, loss_mask=mask)
+    loss = topk_kl_loss(
+        s_logits,
+        t_idx,
+        t_vals,
+        temperature=t_temp,
+        loss_mask=mask,
+        kl_mode=kl_mode,
+        jsd_beta=jsd_beta,
+        teacher_scaled=True,
+    )
     loss.backward()
     torch.nn.utils.clip_grad_norm_(student.parameters(), grad_clip)
     optimizer.step()
@@ -490,26 +613,78 @@ class OnlineHFTeacher:
         k: int = 64,
         dtype: str = "bf16",
         chunk_tokens: int | None = None,
+        temperature: float = 1.0,
+        eos_id: int | None = None,
+        teacher_vocab: int | None = None,
+        student_vocab: int | None = None,
+        attn_implementation: str | None = None,
+        use_compile: bool = False,
     ) -> None:
         self.device = torch.device(device)
         self.k = int(k)
+        self.temperature = float(temperature)
+        if self.temperature <= 0.0:
+            raise ValueError(f"online teacher temperature must be > 0, got {temperature!r}")
         self.dtype_name = str(dtype).lower()
         if self.dtype_name not in _ONLINE_DTYPES:
             raise ValueError(f"unsupported online teacher dtype {dtype!r}; expected one of {tuple(_ONLINE_DTYPES)}")
         self.torch_dtype = _ONLINE_DTYPES[self.dtype_name]
         self.chunk_tokens = int(chunk_tokens) if chunk_tokens is not None else None
+        self.eos_id = int(eos_id) if eos_id is not None else None
+        self.student_vocab = int(student_vocab) if student_vocab is not None else None
+        self.attn_implementation = attn_implementation
+        self.use_compile = bool(use_compile)
         self.teacher_name = teacher_model if isinstance(teacher_model, str) else type(teacher_model).__name__
         if isinstance(teacher_model, str):
             from transformers import AutoModelForCausalLM
 
-            model = AutoModelForCausalLM.from_pretrained(teacher_model, torch_dtype=self.torch_dtype)
+            if attn_implementation is not None:
+                try:
+                    model = AutoModelForCausalLM.from_pretrained(
+                        teacher_model,
+                        torch_dtype=self.torch_dtype,
+                        attn_implementation=attn_implementation,
+                    )
+                except (TypeError, ValueError):
+                    model = AutoModelForCausalLM.from_pretrained(teacher_model, torch_dtype=self.torch_dtype)
+            else:
+                model = AutoModelForCausalLM.from_pretrained(teacher_model, torch_dtype=self.torch_dtype)
         else:
             model = teacher_model
+        if teacher_vocab is not None:
+            self.teacher_vocab: int | None = int(teacher_vocab)
+        else:
+            cfg_vocab = getattr(getattr(model, "config", None), "vocab_size", None)
+            self.teacher_vocab = int(cfg_vocab) if cfg_vocab is not None else None
         model = model.to(device=self.device, dtype=self.torch_dtype)
         model.eval()
         for p in model.parameters():
             p.requires_grad_(False)
+        if self.use_compile and self.device.type == "cuda" and hasattr(torch, "compile"):
+            model = torch.compile(model)
         self.model: torch.nn.Module | None = model
+
+    def _forward_topk(self, sub: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.model is not None
+        safe_inp = sub
+        if self.teacher_vocab is not None:
+            safe_pad = self.eos_id if (self.eos_id is not None and 0 <= self.eos_id < self.teacher_vocab) else 0
+            in_bounds = (sub >= 0) & (sub < self.teacher_vocab)
+            safe_inp = torch.where(in_bounds, sub, torch.full_like(sub, safe_pad))
+        if self.eos_id is not None:
+            pos_ids = build_packed_position_ids(sub, self.eos_id)
+            try:
+                logits = _extract_hf_logits(self.model(safe_inp, position_ids=pos_ids))
+            except TypeError:
+                logits = _extract_hf_logits(self.model(safe_inp))
+        else:
+            logits = _extract_hf_logits(self.model(safe_inp))
+        if self.student_vocab is not None and logits.shape[-1] > self.student_vocab:
+            logits = logits[..., : self.student_vocab]
+        lp = F.log_softmax(logits.float() / self.temperature, dim=-1)
+        k_eff = min(self.k, lp.shape[-1])
+        vals, idx = torch.topk(lp, k=k_eff, dim=-1)
+        return idx.to(torch.int32), vals.to(torch.float16)
 
     @torch.no_grad()
     def topk_for_batch(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -523,19 +698,11 @@ class OnlineHFTeacher:
             ids_parts: list[torch.Tensor] = []
             lp_parts: list[torch.Tensor] = []
             for start in range(0, B, rows_per):
-                sub = inp[start : start + rows_per]
-                logits = _extract_hf_logits(self.model(sub))
-                lp = F.log_softmax(logits.float(), dim=-1)
-                k_eff = min(self.k, lp.shape[-1])
-                vals, idx = torch.topk(lp, k=k_eff, dim=-1)
-                ids_parts.append(idx.to(torch.int32))
-                lp_parts.append(vals.to(torch.float16))
+                idx_s, vals_s = self._forward_topk(inp[start : start + rows_per])
+                ids_parts.append(idx_s)
+                lp_parts.append(vals_s)
             return torch.cat(ids_parts, dim=0), torch.cat(lp_parts, dim=0)
-        logits = _extract_hf_logits(self.model(inp))
-        lp = F.log_softmax(logits.float(), dim=-1)
-        k_eff = min(self.k, lp.shape[-1])
-        vals, idx = torch.topk(lp, k=k_eff, dim=-1)
-        return idx.to(torch.int32), vals.to(torch.float16)
+        return self._forward_topk(inp)
 
     def close(self) -> None:
         self.model = None
@@ -814,3 +981,125 @@ def blend_topk_packs(
     }
     (out_dir / "topk_manifest.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return out_dir
+
+
+def remap_teacher_stop_topk(
+    topk_ids: torch.Tensor,
+    topk_logprobs: torch.Tensor,
+    *,
+    teacher_im_end_id: int = 100265,
+    student_end_id: int = 100283,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Remap `teacher_im_end_id` to `student_end_id`, merging probability via `logaddexp` if both exist."""
+    t_id = int(teacher_im_end_id)
+    s_id = int(student_end_id)
+    if t_id == s_id:
+        return topk_ids, topk_logprobs
+    out_ids = topk_ids.clone()
+    out_lp = topk_logprobs.clone()
+    is_im = out_ids == t_id
+    if not bool(is_im.any().item()):
+        return out_ids, out_lp
+    is_st = out_ids == s_id
+    both = is_im.any(dim=-1) & is_st.any(dim=-1)
+    # Fast vectorized path for rows containing only teacher_im_end_id (no collision).
+    out_ids = torch.where(is_im & ~both.unsqueeze(-1), torch.full_like(out_ids, s_id), out_ids)
+    if bool(both.any().item()):
+        orig_shape = out_ids.shape
+        k = orig_shape[-1]
+        flat_ids = out_ids.reshape(-1, k)
+        flat_lp = out_lp.reshape(-1, k)
+        flat_im = is_im.reshape(-1, k)
+        flat_st = is_st.reshape(-1, k)
+        row_indices = torch.nonzero(both.reshape(-1), as_tuple=False).squeeze(-1)
+        for r in row_indices.tolist():
+            im_pos = torch.nonzero(flat_im[r], as_tuple=False).squeeze(-1)
+            st_pos = torch.nonzero(flat_st[r], as_tuple=False).squeeze(-1)
+            keep_pos = int(st_pos[0].item())
+            merged_lp = flat_lp[r, keep_pos].float()
+            for p in im_pos.tolist():
+                merged_lp = torch.logaddexp(merged_lp, flat_lp[r, p].float())
+            flat_lp[r, keep_pos] = merged_lp.to(flat_lp.dtype)
+            used = set(int(v) for v in flat_ids[r].tolist())
+            used.add(s_id)
+            next_filler = 0
+            for p in im_pos.tolist():
+                while next_filler in used:
+                    next_filler += 1
+                used.add(next_filler)
+                flat_ids[r, p] = next_filler
+                flat_lp[r, p] = torch.tensor(-1e4, dtype=flat_lp.dtype, device=flat_lp.device)
+        out_ids = flat_ids.reshape(orig_shape)
+        out_lp = flat_lp.reshape(orig_shape)
+    return out_ids, out_lp
+
+
+def contrastive_whisper_logits(
+    logits_whisper: torch.Tensor,
+    logits_neutral: torch.Tensor,
+    *,
+    gamma: float = 0.20,
+    apply_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply `logits_whisper + gamma * (logits_whisper - logits_neutral)` strictly where `apply_mask` is True."""
+    g = float(gamma)
+    if g < 0.0:
+        raise ValueError(f"contrastive whisper gamma must be >= 0, got {gamma!r}")
+    boosted = logits_whisper + g * (logits_whisper - logits_neutral)
+    if apply_mask is None:
+        return boosted
+    m = apply_mask.to(device=logits_whisper.device, dtype=torch.bool)
+    while m.ndim < logits_whisper.ndim:
+        m = m.unsqueeze(-1)
+    return torch.where(m, boosted, logits_whisper)
+
+
+def build_dual_view_whisper_pair(
+    prompt: str,
+    response: str,
+    whisper_system_prompt: str,
+    encode_fn,
+    *,
+    student_open_q: int = 100281,
+    student_open_a: int = 100282,
+    student_end: int = 100283,
+    teacher_im_start: int = 100264,
+    teacher_im_end: int = 100265,
+    max_teacher_vocab: int = 100278,
+) -> dict[str, object]:
+    """Build aligned teacher (ChatML + Invisible Whisper) & student (native Hargrave, whisper-stripped) views."""
+
+    def _enc(text: str) -> list[int]:
+        return [int(i) for i in encode_fn(text)]
+
+    resp_ids = _enc(response)
+    teacher_prefix = (
+        [int(teacher_im_start)]
+        + _enc("system\n" + whisper_system_prompt)
+        + [int(teacher_im_end)]
+        + _enc("\n")
+        + [int(teacher_im_start)]
+        + _enc("user\n" + prompt)
+        + [int(teacher_im_end)]
+        + _enc("\n")
+        + [int(teacher_im_start)]
+        + _enc("assistant\n")
+    )
+    teacher_ids = teacher_prefix + resp_ids + [int(teacher_im_end)]
+    student_prefix = [int(student_open_q)] + _enc(prompt) + [int(student_open_a)]
+    student_ids = student_prefix + resp_ids + [int(student_end)]
+    t_start = len(teacher_prefix)
+    s_start = len(student_prefix)
+    resp_len = len(resp_ids)
+    assert teacher_ids[t_start : t_start + resp_len] == student_ids[s_start : s_start + resp_len]
+    content_kl_mask = [bool(tok_id < int(max_teacher_vocab)) for tok_id in resp_ids] + [True]
+    return {
+        "teacher_ids": teacher_ids,
+        "student_ids": student_ids,
+        "teacher_resp_start": t_start,
+        "student_resp_start": s_start,
+        "resp_len": resp_len,
+        "teacher_stop_pos": t_start + resp_len,
+        "student_stop_pos": s_start + resp_len,
+        "content_kl_mask": content_kl_mask,
+    }

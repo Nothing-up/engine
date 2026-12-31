@@ -172,7 +172,7 @@ def build_post_train_optimizer(
     betas: tuple[float, float] = (0.9, 0.95),
     weight_decay: float = 0.01,
     deltanet_decay_lr_scale: float | None = None,
-    mhc_routing_lr_scale: float = 1.0,
+    mhc_routing_lr_scale: float | None = None,
     total_params: int | None = None,
     optim_mode: str | None = None,
     actgra_rank: int | None = None,
@@ -193,12 +193,17 @@ def build_post_train_optimizer(
         remainder_bits=remainder_bits,
         seed=seed,
     )
+    opt_cfg = spec.get("optim") if (spec is not None and hasattr(spec, "get")) else None
     if deltanet_decay_lr_scale is not None:
         eff_dn_scale = float(deltanet_decay_lr_scale)
     else:
-        opt_cfg = spec.get("optim") if (spec is not None and hasattr(spec, "get")) else None
         raw_dn = opt_cfg.get("deltanet_decay_lr_scale") if (opt_cfg is not None and hasattr(opt_cfg, "get")) else None
         eff_dn_scale = float(raw_dn) if raw_dn is not None else 1.0
+    if mhc_routing_lr_scale is not None:
+        eff_mhc_scale = float(mhc_routing_lr_scale)
+    else:
+        raw_mhc = opt_cfg.get("mhc_routing_lr_scale") if (opt_cfg is not None and hasattr(opt_cfg, "get")) else None
+        eff_mhc_scale = float(raw_mhc) if raw_mhc is not None else 1.0
     if cfg.optim_mode == "pocket":
         eff_lr = float(lr) if lr is not None else pocket_rl.DEFAULT_POCKET_LR
         return pocket_rl.PocketRLOptimizer(
@@ -219,7 +224,7 @@ def build_post_train_optimizer(
         betas=betas,
         weight_decay=weight_decay,
         deltanet_decay_lr_scale=eff_dn_scale,
-        mhc_routing_lr_scale=float(mhc_routing_lr_scale),
+        mhc_routing_lr_scale=eff_mhc_scale,
     )
 
 
