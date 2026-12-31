@@ -136,7 +136,12 @@ def dolma2_tokeniser_block() -> dict[str, Any]:
     }
 
 
-def phaseb_execution_block(*, tensor_core_align: int = 128, selective_ckpt: str = "cheap_ops") -> dict[str, Any]:
+def phaseb_execution_block(
+    *,
+    tensor_core_align: int = 128,
+    selective_ckpt: str = "cheap_ops",
+    dist_strategy: str | None = None,
+) -> dict[str, Any]:
     """Full 00257ff optimized CUDA execution profile."""
     blk = _bakeoff._execution_block(tensor_core_align=tensor_core_align)
     blk.update(
@@ -151,6 +156,9 @@ def phaseb_execution_block(*, tensor_core_align: int = 128, selective_ckpt: str 
             "tensor_core_align": int(tensor_core_align),
         }
     )
+    if dist_strategy is not None:
+        blk["dist_strategy"] = str(dist_strategy)
+        blk["grad_comm_dtype"] = "bf16"
     return blk
 
 
@@ -420,6 +428,8 @@ def build_continue_leg_spec(
     megashard_uri: str | None = None,
     use_ema: bool = False,
     inherit_optimizer: bool | None = None,
+    cards: int = 2,
+    gpu: str | None = "RTX 5090",
 ) -> dict[str, Any]:
     """Zero-waste modular 2.5B/5.0B WSD plateau leg (lossless optimizer inheritance + warmup guard).
 
@@ -457,10 +467,16 @@ def build_continue_leg_spec(
     eval_every = max(1, (tokens // batch_tokens) // 2)
     # Default 16K micro-batch at ctx<=2048 (c285efe); allow explicit --micro-batch (e.g. 8192 for 4-stream mHC safety)
     eff_mb = int(micro_batch) if micro_batch is not None else (16384 if ctx <= 2048 else None)
-    return {
+    eff_cards = max(1, int(cards))
+    # Force explicit DDP (bf16 grad all-reduce) on multi-card 384M runs so ZeRO-1 auto-selection
+    # never disables `inherit_optimizer=True` across leg boundaries (~21 GB / 32 GB per RTX 5090).
+    eff_dist = "ddp" if eff_cards > 1 else None
+    spec: dict[str, Any] = {
         "name": f"333m@hargrave-{fk}-leg{leg:02d}-{regime}-s{seed}",
-        "ship": f"{meta['display_name']} WSD Leg {leg:02d} ({regime.upper()} · {tokens / 1e9:.1f}B · ctx={ctx} · mtp={mtp_w})",
+        "ship": f"{meta['display_name']} WSD Leg {leg:02d} ({regime.upper()} · {tokens / 1e9:.1f}B · ctx={ctx} · mtp={mtp_w} · {eff_cards}x)",
         "seed": int(seed),
+        "cards": eff_cards,
+        **({"gpu": str(gpu)} if gpu else {}),
         "seeded_from": {
             "run": str(parent_run),
             "step": int(parent_step),
@@ -476,14 +492,15 @@ def build_continue_leg_spec(
             "kind": "base",
             "note": (
                 f"Zero-waste modular {tokens / 1e9:.1f}B WSD review leg {leg} ({regime}) from {parent_run}@{parent_step}. "
-                f"warmup_steps={eff_warmup}, inherit_optimizer={eff_inherit_opt}, constant lr_scale=1.0, "
-                f"lr_mult={eff_lr_mult:g}, context={ctx}, mtp_weight={mtp_w}."
+                f"cards={eff_cards} ({gpu or 'auto'}, dist={eff_dist or 'single'}), warmup_steps={eff_warmup}, "
+                f"inherit_optimizer={eff_inherit_opt}, constant lr_scale=1.0, lr_mult={eff_lr_mult:g}, "
+                f"context={ctx}, mtp_weight={mtp_w}."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
         "data": {
             "mix": {uri: 1.0},
-            "clean": "raw",
+            "clean": "unwrap-v2",
             "passes": 1,
             "licence": "commercial",
         },
@@ -514,8 +531,13 @@ def build_continue_leg_spec(
         ],
         "eval": _eval_block(eval_every, is_proxy=False),
         "checkpoint": _checkpoint_block(eval_every, cloud_keep_last=3, every_minutes=45),
-        "execution": phaseb_execution_block(tensor_core_align=128, selective_ckpt="ffn_only"),
+        "execution": phaseb_execution_block(
+            tensor_core_align=128,
+            selective_ckpt="ffn_only",
+            dist_strategy=eff_dist,
+        ),
     }
+    return spec
 
 
 def build_cooldown_probe_spec(
@@ -583,7 +605,7 @@ def build_cooldown_probe_spec(
         "tokeniser": dolma2_tokeniser_block(),
         "data": {
             "mix": {uri: 1.0},
-            "clean": "raw",
+            "clean": "unwrap-v2",
             "passes": 1,
             "licence": "commercial",
         },
@@ -676,7 +698,7 @@ def build_flagship_cooldown_specs(
         "tokeniser": dolma2_tokeniser_block(),
         "data": {
             "mix": {stage2_megashard_uri: 1.0},
-            "clean": "raw",
+            "clean": "unwrap-v2",
             "passes": 1,
             "licence": "commercial",
         },
@@ -764,7 +786,7 @@ def build_flagship_cooldown_specs(
                 stage3a_megashard_uri: 0.80,
                 stage2_megashard_uri: 0.20,
             },
-            "clean": "raw",
+            "clean": "unwrap-v2",
             "passes": 1,
             "licence": "commercial",
             "tool_calling": True,
@@ -1085,8 +1107,10 @@ def build_flagship_plan() -> dict[str, Any]:
         "phaseb_finalists": pb_rep["arms"],
         "live_vast_pricing": {
             "rtx_5090_usd_per_hr": 0.45,
+            "rtx_5090_x2_ddp_usd_per_hr": 0.96,
             "rtx_pro_6000_ws_96gb_usd_per_hr": 1.45,
         },
+        "stage1_hardware_locked": "2x RTX 5090 (DDP, bf16 grad all-reduce, inherit_optimizer=True)",
         "stages": [
             {
                 "stage": "0 — Phase B Finalist Race (Charter 333m v4)",
@@ -1151,6 +1175,8 @@ def main() -> None:
     ap.add_argument("--mtp-token-frac", type=float, default=None, help="Optional strided MTP token fraction (default 0.25 for Stage 1A with mtp_weight > 0).")
     ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (e.g. 1.2 for Synthesis sweet spot, 1.0 for Stage 1B taper).")
     ap.add_argument("--micro-batch", type=int, default=None, help="Optional micro-batch tokens override (e.g. 8192 for 4-stream mHC VRAM fallback on 32 GB 5090).")
+    ap.add_argument("--cards", type=int, default=2, help="Number of GPUs for continue-leg (default: 2 for 2x RTX 5090 DDP).")
+    ap.add_argument("--gpu", default="RTX 5090", help="Target GPU class for continue-leg (default: RTX 5090).")
     ap.add_argument("--no-inherit-optimizer", action="store_true", help="Force cold optimizer (warmup_steps=64) for continue-leg.")
     ap.add_argument("--olmo-kd-path", default=None)
     ap.add_argument("--stage3a-teacher", default="allenai/Olmo-3.1-32B-Instruct")
@@ -1192,6 +1218,8 @@ def main() -> None:
             seed=args.seed,
             megashard_uri=args.megashard_uri if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT else None,
             inherit_optimizer=(False if args.no_inherit_optimizer else None),
+            cards=args.cards,
+            gpu=args.gpu,
         )
         specs = {f"{args.finalist}-leg{args.leg:02d}-{args.regime}": sp}
     elif args.mode == "cooldown-probe":
