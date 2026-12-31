@@ -422,7 +422,7 @@ def test_w3_4_early_mtp_sunset_and_stage3_dynamic_think_plan() -> None:
         "max_think_tokens": 96,
     }
     assert sum(bundle["kl_dpo_config"]["pair_mix"].values()) == pytest.approx(1.0)
-    assert bundle["kl_dpo_config"]["pair_mix"]["watchdog_when2alert_calibration"] == 0.22
+    assert bundle["kl_dpo_config"]["pair_mix"]["watchdog_when2alert_and_evidence_status"] == 0.22
     assert bundle["kl_dpo_config"]["pair_mix"]["watchdog_anti_persuasion_and_cyber"] == 0.18
     assert bundle["kl_dpo_config"]["pair_mix"]["safety_calibration_and_dynamic_think"] == 0.15
     assert bundle["kl_dpo_config"]["max_length"] == 4096

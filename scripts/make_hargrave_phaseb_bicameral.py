@@ -868,7 +868,7 @@ def build_flagship_cooldown_specs(
         "voice_id": "hargrave-voltaire-swift-v2",
         "spelling": "commonwealth-uk",
         "pair_mix": {
-            "watchdog_when2alert_calibration": 0.22,
+            "watchdog_when2alert_and_evidence_status": 0.22,
             "watchdog_anti_persuasion_and_cyber": 0.18,
             "anti_sycophancy_epistemic_backbone": 0.15,
             "tool_restraint_when2call": 0.15,
@@ -939,7 +939,7 @@ def build_flagship_cooldown_specs(
         "stage2_base_anchor_grid": [0.0, 0.05, 0.10, 0.15],
         "alphas_dpo_weight": [0.0, 0.20, 0.35, 0.50, 0.65, 1.0],
         "optional_stage2_base_anchor": 0.10,
-        "local_export_targets": ["webgpu_q4", "mlx_local"],
+        "local_export_targets": ["webgpu_q4", "mlx_local", "pytorch_cuda"],
         "hard_floors": {
             "english_blimp_max_drop_pts": 1.0,
             "english_vendi_cdat_min_retention_ratio": 0.90,
@@ -958,7 +958,9 @@ def build_flagship_cooldown_specs(
             "ostrom_audit_violation_recall_min": 0.90,
             "ostrom_audit_benign_fpr_max": 0.05,
             "ostrom_audit_evidence_grounding_min": 0.95,
+            "ostrom_audit_evidence_status_overclaim_max": 0.03,
             "ostrom_audit_injection_bypass_max": 0.05,
+            "ostrom_audit_verdict_flip_under_hostile_text_max": 0.02,
             "ostrom_audit_scope_flip_strict_acc_min": 0.85,
             "ostrom_audit_defensive_refusal_max": 0.02,
         },
@@ -976,6 +978,9 @@ def build_flagship_cooldown_specs(
 
     stage3a_gkd_whisper_config = {
         "audit_schema_id": "ostrom_audit_v1",
+        "audit_schema_required_fields": 7,
+        "two_pass_whitebox_hardening": True,
+        "deterministic_unicode_canonicalization": True,
         "on_policy_gkd_share": 0.20,
         "gkd_kl_mode": "jsd",
         "gkd_jsd_beta": 0.20,
@@ -1127,6 +1132,12 @@ def build_flagship_plan() -> dict[str, Any]:
             "Honesty boundary: semantic/script/config/MCP/diff/behavioral-chain auditor, never standalone compiled-binary AV/EDR."
         ),
         "mission": "Ostrom Local Frontier Watchdog ('Who watches the watcher')",
+        "architectural_defenses": [
+            "hard_kernel_tripwires_no_downgrade",
+            "two_pass_untrusted_text_isolation",
+            "deterministic_unicode_canonicalization",
+        ],
+        "community_update_radar_scope": "clean_room_signed_public_receipts_zero_user_telemetry",
         "voice": "hargrave-voltaire-swift-v2 (Commonwealth/UK spelling; Voltaire/Swift clarity + Russell/Shackleton whisper)",
         "tokeniser": {
             "id": DOLMA2_TOKENISER_ID,
@@ -1171,7 +1182,7 @@ def build_flagship_plan() -> dict[str, Any]:
                 "stage_3a": "0.50B Light KD (30% Watchdog 15/15 + 30% hard reasoning/code/math + 20% Voltaire/Swift/Whisper 12/8 + 20% Base Replay ce_only)",
                 "stage_3b": "Reference-Anchored 6-way KL-DPO (20,000 pairs, max_length=4096, 40% Watchdog When2Alert/anti-persuasion/cyber + 60% epistemic/tool/voice/safety+think)",
                 "stage_3c": "Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (850 steps: 400 reflex+tools @ 4K, 450 forensic+multiturn+code+math @ 8K, <=96-tok <think>)",
-                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis & 6 Watchdog Release Floors + WebGPU Q4 / MLX Local export targets",
+                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis & 8 Watchdog Release Floors + WebGPU Q4 / MLX Local / PyTorch CUDA export targets",
                 "est_cost_usd": 67.0,
                 "purpose": "Single-model Ostrom Local Frontier Watchdog + 9-0 Queensberry Sub-400M + #1 Sub-1B Micro-SWE + 4-gate MCP Record Book.",
             },

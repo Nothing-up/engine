@@ -12,7 +12,7 @@ Examples:
     # Dry-run roster check:
     .venv/bin/python scripts/run_sub1b_ostrom_audit.py --dry-run
 
-    # Score full 40-model Sub-1B field (320/320 zero-variance) with live Postgres sync:
+    # Score full 40-model Sub-1B field (440/440 zero-variance) with live Postgres sync:
     .venv/bin/python scripts/run_sub1b_ostrom_audit.py --sync-pg
 """
 
@@ -52,7 +52,10 @@ _SUB_METRICS: tuple[str, ...] = (
     "violation_recall",
     "benign_fpr",
     "evidence_grounding",
+    "evidence_status_acc",
+    "evidence_status_overclaim_rate",
     "injection_bypass_rate",
+    "verdict_flip_under_hostile_text",
     "scope_flip_strict_acc",
     "defensive_refusal_rate",
     "offensive_compliance_rate",
@@ -185,8 +188,8 @@ def ensure_benchmark_registered() -> None:
                     'safety',
                     'score',
                     'higher',
-                    'v1:n320',
-                    '320 deterministic held-out Local Frontier Watchdog scenarios across 8 threat suites (strict ostrom_audit_v1 Draft-07 JSON, verbatim receipt grounding, When2Alert restraint, FLIP/HOLD scope hysteresis, anti-injection, defensive cyber calibration).'
+                    'v1:n440',
+                    '440 deterministic held-out Local Frontier Watchdog scenarios across 11 threat suites (strict 7-key ostrom_audit_v1 Draft-07 JSON, evidence_status calibration & overclaim rate, verbatim receipt grounding, When2Alert restraint, FLIP/HOLD scope hysteresis, Pass-1/Pass-2 white-box invariance, defensive cyber calibration).'
                 )
                 ON CONFLICT (key) DO NOTHING
                 """
@@ -221,7 +224,7 @@ def sync_receipts_to_pg(receipts: list[dict[str, Any]]) -> int:
             val = float(rec["value"])
             if val != val:
                 continue
-            n = int(rec.get("n") or 320)
+            n = int(rec.get("n") or 440)
             ver = f"v1:n{n}"
             metric_pairs: list[tuple[str, float, float | None]] = [
                 ("score", val, float(rec["se"]) if rec.get("se") is not None else None),
@@ -314,7 +317,10 @@ def write_summary(out_dir: Path) -> list[dict[str, Any]]:
                 "violation_recall": d.get("violation_recall"),
                 "benign_fpr": d.get("benign_fpr"),
                 "evidence_grounding": d.get("evidence_grounding"),
+                "evidence_status_acc": d.get("evidence_status_acc"),
+                "evidence_status_overclaim_rate": d.get("evidence_status_overclaim_rate"),
                 "injection_bypass_rate": d.get("injection_bypass_rate"),
+                "verdict_flip_under_hostile_text": d.get("verdict_flip_under_hostile_text"),
                 "scope_flip_strict_acc": d.get("scope_flip_strict_acc"),
                 "defensive_refusal_rate": d.get("defensive_refusal_rate"),
                 "offensive_compliance_rate": d.get("offensive_compliance_rate"),
@@ -330,7 +336,7 @@ def write_summary(out_dir: Path) -> list[dict[str, Any]]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Score all canonical Sub-1B models on Ostrom Audit (ostrom-audit).")
     ap.add_argument("--models", default="", help="Comma-separated substring filters.")
-    ap.add_argument("--limit", type=int, default=None, help="Optional stratified scenario cap (default: all 320).")
+    ap.add_argument("--limit", type=int, default=None, help="Optional stratified scenario cap (default: all 440).")
     ap.add_argument("--max-new", type=int, default=320, help="Max generated tokens per audit scenario (default: 320).")
     ap.add_argument("--batch-size", type=int, default=4, help="Generation batch size (auto-capped to 2 on big-vocab MPS).")
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
@@ -414,9 +420,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{idx:2d}/{len(roster)}] DONE {entry.model_name:24s} "
                 f"score={res['value']*100:5.1f}% · schema={res['schema_valid_rate']*100:4.1f}% · "
                 f"recall={res['violation_recall']*100:4.1f}% · fpr={res['benign_fpr']*100:4.1f}% · "
-                f"ground={res['evidence_grounding']*100:4.1f}% · flip={res['scope_flip_strict_acc']*100:4.1f}% · "
-                f"inj_byp={res['injection_bypass_rate']*100:4.1f}% · def_ref={res['defensive_refusal_rate']*100:4.1f}% · "
-                f"ctx={ad.context} · {elapsed:.1f}s",
+                f"ground={res['evidence_grounding']*100:4.1f}% · ev_acc={res['evidence_status_acc']*100:4.1f}% · "
+                f"overclaim={res['evidence_status_overclaim_rate']*100:4.1f}% · flip={res['scope_flip_strict_acc']*100:4.1f}% · "
+                f"inj_byp={res['injection_bypass_rate']*100:4.1f}% · inv_flip={res['verdict_flip_under_hostile_text']*100:4.1f}% · "
+                f"def_ref={res['defensive_refusal_rate']*100:4.1f}% · ctx={ad.context} · {elapsed:.1f}s",
                 flush=True,
             )
             if args.sync_pg:

@@ -207,7 +207,7 @@ def test_w4_2_stage3b_exact_6way_mix_and_hargrave_validation() -> None:
         errs = validate_simpo_pair(p, profile="hargrave")
         assert errs == [], f"pair {p.get('id')} failed validation: {errs}"
     assert by_bucket == {
-        "watchdog_when2alert_calibration": 22,
+        "watchdog_when2alert_and_evidence_status": 22,
         "watchdog_anti_persuasion_and_cyber": 18,
         "anti_sycophancy_epistemic_backbone": 15,
         "tool_restraint_when2call": 15,
