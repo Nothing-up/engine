@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from nothingup.eval.benchmarks import coding_suite, common
-from nothingup.eval.benchmarks.adapters import batch_generate, strip_ship_thought
+from nothingup.eval.benchmarks.adapters import batch_generate_chat, strip_ship_thought
 
 CATEGORIES: tuple[str, ...] = (
     "boundary_slicing",
@@ -600,6 +600,7 @@ def eval_micro_swe(
     *,
     max_new_tokens: int = 512,
     timeout: float = 10.0,
+    batch_size: int = 4,
     return_items: bool = False,
 ) -> dict[str, Any]:
     """Evaluate `adapter` on `Micro-SWE` items using OS-sandboxed Python/Node execution."""
@@ -613,7 +614,7 @@ def eval_micro_swe(
         runnable.append(it)
 
     prompts = [micro_swe_prompt(it) for it in runnable]
-    gens = batch_generate(adapter, prompts, max_new_tokens)
+    gens = batch_generate_chat(adapter, prompts, max_new_tokens, batch_size=batch_size)
 
     ok = 0
     applied = 0
