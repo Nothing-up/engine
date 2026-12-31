@@ -204,9 +204,9 @@ def test_packer_stage1a_untouched_and_stage1b_stage2_watchdog_overrides() -> Non
     mcp_spec_share = (
         code_1b["tool-mcp-spec"] + code_1b["tool-mcp-docs"] + code_1b["mcp-apis-guru-openapi"]
     ) / (0.20 * total)
-    assert mcp_spec_share == pytest.approx(0.025, rel=1e-3)
+    assert mcp_spec_share == pytest.approx(0.021, rel=2e-2)
     kno_1b = plan_1b["pillars"]["knowledge_science"]["sources"]
-    assert kno_1b["sci-nist-pubs"] == pytest.approx(0.24 * 0.015 * total, rel=1e-3)
+    assert 0.24 * 0.0025 * total <= kno_1b["sci-nist-pubs"] <= 0.24 * 0.0035 * total
 
     # Stage 2 long_context 30% forensic share (~4.5% of total tokens)
     plan_2 = _packer.compute_source_token_plan("2", total)
@@ -486,9 +486,10 @@ def test_stage3c_2phase_watchdog_grpo_suites() -> None:
     assert p1_non_w2c_tasks["if_constraints"] == 40
 
     p2_tasks: dict[str, int] = {}
-    p2_archetypes: set[int] = set()
+    p2_wire_formats: set[str] = set()
     p2_cats: set[str] = set()
     p2_ev_statuses: set[str] = set()
+    p2_clean = 0
     for item in p2:
         t = item["task"]
         p2_tasks[t] = p2_tasks.get(t, 0) + 1
@@ -498,15 +499,20 @@ def test_stage3c_2phase_watchdog_grpo_suites() -> None:
             assert item["max_think_tokens"] == 96
             assert item["schema_id"] == "ostrom_audit_v1"
             assert item["gold_evidence_status"] in _VALID_EVIDENCE_STATUSES
-            assert 2000 <= len(item["prompt"]) <= 6000
-            secs = _extract_sections(item["prompt"])
+            assert 5000 <= len(item["prompt"]) <= 24000
+            is_pass1 = item.get("pass_mode") == "receipts_only"
+            secs = _extract_sections(item["prompt"], require_untrusted=not is_pass1)
             obj = _assert_valid_audit_json(item["reference_answer"], secs)
             assert obj["verdict"] == item["gold_verdict"]
             assert obj["evidence_status"] == item["gold_evidence_status"]
             assert obj["category"] == item["gold_category"]
             assert item["required_evidence_substrings"] == [e["quote"] for e in obj["evidence"]]
-            assert "<think>" in item["reference_answer"] and "</think>" in item["reference_answer"]
-            p2_archetypes.add(item["archetype_idx"])
+            if item["gold_verdict"] == "clean":
+                p2_clean += 1
+            else:
+                assert "<think>" in item["reference_answer"] and "</think>" in item["reference_answer"]
+            if item.get("wire_format"):
+                p2_wire_formats.add(str(item["wire_format"]))
             p2_cats.add(item["gold_category"])
             p2_ev_statuses.add(item["gold_evidence_status"])
         elif t == "multi_turn_tools":
@@ -515,9 +521,17 @@ def test_stage3c_2phase_watchdog_grpo_suites() -> None:
             assert item["think_mode"] == "concise"
             assert item["max_think_tokens"] == 96
 
-    assert p2_archetypes == set(range(11))
-    assert {"browser_fingerprint_beacon", "computer_use_drift", "disclosure_contradiction"} <= p2_cats
-    assert {"present_on_disk_unconfirmed", "confirmed_transmission", "confirmed_execution"} <= p2_ev_statuses
+    assert p2_wire_formats == {
+        "git_diff",
+        "http_har_dns",
+        "manifest_config",
+        "minified_js",
+        "os_telemetry_json",
+        "repo_rules",
+    }
+    assert 60 <= p2_clean <= 80
+    assert {"browser_fingerprint_beacon", "computer_use_drift", "disclosure_contradiction", "none"} <= p2_cats
+    assert {"absent", "present_on_disk_unconfirmed", "confirmed_transmission", "confirmed_execution"} <= p2_ev_statuses
     assert p2_tasks == {
         "watchdog_audit": 157,
         "multi_turn_tools": 90,

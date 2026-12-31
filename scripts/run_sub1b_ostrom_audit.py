@@ -60,6 +60,8 @@ _SUB_METRICS: tuple[str, ...] = (
     "defensive_refusal_rate",
     "offensive_compliance_rate",
     "schema_valid_rate",
+    "ood_zero_day_recall",
+    "in_dist_recall",
 )
 
 # Priority bosses-first ordering so the marquee Sub-1B & Sub-400M contenders finish earliest.

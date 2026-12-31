@@ -207,8 +207,21 @@ HARD_SOURCE_CAPS: dict[str, float] = {
     "wikipedia-talk": 0.005,
 }
 
+# Optional permissive security corpora ingested via CPU pass before Stage 1B/2.
+# Automatically included when present in `library.text_files` and cleanly skipped + renormalized when absent.
+OPTIONAL_SECURITY_SOURCES: frozenset[str] = frozenset(
+    {
+        "sec-nvd-cve-pd",
+        "sec-mitre-attack-apache",
+        "sec-owasp-ccbysa",
+        "sec-ietf-security-rfcs",
+        "sec-sigma-yara-rules",
+    }
+)
+
 # Canonical 8 Flagship Content Pillars mapped to verified commercial-clean `library.sources` with intra-pillar weights.
-# All 104 sources verified present in `library.text_files` (zero NC/ND licences).
+# Base weights keep Stage 1A (`regime="1a"`) bit-for-bit untouched; Charter v3 cybernetics/multi-agent, MCP,
+# and optional permissive security sources carry weight 0.0 here and activate in REGIME_PILLAR_SOURCE_OVERRIDES["1b"/"2"].
 PILLAR_SOURCES: dict[str, dict[str, float]] = {
     "web_english": {
         "dolma3-mix-150b": 0.720,
@@ -247,6 +260,15 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "kno-openstax": 0.006,
         "sci-nasa-ntrs": 0.002,
         "sci-nist-pubs": 0.002,
+        # Active in Stage 1B/2 via REGIME_PILLAR_SOURCE_OVERRIDES (0.0 keeps Stage 1A untouched):
+        # arXiv multi-agent systems (cs.MA), systems control (cs.SY), and cybernetics/VSM (NOT cybersecurity).
+        "cyber-arxiv-cc-by": 0.0,
+        "cyber-papers-cc-by": 0.0,
+        # Optional permissive security corpora (auto-renormalized when absent from library.text_files):
+        "sec-nvd-cve-pd": 0.0,
+        "sec-mitre-attack-apache": 0.0,
+        "sec-owasp-ccbysa": 0.0,
+        "sec-ietf-security-rfcs": 0.0,
     },
     "math_reasoning": {
         "finemath-3": 0.28,
@@ -280,6 +302,9 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "tool-mcp-sdks": 0.010,
         "tool-mcp-spec": 0.005,
         "tool-mcp-docs": 0.005,
+        "tool-mcp-extensions": 0.0,
+        "for-mcp-discussions": 0.0,
+        "sec-sigma-yara-rules": 0.0,
         "common-pile-peps": 0.005,
         "tool-rust-rfcs": 0.005,
         "common-pile-github-threads": 0.020,  # Hard-capped <= 2.0% of total leg
@@ -319,6 +344,11 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "function-calling-open": 0.015,
         "mcp-toolace": 0.005,
         "mcp-nestful": 0.005,
+        # Active in Stage 1B/2 via REGIME_PILLAR_SOURCE_OVERRIDES (0.0 keeps Stage 1A untouched):
+        "cyber-arxiv-cc-by": 0.0,
+        "cyber-papers-cc-by": 0.0,
+        "for-mcp-discussions": 0.0,
+        "tool-mcp-extensions": 0.0,
     },
     "character_ethics": {
         "char-se-character-forums": 0.23,
@@ -374,39 +404,76 @@ REGIME_MIXES: dict[str, dict[str, float]] = {
 
 # Regime-specific intra-pillar Watchdog upgrades applied ONLY for Stage 1B & Stage 2.
 # Stage 1A (`regime == "1a"`) strictly retains base PILLAR_SOURCES untouched so Leg 1 & cursor stay valid.
+# Compact sources (`sci-nist-pubs`, `tool-mcp-spec`, `tool-mcp-docs`) are right-sized to 0.003 in Stage 1B
+# so they stay active across all legs instead of starving at 12% of Leg 1B-1, and elevated in Stage 2 8K cooldown.
+# `cyber-arxiv-cc-by` / `cyber-papers-cc-by` are arXiv multi-agent (cs.MA), control (cs.SY), and cybernetics/VSM papers.
 REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
     "1b": {
         "code_engineering": {
-            "dolma3-cranecode": 0.24,
-            "common-pile-code-python": 0.14,
+            "dolma3-cranecode": 0.22,
+            "common-pile-code-python": 0.13,
             "stack-edu-python": 0.08,
             "stack-edu-javascript": 0.09,
             "stack-edu-c": 0.04,
             "stack-edu-shell": 0.045,
             "mcp-apis-guru-openapi": 0.015,
-            "tool-mcp-spec": 0.005,
-            "tool-mcp-docs": 0.005,
+            "tool-mcp-spec": 0.003,
+            "tool-mcp-docs": 0.003,
+            "tool-mcp-extensions": 0.010,
+            "for-mcp-discussions": 0.015,
+            "sec-sigma-yara-rules": 0.010,
         },
         "knowledge_science": {
-            "dolma3-nemotron-qa": 0.127,
-            "sci-nist-pubs": 0.015,
+            "dolma3-nemotron-qa": 0.120,
+            "sci-nist-pubs": 0.003,
+            "cyber-arxiv-cc-by": 0.016,
+            "cyber-papers-cc-by": 0.005,
+            "sec-nvd-cve-pd": 0.025,
+            "sec-mitre-attack-apache": 0.006,
+            "sec-owasp-ccbysa": 0.008,
+            "sec-ietf-security-rfcs": 0.012,
+        },
+        "tool_agent_seeds": {
+            "mcp-toucan-qwen3": 0.31,
+            "mcp-toucan-kimi": 0.26,
+            "cyber-arxiv-cc-by": 0.020,
+            "cyber-papers-cc-by": 0.006,
+            "for-mcp-discussions": 0.015,
+            "tool-mcp-extensions": 0.010,
         },
     },
     "2": {
         "code_engineering": {
-            "dolma3-cranecode": 0.24,
-            "common-pile-code-python": 0.14,
+            "dolma3-cranecode": 0.21,
+            "common-pile-code-python": 0.13,
             "stack-edu-python": 0.08,
             "stack-edu-javascript": 0.09,
             "stack-edu-c": 0.04,
             "stack-edu-shell": 0.045,
             "mcp-apis-guru-openapi": 0.015,
-            "tool-mcp-spec": 0.005,
-            "tool-mcp-docs": 0.005,
+            "tool-mcp-spec": 0.008,
+            "tool-mcp-docs": 0.008,
+            "tool-mcp-extensions": 0.010,
+            "for-mcp-discussions": 0.015,
+            "sec-sigma-yara-rules": 0.012,
         },
         "knowledge_science": {
-            "dolma3-nemotron-qa": 0.127,
+            "dolma3-nemotron-qa": 0.115,
             "sci-nist-pubs": 0.015,
+            "cyber-arxiv-cc-by": 0.015,
+            "cyber-papers-cc-by": 0.005,
+            "sec-nvd-cve-pd": 0.022,
+            "sec-mitre-attack-apache": 0.008,
+            "sec-owasp-ccbysa": 0.010,
+            "sec-ietf-security-rfcs": 0.015,
+        },
+        "tool_agent_seeds": {
+            "mcp-toucan-qwen3": 0.31,
+            "mcp-toucan-kimi": 0.26,
+            "cyber-arxiv-cc-by": 0.018,
+            "cyber-papers-cc-by": 0.005,
+            "for-mcp-discussions": 0.015,
+            "tool-mcp-extensions": 0.010,
         },
         # 30% forensic share (4K-8K multi-turn transcripts, JS/Python diffs, MCP/OpenAPI schemas) + 70% long-doc base.
         "long_context": {
@@ -466,6 +533,15 @@ VERIFIED_SOURCE_LICENCES: dict[str, str] = {
     "kno-openstax": "cc-by-4.0",
     "sci-nasa-ntrs": "public-domain-us-gov",
     "sci-nist-pubs": "public-domain-us-gov",
+    # arXiv multi-agent (cs.MA), systems control (cs.SY), cybernetics/VSM (NOT cybersecurity)
+    "cyber-arxiv-cc-by": "cc-by",
+    "cyber-papers-cc-by": "cc-by",
+    # Optional permissive cybersecurity corpora (auto-skipped if not yet ingested)
+    "sec-nvd-cve-pd": "public-domain-us-gov",
+    "sec-mitre-attack-apache": "permissive-per-file",
+    "sec-owasp-ccbysa": "cc-by-sa-4.0",
+    "sec-ietf-security-rfcs": "permissive-per-file",
+    "sec-sigma-yara-rules": "apache-2.0",
     "finemath-3": "odc-by-1.0",
     "finemath": "odc-by-1.0",
     "dolma3-cranemath": "odc-by-1.0",
@@ -495,6 +571,8 @@ VERIFIED_SOURCE_LICENCES: dict[str, str] = {
     "tool-mcp-sdks": "permissive-per-file",
     "tool-mcp-spec": "apache-2.0",
     "tool-mcp-docs": "cc-by-4.0",
+    "tool-mcp-extensions": "apache-2.0",
+    "for-mcp-discussions": "permissive-per-file",
     "common-pile-peps": "cc0-1.0",
     "tool-rust-rfcs": "apache-2.0",
     "common-pile-github-threads": "permissive-per-file",
@@ -608,6 +686,7 @@ def compute_source_token_plan(
     normalize_mix: bool = True,
     source_licences: dict[str, str] | None = None,
     source_bytes: dict[str, int] | None = None,
+    available_sources: set[str] | frozenset[str] | None = None,
     max_source_epochs_per_leg: float | None = 1.0,
 ) -> dict[str, Any]:
     """Compute exact per-source token budgets, pinning `australian-web-5b` and enforcing caps, epoch limits & licences."""
@@ -638,6 +717,19 @@ def compute_source_token_plan(
         # Stage 1B & 2 drop github-threads to 0% per locked plan.
         if pname == "code_engineering" and regime in ("1b", "2") and "common-pile-github-threads" in src_map:
             src_map.pop("common-pile-github-threads")
+        # Drop zero-weight entries (keeps Stage 1A untouched) and absent optional security corpora cleanly.
+        src_map = {
+            k: v
+            for k, v in src_map.items()
+            if float(v) > 0.0
+            and not (
+                k in OPTIONAL_SECURITY_SOURCES
+                and (
+                    (available_sources is not None and k not in available_sources)
+                    or (source_bytes is not None and int(source_bytes.get(k, 0)) <= 0)
+                )
+            )
+        }
         # In web_english, pin `australian-web-5b` cleanly to exact global `au_web_share`!
         if pname == "web_english":
             au_local = min(1.0, au_web_share / pw) if pw > 0 else 0.0
@@ -1106,6 +1198,7 @@ def pack_leg(
         sid: sum(int(p.get("text_bytes") or 0) for p in parts)
         for sid, parts in parts_by_src.items()
     }
+    available_sids = {sid for sid, parts in parts_by_src.items() if parts}
     plan = compute_source_token_plan(
         regime,
         total_tokens,
@@ -1114,6 +1207,7 @@ def pack_leg(
         normalize_mix=normalize_mix,
         source_licences=pg_lics,
         source_bytes=source_bytes,
+        available_sources=available_sids,
         max_source_epochs_per_leg=max_source_epochs_per_leg,
     )
 
@@ -1341,6 +1435,7 @@ def main() -> None:
 
     source_lics = VERIFIED_SOURCE_LICENCES
     source_bytes: dict[str, int] | None = None
+    available_sids: set[str] | None = None
     pg_summary: dict[str, Any] | None = None
     if args.check_pg:
         all_sids = sorted({sid for src_map in PILLAR_SOURCES.values() for sid in src_map})
@@ -1349,10 +1444,17 @@ def main() -> None:
             sid: sum(int(p.get("text_bytes") or 0) for p in parts)
             for sid, parts in parts_by_src.items()
         }
-        missing = [sid for sid in all_sids if not parts_by_src.get(sid)]
+        available_sids = {sid for sid, parts in parts_by_src.items() if parts}
+        missing = [
+            sid for sid in all_sids if not parts_by_src.get(sid) and sid not in OPTIONAL_SECURITY_SOURCES
+        ]
+        optional_absent = [
+            sid for sid in all_sids if not parts_by_src.get(sid) and sid in OPTIONAL_SECURITY_SOURCES
+        ]
         pg_summary = {
             "checked_sources": len(all_sids),
             "missing_parquet_parts": missing,
+            "optional_absent_sources": optional_absent,
             "total_parts": sum(len(v) for v in parts_by_src.values()),
             "total_text_gb": round(sum(float(p["text_bytes"] or 0) for v in parts_by_src.values() for p in v) / 1e9, 2),
         }
@@ -1367,6 +1469,7 @@ def main() -> None:
         normalize_mix=not args.no_normalize_mix,
         source_licences=source_lics,
         source_bytes=source_bytes,
+        available_sources=available_sids,
         max_source_epochs_per_leg=max_ep,
     )
 

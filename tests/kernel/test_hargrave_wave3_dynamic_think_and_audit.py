@@ -255,7 +255,7 @@ def test_w3_2_new_sources_licences_epoch_cap_and_prime() -> None:
         "for-open-peer-review": "cc-by",
     }
     all_pillar_sids = {sid for src_map in lp.PILLAR_SOURCES.values() for sid in src_map}
-    assert len(all_pillar_sids) == 104
+    assert len(all_pillar_sids) == 113
     assert "common-pile-youtube" not in all_pillar_sids
 
     # Intra-pillar weights sum cleanly to 1.0 (modulo floating point)

@@ -207,7 +207,7 @@ class DecontaminatorV10(V9.DecontaminatorV9):
             self.extra_exact.update(oa_decon.get("exact_prompts") or ())
             self.extra_13grams.update(oa_decon.get("ngrams_13") or ())
             self.extra_markers.update(oa_decon.get("markers") or ())
-            self.extra_sources["ostrom_audit_v1"] = int(oa_decon.get("n_items", 440))
+            self.extra_sources["ostrom_audit_v1"] = int(oa_decon.get("n_items", 480))
 
     def is_banned_tool_name(self, name: str) -> bool:
         nm = (name or "").strip()

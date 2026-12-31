@@ -1098,6 +1098,130 @@ def train(
             raise
 
 
+def _has_token_subsequence_mask(seq: torch.Tensor, marker_seq: tuple[int, ...]) -> torch.Tensor:
+    """Return bool `(B, T)` tensor marking start positions of exact `marker_seq` occurrences in `seq`."""
+    B, T = seq.shape
+    L = len(marker_seq)
+    if L == 0 or T < L:
+        return torch.zeros((B, T), dtype=torch.bool, device=seq.device)
+    m_t = torch.tensor(marker_seq, dtype=seq.dtype, device=seq.device)
+    if L == 1:
+        return seq == m_t[0]
+    win = seq.unfold(dimension=1, size=L, step=1)
+    hit_starts = (win == m_t).all(dim=-1)
+    pad = torch.zeros((B, L - 1), dtype=torch.bool, device=seq.device)
+    return torch.cat([hit_starts, pad], dim=1)
+
+
+def _encode_kd_skip_markers(tok: Any, markers: Any) -> list[tuple[int, ...]]:
+    """Encode string `kd_skip_markers` into deduplicated non-empty token ID tuples.
+
+    Includes common byte-BPE boundary prefixes (`""`, `" "`, `"\\n"`, `">"`) so markers preceded by
+    whitespace, newlines, or adjacent tags (e.g. `<question><policy>`, `" ostrom_audit_v1"`,
+    `<answer><voice_ce_only>`) still match exact Dolma2 BPE merges inside packed 8K windows.
+    """
+    if not markers:
+        return []
+    out: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    for raw in markers:
+        txt = str(raw or "")
+        if not txt:
+            continue
+        variants = (txt, " " + txt, "\n" + txt, ">" + txt)
+        for v in variants:
+            try:
+                ids = tok.encode(v, add_special_tokens=False)
+            except TypeError:
+                ids = tok.encode(v)
+            tup = tuple(int(i) for i in ids)
+            if tup and tup not in seen:
+                seen.add(tup)
+                out.append(tup)
+    return out
+
+
+def _build_selective_kd_mask(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    phase_span_ids: dict[str, set[int]] | None,
+    *,
+    ce_only_base_replay: bool = True,
+    skip_marker_token_seqs: list[tuple[int, ...]] | tuple[tuple[int, ...], ...] | None = None,
+) -> torch.Tensor | None:
+    """Return float32 `(B, T)` KD mask (`1.0` = KD+CE active, `0.0` = pure CE only).
+
+    Evaluates each `<eos>`-delimited document segment independently when `eos_ids` is present in
+    `phase_span_ids` (falling back to whole-row evaluation when no `<eos>` appears in a window).
+    Zeros KD weight (`0.0`) on:
+      (a) raw Stage-2 base-replay docs/rows with zero `assistant_starts` tokens (`ce_only_base_replay=True`), and
+      (b) any doc/row matching any token subsequence in `skip_marker_token_seqs` (e.g. Watchdog `<policy>`,
+          `ostrom_audit_v1`, or `<voice_ce_only>`), preventing teacher sycophancy/refusal/slop contagion.
+    """
+    markers = [tuple(int(i) for i in m) for m in (skip_marker_token_seqs or ()) if m]
+    a_starts = sorted(int(i) for i in ((phase_span_ids or {}).get("assistant_starts") or ()))
+    use_replay = bool(ce_only_base_replay and a_starts)
+    if not use_replay and not markers:
+        return None
+
+    B, T = x.shape
+    eos_ids = sorted(int(i) for i in ((phase_span_ids or {}).get("eos_ids") or ()))
+    if eos_ids and T > 0:
+        eos_t = torch.tensor(eos_ids, dtype=x.dtype, device=x.device)
+        is_eos_x = torch.isin(x, eos_t)
+    else:
+        is_eos_x = torch.zeros((B, T), dtype=torch.bool, device=x.device)
+
+    if use_replay:
+        a_starts_t = torch.tensor(a_starts, dtype=x.dtype, device=x.device)
+        # Never bleed the first token of doc_{k+1} (in `y` at `x == eos`) backward into doc_k.
+        has_start = torch.isin(x, a_starts_t) | (torch.isin(y, a_starts_t) & (~is_eos_x))
+    else:
+        has_start = torch.ones((B, T), dtype=torch.bool, device=x.device)
+
+    has_skip = torch.zeros((B, T), dtype=torch.bool, device=x.device)
+    for mseq in markers:
+        has_skip = has_skip | _has_token_subsequence_mask(x, mseq)
+
+    if not eos_ids or T == 0:
+        row_ok = (has_start.any(dim=1, keepdim=True) if use_replay else torch.ones((B, 1), dtype=torch.bool, device=x.device)) & (
+            ~has_skip.any(dim=1, keepdim=True)
+        )
+        return row_ok.expand_as(x).to(torch.float32)
+
+    is_new_doc = torch.zeros((B, T), dtype=torch.bool, device=x.device)
+    if T > 1:
+        is_new_doc[:, 1:] = is_eos_x[:, :-1]
+    if not bool(is_new_doc.any().item()):
+        row_ok = (has_start.any(dim=1, keepdim=True) if use_replay else torch.ones((B, 1), dtype=torch.bool, device=x.device)) & (
+            ~has_skip.any(dim=1, keepdim=True)
+        )
+        return row_ok.expand_as(x).to(torch.float32)
+
+    doc_ids = is_new_doc.to(torch.long).cumsum(dim=1)
+    max_doc = int(doc_ids.max().item()) + 1
+    if use_replay:
+        doc_has_start = torch.zeros((B, max_doc), dtype=torch.float32, device=x.device)
+        doc_has_start.scatter_add_(1, doc_ids, has_start.to(torch.float32))
+        seg_ok = doc_has_start > 0
+    else:
+        seg_ok = torch.ones((B, max_doc), dtype=torch.bool, device=x.device)
+    if markers:
+        doc_has_skip = torch.zeros((B, max_doc), dtype=torch.float32, device=x.device)
+        doc_has_skip.scatter_add_(1, doc_ids, has_skip.to(torch.float32))
+        seg_ok = seg_ok & (doc_has_skip == 0)
+    return seg_ok.to(torch.float32).gather(1, doc_ids)
+
+
+def _build_kd_replay_mask(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    phase_span_ids: dict[str, set[int]] | None,
+) -> torch.Tensor | None:
+    """Backward-compatible wrapper disabling KD (`0.0`) strictly on raw base-replay docs."""
+    return _build_selective_kd_mask(x, y, phase_span_ids, ce_only_base_replay=True, skip_marker_token_seqs=None)
+
+
 def _train(spec: dict, prep, rec: Any, buf, stop_after: int | None, log) -> dict:
     """train's loop; `buf` holds the per-step metrics until they are flushed (train._train's rules)."""
     from nothingup.kernel import distributed, megashards, object_store, rl_runner, train_common
@@ -1477,6 +1601,9 @@ def _train_body(
     dtk_anneal_end_frac = 1.0
     dtk_kl_mode, dtk_jsd_beta = "forward", 0.5
     dtk_conf_gate = "none"
+    dtk_base_replay_kd_mode = "kd"
+    dtk_selective_kd_mode = "all"
+    dtk_skip_marker_seqs: list[tuple[int, ...]] = []
     dtk_last: dict[str, Any] = {}
     if dtk_cfg:
         from nothingup.kernel import distill
@@ -1487,10 +1614,15 @@ def _train_body(
         dtk_kl_mode = str(dtk_cfg.get("kl_mode") or "forward")
         dtk_jsd_beta = float(dtk_cfg.get("jsd_beta", 0.5))
         dtk_conf_gate = str(dtk_cfg.get("confidence_gate") or "none")
+        dtk_base_replay_kd_mode = str(dtk_cfg.get("base_replay_kd_mode") or "kd").lower()
+        dtk_selective_kd_mode = str(dtk_cfg.get("selective_kd_mode") or "all").lower()
+        dtk_skip_marker_seqs = _encode_kd_skip_markers(tok, dtk_cfg.get("kd_skip_markers"))
         log(
             f"offline top-K logit distillation: {dtk_cfg['path']} (teacher={dtk_reader.meta.get('teacher')}, "
             f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp}, kl_mode={dtk_kl_mode}, "
-            f"jsd_beta={dtk_jsd_beta}, confidence_gate={dtk_conf_gate})"
+            f"jsd_beta={dtk_jsd_beta}, confidence_gate={dtk_conf_gate}, "
+            f"base_replay_kd_mode={dtk_base_replay_kd_mode}, selective_kd_mode={dtk_selective_kd_mode}, "
+            f"skip_markers={len(dtk_skip_marker_seqs)})"
         )
     elif dtk_online_cfg:
         from nothingup.kernel import distill
@@ -1503,6 +1635,9 @@ def _train_body(
         dtk_kl_mode = str(dtk_online_cfg.get("kl_mode") or "jsd")
         dtk_jsd_beta = float(dtk_online_cfg.get("jsd_beta", 0.5))
         dtk_conf_gate = str(dtk_online_cfg.get("confidence_gate") or "none")
+        dtk_base_replay_kd_mode = str(dtk_online_cfg.get("base_replay_kd_mode") or "kd").lower()
+        dtk_selective_kd_mode = str(dtk_online_cfg.get("selective_kd_mode") or "all").lower()
+        dtk_skip_marker_seqs = _encode_kd_skip_markers(tok, dtk_online_cfg.get("kd_skip_markers"))
         tok_eos = getattr(tok, "eos_id", None)
         online_teacher = distill.OnlineHFTeacher(
             str(dtk_online_cfg["teacher_model"]),
@@ -1522,7 +1657,9 @@ def _train_body(
             f"(K={online_teacher.k}, dtype={online_teacher.dtype_name}, alpha={dtk_alpha}"
             + (f"->{dtk_alpha_end}@{dtk_anneal_end_frac}" if dtk_alpha_end is not None else "")
             + f", T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta}, "
-            f"confidence_gate={dtk_conf_gate}, teacher_vocab={online_teacher.teacher_vocab})"
+            f"confidence_gate={dtk_conf_gate}, base_replay_kd_mode={dtk_base_replay_kd_mode}, "
+            f"selective_kd_mode={dtk_selective_kd_mode}, skip_markers={len(dtk_skip_marker_seqs)}, "
+            f"teacher_vocab={online_teacher.teacher_vocab})"
         )
 
     loss_mask_mode = o.get("loss_mask")
@@ -1556,7 +1693,21 @@ def _train_body(
         or (curriculum_ctrl is not None and any(p.loss_mask == "assistant" for p in curriculum_ctrl.phases))
     )
     span_ids = packing.assistant_span_ids(tok) if loss_mask_mode == "assistant" else None
-    phase_span_ids = packing.assistant_span_ids(tok) if any_phase_assistant_mask else None
+    need_selective_kd = bool(
+        dtk_base_replay_kd_mode == "ce_only"
+        or dtk_selective_kd_mode == "reasoning_pillar_only"
+        or dtk_skip_marker_seqs
+    )
+    phase_span_ids = (
+        packing.assistant_span_ids(tok)
+        if (any_phase_assistant_mask or need_selective_kd)
+        else None
+    )
+    tok_eos_id = getattr(tok, "eos_id", None)
+    if tok_eos_id is not None:
+        for _sdict in (span_ids, phase_span_ids):
+            if _sdict is not None:
+                _sdict.setdefault("eos_ids", set()).add(int(tok_eos_id))
 
     ema_cfg = o.get("ema")
     ema_weights: dict[str, torch.Tensor] | None = None
@@ -1858,6 +2009,16 @@ def _train_body(
                 tk = online_teacher.topk_for_batch(x)
                 kl_mask_t = _distill.valid_teacher_token_mask(x, y, online_teacher.teacher_vocab)
                 teacher_scaled = True
+            if dtk_base_replay_kd_mode == "ce_only" or dtk_skip_marker_seqs:
+                sel_km = _build_selective_kd_mask(
+                    x,
+                    y,
+                    phase_span_ids,
+                    ce_only_base_replay=(dtk_base_replay_kd_mode == "ce_only"),
+                    skip_marker_token_seqs=dtk_skip_marker_seqs,
+                )
+                if sel_km is not None:
+                    kl_mask_t = sel_km if kl_mask_t is None else (kl_mask_t * sel_km)
             assert tk is not None
 
             need_pre_down = bool(

@@ -624,6 +624,11 @@ class DistillTopKSpec(SpecModel):
     kl_mode: Literal["forward", "reverse", "jsd"] | None = spec_field(None)
     jsd_beta: Number | None = spec_field(None, gt=0.0, lt=1.0)
     confidence_gate: Literal["none", "teacher_beats_student", "soft_target_prob"] = spec_field("none")
+    base_replay_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
+    watchdog_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
+    voice_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
+    selective_kd_mode: Literal["all", "reasoning_pillar_only"] | None = spec_field(None)
+    kd_skip_markers: list[str] | None = spec_field(None)
 
 
 class DistillOnlineSpec(SpecModel):
@@ -641,6 +646,11 @@ class DistillOnlineSpec(SpecModel):
     use_compile: StrictBool = spec_field(False)
     dtype: Literal["bf16", "fp16", "fp32"] = spec_field("bf16")
     chunk_tokens: StrictInt | None = spec_field(None, ge=256)
+    base_replay_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
+    watchdog_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
+    voice_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
+    selective_kd_mode: Literal["all", "reasoning_pillar_only"] | None = spec_field(None)
+    kd_skip_markers: list[str] | None = spec_field(None)
 
 
 class TeacherSpec(SpecModel):

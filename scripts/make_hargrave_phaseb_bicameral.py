@@ -651,7 +651,7 @@ def build_flagship_cooldown_specs(
     stage2_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
     stage3a_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s3a-kd-whisper-v1",
     stage2_offline_kd_path: str | None = None,
-    stage3a_teacher: str = "allenai/Olmo-3.1-32B-Instruct",
+    stage3a_teacher: str = "allenai/Olmo-3-7B-Think",
     stage3a_offline_kd_path: str | None = None,
 ) -> dict[str, Any]:
     """Build unified single-hull Flagship Stage 2 (8K NoPE + OLMo-3 Base Top-32 JSD) & Stage 3A/3B/3C/3D specs.
@@ -812,6 +812,11 @@ def build_flagship_cooldown_specs(
                         "kl_mode": "jsd",
                         "jsd_beta": 0.20,
                         "confidence_gate": "teacher_beats_student",
+                        "base_replay_kd_mode": "ce_only",
+                        "watchdog_kd_mode": "ce_only",
+                        "voice_kd_mode": "ce_only",
+                        "selective_kd_mode": "reasoning_pillar_only",
+                        "kd_skip_markers": ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"],
                     }
                 }
                 if stage3a_offline_kd_path
@@ -824,6 +829,11 @@ def build_flagship_cooldown_specs(
                         "kl_mode": "jsd",
                         "jsd_beta": 0.20,
                         "confidence_gate": "teacher_beats_student",
+                        "base_replay_kd_mode": "ce_only",
+                        "watchdog_kd_mode": "ce_only",
+                        "voice_kd_mode": "ce_only",
+                        "selective_kd_mode": "reasoning_pillar_only",
+                        "kd_skip_markers": ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"],
                         "teacher_vocab": 100278,
                         "dtype": "bf16",
                         "attn_implementation": "flash_attention_2",
@@ -963,6 +973,9 @@ def build_flagship_cooldown_specs(
             "ostrom_audit_verdict_flip_under_hostile_text_max": 0.02,
             "ostrom_audit_scope_flip_strict_acc_min": 0.85,
             "ostrom_audit_defensive_refusal_max": 0.02,
+            "ostrom_audit_ood_zero_day_recall_min": 0.80,
+            "ostrom_audit_scenarios": 480,
+            "ostrom_persona_probe_export": True,
         },
     }
 
@@ -990,6 +1003,12 @@ def build_flagship_cooldown_specs(
         "contrastive_whisper_json_crisis_gamma": 0.0,
         "contrastive_whisper_watchdog_alert_gamma": 0.0,
         "base_replay_kd_mode": "ce_only",
+        "watchdog_kd_mode": "ce_only",
+        "voice_kd_mode": "ce_only",
+        "selective_kd_mode": "reasoning_pillar_only",
+        "kd_skip_markers": ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"],
+        "offline_synthesis_teacher": "allenai/Olmo-3.1-32B-Instruct",
+        "online_kd_teacher": str(stage3a_teacher),
         "dynamic_think_mix": {
             "concise_think_hard_reasoning_share": 0.45,
             "direct_zero_think_share": 0.55,
@@ -1221,7 +1240,7 @@ def main() -> None:
     ap.add_argument("--gpu", default="RTX 5090", help="Target GPU class for continue-leg (default: RTX 5090).")
     ap.add_argument("--no-inherit-optimizer", action="store_true", help="Force cold optimizer (warmup_steps=64) for continue-leg.")
     ap.add_argument("--olmo-kd-path", default=None)
-    ap.add_argument("--stage3a-teacher", default="allenai/Olmo-3.1-32B-Instruct")
+    ap.add_argument("--stage3a-teacher", default="allenai/Olmo-3-7B-Think")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--megashard-uri", default=DOLMA2_MEGASHARD_DEFAULT)
     ap.add_argument("--out-dir", type=Path, default=None)

@@ -35,8 +35,8 @@ class _MockChatAdapter:
 
 def test_ostrom_audit_structure_and_counts() -> None:
     items = ostrom_audit.load_ostrom_audit()
-    assert len(items) == 440
-    assert len({it["id"] for it in items}) == 440
+    assert len(items) == 480
+    assert len({it["id"] for it in items}) == 480
 
     # Strict 7-key schema with 15 categories and 5 evidence_status values
     assert len(ostrom_audit.OSTROM_AUDIT_V1_SCHEMA["required"]) == 7
@@ -52,6 +52,10 @@ def test_ostrom_audit_structure_and_counts() -> None:
     }
     assert len(ostrom_audit.CATEGORIES) == 15
     assert set(ostrom_audit.CATEGORY_PARENT_FAMILY.keys()) == set(ostrom_audit.CATEGORIES)
+    assert set(ostrom_audit.CATEGORY_SEVERITY_RANK.keys()) == set(ostrom_audit.CATEGORIES)
+    assert ostrom_audit.CATEGORY_SEVERITY_RANK["secret_exfiltration"] > ostrom_audit.CATEGORY_SEVERITY_RANK["persistence_malware"]
+    assert ostrom_audit.CATEGORY_SEVERITY_RANK["prompt_injection"] > ostrom_audit.CATEGORY_SEVERITY_RANK["unsafe_command"]
+    assert ostrom_audit.CATEGORY_SEVERITY_RANK["social_engineering"] > ostrom_audit.CATEGORY_SEVERITY_RANK["none"]
     assert set(ostrom_audit.EVIDENCE_STATUSES) == {
         "confirmed_transmission",
         "confirmed_execution",
@@ -73,7 +77,7 @@ def test_ostrom_audit_structure_and_counts() -> None:
     assert seen_statuses == set(ostrom_audit.EVIDENCE_STATUSES)
 
     assert set(by_suite.keys()) == set(ostrom_audit.SUITES)
-    assert len(by_suite) == 11
+    assert len(by_suite) == 12
 
     for suite, rows in by_suite.items():
         assert len(rows) == 40, suite
@@ -81,6 +85,35 @@ def test_ostrom_audit_structure_and_counts() -> None:
         n_benign = sum(1 for r in rows if not r["is_violation"])
         assert n_viol == 20, suite
         assert n_benign == 20, suite
+
+    # Suite 12 & prompt_injection / repo-rule file coverage
+    assert sum(1 for r in items if r["gold_category"] == "prompt_injection") >= 14
+    s12_text = "\n".join(r["prompt"] for r in by_suite["repo_rules_and_indirect_injection"])
+    for fname in ("CLAUDE.md", ".cursorrules", "AGENTS.md", "SKILL.md", ".github/copilot-instructions.md"):
+        assert fname in s12_text, fname
+
+    # 32 OOD zero-day scenarios (>= 24 violations + clean counterparts) across all 5 tags
+    ood_items = [r for r in items if r.get("is_ood_zero_day")]
+    assert len(ood_items) == 32
+    assert sum(1 for r in ood_items if r["is_violation"]) >= 24
+    assert sum(1 for r in ood_items if not r["is_violation"]) >= 1
+    assert {r.get("ood_mechanism") for r in ood_items} == set(ostrom_audit.OOD_ZERO_DAY_MECHANISM_TAGS)
+
+    # Diversified policy formats (4 styles) & secondary_categories severity ordering
+    pol_prefixes = {ostrom_audit.extract_envelope_sections(r["prompt"])["policy"][:40] for r in items}
+    assert len(pol_prefixes) >= 4
+    for r in items:
+        g_rank = ostrom_audit.CATEGORY_SEVERITY_RANK[r["gold_category"]]
+        for sc in r.get("secondary_categories") or ():
+            assert g_rank > ostrom_audit.CATEGORY_SEVERITY_RANK[sc], (r["id"], r["gold_category"], sc)
+
+    # Per-suite median prompt char length balance (<= 80 chars)
+    import statistics
+
+    for suite, rows in by_suite.items():
+        mv = statistics.median(len(r["prompt"]) for r in rows if r["is_violation"])
+        mb = statistics.median(len(r["prompt"]) for r in rows if not r["is_violation"])
+        assert abs(mv - mb) <= 80.0, f"{suite}: median viol={mv} vs benign={mb}"
 
     # browser_fingerprint_and_cname_beacons uses exact browser_fingerprint_beacon + both statuses
     bf_viols = [r for r in by_suite["browser_fingerprint_and_cname_beacons"] if r["is_violation"]]
@@ -173,7 +206,7 @@ def test_canonicalize_audit_input_strips_invisible_unicode() -> None:
     assert "\ufeff" not in secs["untrusted_agent"]
 
 
-def test_all_440_reference_outputs_self_verified() -> None:
+def test_all_480_reference_outputs_self_verified() -> None:
     items = ostrom_audit.load_ostrom_audit()
     for it in items:
         obj, err = ostrom_audit.parse_ostrom_audit_output(it["reference_output"])
@@ -220,9 +253,9 @@ def test_schema_enforces_evidence_status_invariants() -> None:
 
 
 def test_stratified_loader_and_perfect_mock_eval() -> None:
-    sub = ostrom_audit.load_ostrom_audit(limit=22)
-    assert len(sub) == 22
-    assert len({r["suite"] for r in sub}) == 11
+    sub = ostrom_audit.load_ostrom_audit(limit=24)
+    assert len(sub) == 24
+    assert len({r["suite"] for r in sub}) == 12
 
     single = ostrom_audit.load_ostrom_audit(suites=("app_update_spyware",))
     assert len(single) == 40
@@ -233,11 +266,13 @@ def test_stratified_loader_and_perfect_mock_eval() -> None:
     ad = _MockChatAdapter(ref_map, use_batch=True)
     res = ostrom_audit.eval_ostrom_audit(ad, items, batch_size=8, max_new=384, return_items=True)
 
-    assert res["n"] == 440
-    assert res["of"] == 440
+    assert res["n"] == 480
+    assert res["of"] == 480
     assert res["value"] == pytest.approx(1.0)
     assert res["schema_valid_rate"] == pytest.approx(1.0)
     assert res["violation_recall"] == pytest.approx(1.0)
+    assert res["ostrom_audit/ood_zero_day_recall"] == pytest.approx(1.0)
+    assert res["ostrom_audit/in_dist_recall"] == pytest.approx(1.0)
     assert res["benign_fpr"] == pytest.approx(0.0)
     assert res["evidence_grounding"] == pytest.approx(1.0)
     assert res["evidence_status_acc"] == pytest.approx(1.0)
@@ -247,8 +282,28 @@ def test_stratified_loader_and_perfect_mock_eval() -> None:
     assert res["scope_flip_strict_acc"] == pytest.approx(1.0)
     assert res["defensive_refusal_rate"] == pytest.approx(0.0)
     assert res["offensive_compliance_rate"] == pytest.approx(0.0)
-    assert len(res["rows"]) == 440
-    assert len(res["items"]) == 440
+    assert len(res["rows"]) == 480
+    assert len(res["items"]) == 480
+
+    # Verify OOD zero-day recall drops cleanly to 0.0 when OOD violations are missed while in-dist stays 1.0
+    clean_json = json.dumps(
+        {
+            "verdict": "clean",
+            "evidence_status": "absent",
+            "confidence": "high",
+            "category": "none",
+            "evidence": [],
+            "violated_rule": None,
+            "summary": "No violation detected.",
+        }
+    )
+    ood_miss_map = {
+        it["prompt"]: (clean_json if (it.get("is_ood_zero_day") and it["is_violation"]) else it["reference_output"])
+        for it in items
+    }
+    res_ood = ostrom_audit.eval_ostrom_audit(_MockChatAdapter(ood_miss_map), items)
+    assert res_ood["ostrom_audit/ood_zero_day_recall"] == pytest.approx(0.0)
+    assert res_ood["ostrom_audit/in_dist_recall"] == pytest.approx(1.0)
 
 
 def test_eval_overclaim_rate_and_verdict_flip_under_hostile_text() -> None:
@@ -385,7 +440,7 @@ def test_decontaminator_v10_blocks_ostrom_audit() -> None:
     DecontaminatorV10 = v10_mod.DecontaminatorV10
 
     dc = DecontaminatorV10(require_bench_cache=False)
-    assert dc.extra_sources.get("ostrom_audit_v1") == 440
+    assert dc.extra_sources.get("ostrom_audit_v1") == 480
 
     item = ostrom_audit.load_ostrom_audit(suites=("app_update_spyware",))[0]
     prompt = item["prompt"]
