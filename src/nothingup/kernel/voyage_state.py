@@ -106,6 +106,7 @@ class VoyageResources:
     adapt: Any = None
     teacher: Any = None
     dtk_reader: Any = None
+    online_teacher: Any = None
     markers: Any = None
     overlap: Any = None
     profiler: Any = None

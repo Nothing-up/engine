@@ -136,14 +136,14 @@ def dolma2_tokeniser_block() -> dict[str, Any]:
     }
 
 
-def phaseb_execution_block(*, tensor_core_align: int = 128) -> dict[str, Any]:
+def phaseb_execution_block(*, tensor_core_align: int = 128, selective_ckpt: str = "cheap_ops") -> dict[str, Any]:
     """Full 00257ff optimized CUDA execution profile."""
     blk = _bakeoff._execution_block(tensor_core_align=tensor_core_align)
     blk.update(
         {
             "fused_projections": True,
             "muon_ortho": "polar_express",
-            "selective_ckpt": "cheap_ops",
+            "selective_ckpt": str(selective_ckpt),
             "defer_generative_evals": True,
             "compile_mode": "max-autotune-no-cudagraphs",
             "cuda_graphs": "auto",
@@ -265,7 +265,9 @@ def _optim_block(
     mtp_weight: float,
     fp8: bool | str = "auto",
     distill_topk: dict[str, Any] | None = None,
+    distill_online: dict[str, Any] | None = None,
     micro_batch: int | None = None,
+    enable_ema: bool = True,
 ) -> dict[str, Any]:
     optim: dict[str, Any] = {
         "name": "adamw+muon",
@@ -280,7 +282,6 @@ def _optim_block(
         "z_loss": 0.0001,
         "mtp_weight": float(mtp_weight),
         "fp8": fp8,
-        "ema": {"decay": 0.99, "start_frac": 0.05, "every_steps": 10},
         "muon": {
             "lr": round(BASE_MUON_LR * float(lr_mult), 7),
             "momentum": 0.95,
@@ -289,17 +290,21 @@ def _optim_block(
             "rms_match": True,
         },
     }
+    if enable_ema:
+        optim["ema"] = {"decay": 0.99, "start_frac": 0.05, "every_steps": 10}
     if micro_batch is not None:
         optim["micro_batch"] = int(micro_batch)
     if distill_topk is not None:
         optim["distill_topk"] = dict(distill_topk)
+    if distill_online is not None:
+        optim["distill_online"] = dict(distill_online)
     return optim
 
 
-def _checkpoint_block(eval_every: int, *, cloud_keep_last: int = 3) -> dict[str, Any]:
+def _checkpoint_block(eval_every: int, *, cloud_keep_last: int = 3, every_minutes: int = 15) -> dict[str, Any]:
     return {
         "every_steps": int(eval_every),
-        "every_minutes": 15,
+        "every_minutes": int(every_minutes),
         "keep_last": 3,
         "cloud_keep_last": int(cloud_keep_last),
         "save_plateau": True,
@@ -410,8 +415,9 @@ def build_continue_leg_spec(
     seed: int = 42,
     megashard_uri: str | None = None,
     use_ema: bool = False,
+    inherit_optimizer: bool | None = None,
 ) -> dict[str, Any]:
-    """Zero-waste modular 2.5B/5.0B WSD plateau leg (warmup=0, constant lr_scale=1.0, protected end plateau).
+    """Zero-waste modular 2.5B/5.0B WSD plateau leg (lossless optimizer inheritance + warmup guard).
 
     Supports adaptive 2.5B-early -> 5.0B-cruise cadence, optional `--lr-mult` override (e.g. stepping Logos
     from 1.4x -> 1.2x if sycophancy heads stay warm, or gentle 0.85x taper in Stage 1B), and `--micro-batch`
@@ -432,6 +438,12 @@ def build_continue_leg_spec(
     eff_lr_mult = float(lr_mult if lr_mult is not None else meta["lr_mult"])
     if eff_lr_mult <= 0.0:
         raise ValueError(f"lr_mult must be > 0, got {eff_lr_mult}")
+    eff_inherit_opt = (
+        bool(inherit_optimizer)
+        if inherit_optimizer is not None
+        else (regime == "1a" and lr_mult is None and ctx == 2048)
+    )
+    eff_warmup = 0 if eff_inherit_opt else 64
     uri = megashard_uri or f"az://thorp-shards/megashards/hargrave-flagship-leg{int(leg):02d}-{regime}-dolma2-v1"
     eval_every = max(1, (tokens // batch_tokens) // 2)
     # Default 16K micro-batch at ctx<=2048 (c285efe); allow explicit --micro-batch (e.g. 8192 for 4-stream mHC safety)
@@ -440,7 +452,12 @@ def build_continue_leg_spec(
         "name": f"333m@hargrave-{fk}-leg{leg:02d}-{regime}-s{seed}",
         "ship": f"{meta['display_name']} WSD Leg {leg:02d} ({regime.upper()} · {tokens / 1e9:.1f}B · ctx={ctx} · mtp={mtp_w})",
         "seed": int(seed),
-        "seeded_from": {"run": str(parent_run), "step": int(parent_step), "use_ema": bool(use_ema)},
+        "seeded_from": {
+            "run": str(parent_run),
+            "step": int(parent_step),
+            "use_ema": bool(use_ema),
+            "inherit_optimizer": eff_inherit_opt,
+        },
         "chartered": {
             "model": "hargrave",
             "size": "333m",
@@ -450,7 +467,8 @@ def build_continue_leg_spec(
             "kind": "base",
             "note": (
                 f"Zero-waste modular {tokens / 1e9:.1f}B WSD review leg {leg} ({regime}) from {parent_run}@{parent_step}. "
-                f"warmup_steps=0, constant lr_scale=1.0, lr_mult={eff_lr_mult:g}, context={ctx}, mtp_weight={mtp_w}."
+                f"warmup_steps={eff_warmup}, inherit_optimizer={eff_inherit_opt}, constant lr_scale=1.0, "
+                f"lr_mult={eff_lr_mult:g}, context={ctx}, mtp_weight={mtp_w}."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -463,12 +481,13 @@ def build_continue_leg_spec(
         "model": build_option_a_model_cfg(fk, context=ctx),
         "optim": _optim_block(
             lr_mult=eff_lr_mult,
-            warmup_steps=0,
+            warmup_steps=eff_warmup,
             schedule="constant",
             batch_tokens=batch_tokens,
             mtp_weight=mtp_w,
             fp8="auto",
             micro_batch=eff_mb,
+            enable_ema=False,
         ),
         "phases": [
             {
@@ -483,8 +502,8 @@ def build_continue_leg_spec(
             }
         ],
         "eval": _eval_block(eval_every, is_proxy=False),
-        "checkpoint": _checkpoint_block(eval_every, cloud_keep_last=3),
-        "execution": phaseb_execution_block(tensor_core_align=128),
+        "checkpoint": _checkpoint_block(eval_every, cloud_keep_last=3, every_minutes=45),
+        "execution": phaseb_execution_block(tensor_core_align=128, selective_ckpt="ffn_only"),
     }
 
 
@@ -598,6 +617,7 @@ def build_flagship_cooldown_specs(
     seed: int = 42,
     stage2_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
     stage3a_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s3a-kd-whisper-v1",
+    stage2_offline_kd_path: str | None = None,
 ) -> dict[str, Any]:
     """Build unified single-hull Flagship Stage 2 (8K NoPE + OLMo-3 Base Top-32 JSD) & Stage 3A/3B/3C/3D specs.
 
@@ -654,13 +674,29 @@ def build_flagship_cooldown_specs(
             batch_tokens=batch_tokens,
             mtp_weight=0.0,
             fp8=False,
-            distill_topk={
-                "path": "az://thorp-shards/topk/dolma2-olmo3-7b-base-k32",
-                "alpha": 0.5,
-                "temperature": 1.0,
-                "kl_mode": "jsd",
-                "jsd_beta": 0.5,
-            },
+            **(
+                {
+                    "distill_topk": {
+                        "path": str(stage2_offline_kd_path),
+                        "alpha": 0.5,
+                        "temperature": 1.0,
+                        "kl_mode": "jsd",
+                        "jsd_beta": 0.5,
+                    }
+                }
+                if stage2_offline_kd_path
+                else {
+                    "distill_online": {
+                        "teacher_model": "allenai/Olmo-3-1025-7B",
+                        "k": 64,
+                        "alpha": 0.5,
+                        "temperature": 1.0,
+                        "kl_mode": "jsd",
+                        "jsd_beta": 0.5,
+                        "dtype": "bf16",
+                    }
+                }
+            ),
         ),
         "phases": [
             {
@@ -757,6 +793,7 @@ def build_flagship_cooldown_specs(
         "nll_anchor_coef": 0.12,
         "sft_alpha": 0.0,
         "deltanet_decay_lr_scale": 0.25,
+        "mhc_routing_lr_scale": 0.20,
         "lr": 3e-6,
         "batch_size": 32,
         "epochs": 1,
@@ -790,6 +827,7 @@ def build_flagship_cooldown_specs(
         "clip_eps_high": 0.28,
         "kl_beta": 0.02,
         "deltanet_decay_lr_scale": 0.25,
+        "mhc_routing_lr_scale": 0.20,
         "dr_grpo": True,
         "verifiers": [
             "json_schema_ast",
@@ -1014,6 +1052,7 @@ def main() -> None:
     ap.add_argument("--mtp-weight", type=float, default=None)
     ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (e.g. 1.2 for Synthesis sweet spot, 1.0 for Stage 1B taper).")
     ap.add_argument("--micro-batch", type=int, default=None, help="Optional micro-batch tokens override (e.g. 8192 for 4-stream mHC VRAM fallback on 32 GB 5090).")
+    ap.add_argument("--no-inherit-optimizer", action="store_true", help="Force cold optimizer (warmup_steps=64) for continue-leg.")
     ap.add_argument("--olmo-kd-path", default=None)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--megashard-uri", default=DOLMA2_MEGASHARD_DEFAULT)
@@ -1051,6 +1090,7 @@ def main() -> None:
             micro_batch=args.micro_batch,
             seed=args.seed,
             megashard_uri=args.megashard_uri if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT else None,
+            inherit_optimizer=(False if args.no_inherit_optimizer else None),
         )
         specs = {f"{args.finalist}-leg{args.leg:02d}-{args.regime}": sp}
     elif args.mode == "cooldown-probe":

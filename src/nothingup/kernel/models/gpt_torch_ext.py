@@ -118,11 +118,17 @@ def _get_selective_save_ops() -> tuple:
 def _selective_ckpt_policy(_ctx, func, *_args, **_kwargs):
     from torch.utils.checkpoint import CheckpointPolicy
 
-    return (
-        CheckpointPolicy.MUST_SAVE
-        if func in _get_selective_save_ops()
-        else CheckpointPolicy.PREFER_RECOMPUTE
-    )
+    if func in _get_selective_save_ops():
+        return CheckpointPolicy.MUST_SAVE
+    fname = str(func)
+    if (fname.startswith("nothingup.") or fname.startswith("nothingup::")) and not (
+        fname.endswith("_bwd.default")
+        or fname.endswith("_bwd_o1.default")
+        or fname.endswith("_bwd")
+        or fname.endswith("_bwd_o1")
+    ):
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
 
 
 def _selective_ckpt_context_fn():
@@ -248,6 +254,7 @@ class Block(nn.Module):
         v1: torch.Tensor | None = None,
         *,
         aux: list | None = None,
+        ffn_ckpt: bool = False,
         **kw,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """`step` under block attention residuals: the sources are the finished blocks (the embedding first) and the
@@ -260,7 +267,7 @@ class Block(nn.Module):
             partial = y if partial is None else partial + y
         if self.mlp is not None:
             h_norm = self.res_input(2, blocks + ([partial] if partial is not None else []), output_norm=self.ln2)
-            y = self.ffn_out(h_norm, aux)
+            y = self.ffn_out(h_norm, aux, ffn_ckpt=ffn_ckpt)
             partial = y if partial is None else partial + y
         assert partial is not None
         return partial, own
@@ -271,6 +278,7 @@ class Block(nn.Module):
         v1: torch.Tensor | None = None,
         *,
         aux: list | None = None,
+        ffn_ckpt: bool = False,
         **kw,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """`step` under DeepSeek mHC: `X` has shape `(B, T, N, C)` (`N` doubly-stochastic residual streams)."""
@@ -283,7 +291,7 @@ class Block(nn.Module):
         if self.mlp is not None:
             pre2, post2, mix2 = self.mhc2.coeffs(X)
             h2 = self.mhc2.read(X, pre2, output_norm=self.ln2)
-            y2 = self.ffn_out(h2, aux)
+            y2 = self.ffn_out(h2, aux, ffn_ckpt=ffn_ckpt)
             X = self.mhc2.write(X, y2, post2, mix2)
         return X, own
 
@@ -294,6 +302,7 @@ class Block(nn.Module):
         v1: torch.Tensor | None = None,
         *,
         aux: list | None = None,
+        ffn_ckpt: bool = False,
         **kw,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Combined DeepSeek mHC (N parallel doubly-stochastic streams) + Collapsed-Shelf Block AttnRes:
@@ -312,14 +321,14 @@ class Block(nn.Module):
             pre2, post2, mix2 = self.mhc2.coeffs(X)
             h2_live = self.mhc2.read(X, pre2)
             h2 = self.res_input(2, [*shelves, h2_live], output_norm=self.ln2)
-            y2 = self.ffn_out(h2, aux)
+            y2 = self.ffn_out(h2, aux, ffn_ckpt=ffn_ckpt)
             X = self.mhc2.write(X, y2, post2, mix2)
         return X, own
 
     def mix_input(self, x: torch.Tensor) -> torch.Tensor:
         return x if self.place == "post" else self.ln1(x)
 
-    def ffn_out(self, h: torch.Tensor, aux: list | None = None) -> torch.Tensor:
+    def ffn_out(self, h: torch.Tensor, aux: list | None = None, *, ffn_ckpt: bool = False) -> torch.Tensor:
         """The feed-forward's output on its input `h`, without the residual add (the mixer's is `_mix`). A mixture of
         experts appends its weighted balancing loss to `aux` when one is given."""
         if isinstance(self.mlp, MoE):
@@ -327,7 +336,10 @@ class Block(nn.Module):
             if aux is not None:
                 aux.append(a)
             return y
-        return cast(FFN, self.mlp)(h)
+        mlp_mod = cast(FFN, self.mlp)
+        if ffn_ckpt and self.training and torch.is_grad_enabled():
+            return grad_ckpt(mlp_mod, h, use_reentrant=False)
+        return mlp_mod(h)
 
     def _mix(
         self,
@@ -344,6 +356,7 @@ class Block(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         aux: list | None = None,
+        ffn_ckpt: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         outs, own = [], None
         if self.attn is not None:
@@ -439,6 +452,7 @@ class Block(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         aux: list | None = None,
+        ffn_ckpt: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.attn_res:
             # (3 December) a reader that walks the layers itself and adds each to one stream (a steering test, a lens
@@ -471,9 +485,9 @@ class Block(nn.Module):
             x = self.ln1(x + y) if self.place == "post" else x + (self.ln1b(y) if self.place == "sandwich" else y)
         if self.mlp is not None:
             if self.place == "post":
-                x = self.ln2(x + self.ffn_out(x, aux))
+                x = self.ln2(x + self.ffn_out(x, aux, ffn_ckpt=ffn_ckpt))
             else:
-                y = self.ffn_out(self.ln2(x), aux)
+                y = self.ffn_out(self.ln2(x), aux, ffn_ckpt=ffn_ckpt)
                 x = x + (self.ln2b(y) if self.place == "sandwich" else y)
         return x, own
 
@@ -824,7 +838,12 @@ class GPTExt(nn.Module):
         stack = self.stack()
         D = len(stack)
         n_enc = D // 2 if self.unet else 0
-        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_on = (
+            self.grad_checkpoint_mode != "ffn_only"
+            and (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective"))
+            and self.training
+        )
+        ffn_ckpt_on = self.grad_checkpoint_mode == "ffn_only" and self.training
         ckpt_kw: dict = {"use_reentrant": False}
         if self.grad_checkpoint_mode == "selective":
             ckpt_kw["context_fn"] = _selective_ckpt_context_fn
@@ -881,6 +900,7 @@ class GPTExt(nn.Module):
                     cu_seqlens=cu_seqlens,
                     valid_mask=valid_mask,
                     aux=step_aux,
+                    ffn_ckpt=ffn_ckpt_on,
                 )
                 if step_aux:
                     assert aux is not None
@@ -924,7 +944,12 @@ class GPTExt(nn.Module):
         partial: torch.Tensor | None = None
         v1 = None
         n = self.res_block
-        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_on = (
+            self.grad_checkpoint_mode != "ffn_only"
+            and (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective"))
+            and self.training
+        )
+        ffn_ckpt_on = self.grad_checkpoint_mode == "ffn_only" and self.training
         ckpt_kw: dict = {"use_reentrant": False}
         if self.grad_checkpoint_mode == "selective":
             ckpt_kw["context_fn"] = _selective_ckpt_context_fn
@@ -954,7 +979,7 @@ class GPTExt(nn.Module):
                     aux.append(extra)
             else:
                 step_aux = [] if aux is not None else None
-                partial, own = b.res_step(blocks, partial, v1, aux=step_aux, cache=lc, offset=offset,
+                partial, own = b.res_step(blocks, partial, v1, aux=step_aux, ffn_ckpt=ffn_ckpt_on, cache=lc, offset=offset,
                                           valid_mask=valid_mask, block_mask=b_bm, **kw)  # fmt: skip
                 if step_aux:
                     assert aux is not None
@@ -995,7 +1020,12 @@ class GPTExt(nn.Module):
         Sinkhorn-Knopp doubly-stochastic stream mixing, and reduces back via `mean(dim=-2)` before `ln_f`."""
         X = x.unsqueeze(-2).expand(*x.shape[:-1], self.mhc_streams, x.shape[-1]).contiguous()
         v1 = None
-        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_on = (
+            self.grad_checkpoint_mode != "ffn_only"
+            and (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective"))
+            and self.training
+        )
+        ffn_ckpt_on = self.grad_checkpoint_mode == "ffn_only" and self.training
         ckpt_kw: dict = {"use_reentrant": False}
         if self.grad_checkpoint_mode == "selective":
             ckpt_kw["context_fn"] = _selective_ckpt_context_fn
@@ -1032,6 +1062,7 @@ class GPTExt(nn.Module):
                     X,
                     v1,
                     aux=step_aux,
+                    ffn_ckpt=ffn_ckpt_on,
                     cache=lc,
                     offset=offset,
                     valid_mask=valid_mask,
@@ -1076,7 +1107,12 @@ class GPTExt(nn.Module):
         v1 = None
         n = self.res_block
         stack = self.stack()
-        ckpt_on = (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective")) and self.training
+        ckpt_on = (
+            self.grad_checkpoint_mode != "ffn_only"
+            and (self.grad_checkpoint or self.grad_checkpoint_mode in ("full", "selective"))
+            and self.training
+        )
+        ffn_ckpt_on = self.grad_checkpoint_mode == "ffn_only" and self.training
         ckpt_kw: dict = {"use_reentrant": False}
         if self.grad_checkpoint_mode == "selective":
             ckpt_kw["context_fn"] = _selective_ckpt_context_fn
@@ -1115,6 +1151,7 @@ class GPTExt(nn.Module):
                     shelves,
                     v1,
                     aux=step_aux,
+                    ffn_ckpt=ffn_ckpt_on,
                     cache=lc,
                     offset=offset,
                     valid_mask=valid_mask,

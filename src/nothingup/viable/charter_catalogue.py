@@ -224,7 +224,7 @@ PARAMS: list[dict] = [
     _p("execution.muon_ortho", "optimiser", "Muon orthogonaliser", "enum", "Matrix orthogonalisation schedule for Muon (5-step NS5 or 4-step Polar Express).", ["ns5", "polar_express"]),
     _p("execution.fused_projections", "optimiser", "fused projections", "bool", "Fuse parallel SwiGLU/GQA/DeltaNet input projections into single GEMMs with zero state_dict change.", [False, True]),
     _p("execution.grad_buffer", "optimiser", "gradient buffer", "enum", "Single contiguous FP32 gradient accumulation buffer (flat) vs per-parameter dict.", ["auto", "flat", "dict"]),
-    _p("execution.selective_ckpt", "optimiser", "selective checkpointing", "enum", "Activation checkpointing granularity (off, cheap_ops saving GEMM/attn outputs, or full).", ["off", "cheap_ops", "full"]),
+    _p("execution.selective_ckpt", "optimiser", "selective checkpointing", "enum", "Activation checkpointing granularity (off, ffn_only FFN-only recompute, cheap_ops saving GEMM/attn/Triton outputs, or full).", ["off", "ffn_only", "cheap_ops", "full"]),
     _p("execution.fp8_backend", "optimiser", "FP8 / NVFP4 backend", "enum", "Low-precision linear GEMM backend on Hopper/Blackwell CUDA GPUs.", ["auto", "torchao", "transformer_engine"]),
     # ---- the schedule
     _p("optim.warmup_steps", "schedule", "warm-up", "int", "Steps the rate climbs for.", {"min": 0, "max": 100000}, master="training.warmup"),

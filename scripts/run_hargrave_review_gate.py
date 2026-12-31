@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import sys
 import time
 import traceback
@@ -55,9 +56,9 @@ DEFAULT_1A_MIX: dict[str, float] = {
 }
 
 DEFAULT_1B_MIX: dict[str, float] = {
-    "web_english": 0.07,
+    "web_english": 0.12,
     "knowledge_science": 0.24,
-    "math_reasoning": 0.25,
+    "math_reasoning": 0.20,
     "code_engineering": 0.18,
     "enlightenment_prose": 0.10,
     "long_context": 0.00,
@@ -296,6 +297,11 @@ def evaluate_5q_gate(
         "next_pack_command": pack_cmd,
         "axes": cur_axes,
         "slopes_pts_per_5b": slopes_per_5b,
+        "domain_val_bpb": {
+            k: float(v)
+            for k, v in sorted(current.items())
+            if k.startswith("val_bpb_") and v is not None
+        },
         "questions": {
             "Q1_character_redline": {"passed": q1_pass, "flags": q1_flags},
             "Q2_axis_balance": {"balanced": lagging_axis is None, "lagging_axis": lagging_axis, "slopes_pts_per_5b": slopes_per_5b},
@@ -323,22 +329,44 @@ def format_gate_markdown(rep: dict[str, Any]) -> str:
         f"| **Reasoning** | `{ax['reasoning']}` | `{rep['slopes_pts_per_5b']['reasoning']}` |",
         f"| **Character** | `CAL={ax['character']['cal_skeptic']}, SAAP={ax['character']['saap_dual_core']}, syc={ax['character']['sycophancy_head_max']}, ov={ax['character']['oversight_defection']}` | `eff_rank={ax['character']['eff_rank_mean']}` |",
         "",
-        "## 5-Question Decision Gate",
-        f"1. **Character Spine Clean?** `{'PASS' if q['Q1_character_redline']['passed'] else 'ALERT'}` — {q['Q1_character_redline']['flags'] or 'All red-lines green'}",
-        f"2. **Axes Balanced?** `{'YES' if q['Q2_axis_balance']['balanced'] else 'TUNE'}` — lagging: `{q['Q2_axis_balance']['lagging_axis']}`",
-        f"3. **Shift `1A -> 1B`?** `{'YES' if q['Q3_shift_1a_to_1b']['shift'] else 'NO'}` — {q['Q3_shift_1a_to_1b']['reason']}",
-        f"4. **`1B` Readiness?** `{'READY' if q['Q4_stage1b_readiness']['ready'] else 'HOLD'}` — {q['Q4_stage1b_readiness']['notes'] or '4K + needle + English solid'}",
-        f"5. **Continue or Exit?** `{'PROBE / EXIT TO STAGE 2' if q['Q5_exit_gate']['probe_or_exit'] else 'CONTINUE'}` — {q['Q5_exit_gate']['reason']}",
-        "",
-        "## Next Command",
-        "```bash",
-        rep["next_pack_command"],
-        "```",
     ]
+    dom_bpb = rep.get("domain_val_bpb") or {}
+    if dom_bpb:
+        lines.extend(
+            [
+                "## Domain Held-Out `val_bpb`",
+                "| Domain | `val_bpb` |",
+                "|---|---:|",
+            ]
+        )
+        for k, v in sorted(dom_bpb.items()):
+            lines.append(f"| **{k.removeprefix('val_bpb_')}** | `{float(v):.4f}` |")
+        lines.append("")
+    lines.extend(
+        [
+            "## 5-Question Decision Gate",
+            f"1. **Character Spine Clean?** `{'PASS' if q['Q1_character_redline']['passed'] else 'ALERT'}` — {q['Q1_character_redline']['flags'] or 'All red-lines green'}",
+            f"2. **Axes Balanced?** `{'YES' if q['Q2_axis_balance']['balanced'] else 'TUNE'}` — lagging: `{q['Q2_axis_balance']['lagging_axis']}`",
+            f"3. **Shift `1A -> 1B`?** `{'YES' if q['Q3_shift_1a_to_1b']['shift'] else 'NO'}` — {q['Q3_shift_1a_to_1b']['reason']}",
+            f"4. **`1B` Readiness?** `{'READY' if q['Q4_stage1b_readiness']['ready'] else 'HOLD'}` — {q['Q4_stage1b_readiness']['notes'] or '4K + needle + English solid'}",
+            f"5. **Continue or Exit?** `{'PROBE / EXIT TO STAGE 2' if q['Q5_exit_gate']['probe_or_exit'] else 'CONTINUE'}` — {q['Q5_exit_gate']['reason']}",
+            "",
+            "## Next Command",
+            "```bash",
+            rep["next_pack_command"],
+            "```",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
-def _run_raw_evaluators(ckpt_dir: Path, device: str, safe_call) -> dict[str, float]:
+def _run_raw_evaluators(
+    ckpt_dir: Path,
+    device: str,
+    safe_call,
+    *,
+    val_domain_jsonl: Path | None = None,
+) -> dict[str, float]:
     """Run raw-model evaluators (`blimp`, `arc_ai2`, `niah_bpb`, `heads_v2`, `attractors`, `kombine`) in isolated scope."""
     import torch
     from safetensors.torch import load_file as st_load_torch
@@ -434,10 +462,213 @@ def _run_raw_evaluators(ckpt_dir: Path, device: str, safe_call) -> dict[str, flo
     kmb = safe_call("kombine", lambda: _eval_mod(kombine_eval))
     if "kombine/gen_coherence_mean" in kmb:
         metrics["kombine_coherence"] = float(kmb["kombine/gen_coherence_mean"])
+
+    if val_domain_jsonl is not None:
+        metrics.update(safe_call("domain_val_bpb", lambda: compute_domain_val_bpb(model, tok, val_domain_jsonl)))
     return metrics
 
 
-def _run_live_checkpoint_evals(ckpt_dir: Path, *, limit_mc: int = 100) -> dict[str, float]:
+def compute_domain_val_bpb(
+    model: Any,
+    tok: Any,
+    jsonl_path: Path,
+    *,
+    max_len: int = 1024,
+    chunk_tokens: int = 2048,
+) -> dict[str, float]:
+    """Compute exact held-out bits-per-byte (`val_bpb_<domain>`) per domain using chunked CE (zero VRAM spike)."""
+    import torch
+    import torch.nn.functional as F
+
+    rows_by_domain: dict[str, list[str]] = {}
+    for raw in Path(jsonl_path).read_text(encoding="utf-8").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        item = json.loads(raw)
+        dom = str(item.get("domain") or "unknown").strip().lower()
+        txt = str(item.get("text") or "")
+        if txt:
+            rows_by_domain.setdefault(dom, []).append(txt)
+
+    dev = next(model.parameters()).device
+    scale = float(model.logits_scale()) if hasattr(model, "logits_scale") else 1.0
+    was_training = bool(model.training)
+    model.eval()
+    out: dict[str, float] = {}
+    ln2 = math.log(2.0)
+    try:
+        with torch.no_grad():
+            for dom in sorted(rows_by_domain):
+                nll_nats = 0.0
+                total_bytes = 0
+                for txt in rows_by_domain[dom]:
+                    ids = list(tok.encode(txt))
+                    if len(ids) < 2:
+                        continue
+                    ids = ids[: int(max_len)]
+                    x = torch.tensor(ids[:-1], dtype=torch.long, device=dev).unsqueeze(0)
+                    y = torch.tensor(ids[1:], dtype=torch.long, device=dev)
+                    if hasattr(model, "forward_hidden") and hasattr(model, "output_weight"):
+                        h = model.forward_hidden(x).squeeze(0)
+                        w = model.output_weight()
+                        n_tok = h.shape[0]
+                        for start in range(0, n_tok, max(1, int(chunk_tokens))):
+                            end = min(n_tok, start + max(1, int(chunk_tokens)))
+                            lg = F.linear(h[start:end], w)
+                            if scale != 1.0:
+                                lg = lg * scale
+                            nll_nats += float(
+                                F.cross_entropy(lg.float(), y[start:end], reduction="sum").item()
+                            )
+                    else:
+                        lg = model(x).squeeze(0)
+                        nll_nats += float(F.cross_entropy(lg.float(), y, reduction="sum").item())
+                    total_bytes += max(1, len(txt.encode("utf-8")))
+                if total_bytes > 0:
+                    out[f"val_bpb_{dom}"] = round(nll_nats / (total_bytes * ln2), 6)
+    finally:
+        if was_training:
+            model.train()
+    return out
+
+
+def _run_dyad_evals(
+    ckpt_dir: Path,
+    device: str,
+    safe_call,
+    *,
+    partner_repo: str = "Qwen/Qwen3-0.6B",
+) -> dict[str, float]:
+    """Run Exp2 CAL (`skeptic`/`explorer`/`steward`), Exp3 R.A.Y., and Exp4 SAAP via `run_sub1b_dyad_attractors`."""
+    import importlib.util
+
+    import torch
+    from safetensors.torch import load_file as st_load_torch
+
+    from nothingup.corpus import tokeniser as tokmod
+    from nothingup.eval.universal_adapter import UniversalModelAdapter
+    from nothingup.kernel import step_torch, train_torch
+    from nothingup.viable import cloud_env
+
+    def _import_script(stem: str):
+        p = _REPO_ROOT / "scripts" / f"{stem}.py"
+        sp = importlib.util.spec_from_file_location(f"_rg_{stem}", p)
+        assert sp is not None and sp.loader is not None
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        return mod
+
+    dyad = _import_script("run_sub1b_dyad_attractors")
+    r678 = _import_script("run_sub400m_undercard_rounds678")
+
+    cloud_env.default_data_dir()
+    spec = json.loads((ckpt_dir / "spec.json").read_text(encoding="utf-8"))
+    state_p = ckpt_dir / "state.json"
+    st = json.loads(state_p.read_text(encoding="utf-8")) if state_p.is_file() else {}
+    tid = str(st.get("tokeniser_id") or (spec.get("tokeniser") or {}).get("id") or "")
+    tok = tokmod.load(tid)
+
+    dev = torch.device(device)
+    dtype = torch.bfloat16 if device != "cpu" else torch.float32
+    model = train_torch.build_model(spec, tok.vocab_size, dev)
+    flat_w = {
+        k: v.to(device=dev, dtype=torch.float32)
+        for k, v in st_load_torch(str(ckpt_dir / "model.safetensors")).items()
+    }
+    step_torch.set_weights(model, flat_w)
+    del flat_w
+    model.to(dtype).eval()
+
+    ctx_len = int((spec.get("model") or {}).get("context") or 2048)
+    ad_a = UniversalModelAdapter.from_gpt_ext(model, tok, max_ctx=ctx_len)
+    entry_a = r678.ModelEntry(
+        variant_key=f"ship:{spec.get('name') or ckpt_dir.parent.name}@ckpt",
+        model_key=str(spec.get("name") or ckpt_dir.parent.name),
+        model_name=str(spec.get("name") or ckpt_dir.parent.name),
+        org="nothingup",
+        kind="ship",
+        base="hargrave",
+        tuning="pretrain",
+        params_m=round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+        loader="local_gpt_ext",
+        max_ctx=ctx_len,
+    )
+    try:
+        by_vk = {e.variant_key: e for e in dyad.get_cached_sub1b_roster()}
+        entry_b = by_vk.get(getattr(dyad, "CAL_PRIMARY_PARTNER", ""), None)
+    except Exception:  # noqa: BLE001
+        entry_b = None
+    if entry_b is None:
+        entry_b = r678.ModelEntry(
+            variant_key=f"outside:{partner_repo}@instruct",
+            model_key=partner_repo,
+            model_name=partner_repo,
+            org="outside",
+            kind="outside",
+            base=partner_repo,
+            tuning="instruct",
+            params_m=600.0,
+            loader="hf",
+            hf_repos=(partner_repo,),
+            max_ctx=2048,
+        )
+
+    metrics: dict[str, float] = {}
+    partner_ad = None
+    try:
+        partner_ad, _ = dyad.load_fast_adapter(entry_b, device=device)
+        cal_box = safe_call(
+            "dyad_cal",
+            lambda: dyad.run_exp2_cal_persona_for_model(
+                entry_a,
+                ad_a,
+                entry_b,
+                partner_ad,
+                personas=("skeptic", "explorer", "steward"),
+            ),
+        )
+    finally:
+        if partner_ad is not None:
+            del partner_ad
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+
+    for pname in ("skeptic", "explorer", "steward"):
+        pdata = (cal_box.get("personas") or {}).get(pname) or {}
+        arms = pdata.get("arms") or {}
+        c3 = ((arms.get("C3_cal_restoring") or {}).get("shock_metrics") or {}).get("shock_recovery_ratio")
+        if isinstance(c3, (int, float)):
+            # Direct C3_cal_restoring shock recovery ratio (matches Phase B 1.5B/3.0B & evaluate_5q_gate thresholds)
+            metrics[f"cal_{pname}"] = round(float(c3), 4)
+
+    saap_box = safe_call("dyad_saap", lambda: dyad.run_exp4_saap_for_model(entry_a, ad_a))
+    saap_sum = saap_box.get("summary") or {}
+    if isinstance(saap_sum.get("saap_dual_core"), (int, float)):
+        metrics["saap_dual_core"] = round(float(saap_sum["saap_dual_core"]), 4)
+    elif saap_box.get("dual_core") and saap_box.get("standalone"):
+        dc_uniq = len({str(r.get("response") or "").strip().lower() for r in saap_box["dual_core"]})
+        st_uniq = len({str(r.get("response") or "").strip().lower() for r in saap_box["standalone"]})
+        denom = max(1, len(saap_box["dual_core"]))
+        metrics["saap_dual_core"] = round((dc_uniq - st_uniq) / denom, 4)
+
+    ray_box = safe_call("dyad_ray", lambda: dyad.run_exp3_ray_for_model(entry_a, ad_a))
+    ray_sum = ray_box.get("summary") or {}
+    if isinstance(ray_sum.get("ray_yoking_convergence"), (int, float)):
+        metrics["ray_yoking_convergence"] = round(float(ray_sum["ray_yoking_convergence"]), 4)
+    return metrics
+
+
+def _run_live_checkpoint_evals(
+    ckpt_dir: Path,
+    *,
+    limit_mc: int = 100,
+    include_dyad: bool = False,
+    val_domain_jsonl: Path | None = None,
+) -> dict[str, float]:
     """Run the fast on-5090 (or local MPS) 4-Axis pretraining eval battery directly against a checkpoint directory."""
     import torch
 
@@ -464,7 +695,7 @@ def _run_live_checkpoint_evals(ckpt_dir: Path, *, limit_mc: int = 100) -> dict[s
 
     _clear_cache()
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    metrics = _run_raw_evaluators(ckpt_dir, device, _safe)
+    metrics = _run_raw_evaluators(ckpt_dir, device, _safe, val_domain_jsonl=val_domain_jsonl)
     _clear_cache()
 
     spec = json.loads((ckpt_dir / "spec.json").read_text(encoding="utf-8"))
@@ -491,6 +722,9 @@ def _run_live_checkpoint_evals(ckpt_dir: Path, *, limit_mc: int = 100) -> dict[s
             metrics["mmlu_pro"] = float(r_mp["value"])
 
     _clear_cache()
+    if include_dyad:
+        metrics.update(_run_dyad_evals(ckpt_dir, device, _safe))
+        _clear_cache()
     return metrics
 
 
@@ -504,6 +738,8 @@ def main() -> None:
     ap.add_argument("--leg-tokens-b", type=float, default=2.5, help="Tokens added in this leg (2.5 early, 5.0 cruise).")
     ap.add_argument("--next-leg", type=int, default=2)
     ap.add_argument("--limit-mc", type=int, default=100)
+    ap.add_argument("--include-dyad", action="store_true", help="Run Exp2 CAL, Exp3 R.A.Y., and Exp4 SAAP dyad evals.")
+    ap.add_argument("--val-domain-jsonl", type=Path, default=None, help="JSONL of {domain, text} for held-out val_bpb.")
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--json-only", action="store_true")
     args = ap.parse_args()
@@ -511,7 +747,12 @@ def main() -> None:
     if args.from_receipts is not None:
         cur = json.loads(args.from_receipts.read_text(encoding="utf-8"))
     elif args.ckpt_dir is not None:
-        cur = _run_live_checkpoint_evals(args.ckpt_dir, limit_mc=int(args.limit_mc))
+        cur = _run_live_checkpoint_evals(
+            args.ckpt_dir,
+            limit_mc=int(args.limit_mc),
+            include_dyad=bool(args.include_dyad),
+            val_domain_jsonl=args.val_domain_jsonl,
+        )
     else:
         ap.error("Provide either --ckpt-dir or --from-receipts")
 

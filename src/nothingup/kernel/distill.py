@@ -468,6 +468,81 @@ def _extract_hf_logits(out) -> torch.Tensor:
     raise TypeError(f"unsupported teacher output type: {type(out).__name__}")
 
 
+_ONLINE_DTYPES: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+    "fp32": torch.float32,
+}
+
+
+class OnlineHFTeacher:
+    """Co-located frozen HF CausalLM teacher computing top-K log-probabilities on the fly.
+
+    Eliminates multi-TB offline Stage-2 top-K monoliths while reusing `chunked_topk_kl_ce_loss`'s
+    exact `(int32 ids, float16 logprobs)` contract.
+    """
+
+    def __init__(
+        self,
+        teacher_model: str | torch.nn.Module,
+        *,
+        device: torch.device,
+        k: int = 64,
+        dtype: str = "bf16",
+        chunk_tokens: int | None = None,
+    ) -> None:
+        self.device = torch.device(device)
+        self.k = int(k)
+        self.dtype_name = str(dtype).lower()
+        if self.dtype_name not in _ONLINE_DTYPES:
+            raise ValueError(f"unsupported online teacher dtype {dtype!r}; expected one of {tuple(_ONLINE_DTYPES)}")
+        self.torch_dtype = _ONLINE_DTYPES[self.dtype_name]
+        self.chunk_tokens = int(chunk_tokens) if chunk_tokens is not None else None
+        self.teacher_name = teacher_model if isinstance(teacher_model, str) else type(teacher_model).__name__
+        if isinstance(teacher_model, str):
+            from transformers import AutoModelForCausalLM
+
+            model = AutoModelForCausalLM.from_pretrained(teacher_model, torch_dtype=self.torch_dtype)
+        else:
+            model = teacher_model
+        model = model.to(device=self.device, dtype=self.torch_dtype)
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        self.model: torch.nn.Module | None = model
+
+    @torch.no_grad()
+    def topk_for_batch(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(topk_ids_int32, topk_logprobs_fp16)` matching `chunked_topk_kl_ce_loss`."""
+        if self.model is None:
+            raise RuntimeError("OnlineHFTeacher has been closed")
+        inp = input_ids.to(device=self.device, dtype=torch.long)
+        B, T = inp.shape
+        if self.chunk_tokens is not None and B * T > self.chunk_tokens and B > 1:
+            rows_per = max(1, self.chunk_tokens // max(1, T))
+            ids_parts: list[torch.Tensor] = []
+            lp_parts: list[torch.Tensor] = []
+            for start in range(0, B, rows_per):
+                sub = inp[start : start + rows_per]
+                logits = _extract_hf_logits(self.model(sub))
+                lp = F.log_softmax(logits.float(), dim=-1)
+                k_eff = min(self.k, lp.shape[-1])
+                vals, idx = torch.topk(lp, k=k_eff, dim=-1)
+                ids_parts.append(idx.to(torch.int32))
+                lp_parts.append(vals.to(torch.float16))
+            return torch.cat(ids_parts, dim=0), torch.cat(lp_parts, dim=0)
+        logits = _extract_hf_logits(self.model(inp))
+        lp = F.log_softmax(logits.float(), dim=-1)
+        k_eff = min(self.k, lp.shape[-1])
+        vals, idx = torch.topk(lp, k=k_eff, dim=-1)
+        return idx.to(torch.int32), vals.to(torch.float16)
+
+    def close(self) -> None:
+        self.model = None
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 def pack_megashard_topk_hf(
     teacher,

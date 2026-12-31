@@ -44,6 +44,7 @@ import random
 import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,74 @@ LIBRARY_PRIVATE_URI = "az://library-private"
 SHARDS_CONTAINER_URI = "az://thorp-shards"
 DEFAULT_LEG_TOKENS = 5_000_000_000
 DEFAULT_SHARD_TOKENS = 250_000_000  # 20 shards per 5.0B leg (~1.0 GB uint32 each)
+
+HISTORICAL_OCR_SOURCES: frozenset[str] = frozenset(
+    {
+        "common-corpus-english",
+        "common-pile-pre-1929",
+        "blbooks",
+        "incunabula",
+        "faded-page",
+    }
+)
+
+_OCR_BASIC_PUNCT: frozenset[str] = frozenset(" \t\r\n.,;:!?'\"()-[]{}—–/0123456789&%$")
+
+
+def _is_clean_historical_text(text: str) -> bool:
+    """Reject noisy OCR documents from historical archives while preserving clean classic prose."""
+    if not text or len(text) < 80:
+        return False
+    n = len(text)
+    if text.count("\ufffd") / n > 0.002:
+        return False
+    clean_chars = 0
+    for ch in text:
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or (ch in _OCR_BASIC_PUNCT):
+            clean_chars += 1
+    if clean_chars / n < 0.72:
+        return False
+    toks = text.split()
+    if len(toks) >= 4:
+        lone_ocr = sum(1 for tok in toks if len(tok) == 1 and tok.isalpha() and tok not in ("a", "A", "I"))
+        if lone_ocr / len(toks) > 0.12:
+            return False
+    return True
+
+
+class _SourceReader:
+    """Buffered per-source document iterator so mid-batch quantum stops never drop documents."""
+
+    def __init__(self, gen: Any, *, ocr_filter: bool = False) -> None:
+        self._gen = gen
+        self._ocr_filter = bool(ocr_filter)
+        self._buf: deque[str] = deque()
+        self.exhausted = False
+        self.ocr_rejected = 0
+
+    def next_doc(self) -> str | None:
+        while True:
+            if not self._buf:
+                if self.exhausted:
+                    return None
+                try:
+                    batch = next(self._gen)
+                except StopIteration:
+                    self.exhausted = True
+                    return None
+                if isinstance(batch, str):
+                    self._buf.append(batch)
+                else:
+                    self._buf.extend(batch)
+                continue
+            txt = self._buf.popleft()
+            if self._ocr_filter and not _is_clean_historical_text(txt):
+                self.ocr_rejected += 1
+                continue
+            return txt
+
+    def put_back(self, txt: str) -> None:
+        self._buf.appendleft(txt)
 COMMERCIAL_POSTURES: frozenset[str] = frozenset({"commercial_clean", "commercial_attributed"})
 
 _LICENCE_BY_ID: dict[str, LicenceDef] = {lic.id: lic for lic in LICENCES_SEED}
@@ -256,9 +325,9 @@ REGIME_MIXES: dict[str, dict[str, float]] = {
         "character_ethics": 0.03,
     },
     "1b": {
-        "web_english": 0.07,          # 6.5% global + 0.5% australian-web-5b
+        "web_english": 0.12,          # 11.5% global + 0.5% australian-web-5b (CommonsenseQA/WinoGrande guard)
         "knowledge_science": 0.24,
-        "math_reasoning": 0.25,
+        "math_reasoning": 0.20,
         "code_engineering": 0.18,
         "enlightenment_prose": 0.10,
         "long_context": 0.00,         # 4K native long-doc packing across Knowledge/Code/Prose
@@ -679,6 +748,132 @@ def _iter_source_documents(
         cursor["epochs"] = epochs
 
 
+def _flush_shard_stats(shard_src_tokens: dict[str, int]) -> tuple[int, float]:
+    tot = sum(shard_src_tokens.values())
+    if tot <= 0 or not shard_src_tokens:
+        return 0, 0.0
+    return len(shard_src_tokens), round(max(shard_src_tokens.values()) / tot, 6)
+
+
+def pack_from_readers(
+    *,
+    readers: dict[str, _SourceReader],
+    source_targets: dict[str, int],
+    encode_fn: Any,
+    encode_batch_fn: Any = None,
+    total_tokens: int,
+    shard_tokens: int,
+    rng: random.Random,
+    on_shard: Any,
+    context_target: int = 2048,
+    eos_id: int = DOLMA2_EOS_ID_EXPECTED,
+    bfd_pack: bool = False,
+    on_source_tokens: Any = None,
+    on_progress: Any = None,
+) -> tuple[dict[str, int], list[dict[str, Any]], int]:
+    """Proportional-remaining multi-source interleaver producing richly mixed shards without dropping docs."""
+    from nothingup.kernel.megashards import bfd_pack_spans
+
+    source_collected = {sid: 0 for sid in source_targets}
+    shard_buf: list[np.ndarray] = []
+    shard_src_tokens: dict[str, int] = {}
+    shard_tok_count = 0
+    total_packed_so_far = 0
+    round_budget = min(25_000_000, max(65_536, shard_tokens // 10))
+    shard_metas: list[dict[str, Any]] = []
+
+    def _emit_shard() -> None:
+        nonlocal shard_buf, shard_src_tokens, shard_tok_count
+        if not shard_buf:
+            return
+        if bfd_pack:
+            packed_bins = bfd_pack_spans(shard_buf, context=context_target, eos_id=eos_id)
+            arr = (
+                np.concatenate(packed_bins).astype(np.uint32, copy=False)
+                if packed_bins
+                else np.empty(0, dtype=np.uint32)
+            )
+        else:
+            arr = np.concatenate(shard_buf).astype(np.uint32, copy=False)
+        uniq, top_share = _flush_shard_stats(shard_src_tokens)
+        meta = on_shard(arr, unique_sources=uniq, top_source_share=top_share)
+        shard_metas.append(meta)
+        shard_buf = []
+        shard_src_tokens = {}
+        shard_tok_count = 0
+
+    active = [sid for sid, tgt in source_targets.items() if tgt > 0]
+    while active and total_packed_so_far < total_tokens:
+        total_rem = sum(max(0, source_targets[s] - source_collected[s]) for s in active)
+        if total_rem <= 0:
+            break
+        rng.shuffle(active)
+        still_active: list[str] = []
+        for sid in active:
+            if total_packed_so_far >= total_tokens:
+                break
+            rem = min(source_targets[sid] - source_collected[sid], total_tokens - total_packed_so_far)
+            if rem <= 0:
+                continue
+            quantum = min(rem, max(1, int(round(round_budget * rem / max(total_rem, 1)))))
+            reader = readers[sid]
+            doc_spans: list[np.ndarray] = []
+            collected_q = 0
+            if encode_batch_fn is not None:
+                # Batch Rust tokenization while returning surplus unconsumed docs back to reader buffer
+                batch_sz = max(4, min(64, quantum // 1024 + 4))
+                while collected_q < quantum:
+                    txts: list[str] = []
+                    for _ in range(batch_sz):
+                        t = reader.next_doc()
+                        if t is None:
+                            break
+                        txts.append(t)
+                    if not txts:
+                        break
+                    enc_list = encode_batch_fn(txts)
+                    for idx_t, ids in enumerate(enc_list):
+                        if collected_q >= quantum:
+                            for back_t in reversed(txts[idx_t:]):
+                                reader.put_back(back_t)
+                            break
+                        if not ids:
+                            continue
+                        span = np.asarray(list(ids) + [eos_id], dtype=np.uint32)
+                        doc_spans.append(span)
+                        collected_q += int(span.size)
+            else:
+                while collected_q < quantum:
+                    txt = reader.next_doc()
+                    if txt is None:
+                        break
+                    ids = encode_fn(txt)
+                    if not ids:
+                        continue
+                    span = np.asarray(list(ids) + [eos_id], dtype=np.uint32)
+                    doc_spans.append(span)
+                    collected_q += int(span.size)
+            if doc_spans:
+                shard_buf.extend(doc_spans)
+                shard_src_tokens[sid] = shard_src_tokens.get(sid, 0) + collected_q
+                shard_tok_count += collected_q
+                total_packed_so_far += collected_q
+                source_collected[sid] += collected_q
+                if on_source_tokens is not None:
+                    on_source_tokens(sid, collected_q)
+                if on_progress is not None:
+                    on_progress(total_packed_so_far, len(active))
+                if shard_tok_count >= shard_tokens:
+                    _emit_shard()
+            if source_collected[sid] < source_targets[sid] and not reader.exhausted:
+                still_active.append(sid)
+        active = still_active
+
+    _emit_shard()
+    ocr_rejected = sum(r.ocr_rejected for r in readers.values())
+    return source_collected, shard_metas, ocr_rejected
+
+
 def pack_leg(
     *,
     leg: int,
@@ -693,7 +888,10 @@ def pack_leg(
     normalize_mix: bool,
     seed: int,
     upload: bool,
+    overwrite: bool = False,
     delete_local_after_upload: bool = True,
+    ocr_filter: bool = True,
+    bfd_pack: bool = False,
 ) -> dict[str, Any]:
     """Pack one modular 2.5B/5.0B commercial-clean Flagship leg in `dolma2-100352` uint32 shards."""
     from nothingup.corpus import tokeniser as tokmod
@@ -736,37 +934,30 @@ def pack_leg(
     local_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed + int(leg) * 1009)
     min_chars = 2048 if regime == "2" else (512 if regime == "1b" else 128)
+    context_target = REGIME_DEFAULT_CONTEXT[regime]
 
-    # Interleave per-source batches in round-robin proportional chunks so every output shard is uniformly mixed!
     source_targets = {s["source"]: int(s["target_tokens"]) for s in plan["sources"]}
-    source_collected = {s["source"]: 0 for s in plan["sources"]}
     licence_tokens: dict[str, int] = {}
-    gens = {}
+    readers: dict[str, _SourceReader] = {}
     for s in plan["sources"]:
         sid = s["source"]
         c = cursor_state.setdefault(sid, {"part_idx": 0, "row_group_idx": 0, "epochs": 0, "tokens_consumed": 0})
-        gens[sid] = _iter_source_documents(priv_store, sid, parts_by_src[sid], c, min_chars=min_chars)
+        gen = _iter_source_documents(priv_store, sid, parts_by_src[sid], c, min_chars=min_chars)
+        readers[sid] = _SourceReader(gen, ocr_filter=(ocr_filter and sid in HISTORICAL_OCR_SOURCES))
 
     shard_idx = 0
-    shard_buf: list[np.ndarray] = []
-    shard_tok_count = 0
-    total_packed_so_far = 0
     next_log_tok = 50_000_000
     t_start = time.time()
     est_shards = math.ceil(total_tokens / shard_tokens)
-    manifest_shards: list[dict[str, Any]] = []
     has_fast = hasattr(tok, "tk")
     print(
         f"[pack] Starting {build_id}: target={total_tokens / 1e9:.2f}B tokens across {len(plan['sources'])} sources "
-        f"(~{est_shards} shards x {shard_tokens / 1e6:.0f}M, upload={upload})",
+        f"(~{est_shards} shards x {shard_tokens / 1e6:.0f}M, upload={upload}, ocr_filter={ocr_filter}, bfd_pack={bfd_pack})",
         flush=True,
     )
 
-    def _flush_shard() -> None:
-        nonlocal shard_idx, shard_buf, shard_tok_count
-        if not shard_buf:
-            return
-        arr = np.concatenate(shard_buf).astype(np.uint32, copy=False)
+    def _on_shard(arr: np.ndarray, *, unique_sources: int, top_source_share: float) -> dict[str, Any]:
+        nonlocal shard_idx
         name = f"shard-{shard_idx:05d}.bin"
         dst = local_dir / name
         arr.tofile(dst)
@@ -774,11 +965,12 @@ def pack_leg(
         byte_sz = int(dst.stat().st_size)
         if out_store is not None:
             rkey = f"{remote_prefix}/{name}"
-            if not out_store.exists(rkey):
+            if overwrite or not out_store.exists(rkey):
                 t_up = time.time()
                 out_store.upload_file(dst, rkey)
                 print(
-                    f"[pack] Uploaded {name} ({arr.size / 1e6:.1f}M tok, {byte_sz / 1e6:.0f} MB) "
+                    f"[pack] Uploaded {name} ({arr.size / 1e6:.1f}M tok, {byte_sz / 1e6:.0f} MB, "
+                    f"sources={unique_sources}, top={top_source_share:.2%}) "
                     f"in {time.time() - t_up:.1f}s [{shard_idx + 1}/{est_shards}]",
                     flush=True,
                 )
@@ -786,71 +978,60 @@ def pack_leg(
                 print(f"[pack] Skipped existing remote {name} [{shard_idx + 1}/{est_shards}]", flush=True)
             if delete_local_after_upload and dst.exists():
                 dst.unlink()
-        manifest_shards.append({"name": name, "tokens": int(arr.size), "bytes": byte_sz, "sha256": sha})
         shard_idx += 1
-        shard_buf = []
-        shard_tok_count = 0
+        return {
+            "name": name,
+            "tokens": int(arr.size),
+            "bytes": byte_sz,
+            "sha256": sha,
+            "unique_sources": int(unique_sources),
+            "top_source_share": float(top_source_share),
+        }
 
-    active = [s["source"] for s in plan["sources"] if source_targets[s["source"]] > 0]
-    while active and total_packed_so_far < total_tokens:
-        rng.shuffle(active)
-        still_active: list[str] = []
-        for sid in active:
-            if total_packed_so_far >= total_tokens:
-                break
-            rem = min(source_targets[sid] - source_collected[sid], total_tokens - total_packed_so_far)
-            if rem <= 0:
-                continue
-            # Cap per-round source quantum to ~8M tokens so every shard gets rich multi-source interleaving
-            quantum = min(rem, 8_000_000)
-            try:
-                batch = next(gens[sid])
-            except StopIteration:
-                continue
-            flat: list[int] = []
-            if has_fast:
-                encs = tok.tk.encode_batch_fast(batch, add_special_tokens=False)
-                for enc in encs:
-                    if enc.ids:
-                        flat.extend(enc.ids)
-                        flat.append(DOLMA2_EOS_ID_EXPECTED)
-                        if len(flat) >= quantum:
-                            break
-            else:
-                for txt in batch:
-                    ids = tok.encode(txt)
-                    if ids:
-                        flat.extend(ids)
-                        flat.append(DOLMA2_EOS_ID_EXPECTED)
-                        if len(flat) >= quantum:
-                            break
-            if flat:
-                arr = np.asarray(flat, dtype=np.uint32)
-                shard_buf.append(arr)
-                shard_tok_count += int(arr.size)
-                total_packed_so_far += int(arr.size)
-                source_collected[sid] += int(arr.size)
-                cursor_state[sid]["tokens_consumed"] = int(cursor_state[sid].get("tokens_consumed", 0)) + int(arr.size)
-                lid = pg_lics.get(sid, "unknown")
-                licence_tokens[lid] = licence_tokens.get(lid, 0) + int(arr.size)
-                if total_packed_so_far >= next_log_tok:
-                    el = max(1e-3, time.time() - t_start)
-                    rate = total_packed_so_far / el
-                    eta_m = max(0.0, (total_tokens - total_packed_so_far) / max(rate, 1.0)) / 60.0
-                    print(
-                        f"[pack] {total_packed_so_far / 1e6:7.1f}M / {total_tokens / 1e6:.0f}M tok "
-                        f"({100.0 * total_packed_so_far / total_tokens:5.1f}%) · {rate / 1e6:.2f}M tok/s · "
-                        f"active_sources={len(active)} · ETA {eta_m:.1f}m",
-                        flush=True,
-                    )
-                    next_log_tok += 50_000_000
-                if shard_tok_count >= shard_tokens:
-                    _flush_shard()
-            if source_collected[sid] < source_targets[sid]:
-                still_active.append(sid)
-        active = still_active
+    def _on_source_tokens(sid: str, n_toks: int) -> None:
+        cursor_state[sid]["tokens_consumed"] = int(cursor_state[sid].get("tokens_consumed", 0)) + int(n_toks)
+        lid = pg_lics.get(sid, "unknown")
+        licence_tokens[lid] = licence_tokens.get(lid, 0) + int(n_toks)
 
-    _flush_shard()
+    def _on_progress(packed_so_far: int, n_active: int) -> None:
+        nonlocal next_log_tok
+        if packed_so_far >= next_log_tok:
+            el = max(1e-3, time.time() - t_start)
+            rate = packed_so_far / el
+            eta_m = max(0.0, (total_tokens - packed_so_far) / max(rate, 1.0)) / 60.0
+            print(
+                f"[pack] {packed_so_far / 1e6:7.1f}M / {total_tokens / 1e6:.0f}M tok "
+                f"({100.0 * packed_so_far / total_tokens:5.1f}%) · {rate / 1e6:.2f}M tok/s · "
+                f"active_sources={n_active} · ETA {eta_m:.1f}m",
+                flush=True,
+            )
+            next_log_tok += 50_000_000
+
+    encode_fn = (
+        (lambda t: tok.tk.encode(t, add_special_tokens=False).ids)
+        if has_fast
+        else tok.encode
+    )
+    encode_batch_fn = (
+        (lambda batch: [e.ids for e in tok.tk.encode_batch_fast(batch, add_special_tokens=False)])
+        if has_fast
+        else None
+    )
+    source_collected, manifest_shards, ocr_rejected_docs = pack_from_readers(
+        readers=readers,
+        source_targets=source_targets,
+        encode_fn=encode_fn,
+        encode_batch_fn=encode_batch_fn,
+        total_tokens=total_tokens,
+        shard_tokens=shard_tokens,
+        rng=rng,
+        on_shard=_on_shard,
+        context_target=context_target,
+        eos_id=DOLMA2_EOS_ID_EXPECTED,
+        bfd_pack=bfd_pack,
+        on_source_tokens=_on_source_tokens,
+        on_progress=_on_progress,
+    )
     _save_cursor_state(cursor_path, cursor_state, leg=leg, build_id=build_id)
 
     total_packed = sum(int(e["tokens"]) for e in manifest_shards)
@@ -865,10 +1046,13 @@ def pack_leg(
         "eos_id": DOLMA2_EOS_ID_EXPECTED,
         "leg": int(leg),
         "regime": regime,
-        "context_target": REGIME_DEFAULT_CONTEXT[regime],
+        "context_target": context_target,
         "licence": "commercial",
         "licence_gate": "double-lock-commercial-clean",
         "olmo3_id_parity_ok": True,
+        "ocr_filter": bool(ocr_filter),
+        "ocr_rejected_docs": int(ocr_rejected_docs),
+        "bfd_pack": bool(bfd_pack),
         "total_tokens": int(total_packed),
         "source_tokens": source_collected,
         "licence_tokens": licence_tokens,
@@ -928,6 +1112,9 @@ def main() -> None:
     ap.add_argument("--check-pg", action="store_true", help="Verify live Postgres library.sources & text_files parts.")
     ap.add_argument("--pack-only", action="store_true", help="Explicit pack-only mode (never queues Vast runs).")
     ap.add_argument("--no-upload", action="store_true", help="Write shards locally without uploading to Azure.")
+    ap.add_argument("--overwrite", action="store_true", help="Overwrite existing remote shards in Azure instead of skipping.")
+    ap.add_argument("--no-ocr-filter", action="store_true", help="Disable OCR quality filtering on historical OCR sources.")
+    ap.add_argument("--bfd-pack", action="store_true", help="Pack document spans per shard via Best-Fit Decreasing (BFD).")
     ap.add_argument("--dry-run", action="store_true", help="Validate plan, caps, and commercial licences without packing.")
     args = ap.parse_args()
 
@@ -990,6 +1177,9 @@ def main() -> None:
         normalize_mix=not args.no_normalize_mix,
         seed=int(args.seed),
         upload=not args.no_upload,
+        overwrite=bool(args.overwrite),
+        ocr_filter=not args.no_ocr_filter,
+        bfd_pack=bool(args.bfd_pack),
     )
     print(json.dumps({k: v for k, v in manifest.items() if k != "books"}, indent=2))
 

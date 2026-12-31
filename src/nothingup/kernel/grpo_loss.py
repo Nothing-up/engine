@@ -36,6 +36,7 @@ class GRPOConfig:
     max_think_tokens: int = 100  # hard micro-reasoning budget for 100M models
     think_overflow_penalty: float = 0.25  # max reward penalty when <think> exceeds budget
     think_loop_penalty: float = 0.35  # penalty when <think> degenerates into repetition loops
+    mhc_routing_lr_scale: float = 1.0  # LR scale for mHC Sinkhorn routing params (*.mhc1.*, *.mhc2.*, mhc*)
 
 
 class PostTrainOptimizer:
@@ -54,14 +55,18 @@ class PostTrainOptimizer:
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
         deltanet_decay_lr_scale: float = 1.0,
+        mhc_routing_lr_scale: float = 1.0,
     ) -> None:
         self.model = model
         self.deltanet_decay_lr_scale = float(deltanet_decay_lr_scale)
+        self.mhc_routing_lr_scale = float(mhc_routing_lr_scale)
         self._pairs: list[tuple[torch.nn.Parameter, torch.nn.Parameter]] = []
         master_list: list[torch.nn.Parameter] = []
         base_master: list[torch.nn.Parameter] = []
         decay_master: list[torch.nn.Parameter] = []
+        mhc_master: list[torch.nn.Parameter] = []
         split_decay = self.deltanet_decay_lr_scale != 1.0
+        split_mhc = self.mhc_routing_lr_scale != 1.0
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
@@ -70,24 +75,37 @@ class PostTrainOptimizer:
             master_list.append(mp)
             if split_decay and name.endswith((".A_log", ".dt_bias")):
                 decay_master.append(mp)
+            elif split_mhc and (".mhc1." in name or ".mhc2." in name or name.startswith("mhc")):
+                mhc_master.append(mp)
             else:
                 base_master.append(mp)
         self.master_params = master_list
-        if split_decay and decay_master:
+        if (split_decay and decay_master) or (split_mhc and mhc_master):
             groups: list[dict[str, Any]] = []
             if base_master:
-                groups.append({"params": base_master, "lr": lr, "lr_scale": 1.0})
-            groups.append(
-                {
-                    "params": decay_master,
-                    "lr": lr * self.deltanet_decay_lr_scale,
-                    "lr_scale": self.deltanet_decay_lr_scale,
-                }
-            )
+                groups.append({"name": "base", "params": base_master, "lr": lr, "lr_scale": 1.0})
+            if decay_master:
+                groups.append(
+                    {
+                        "name": "deltanet_decay",
+                        "params": decay_master,
+                        "lr": lr * self.deltanet_decay_lr_scale,
+                        "lr_scale": self.deltanet_decay_lr_scale,
+                    }
+                )
+            if mhc_master:
+                groups.append(
+                    {
+                        "name": "mhc_routing",
+                        "params": mhc_master,
+                        "lr": lr * self.mhc_routing_lr_scale,
+                        "lr_scale": self.mhc_routing_lr_scale,
+                    }
+                )
             self.inner = torch.optim.AdamW(groups, lr=lr, betas=betas, weight_decay=weight_decay)
         else:
             self.inner = torch.optim.AdamW(
-                [{"params": master_list, "lr": lr, "lr_scale": 1.0}],
+                [{"name": "base", "params": master_list, "lr": lr, "lr_scale": 1.0}],
                 lr=lr,
                 betas=betas,
                 weight_decay=weight_decay,
@@ -154,6 +172,7 @@ def build_post_train_optimizer(
     betas: tuple[float, float] = (0.9, 0.95),
     weight_decay: float = 0.01,
     deltanet_decay_lr_scale: float | None = None,
+    mhc_routing_lr_scale: float = 1.0,
     total_params: int | None = None,
     optim_mode: str | None = None,
     actgra_rank: int | None = None,
@@ -200,6 +219,7 @@ def build_post_train_optimizer(
         betas=betas,
         weight_decay=weight_decay,
         deltanet_decay_lr_scale=eff_dn_scale,
+        mhc_routing_lr_scale=float(mhc_routing_lr_scale),
     )
 
 

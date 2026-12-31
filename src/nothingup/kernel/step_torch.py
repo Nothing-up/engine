@@ -577,13 +577,14 @@ def _maybe_pull_seed_cloud_checkpoint(seed: dict | None, cloud_store, log):
         return None
     src_rid = row["run_id"]
     want_file = "ema.safetensors" if seed.get("use_ema") else "model.safetensors"
+    need_opt = bool(seed.get("inherit_optimizer"))
     if step is not None:
         ck = seed_parent.step_checkpoint(src_rid, int(step))
-        if (ck / "state.json").exists() and (ck / want_file).exists():
+        if (ck / "state.json").exists() and (ck / want_file).exists() and (not need_opt or (ck / "optimizer.safetensors").exists()):
             return ck
         return object_store.pull_checkpoint(cloud_store, src_rid, T.checkpoint_root(src_rid), log, step=int(step))
     ck = T.latest_checkpoint(src_rid)
-    if ck is not None and (ck / "state.json").exists() and (ck / want_file).exists():
+    if ck is not None and (ck / "state.json").exists() and (ck / want_file).exists() and (not need_opt or (ck / "optimizer.safetensors").exists()):
         return ck
     return object_store.pull_checkpoint(cloud_store, src_rid, T.checkpoint_root(src_rid), log)
 
@@ -1390,6 +1391,75 @@ def riddle_losses(model, rb: dict, riddle_cfg: dict) -> list:
 
 def _flat_np(master: dict[str, torch.Tensor]) -> dict[str, np.ndarray]:
     return {k: v.detach().cpu().numpy() for k, v in master.items()}
+
+
+def load_seed_optimizer(
+    seed: dict,
+    opt,
+    muon,
+    dev: torch.device,
+    log,
+    *,
+    use_zero1: bool = False,
+    master: dict[str, torch.Tensor] | None = None,
+) -> bool:
+    """Inherit AdamW+Muon optimizer moments from a `seeded_from` checkpoint for lossless modular-leg continuation.
+
+    Returns `True` if optimizer state was loaded, or `False` if unavailable, incompatible, or under ZeRO-1.
+    """
+    if use_zero1:
+        log("seeded_from: inherit_optimizer skipped under ZeRO-1; starting with fresh sharded optimizer state")
+        return False
+
+    from nothingup.kernel import seed_parent
+
+    rows = seed_parent.seed_rows(seed, "seeded_from", log)
+    src_rid = rows["run_id"]
+    if seed.get("step") is not None:
+        ck = T.checkpoint_root(src_rid) / f"step-{int(seed['step'])}"
+    else:
+        ck = T.latest_checkpoint(src_rid)
+    opt_path = (ck / "optimizer.safetensors") if ck is not None else None
+    if ck is None or opt_path is None or not opt_path.is_file():
+        name = ck.name if ck is not None else f"step-{seed.get('step')}"
+        log(f"seeded_from: no optimizer.safetensors found at {seed.get('run')} ({name}); starting cold")
+        return False
+
+    flat_opt = load_flat(opt_path)
+    if master is not None:
+        for key, arr in flat_opt.items():
+            if key in ("step", "learning_rate", "muon:step", "muon:learning_rate"):
+                continue
+            if key.startswith("muon:") and key.endswith(".v"):
+                pname = key[5:-2]
+            elif key.endswith((".m", ".v")):
+                pname = key[:-2]
+            else:
+                continue
+            if pname in master and tuple(arr.shape) != tuple(master[pname].shape):
+                log(
+                    f"seeded_from: warning: optimizer tensor {key} shape {tuple(arr.shape)} != "
+                    f"param {tuple(master[pname].shape)}; falling back to cold optimizer"
+                )
+                return False
+
+    prev_opt_state = (int(opt.step), dict(opt.m), dict(opt.v)) if opt is not None else None
+    prev_muon_state = (int(muon.step), dict(muon.v)) if muon is not None else None
+    try:
+        if opt is not None:
+            opt.load_flat(flat_opt, dev)
+        if muon is not None:
+            muon.load_flat(flat_opt, dev)
+    except Exception as exc:  # noqa: BLE001
+        if prev_opt_state is not None and opt is not None:
+            opt.step, opt.m, opt.v = prev_opt_state
+        if prev_muon_state is not None and muon is not None:
+            muon.step, muon.v = prev_muon_state
+        log(f"seeded_from: warning: failed to inherit optimizer state from {ck.name} ({exc}); falling back to cold optimizer")
+        return False
+
+    log(f"seeded_from: inherited AdamW+Muon optimizer state from {ck.name}")
+    return True
 
 
 def seeded_master(spec: dict, seed: dict, master: dict, vocab: int, log, tokeniser_id: str | None = None) -> tuple:

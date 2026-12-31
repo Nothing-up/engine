@@ -493,7 +493,7 @@ class ExecutionProfile:
     muon_ortho: Literal["ns5", "polar_express"] = "ns5"
     fused_projections: bool = False
     grad_buffer: Literal["auto", "flat", "dict"] = "auto"
-    selective_ckpt: Literal["off", "cheap_ops", "full"] = "off"
+    selective_ckpt: Literal["off", "ffn_only", "cheap_ops", "full"] = "off"
     fp8_backend: Literal["auto", "torchao", "transformer_engine"] = "auto"
 
     def to_machine_artifact(self) -> dict[str, Any]:
@@ -690,8 +690,8 @@ def resolve_execution_profile(
         or (ex["grad_buffer"] if ex.get("grad_buffer") in _gb_modes else "auto")
     )
 
-    _ckpt_modes = ("off", "cheap_ops", "full")
-    selective_ckpt: Literal["off", "cheap_ops", "full"] = (
+    _ckpt_modes = ("off", "ffn_only", "cheap_ops", "full")
+    selective_ckpt: Literal["off", "ffn_only", "cheap_ops", "full"] = (
         _env_choice("NOTHINGUP_SELECTIVE_CKPT", _ckpt_modes)  # type: ignore[assignment]
         or (ex["selective_ckpt"] if ex.get("selective_ckpt") in _ckpt_modes else "off")
     )

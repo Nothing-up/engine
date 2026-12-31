@@ -60,8 +60,13 @@ def borderline_candidate(
     card_gb: float,
     *,
     defer_generative_evals: bool = False,
+    spec_tokens: int | None = None,
 ) -> int | None:
-    """Largest non-OOM candidate above `choice` whose eager peak sits in the borderline rescue band on >=30 GB GPUs."""
+    """Largest non-OOM candidate above `choice` whose eager peak sits in the borderline rescue band on >=30 GB GPUs.
+
+    When `spec_tokens` was explicitly requested (larger than `choice` and <= `2 * choice`), also rescues it for
+    a compiled check if its eager probe exceeded `lo` or hit eager OOM on a >=30 GB card.
+    """
     if card_gb < 30.0 or choice is None:
         return None
     eager_cap = headroom_for(card_gb, defer_generative_evals=defer_generative_evals, eager=True)
@@ -75,6 +80,17 @@ def borderline_candidate(
         and int(r["tokens"]) > int(choice)
         and lo < float(r["peak_gb"]) <= hi
     ]
+    if spec_tokens is not None:
+        st = int(spec_tokens)
+        if int(choice) < st <= 2 * int(choice):
+            for r in results:
+                if int(r.get("tokens") or 0) != st:
+                    continue
+                is_oom = bool(r.get("oom")) or (r.get("ms") is None) or (r.get("why") == "out of memory")
+                over_lo = (r.get("peak_gb") is not None) and float(r["peak_gb"]) > lo
+                if is_oom or over_lo:
+                    cands.append(st)
+                    break
     return max(cands) if cands else None
 
 
@@ -193,7 +209,11 @@ def time_pass(
     try:
         model = train_torch.build_model(spec, vocab, dev)
         model.to(train_torch.compute_dtype(o.get("precision", "bf16")))
-        if exec_profile.selective_ckpt == "cheap_ops":
+        if exec_profile.selective_ckpt == "ffn_only":
+            model.grad_checkpoint = False
+            if hasattr(model, "grad_checkpoint_mode"):
+                model.grad_checkpoint_mode = "ffn_only"
+        elif exec_profile.selective_ckpt == "cheap_ops":
             model.grad_checkpoint = True
             if hasattr(model, "grad_checkpoint_mode"):
                 model.grad_checkpoint_mode = "selective"
@@ -362,7 +382,13 @@ def main(argv: list[str]) -> int:
     rescued_compiled: dict | None = None
     borderline_checked: dict | None = None
     if eager and rescue_borderline_enabled():
-        cand = borderline_candidate(results, choice, cgb, defer_generative_evals=defer_gen)
+        cand = borderline_candidate(
+            results,
+            choice,
+            cgb,
+            defer_generative_evals=defer_gen,
+            spec_tokens=(spec.get("optim") or {}).get("micro_batch"),
+        )
         if cand is not None:
             from nothingup.kernel import compile_cache
 

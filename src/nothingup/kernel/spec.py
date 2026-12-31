@@ -266,11 +266,11 @@ class ExecutionSpec(SpecModel):
         hashed=False,
         description="Gradient accumulation storage ('auto', 'flat' contiguous FP32 FlatGradBuffer, or 'dict').",
     )
-    selective_ckpt: Literal["off", "cheap_ops", "full"] = spec_field(
+    selective_ckpt: Literal["off", "ffn_only", "cheap_ops", "full"] = spec_field(
         "off",
         backends=("torch",),
         hashed=False,
-        description="Activation checkpointing mode ('off', 'cheap_ops' selective recompute, or 'full').",
+        description="Activation checkpointing mode ('off', 'ffn_only' FFN-only recompute, 'cheap_ops' selective recompute, or 'full').",
     )
     fp8_backend: Literal["auto", "torchao", "transformer_engine"] = spec_field(
         "auto",
@@ -625,6 +625,17 @@ class DistillTopKSpec(SpecModel):
     jsd_beta: Number | None = spec_field(None, gt=0.0, lt=1.0)
 
 
+class DistillOnlineSpec(SpecModel):
+    teacher_model: str = spec_field(..., min_length=1)
+    k: StrictInt = spec_field(64, ge=4, le=256)
+    alpha: Number = spec_field(0.5, ge=0.0, le=1.0)
+    temperature: Number = spec_field(1.0, gt=0.0)
+    kl_mode: Literal["forward", "reverse", "jsd"] = spec_field("jsd")
+    jsd_beta: Number = spec_field(0.5, gt=0.0, lt=1.0)
+    dtype: Literal["bf16", "fp16", "fp32"] = spec_field("bf16")
+    chunk_tokens: StrictInt | None = spec_field(None, ge=256)
+
+
 class TeacherSpec(SpecModel):
     run: str | None = spec_field(None)
     alpha: Number | None = spec_field(None)
@@ -777,6 +788,7 @@ class OptimSpec(SpecModel):
     qat: QATSpec | StrictBool | None = spec_field(None)
     ema: EMASpec | Number | None = spec_field(None)
     distill_topk: DistillTopKSpec | None = spec_field(None)
+    distill_online: DistillOnlineSpec | None = spec_field(None, backends=("torch",))
     teacher: TeacherSpec | None = spec_field(None)
     copy_weight: CopyWeightSpec | None = spec_field(None)
     align: AlignSpec | None = spec_field(None)
@@ -860,6 +872,7 @@ class SeededFromSpec(SpecModel):
     mode: str | None = spec_field(None)
     lr_scale: Number | None = spec_field(None)
     use_ema: StrictBool | None = spec_field(None)
+    inherit_optimizer: StrictBool | None = spec_field(None)
 
 
 class TransplantSpec(SpecModel):

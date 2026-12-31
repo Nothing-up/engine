@@ -42,6 +42,7 @@ class SimPOConfig:
     nll_anchor_coef: float = 0.0
     ref_kl_beta: float = 0.0
     deltanet_decay_lr_scale: float = 1.0
+    mhc_routing_lr_scale: float = 1.0
     lr: float = 5e-6
     weight_decay: float = 0.01
     grad_clip: float = 1.0
@@ -214,6 +215,7 @@ class SimPOTrainer:
             betas=(0.9, 0.95),
             weight_decay=self.cfg.weight_decay,
             deltanet_decay_lr_scale=self.cfg.deltanet_decay_lr_scale,
+            mhc_routing_lr_scale=self.cfg.mhc_routing_lr_scale,
         )
         self.ref_model: CpuStreamedRef | None = (
             CpuStreamedRef(model) if float(self.cfg.ref_kl_beta) > 0.0 else None
@@ -509,6 +511,7 @@ def build_simpo_receipt(
         "sft_alpha": float(cfg.sft_alpha),
         "nll_anchor_coef": float(cfg.nll_anchor_coef),
         "ref_kl_beta": float(cfg.ref_kl_beta),
+        "mhc_routing_lr_scale": float(cfg.mhc_routing_lr_scale),
     }
 
 
@@ -644,6 +647,7 @@ def main(argv: list[str] | None = None) -> int:
     tr.add_argument("--nll-anchor-coef", type=float, default=0.0)
     tr.add_argument("--ref-kl-beta", type=float, default=0.0)
     tr.add_argument("--deltanet-decay-lr-scale", type=float, default=1.0)
+    tr.add_argument("--mhc-routing-lr-scale", type=float, default=1.0)
     tr.add_argument("--lr", type=float, default=5e-6)
     tr.add_argument("--batch-size", type=int, default=4)
     tr.add_argument("--epochs", type=int, default=1)
@@ -682,6 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         nll_anchor_coef=a.nll_anchor_coef,
         ref_kl_beta=a.ref_kl_beta,
         deltanet_decay_lr_scale=a.deltanet_decay_lr_scale,
+        mhc_routing_lr_scale=a.mhc_routing_lr_scale,
         lr=a.lr,
         batch_size=a.batch_size,
         epochs=a.epochs,

@@ -81,6 +81,7 @@ from nothingup.kernel.step_torch import (  # noqa: F401
     load_flat,
     load_master,
     load_model,
+    load_seed_optimizer,
     load_teacher,
     make_muon,
     metre_flags,
@@ -449,7 +450,7 @@ def forward_backward_microbatches(
                     mr_try,
                     params,
                 )
-        elif res.cuda_graph_runner is not None and use_flat and aux.tk_batch is None:
+        elif res.cuda_graph_runner is not None and use_flat and aux.tk_batch is None and res.online_teacher is None:
             rows = x.shape[0]
             n_micro = max(1, rows // mr_try)
             tot_l, pws, sls = 0.0, [], []
@@ -499,7 +500,7 @@ def forward_backward_microbatches(
                 pws.append(pw_d)
                 sls.append(sl_d)
             lm_t, pw_t, sl_t = cast(torch.Tensor, tot_l / n_micro), torch.cat(pws), torch.stack(sls).mean(dim=0)
-        elif not use_flat and aux.tk_batch is None and (dm_active is None or (not isinstance(dm_active, list) and mr_try >= x.shape[0])):
+        elif not use_flat and aux.tk_batch is None and res.online_teacher is None and (dm_active is None or (not isinstance(dm_active, list) and mr_try >= x.shape[0])):
             _before_last = (
                 partial(res.overlap.arm, acc_grads_try)
                 if res.overlap is not None
@@ -563,7 +564,7 @@ def forward_backward_microbatches(
                         mb_weight = mb_valid / total_valid_tokens
                     else:
                         mb_weight = 1.0 / n_micro
-                    if res.dtk_reader is not None and "ce_t" in cur.dtk_last and "kl_t" in cur.dtk_last:
+                    if (res.dtk_reader is not None or res.online_teacher is not None) and "ce_t" in cur.dtk_last and "kl_t" in cur.dtk_last:
                         dtk_ce_acc = (
                             cur.dtk_last["ce_t"] * mb_weight
                             if dtk_ce_acc is None
@@ -663,7 +664,7 @@ def forward_backward_microbatches(
 
     has_mtp_loss = sp.mtp_depth > 0 and cur.mtp_weight > 0
     has_mtp_t = sp.mtp_depth > 0 and "t" in cur.mtp_last
-    has_dtk_t = res.dtk_reader is not None and "ce_t" in cur.dtk_last and "kl_t" in cur.dtk_last
+    has_dtk_t = (res.dtk_reader is not None or res.online_teacher is not None) and "ce_t" in cur.dtk_last and "kl_t" in cur.dtk_last
     # the cross-entropy read apart from the objective when something else is in it: MTP heads, or a block's own
     # loss term (has_aux: a mixture of experts' balancing loss), so `loss` stays comparable with other runs
     ce_apart = has_mtp_loss or sp.has_aux
@@ -959,7 +960,7 @@ def record_step_telemetry(
     if opt_res.dtk_ce_v is not None and opt_res.dtk_kl_v is not None:
         loss_v = opt_res.dtk_ce_v
         vals_dtk: tuple[float, float] | None = (opt_res.dtk_ce_v, opt_res.dtk_kl_v)
-    elif res.dtk_reader is not None and cur.dtk_last:
+    elif (res.dtk_reader is not None or res.online_teacher is not None) and cur.dtk_last:
         ce_val = float(cur.dtk_last["ce_t"].item()) if "ce_t" in cur.dtk_last else float(cur.dtk_last["ce"])
         kl_val = float(cur.dtk_last["kl_t"].item()) if "kl_t" in cur.dtk_last else float(cur.dtk_last["kl"])
         loss_v = ce_val
@@ -1161,7 +1162,11 @@ def _train_body(
         world_size=dist_ctx.world_size,
         total_params=int(counts.get("total") or 0),
     )
-    if exec_profile.selective_ckpt == "cheap_ops":
+    if exec_profile.selective_ckpt == "ffn_only":
+        raw_model.grad_checkpoint = False
+        if hasattr(raw_model, "grad_checkpoint_mode"):
+            raw_model.grad_checkpoint_mode = "ffn_only"
+    elif exec_profile.selective_ckpt == "cheap_ops":
         raw_model.grad_checkpoint = True
         if hasattr(raw_model, "grad_checkpoint_mode"):
             raw_model.grad_checkpoint_mode = "selective"
@@ -1274,6 +1279,11 @@ def _train_body(
         log(f"resuming {rid[:12]} from {ckpt.name}")
     distributed.broadcast_from_main(master, dist_ctx)  # every card from the main card's weights (a no-op on one card)
     set_weights(raw_model, master)
+    if ckpt is None and seed and bool(seed.get("inherit_optimizer")):
+        inherited_opt = load_seed_optimizer(seed, opt, muon, dev, log, use_zero1=use_zero1, master=master)
+        if not inherited_opt and int(o.get("warmup_steps") or 0) == 0:
+            o["warmup_steps"] = 64
+            log("seeded_from: optimizer state unavailable; automatically enforcing warmup_steps=64 cold-start guard")
     sieves_init_master = (
         {k: v.detach().float().cpu().clone() for k, v in master.items()}
         if (use_zero1 or exec_profile.ema_device == "cpu")
@@ -1457,7 +1467,11 @@ def _train_body(
     teach = o.get("teacher")
     teacher = load_teacher(teach, spec, tok.vocab_size, log) if teach else None
     dtk_cfg = o.get("distill_topk")
+    dtk_online_cfg = o.get("distill_online")
+    if dtk_cfg and dtk_online_cfg:
+        raise UnsupportedSpec("optim.distill_topk and optim.distill_online are mutually exclusive")
     dtk_reader = None
+    online_teacher = None
     dtk_alpha, dtk_temp = 0.5, 1.0
     dtk_kl_mode, dtk_jsd_beta = "forward", 0.5
     dtk_last: dict[str, Any] = {}
@@ -1472,6 +1486,25 @@ def _train_body(
         log(
             f"offline top-K logit distillation: {dtk_cfg['path']} (teacher={dtk_reader.meta.get('teacher')}, "
             f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta})"
+        )
+    elif dtk_online_cfg:
+        from nothingup.kernel import distill
+
+        online_teacher = distill.OnlineHFTeacher(
+            str(dtk_online_cfg["teacher_model"]),
+            device=dev,
+            k=int(dtk_online_cfg.get("k", 64)),
+            dtype=str(dtk_online_cfg.get("dtype") or "bf16"),
+            chunk_tokens=dtk_online_cfg.get("chunk_tokens"),
+        )
+        dtk_alpha = float(dtk_online_cfg.get("alpha", 0.5))
+        dtk_temp = float(dtk_online_cfg.get("temperature", 1.0))
+        dtk_kl_mode = str(dtk_online_cfg.get("kl_mode") or "jsd")
+        dtk_jsd_beta = float(dtk_online_cfg.get("jsd_beta", 0.5))
+        log(
+            f"online HF top-K logit distillation: {dtk_online_cfg['teacher_model']} "
+            f"(K={online_teacher.k}, dtype={online_teacher.dtype_name}, alpha={dtk_alpha}, "
+            f"T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta})"
         )
 
     loss_mask_mode = o.get("loss_mask")
@@ -1689,7 +1722,7 @@ def _train_body(
         else (raw_model.mtp_loss if hasattr(raw_model, "mtp_loss") else None)
     )
     use_fused_head = (
-        not (picks or teacher is not None or dtk_reader is not None or (cw and cw.get("alpha")) or riddle_cfg or aligner is not None)
+        not (picks or teacher is not None or dtk_reader is not None or online_teacher is not None or (cw and cw.get("alpha")) or riddle_cfg or aligner is not None)
         and hasattr(raw_model, "forward_hidden")
         and hasattr(raw_model, "output_weight")
     )
@@ -1775,8 +1808,12 @@ def _train_body(
         dist = []
         long = x.shape[1] > int(m["context"]) or not pull
         z = z_weight
-        if tk is not None and hasattr(raw_model, "forward_hidden") and hasattr(raw_model, "output_weight"):
+        if (tk is not None or online_teacher is not None) and hasattr(raw_model, "forward_hidden") and hasattr(raw_model, "output_weight"):
             from nothingup.kernel import distill as _distill
+
+            if tk is None and online_teacher is not None:
+                tk = online_teacher.topk_for_batch(x)
+            assert tk is not None
 
             need_pre_down = bool(
                 mtp_depth > 0 and cursor.mtp_weight > 0 and mtp_fn is not None and getattr(raw_model, "factorised", False)
@@ -1968,7 +2005,7 @@ def _train_body(
     if want_compile_step:
         # Compile the full forward + loss graph (including MTP/aux losses when explicitly enabled).
         # Skip only when dynamic Python-side schedules (picks, teacher, distill_topk, riddles, aligner) run.
-        if not (picks or teacher is not None or dtk_reader is not None or riddle_cfg or aligner is not None):
+        if not (picks or teacher is not None or dtk_reader is not None or online_teacher is not None or riddle_cfg or aligner is not None):
             loss_fn = torch.compile(loss_fn, mode=compile_mode)
 
     def riddle_batch(step: int) -> dict:
@@ -2108,7 +2145,7 @@ def _train_body(
         and use_fused_head
         and zero1_opt is None
         and overlap is None
-        and not (picks or teacher is not None or dtk_reader is not None or riddle_cfg or aligner is not None)
+        and not (picks or teacher is not None or dtk_reader is not None or online_teacher is not None or riddle_cfg or aligner is not None)
         and not (adapt is not None and adapt.method in align_adapt.SPLIT)
         and grad_buffer is not None
     )
@@ -2222,6 +2259,7 @@ def _train_body(
             adapt=adapt,
             teacher=teacher,
             dtk_reader=dtk_reader,
+            online_teacher=online_teacher,
             markers=markers,
             overlap=overlap,
             profiler=profiler,
@@ -2521,6 +2559,8 @@ def _train_body(
             async_ckpt_writer.flush()
         return res_out
     finally:
+        if online_teacher is not None:
+            online_teacher.close()
         if async_ckpt_writer is not None:
             async_ckpt_writer.flush()
         execution_mod._ACTIVE_PROFILE.reset(_exec_prof_token)
