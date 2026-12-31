@@ -719,14 +719,7 @@ def pack_leg(
     if missing_parts:
         raise RuntimeError(f"Sources missing parquet parts in library.text_files: {missing_parts}")
 
-    tok = tokmod.load_spec(
-        {
-            "id": DOLMA2_TOKENISER_ID,
-            "kind": "byte-bpe",
-            "vocab": DOLMA2_TARGET_VOCAB,
-            "eos_id": DOLMA2_EOS_ID_EXPECTED,
-        }
-    )
+    tok = tokmod.load(DOLMA2_TOKENISER_ID)
     if int(tok.vocab_size) != DOLMA2_TARGET_VOCAB or int(tok.eos_id) != DOLMA2_EOS_ID_EXPECTED:
         raise RuntimeError(
             f"dolma2 tokeniser mismatch: vocab={tok.vocab_size} (want {DOLMA2_TARGET_VOCAB}), "

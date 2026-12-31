@@ -351,9 +351,14 @@ def _run_raw_evaluators(ckpt_dir: Path, device: str, safe_call) -> dict[str, flo
     from nothingup.eval.evaluators import kombine as kombine_eval
     from nothingup.eval.evaluators import niah_bpb as niah_eval
     from nothingup.kernel import step_torch, train_torch
+    from nothingup.viable import cloud_env
 
+    cloud_env.default_data_dir()
     spec = json.loads((ckpt_dir / "spec.json").read_text(encoding="utf-8"))
-    tok = tokmod.load_spec(spec["tokeniser"])
+    state_p = ckpt_dir / "state.json"
+    st = json.loads(state_p.read_text(encoding="utf-8")) if state_p.is_file() else {}
+    tid = str(st.get("tokeniser_id") or (spec.get("tokeniser") or {}).get("id") or "")
+    tok = tokmod.load(tid)
     model = train_torch._build_model(spec, tok.vocab_size, device=device)
     weights = st_load_torch(str(ckpt_dir / "model.safetensors"), device=device)
     step_torch.load_weights(model, weights)
