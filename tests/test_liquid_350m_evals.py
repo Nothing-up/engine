@@ -393,9 +393,9 @@ def test_retrieval_en_exact_ndcg_and_recall() -> None:
 
 
 def test_dock_presets_liquid_claims_and_receipt_roundtrip(tmp_path: Path) -> None:
-    assert len(registry.INDUSTRY_BENCHMARKS) == 60
+    assert len(registry.INDUSTRY_BENCHMARKS) == 61
     assert len(dock.SUITE_PRESETS["all-37"]) == 37
-    assert len(dock.SUITE_PRESETS["all"]) == 60
+    assert len(dock.SUITE_PRESETS["all"]) == 61
     assert len(dock.SUITE_PRESETS["liquid-350m"]) == 13
     assert len(dock.SUITE_PRESETS["liquid-350m-speed"]) == 3
     assert len(dock.SUITE_PRESETS["liquid-350m-retrieval"]) == 2

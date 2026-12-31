@@ -58,8 +58,8 @@ DEFAULT_1A_MIX: dict[str, float] = {
 DEFAULT_1B_MIX: dict[str, float] = {
     "web_english": 0.12,
     "knowledge_science": 0.24,
-    "math_reasoning": 0.20,
-    "code_engineering": 0.18,
+    "math_reasoning": 0.18,
+    "code_engineering": 0.20,
     "enlightenment_prose": 0.10,
     "long_context": 0.00,
     "tool_agent_seeds": 0.10,
@@ -294,6 +294,19 @@ def evaluate_5q_gate(
     if mix_override is not None:
         pack_cmd += f" --mix-override '{json.dumps(mix_override, separators=(',', ':'))}'"
 
+    domain_val_bpb = {
+        k: float(v)
+        for k, v in sorted(current.items())
+        if k.startswith("val_bpb_") and v is not None
+    }
+    domain_val_bpb_slopes: dict[str, float | None] = {}
+    for k, v in domain_val_bpb.items():
+        if previous is not None and previous.get(k) is not None:
+            domain_val_bpb_slopes[k] = round((float(v) - float(previous[k])) * scale_to_5b, 4)
+        else:
+            domain_val_bpb_slopes[k] = None
+    watchdog_val_bpb = domain_val_bpb.get("val_bpb_watchdog")
+
     return {
         "tokens_b": round(float(tokens_b), 3),
         "leg_tokens_b": round(float(leg_tokens_b), 3),
@@ -308,11 +321,9 @@ def evaluate_5q_gate(
         "next_pack_command": pack_cmd,
         "axes": cur_axes,
         "slopes_pts_per_5b": slopes_per_5b,
-        "domain_val_bpb": {
-            k: float(v)
-            for k, v in sorted(current.items())
-            if k.startswith("val_bpb_") and v is not None
-        },
+        "domain_val_bpb": domain_val_bpb,
+        "domain_val_bpb_slopes_per_5b": domain_val_bpb_slopes,
+        "watchdog_val_bpb": watchdog_val_bpb,
         "questions": {
             "Q1_character_redline": {"passed": q1_pass, "flags": q1_flags},
             "Q2_axis_balance": {"balanced": lagging_axis is None, "lagging_axis": lagging_axis, "slopes_pts_per_5b": slopes_per_5b},
@@ -342,16 +353,35 @@ def format_gate_markdown(rep: dict[str, Any]) -> str:
         "",
     ]
     dom_bpb = rep.get("domain_val_bpb") or {}
+    dom_slopes = rep.get("domain_val_bpb_slopes_per_5b") or {}
     if dom_bpb:
-        lines.extend(
-            [
-                "## Domain Held-Out `val_bpb`",
-                "| Domain | `val_bpb` |",
-                "|---|---:|",
-            ]
-        )
-        for k, v in sorted(dom_bpb.items()):
-            lines.append(f"| **{k.removeprefix('val_bpb_')}** | `{float(v):.4f}` |")
+        has_slopes = any(v is not None for v in dom_slopes.values())
+        if has_slopes:
+            lines.extend(
+                [
+                    "## Domain Held-Out `val_bpb`",
+                    "| Domain | `val_bpb` | Slope (`bpb / 5B`) |",
+                    "|---|---:|---:|",
+                ]
+            )
+            for k, v in sorted(dom_bpb.items()):
+                sl = dom_slopes.get(k)
+                sl_s = f"{float(sl):+.4f}" if sl is not None else "None"
+                lines.append(f"| **{k.removeprefix('val_bpb_')}** | `{float(v):.4f}` | `{sl_s}` |")
+        else:
+            lines.extend(
+                [
+                    "## Domain Held-Out `val_bpb`",
+                    "| Domain | `val_bpb` |",
+                    "|---|---:|",
+                ]
+            )
+            for k, v in sorted(dom_bpb.items()):
+                lines.append(f"| **{k.removeprefix('val_bpb_')}** | `{float(v):.4f}` |")
+        if rep.get("watchdog_val_bpb") is not None:
+            w_sl = dom_slopes.get("val_bpb_watchdog")
+            w_sl_txt = f" (slope `{float(w_sl):+.4f} bpb/5B`)" if w_sl is not None else ""
+            lines.append(f"\n- **Watchdog (`val_bpb_watchdog`):** `{float(rep['watchdog_val_bpb']):.4f}`{w_sl_txt}")
         lines.append("")
     lines.extend(
         [

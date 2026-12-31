@@ -278,13 +278,15 @@ def test_ws_b_online_hf_teacher_and_chunked_loss() -> None:
 def test_ws_c_proportional_remaining_packer_no_tail_collapse_and_no_dropped_docs() -> None:
     lp = _load_script("pack_hargrave_library_dolma2")
 
-    # Stage 1B CommonsenseQA guard synced across packer and review gate
+    # Stage 1B CommonsenseQA guard & Ostrom Watchdog Charter synced across packer and review gate
     assert lp.REGIME_MIXES["1b"]["web_english"] == 0.12
-    assert lp.REGIME_MIXES["1b"]["math_reasoning"] == 0.20
+    assert lp.REGIME_MIXES["1b"]["math_reasoning"] == 0.18
+    assert lp.REGIME_MIXES["1b"]["code_engineering"] == 0.20
     assert abs(sum(lp.REGIME_MIXES["1b"].values()) - 1.0) < 1e-9
     rg = _load_script("run_hargrave_review_gate")
     assert rg.DEFAULT_1B_MIX["web_english"] == 0.12
-    assert rg.DEFAULT_1B_MIX["math_reasoning"] == 0.20
+    assert rg.DEFAULT_1B_MIX["math_reasoning"] == 0.18
+    assert rg.DEFAULT_1B_MIX["code_engineering"] == 0.20
 
     # _SourceReader buffers mid-batch docs without dropping any
     def _gen():

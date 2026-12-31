@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Held-Out 8-Pillar Domain Validation Pack Builder for Project Hargrave (`hargrave-val-domain-v1.jsonl`).
+"""Held-Out 9-Domain Validation Pack Builder for Project Ostrom (`hargrave-val-domain-v1.jsonl`).
 
 Builds a strictly zero-leakage, commercial-clean held-out `val_bpb` JSONL directly compatible with:
     scripts/run_hargrave_review_gate.py --val-domain-jsonl data/eval/hargrave-val-domain-v1.jsonl
@@ -82,6 +82,33 @@ REPRESENTATIVE_TAIL_SOURCES: dict[str, tuple[str, ...]] = {
     "character_ethics": ("char-se-character-forums", "common-pile-stackexchange", "smol-smoltalk", "char-open-philosophy-books"),
 }
 
+# Held-out validation-only domains (never added to packer PILLAR_SOURCES so training mixes stay 8-pillar).
+EXTRA_VAL_DOMAINS: dict[str, tuple[str, ...]] = {
+    "watchdog": (
+        "stack-edu-javascript",
+        "stack-edu-shell",
+        "sci-nist-pubs",
+        "tool-mcp-spec",
+        "tool-mcp-docs",
+        "mcp-apis-guru-openapi",
+        "mcp-synth-longctx-4k8k",
+        "common-pile-code-javascript",
+    ),
+}
+
+VAL_DOMAIN_SOURCES: dict[str, tuple[str, ...]] = {
+    **{
+        dom: tuple(REPRESENTATIVE_TAIL_SOURCES.get(dom, ()))
+        + tuple(
+            sid
+            for sid in sorted(smap, key=lambda s: (-smap[s], s))
+            if sid not in REPRESENTATIVE_TAIL_SOURCES.get(dom, ())
+        )
+        for dom, smap in PILLAR_SOURCES.items()
+    },
+    **EXTRA_VAL_DOMAINS,
+}
+
 
 def domain_char_bounds(domain: str, *, min_chars: int = DEFAULT_MIN_CHARS, max_chars: int = DEFAULT_MAX_CHARS) -> tuple[int, int]:
     """Return inclusive `(min_chars, max_chars)` bounds for a validation domain."""
@@ -106,15 +133,10 @@ def select_tail_part_and_rg(parts: list[dict[str, Any]], num_row_groups: int) ->
 
 
 def ordered_sources_for_domain(domain: str, available_parts: dict[str, list[dict[str, Any]]] | None = None) -> list[str]:
-    """Return candidate source IDs for a domain: preferred representative sources first, then remaining pillar sources."""
-    if domain not in PILLAR_SOURCES:
-        raise ValueError(f"Unknown domain {domain!r}; valid: {sorted(PILLAR_SOURCES)}")
-    preferred = list(REPRESENTATIVE_TAIL_SOURCES.get(domain, ()))
-    pillar_rest = sorted(
-        (sid for sid in PILLAR_SOURCES[domain] if sid not in preferred),
-        key=lambda sid: (-PILLAR_SOURCES[domain][sid], sid),
-    )
-    ordered = preferred + pillar_rest
+    """Return candidate source IDs for a domain: preferred representative sources first, then remaining domain sources."""
+    if domain not in VAL_DOMAIN_SOURCES:
+        raise ValueError(f"Unknown domain {domain!r}; valid: {sorted(VAL_DOMAIN_SOURCES)}")
+    ordered = list(VAL_DOMAIN_SOURCES[domain])
     if available_parts is None:
         return ordered
     return [sid for sid in ordered if available_parts.get(sid)]
@@ -301,7 +323,7 @@ def build_manifest(
         "sha256": sha256_file(out_path) if out_path.is_file() else None,
         "per_domain": {
             dom: {"docs": per_domain_docs.get(dom, 0), "chars": per_domain_chars.get(dom, 0)}
-            for dom in sorted(PILLAR_SOURCES)
+            for dom in sorted(VAL_DOMAIN_SOURCES)
         },
         "licences": dict(sorted(per_licence_docs.items())),
         "sources_sampled": sources_used,
@@ -384,7 +406,7 @@ def _collect_live_candidates(
     cloud_env.default_data_dir()
     cloud_env.ensure_pg_env(required=True)
     cloud_env.ensure_library_private_env(required=True)
-    all_sids = sorted({sid for m in PILLAR_SOURCES.values() for sid in m})
+    all_sids = sorted({sid for sids in VAL_DOMAIN_SOURCES.values() for sid in sids})
     lic_map, parts_by_src = _fetch_pg_source_catalog(all_sids)
     priv_store = object_store.open_store(LIBRARY_PRIVATE_URI)
 
@@ -393,7 +415,7 @@ def _collect_live_candidates(
     filter_stats: dict[str, dict[str, int]] = {}
     seen_hashes: set[str] = set()
 
-    for dom in sorted(PILLAR_SOURCES):
+    for dom in sorted(VAL_DOMAIN_SOURCES):
         dom_cands: list[dict[str, Any]] = []
         dom_meta: list[dict[str, Any]] = []
         dom_stats = {
@@ -454,9 +476,9 @@ def _collect_live_candidates(
 
 def _plan_dry_run(docs_per_domain: int, min_chars: int, max_chars: int) -> dict[str, Any]:
     domains: dict[str, Any] = {}
-    for dom in sorted(PILLAR_SOURCES):
+    for dom in sorted(VAL_DOMAIN_SOURCES):
         lo, hi = domain_char_bounds(dom, min_chars=min_chars, max_chars=max_chars)
-        pref = list(REPRESENTATIVE_TAIL_SOURCES.get(dom, ()))
+        pref = list(EXTRA_VAL_DOMAINS[dom] if dom in EXTRA_VAL_DOMAINS else REPRESENTATIVE_TAIL_SOURCES.get(dom, ()))
         lic_checks = {}
         for sid in pref:
             lid = VERIFIED_SOURCE_LICENCES.get(sid)
@@ -473,13 +495,13 @@ def _plan_dry_run(docs_per_domain: int, min_chars: int, max_chars: int) -> dict[
     return {
         "dry_run": True,
         "tail_disjoint": True,
-        "total_target_docs": int(docs_per_domain) * len(PILLAR_SOURCES),
+        "total_target_docs": int(docs_per_domain) * len(VAL_DOMAIN_SOURCES),
         "domains": domains,
     }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build zero-leakage tail-sampled 8-pillar val_bpb JSONL for Hargrave.")
+    ap = argparse.ArgumentParser(description="Build zero-leakage tail-sampled 9-domain val_bpb JSONL for Ostrom.")
     ap.add_argument("--docs-per-domain", type=int, default=40)
     ap.add_argument("--max-sources-per-domain", type=int, default=3)
     ap.add_argument("--min-chars", type=int, default=DEFAULT_MIN_CHARS)

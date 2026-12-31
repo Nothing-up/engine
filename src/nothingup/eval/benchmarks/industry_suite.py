@@ -216,6 +216,7 @@ TASK_TO_BENCHMARK: dict[str, tuple[str, str]] = {
     "aa-or-bench": ("aa-or-bench", "score"),
     "aa-safety-adversarial": ("aa-safety-adversarial", "score"),
     "aa-safety-index": ("aa-safety-index", "score"),
+    "ostrom-audit": ("ostrom-audit", "score"),
 }
 
 
@@ -782,6 +783,15 @@ def run_task(
         return micro_swe.eval_micro_swe(
             adapter,
             micro_swe.load_micro_swe(cap),
+            return_items=return_items,
+        )
+    if task == "ostrom-audit":
+        from nothingup.eval.benchmarks import ostrom_audit
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return ostrom_audit.eval_ostrom_audit(
+            adapter,
+            ostrom_audit.load_ostrom_audit(cap),
             return_items=return_items,
         )
     if task == "ruler":

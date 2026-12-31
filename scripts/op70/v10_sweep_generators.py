@@ -193,6 +193,22 @@ class DecontaminatorV10(V9.DecontaminatorV9):
             self.extra_sources["livemcpbench_exact_tools_v10"] = len(tnames)
             self.livemcp_loaded = True
 
+        # Ostrom Audit (`ostrom_audit_v1`) held-out watchdog benchmark decontamination
+        try:
+            from nothingup.eval.benchmarks import ostrom_audit as _ostrom_audit
+
+            oa_decon = _ostrom_audit.ostrom_audit_decon_markers()
+        except Exception:
+            if require_bench_cache:
+                raise
+            oa_decon = None
+
+        if isinstance(oa_decon, dict):
+            self.extra_exact.update(oa_decon.get("exact_prompts") or ())
+            self.extra_13grams.update(oa_decon.get("ngrams_13") or ())
+            self.extra_markers.update(oa_decon.get("markers") or ())
+            self.extra_sources["ostrom_audit_v1"] = int(oa_decon.get("n_items", 320))
+
     def is_banned_tool_name(self, name: str) -> bool:
         nm = (name or "").strip()
         if not nm:

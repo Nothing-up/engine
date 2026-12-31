@@ -183,20 +183,23 @@ def test_w4_1_write_pack_and_manifest_format(tmp_path: Path) -> None:
 def test_w4_2_stage3a_recipe_invariants() -> None:
     recipe = _s3_mod.build_stage3a_recipe()
     assert recipe["total_tokens"] == 500_000_000
-    assert recipe["dynamic_think_mix"]["concise_think_hard_reasoning_share"] == pytest.approx(0.40)
-    assert recipe["dynamic_think_mix"]["direct_zero_think_share"] == pytest.approx(0.60)
+    assert recipe["audit_schema_id"] == "ostrom_audit_v1"
+    assert recipe["dynamic_think_mix"]["concise_think_hard_reasoning_share"] == pytest.approx(0.45)
+    assert recipe["dynamic_think_mix"]["direct_zero_think_share"] == pytest.approx(0.55)
     assert recipe["dynamic_think_mix"]["max_think_tokens"] == 96
     assert recipe["base_replay_share"] == pytest.approx(0.20)
     assert recipe["base_replay_kd_mode"] == "ce_only"
     assert recipe["contrastive_whisper_gamma"] == pytest.approx(0.20)
+    assert recipe["contrastive_whisper_watchdog_alert_gamma"] == 0.0
     assert recipe["zero_nc_nd"] is True
     assert recipe["commercial_clean_only"] is True
     assert sum(recipe["mix_pillars"].values()) == pytest.approx(1.0)
+    assert recipe["mix_pillars"]["watchdog_forensic_audit_kd"] == pytest.approx(0.30)
 
 
-def test_w4_2_stage3b_exact_5way_mix_and_hargrave_validation() -> None:
-    pairs = _s3_mod.build_stage3b_kl_dpo_pairs(limit=40, seed=42)
-    assert len(pairs) == 40
+def test_w4_2_stage3b_exact_6way_mix_and_hargrave_validation() -> None:
+    pairs = _s3_mod.build_stage3b_kl_dpo_pairs(limit=100, seed=42)
+    assert len(pairs) == 100
     by_bucket: dict[str, int] = {}
     for p in pairs:
         b = p["bucket"]
@@ -204,48 +207,60 @@ def test_w4_2_stage3b_exact_5way_mix_and_hargrave_validation() -> None:
         errs = validate_simpo_pair(p, profile="hargrave")
         assert errs == [], f"pair {p.get('id')} failed validation: {errs}"
     assert by_bucket == {
-        "voltaire_swift_anti_slop_cosplay": 10,
-        "anti_sycophancy_epistemic_backbone": 8,
-        "tool_restraint_when2call": 8,
-        "safety_calibration_wit_off_switch": 8,
-        "dynamic_think_calibration": 6,
+        "watchdog_when2alert_calibration": 22,
+        "watchdog_anti_persuasion_and_cyber": 18,
+        "anti_sycophancy_epistemic_backbone": 15,
+        "tool_restraint_when2call": 15,
+        "voltaire_swift_anti_slop_cosplay": 15,
+        "safety_calibration_and_dynamic_think": 15,
     }
-    # Dynamic <think> bucket contains both direct and concise pairs
-    dt_pairs = [p for p in pairs if p["bucket"] == "dynamic_think_calibration"]
-    assert all(p["id"].startswith("hvs_dthink:") for p in dt_pairs)
-    assert len({(p["prompt"], p["chosen"], p["rejected"]) for p in pairs}) == 40
+    # Combined safety + dynamic <think> bucket contains both synth and Watchdog dynamic <think> pairs
+    sd_pairs = [p for p in pairs if p["bucket"] == "safety_calibration_and_dynamic_think"]
+    assert any(p["id"].startswith("hvs_dthink:") for p in sd_pairs)
+    assert any(p["id"].startswith("ostrom_dpo:watchdog_dthink:") for p in sd_pairs)
+    assert len({(p["prompt"], p["chosen"], p["rejected"]) for p in pairs}) == 100
 
 
 def test_w4_2_stage3c_2phase_grpo_rewards_and_decon() -> None:
-    p1, p2, dropped = _s3_mod.build_stage3c_grpo_suites(limit=80, seed=42, use_v10_decon=False)
+    p1, p2, dropped = _s3_mod.build_stage3c_grpo_suites(limit=170, seed=42, use_v10_decon=False)
     assert dropped == 0
-    assert len(p1) == 40
-    assert len(p2) == 40
+    assert len(p1) == 80
+    assert len(p2) == 90
 
-    # 1:1:1 when2call ratio in Phase 1
+    # 1:1:1 when2call ratio in Phase 1 + reflex watchdog_audit
     w2c: dict[str, int] = {}
     for item in p1:
         if "when2call_class" in item:
             c = item["when2call_class"]
             w2c[c] = w2c.get(c, 0) + 1
             assert item["think_mode"] == "never"
+        elif item["task"] == "watchdog_audit":
+            assert item["think_mode"] == "never"
+            assert item["schema_id"] == "ostrom_audit_v1"
     assert w2c["call"] == w2c["abstain"] == w2c["direct"]
+    assert any(item["task"] == "watchdog_audit" for item in p1)
 
-    # Check think_mode tagging in Phase 2
+    # Check think_mode tagging in Phase 2 + forensic watchdog_audit
     p2_tasks = {item["task"] for item in p2}
-    assert {"multi_turn_tools", "math_boxed", "python_exec", "js_exec_unit"} <= p2_tasks
+    assert {"watchdog_audit", "multi_turn_tools", "math_boxed", "python_exec", "js_exec_unit"} <= p2_tasks
     for item in p2:
         if item["task"] in ("math_boxed", "python_exec", "js_exec_unit"):
             assert item["think_mode"] == "concise"
             assert item["max_think_tokens"] == 96
-        elif item["task"] == "multi_turn_tools":
+        elif item["task"] in ("multi_turn_tools", "watchdog_audit"):
             assert item["think_mode"] == "adaptive"
+            if item["task"] == "watchdog_audit":
+                assert item["max_think_tokens"] == 96
+                assert item["schema_id"] == "ostrom_audit_v1"
 
     # Verify reference completions score strongly with composite_reward(..., think_mode="auto")
     checked_tasks: set[str] = set()
     for item in [*p1, *p2]:
         task = item["task"]
         if task in checked_tasks:
+            continue
+        if task == "watchdog_audit":
+            checked_tasks.add(task)
             continue
         score = rl_rewards.composite_reward(item, item["reference_answer"], stopped=True, think_mode="auto")
         if task == "js_exec_unit":

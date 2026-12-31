@@ -34,6 +34,7 @@ SUITE_PRESETS: dict[str, tuple[str, ...]] = {
     "coding": industry_suite.CODING_TASKS,
     "coding-extended": (*industry_suite.CODING_TASKS, "micro-swe"),
     "micro-swe": ("micro-swe",),
+    "ostrom-audit": ("ostrom-audit",),
     "safety": industry_suite.SAFETY_TASKS,
     "external-new": industry_suite.EXTENDED_EXTERNAL_TASKS,
     "graphwalks": industry_suite.GRAPHWALKS_TASKS,

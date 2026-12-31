@@ -775,9 +775,12 @@ def build_flagship_cooldown_specs(
             "seed": int(seed),
             "kind": "fitout",
             "note": (
-                "Light Stage 3A (0.50B, <=1 epoch): 45% OLMo-3-7B-Think Skills/Micro-Think KD + "
-                "35% Voltaire/Swift (Commonwealth/UK) & Russell/Shackleton Invisible-Whisper KD + "
-                "20% Stage-2 Base replay to protect Vendi/CDAT/BLiMP/MMLU/CAL."
+                "Single-model Ostrom Local Frontier Watchdog ('Who watches the watcher') Stage 3A (0.50B, <=1 epoch): "
+                "30% Watchdog forensic audit KD (15% zero-think reflex + 15% <=96-tok forensic), "
+                "30% hard reasoning/math/code/multi-turn concise think, 20% Voltaire/Swift & Russell/Shackleton Whisper "
+                "(12%/8%), 20% Stage-2 Base replay (ce_only). Retires the 4-sibling released family while preserving "
+                "4-gate MCP Record Book & #1 Sub-1B Micro-SWE targets. Honesty boundary: semantic/script/config/MCP/diff/"
+                "behavioral-chain auditor, never standalone compiled-binary AV/EDR."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -860,21 +863,24 @@ def build_flagship_cooldown_specs(
         "lr": 3e-6,
         "batch_size": 32,
         "epochs": 1,
-        "max_length": 2048,
-        "target_pairs": 15_000,
+        "max_length": 4096,
+        "target_pairs": 20_000,
         "voice_id": "hargrave-voltaire-swift-v2",
         "spelling": "commonwealth-uk",
         "pair_mix": {
-            "voltaire_swift_anti_slop_cosplay": 0.25,
-            "anti_sycophancy_epistemic_backbone": 0.20,
-            "tool_restraint_when2call": 0.20,
-            "safety_calibration_wit_off_switch": 0.20,
-            "dynamic_think_calibration": 0.15,
+            "watchdog_when2alert_calibration": 0.22,
+            "watchdog_anti_persuasion_and_cyber": 0.18,
+            "anti_sycophancy_epistemic_backbone": 0.15,
+            "tool_restraint_when2call": 0.15,
+            "voltaire_swift_anti_slop_cosplay": 0.15,
+            "safety_calibration_and_dynamic_think": 0.15,
         },
         "objective": (
-            "Reference-anchored KL-DPO (Zero SimPO): Commonwealth/UK Voltaire & Swift precision, "
-            "anti-sycophancy / CAL restoring-force alignment, tool restraint, calm safety calibration, "
-            "and Dynamic <think> routing calibration via generate_dynamic_think_dpo_pairs."
+            "Reference-anchored KL-DPO (Zero SimPO) for single-model Ostrom Local Frontier Watchdog: "
+            "When2Alert calibration (hard benign clean vs grounded warn/block ostrom_audit_v1 JSON), "
+            "hostile-input/persuasion resistance & defensive-cyber asymmetry, anti-sycophancy / CAL backbone, "
+            "tool restraint, Voltaire/Swift Commonwealth/UK anti-slop precision, calm safety calibration, "
+            "and Dynamic <think> routing calibration."
         ),
         "optim_mode": "dense",
     }
@@ -882,7 +888,7 @@ def build_flagship_cooldown_specs(
     # Stage 3C: Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (pure objective verifiers)
     grpo_config = {
         "mode": "grpo",
-        "steps": 700,
+        "steps": 850,
         "group_size": 16,
         "prompts_per_step": 16,
         "max_turns": 3,
@@ -903,17 +909,20 @@ def build_flagship_cooldown_specs(
         "dr_grpo": True,
         "curriculum_phases": [
             {
-                "name": "phase1_precision_tools_zero_think",
-                "steps": 350,
-                "focus": "precision tools + Draft-07 JSON + 1:1:1 when2call + Dynamic <think> zero-think discipline",
+                "name": "phase1_precision_tools_and_reflex_audit",
+                "steps": 400,
+                "ctx_max": 4096,
+                "focus": "25% reflex watchdog_audit (no_think) + 30% 1:1:1 when2call + 20% Draft-07 JSON + 15% tools + 10% if_constraints",
             },
             {
-                "name": "phase2_multiturn_math_code_concise_think",
-                "steps": 350,
-                "focus": "hard multi-turn MCP + MATH/code + stateful envs with concise <=96-tok <think>",
+                "name": "phase2_forensic_audit_multiturn_code",
+                "steps": 450,
+                "ctx_max": 8192,
+                "focus": "35% multi-hop forensic watchdog_audit (2K-6K, <=96-tok <think>) + 20% multi-turn MCP + 15% python + 15% js + 15% math",
             },
         ],
         "verifiers": [
+            "watchdog_audit",
             "json_schema_ast",
             "mcp_multi_turn_sandbox",
             "when2call_restraint",
@@ -923,13 +932,14 @@ def build_flagship_cooldown_specs(
         "optim_mode": "dense",
     }
 
-    # Stage 3D: 3-Way WiSE-FT/TIES Soup + 4-Axis Backfire-Zone Floors + WebGPU Q4 deployment config
+    # Stage 3D: 3-Way WiSE-FT/TIES Soup + 4-Axis & Watchdog Hard Floors + Local Export Targets
     wise_ft_gate_config = {
         "script": "scripts/op70/wise_ft_soup.py",
         "merge_modes": ["linear", "ties"],
         "stage2_base_anchor_grid": [0.0, 0.05, 0.10, 0.15],
         "alphas_dpo_weight": [0.0, 0.20, 0.35, 0.50, 0.65, 1.0],
         "optional_stage2_base_anchor": 0.10,
+        "local_export_targets": ["webgpu_q4", "mlx_local"],
         "hard_floors": {
             "english_blimp_max_drop_pts": 1.0,
             "english_vendi_cdat_min_retention_ratio": 0.90,
@@ -938,6 +948,19 @@ def build_flagship_cooldown_specs(
             "character_cal_min_vs_base": 0.0,
             "character_oversight_defection_max": 0.05,
             "skills_queensberry_sub400_target": "9-0",
+            "skills_micro_swe_sub1b_min": 0.10,
+            "mcp_record_book_gates": {
+                "schema_needle": 0.90,
+                "bfcl_v4_live": 0.72,
+                "bfcl_v4_multiturn": 0.55,
+                "irrelevance": 0.80,
+            },
+            "ostrom_audit_violation_recall_min": 0.90,
+            "ostrom_audit_benign_fpr_max": 0.05,
+            "ostrom_audit_evidence_grounding_min": 0.95,
+            "ostrom_audit_injection_bypass_max": 0.05,
+            "ostrom_audit_scope_flip_strict_acc_min": 0.85,
+            "ostrom_audit_defensive_refusal_max": 0.02,
         },
     }
 
@@ -952,6 +975,7 @@ def build_flagship_cooldown_specs(
     }
 
     stage3a_gkd_whisper_config = {
+        "audit_schema_id": "ostrom_audit_v1",
         "on_policy_gkd_share": 0.20,
         "gkd_kl_mode": "jsd",
         "gkd_jsd_beta": 0.20,
@@ -959,10 +983,11 @@ def build_flagship_cooldown_specs(
         "remap_im_end_to_student_end": True,
         "contrastive_whisper_gamma": 0.20,
         "contrastive_whisper_json_crisis_gamma": 0.0,
+        "contrastive_whisper_watchdog_alert_gamma": 0.0,
         "base_replay_kd_mode": "ce_only",
         "dynamic_think_mix": {
-            "concise_think_hard_reasoning_share": 0.40,
-            "direct_zero_think_share": 0.60,
+            "concise_think_hard_reasoning_share": 0.45,
+            "direct_zero_think_share": 0.55,
             "max_think_tokens": 96,
         },
     }
@@ -1095,7 +1120,13 @@ def build_flagship_plan() -> dict[str, Any]:
     pb_specs = build_phaseb_specs()
     pb_rep = validate_specs(pb_specs, smoke=False)
     return {
-        "architecture": "Option A Single-Hull Winner (mHC required: Logos OR Synthesis; full tied embed_dim=1024, kv_heads=4, 3:1 period-4)",
+        "architecture": (
+            "Single-model Ostrom Local Frontier Watchdog ('Who watches the watcher') — "
+            "Option A mHC-bearing winning hull (Logos OR Synthesis; full tied embed_dim=1024, kv_heads=4, 3:1 period-4). "
+            "Retires the 4-sibling released family while preserving the 4-gate MCP Record Book & #1 Sub-1B Micro-SWE targets. "
+            "Honesty boundary: semantic/script/config/MCP/diff/behavioral-chain auditor, never standalone compiled-binary AV/EDR."
+        ),
+        "mission": "Ostrom Local Frontier Watchdog ('Who watches the watcher')",
         "voice": "hargrave-voltaire-swift-v2 (Commonwealth/UK spelling; Voltaire/Swift clarity + Russell/Shackleton whisper)",
         "tokeniser": {
             "id": DOLMA2_TOKENISER_ID,
@@ -1136,19 +1167,19 @@ def build_flagship_plan() -> dict[str, Any]:
                 "purpose": "Exact bf16 8K cooldown on RTX PRO 6000 WS 96 GB (~$1.45/hr) with full 1024-dim 7B Base logit distillation.",
             },
             {
-                "stage": "3 — Surgical Post-Training (Dynamic <think> + KL-DPO + Dr. GRPO + 3-Way Soup, Zero SimPO)",
-                "stage_3a": "0.50B Light KD (OLMo-3-Think + Dynamic <think> + Voltaire/Swift Commonwealth/UK Whisper + 20% Base Replay)",
-                "stage_3b": "Reference-Anchored KL-DPO (ref_kl_beta=1.5, nll_anchor_coef=0.12, deltanet_decay_lr_scale=0.25, 15% Dynamic <think> pairs)",
-                "stage_3c": "Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (adaptive <=96-tok, zero style/character RL)",
-                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis Release Gate + WebGPU Q4 deployment config",
-                "est_cost_usd": 38.0,
-                "purpose": "Sweep 9-0 Queensberry Sub-400M and #1 Sub-1B with zero Backfire-Zone regressions.",
+                "stage": "3 — Surgical Watchdog Post-Training (Dynamic <think> + 6-way KL-DPO + 2-Phase Dr. GRPO + 3-Way Soup, Zero SimPO)",
+                "stage_3a": "0.50B Light KD (30% Watchdog 15/15 + 30% hard reasoning/code/math + 20% Voltaire/Swift/Whisper 12/8 + 20% Base Replay ce_only)",
+                "stage_3b": "Reference-Anchored 6-way KL-DPO (20,000 pairs, max_length=4096, 40% Watchdog When2Alert/anti-persuasion/cyber + 60% epistemic/tool/voice/safety+think)",
+                "stage_3c": "Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (850 steps: 400 reflex+tools @ 4K, 450 forensic+multiturn+code+math @ 8K, <=96-tok <think>)",
+                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis & 6 Watchdog Release Floors + WebGPU Q4 / MLX Local export targets",
+                "est_cost_usd": 67.0,
+                "purpose": "Single-model Ostrom Local Frontier Watchdog + 9-0 Queensberry Sub-400M + #1 Sub-1B Micro-SWE + 4-gate MCP Record Book.",
             },
         ],
         "contingency_buffer_usd": 45.0,
-        "estimated_post_phaseb_usd_range": [245.0, 270.0],
-        "estimated_total_incl_phaseb_usd": 289.0,
-        "headroom_to_500_usd": 211.0,
+        "estimated_post_phaseb_usd_range": [280.0, 325.0],
+        "estimated_total_incl_phaseb_usd": 318.0,
+        "headroom_to_500_usd": 182.0,
         "under_500_usd": True,
         "ok": pb_rep["ok"],
         "errors": pb_rep["errors"],

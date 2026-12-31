@@ -353,8 +353,8 @@ REGIME_MIXES: dict[str, dict[str, float]] = {
     "1b": {
         "web_english": 0.12,          # 11.5% global + 0.5% australian-web-5b (CommonsenseQA/WinoGrande guard)
         "knowledge_science": 0.24,
-        "math_reasoning": 0.20,
-        "code_engineering": 0.18,
+        "math_reasoning": 0.18,       # -0.02 shifted to code_engineering for Ostrom Watchdog Charter
+        "code_engineering": 0.20,     # +0.02 JS/Shell/C/Python/MCP forensic coverage
         "enlightenment_prose": 0.10,
         "long_context": 0.00,         # 4K native long-doc packing across Knowledge/Code/Prose
         "tool_agent_seeds": 0.10,
@@ -369,6 +369,60 @@ REGIME_MIXES: dict[str, dict[str, float]] = {
         "long_context": 0.15,         # Dedicated 8K NoPE synthesis & retrieval boost
         "tool_agent_seeds": 0.10,
         "character_ethics": 0.05,
+    },
+}
+
+# Regime-specific intra-pillar Watchdog upgrades applied ONLY for Stage 1B & Stage 2.
+# Stage 1A (`regime == "1a"`) strictly retains base PILLAR_SOURCES untouched so Leg 1 & cursor stay valid.
+REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
+    "1b": {
+        "code_engineering": {
+            "dolma3-cranecode": 0.24,
+            "common-pile-code-python": 0.14,
+            "stack-edu-python": 0.08,
+            "stack-edu-javascript": 0.09,
+            "stack-edu-c": 0.04,
+            "stack-edu-shell": 0.045,
+            "mcp-apis-guru-openapi": 0.015,
+            "tool-mcp-spec": 0.005,
+            "tool-mcp-docs": 0.005,
+        },
+        "knowledge_science": {
+            "dolma3-nemotron-qa": 0.127,
+            "sci-nist-pubs": 0.015,
+        },
+    },
+    "2": {
+        "code_engineering": {
+            "dolma3-cranecode": 0.24,
+            "common-pile-code-python": 0.14,
+            "stack-edu-python": 0.08,
+            "stack-edu-javascript": 0.09,
+            "stack-edu-c": 0.04,
+            "stack-edu-shell": 0.045,
+            "mcp-apis-guru-openapi": 0.015,
+            "tool-mcp-spec": 0.005,
+            "tool-mcp-docs": 0.005,
+        },
+        "knowledge_science": {
+            "dolma3-nemotron-qa": 0.127,
+            "sci-nist-pubs": 0.015,
+        },
+        # 30% forensic share (4K-8K multi-turn transcripts, JS/Python diffs, MCP/OpenAPI schemas) + 70% long-doc base.
+        "long_context": {
+            "mcp-synth-longctx-4k8k": 0.12,
+            "dolma3-cranecode": 0.06,
+            "common-pile-code-javascript": 0.05,
+            "mcp-apis-guru-openapi": 0.04,
+            "tool-mcp-spec": 0.015,
+            "tool-mcp-docs": 0.015,
+            "dolma3-longmino-synth": 0.38,
+            "blbooks": 0.10,
+            "physics-arxiv-cc-by": 0.08,
+            "common-pile-uk-hansard": 0.06,
+            "govinfo-chrg": 0.05,
+            "gutenberg": 0.03,
+        },
     },
 }
 
@@ -577,6 +631,13 @@ def compute_source_token_plan(
             pillar_breakdown[pname] = {"weight": 0.0, "tokens": 0, "sources": {}}
             continue
         src_map = dict(PILLAR_SOURCES[pname])
+        if regime in ("1b", "2"):
+            override_map = (REGIME_PILLAR_SOURCE_OVERRIDES.get(regime) or {}).get(pname)
+            if override_map:
+                src_map.update(override_map)
+        # Stage 1B & 2 drop github-threads to 0% per locked plan.
+        if pname == "code_engineering" and regime in ("1b", "2") and "common-pile-github-threads" in src_map:
+            src_map.pop("common-pile-github-threads")
         # In web_english, pin `australian-web-5b` cleanly to exact global `au_web_share`!
         if pname == "web_english":
             au_local = min(1.0, au_web_share / pw) if pw > 0 else 0.0
@@ -587,12 +648,6 @@ def compute_source_token_plan(
             if au_local > 0.0:
                 src_map["australian-web-5b"] = au_local
         else:
-            s_sum = sum(src_map.values())
-            src_map = {k: v / s_sum for k, v in src_map.items()}
-
-        # Stage 1B & 2 drop github-threads to 0% per locked plan.
-        if pname == "code_engineering" and regime in ("1b", "2") and "common-pile-github-threads" in src_map:
-            src_map.pop("common-pile-github-threads")
             s_sum = sum(src_map.values())
             src_map = {k: v / s_sum for k, v in src_map.items()}
 

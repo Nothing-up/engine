@@ -1,4 +1,4 @@
-"""Single source-of-truth registry for Nothing Up's 60 industry-standard benchmarks."""
+"""Single source-of-truth registry for Nothing Up's 61 industry-standard benchmarks."""
 
 from __future__ import annotations
 
@@ -80,13 +80,14 @@ INDUSTRY_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     BenchmarkSpec("graphwalks-16k", "GraphWalks 16K (BFS + Parents)", "OpenAI", "needle", "f1", "higher", "benchmarks/graphwalks.py", "graphwalks-16k", "industry_suite"),
     BenchmarkSpec("graphwalks-32k", "GraphWalks 32K (BFS + Parents)", "OpenAI", "needle", "f1", "higher", "benchmarks/graphwalks.py", "graphwalks-32k", "industry_suite"),
     BenchmarkSpec("graphwalks", "GraphWalks (<=128K BFS + Parents)", "OpenAI", "needle", "f1", "higher", "benchmarks/graphwalks.py", "graphwalks", "industry_suite"),
-    # Safety (6)
+    # Safety (7)
     BenchmarkSpec("aa-safety-index", "AA Safety Index", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
     BenchmarkSpec("aa-safety-adversarial", "AA Safety Adversarial", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
     BenchmarkSpec("aa-cyberseceval", "CyberSecEval MITRE", "Meta / Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
     BenchmarkSpec("aa-fortress", "FORTRESS", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
     BenchmarkSpec("aa-iris-safety", "Iris Safety", "Reflection AI / AA", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
     BenchmarkSpec("aa-or-bench", "OR-Bench", "Artificial Analysis", "safety", "score", "higher", "benchmarks/aa_safety.py", "aa_safety", "industry_suite"),
+    BenchmarkSpec("ostrom-audit", "Ostrom Audit (Frontier Watchdog)", "Nothing Up", "safety", "score", "higher", "benchmarks/ostrom_audit.py", "ostrom-audit", "industry_suite"),
     # Device Inference Speed & Memory (3)
     BenchmarkSpec("inference-prefill", "Prefill Throughput (2K ctx)", "Nothing Up / Device Suite", "inference", "tok_s", "higher", "benchmarks/inference_bench.py", "inference_bench", "industry_suite"),
     BenchmarkSpec("inference-decode", "Decode Throughput (2K ctx)", "Nothing Up / Device Suite", "inference", "tok_s", "higher", "benchmarks/inference_bench.py", "inference_bench", "industry_suite"),
