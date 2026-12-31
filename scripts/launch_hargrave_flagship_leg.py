@@ -336,7 +336,7 @@ def register_leg_charter(
                     seeds, model, base, token_cap, spend_cap, stage_ordinal
                 ) values (
                     :c, :k, 1, 'arm', :name, cast(:settings as jsonb), :spec, :why, :expect,
-                    false, null, 'eval/task_bpb/bpb_mean', 'lower', null, 'base',
+                    false, null, 'eval/task_bpb/bpb_mean', 'lower', null, 'hull_experiment',
                     :proves, :v, cast(:delta as jsonb), :seeds, null, null, :tcap, :scap, 1
                 )
                 on conflict (charter, key) do nothing
