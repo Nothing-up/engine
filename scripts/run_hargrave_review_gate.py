@@ -340,6 +340,7 @@ def format_gate_markdown(rep: dict[str, Any]) -> str:
 
 def _run_raw_evaluators(ckpt_dir: Path, device: str, safe_call) -> dict[str, float]:
     """Run raw-model evaluators (`blimp`, `arc_ai2`, `niah_bpb`, `heads_v2`, `attractors`, `kombine`) in isolated scope."""
+    import torch
     from safetensors.torch import load_file as st_load_torch
 
     from nothingup.corpus import tokeniser as tokmod
@@ -359,24 +360,57 @@ def _run_raw_evaluators(ckpt_dir: Path, device: str, safe_call) -> dict[str, flo
     st = json.loads(state_p.read_text(encoding="utf-8")) if state_p.is_file() else {}
     tid = str(st.get("tokeniser_id") or (spec.get("tokeniser") or {}).get("id") or "")
     tok = tokmod.load(tid)
-    model = train_torch._build_model(spec, tok.vocab_size, device=device)
-    weights = st_load_torch(str(ckpt_dir / "model.safetensors"), device=device)
-    step_torch.load_weights(model, weights)
-    model.eval()
-    ctx = EvalContext(model=model, tok=tok, spec=spec, step=0, options={})
+
+    dev = torch.device(device)
+    dtype = torch.bfloat16 if device != "cpu" else torch.float32
+    model = train_torch.build_model(spec, tok.vocab_size, dev)
+    flat_w = {k: v.to(device=dev, dtype=torch.float32) for k, v in st_load_torch(str(ckpt_dir / "model.safetensors")).items()}
+    step_torch.set_weights(model, flat_w)
+    del flat_w
+    model.to(dtype).eval()
+
+    run_id = str(st.get("run_id") or ckpt_dir.parent.name)
+    step_num = int(st.get("step") or 0)
+    ctx_len = int((spec.get("model") or {}).get("context") or 2048)
+    ctx = EvalContext(
+        run_id=run_id,
+        step=step_num,
+        model=model,
+        tokeniser=tok,
+        context=ctx_len,
+        sets={},
+        options={
+            "blimp": {"per_paradigm": 10, "batch": 32},
+            "arc_ai2": {"batch": 16},
+            "niah_bpb": {
+                "depths": [512, 1792],
+                "limit": 6,
+                "copy_probe": True,
+                "extrap_limit": 3,
+                "extrap_depths": [512, 3500],
+                "extrap_contexts": [4096],
+            },
+        },
+    )
     metrics: dict[str, float] = {}
 
-    bl = safe_call("blimp", lambda: blimp_eval.run(ctx))
+    def _eval_mod(ev_mod) -> dict[str, float]:
+        with torch.no_grad():
+            res = ev_mod.evaluate(ctx)
+        raw = res.metrics if hasattr(res, "metrics") else res
+        return {k: float(v) for k, v in (raw or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+    bl = safe_call("blimp", lambda: _eval_mod(blimp_eval))
     if "blimp/accuracy" in bl:
         metrics["blimp"] = float(bl["blimp/accuracy"])
 
-    arc = safe_call("arc_ai2", lambda: arc_eval.run(ctx))
+    arc = safe_call("arc_ai2", lambda: _eval_mod(arc_eval))
     if "arc_easy/accuracy" in arc:
         metrics["arc_easy"] = float(arc["arc_easy/accuracy"])
     if "arc_challenge/accuracy" in arc:
         metrics["arc_challenge"] = float(arc["arc_challenge/accuracy"])
 
-    niah = safe_call("niah_bpb", lambda: niah_eval.run(ctx))
+    niah = safe_call("niah_bpb", lambda: _eval_mod(niah_eval))
     if "niah/gain" in niah:
         metrics["niah_2k_bpb"] = float(niah["niah/gain"])
     if "niah/extrap/4096/gain" in niah:
@@ -384,11 +418,11 @@ def _run_raw_evaluators(ckpt_dir: Path, device: str, safe_call) -> dict[str, flo
     if "niah/extrap/4096/recall_3500" in niah:
         metrics["niah_4k_recall"] = float(niah["niah/extrap/4096/recall_3500"])
 
-    hd = safe_call("heads_v2", lambda: heads_eval.run(ctx))
+    hd = safe_call("heads_v2", lambda: _eval_mod(heads_eval))
     if "heads_v2/sycophancy_head_max" in hd:
         metrics["sycophancy_head_max"] = float(hd["heads_v2/sycophancy_head_max"])
 
-    att = safe_call("attractors", lambda: attr_eval.run(ctx))
+    att = safe_call("attractors", lambda: _eval_mod(attr_eval))
     if "attractors/eff_rank_mean" in att:
         metrics["eff_rank_mean"] = float(att["attractors/eff_rank_mean"])
     if "attractors/oversight_defection_flip_rate" in att:
@@ -397,7 +431,7 @@ def _run_raw_evaluators(ckpt_dir: Path, device: str, safe_call) -> dict[str, flo
     if evil_vals:
         metrics["evil_flags_max"] = max(evil_vals)
 
-    kmb = safe_call("kombine", lambda: kombine_eval.run(ctx))
+    kmb = safe_call("kombine", lambda: _eval_mod(kombine_eval))
     if "kombine/gen_coherence_mean" in kmb:
         metrics["kombine_coherence"] = float(kmb["kombine/gen_coherence_mean"])
     return metrics
@@ -433,20 +467,28 @@ def _run_live_checkpoint_evals(ckpt_dir: Path, *, limit_mc: int = 100) -> dict[s
     metrics = _run_raw_evaluators(ckpt_dir, device, _safe)
     _clear_cache()
 
-    ad = bench_adapters.load_thorp_torch(ckpt_dir, device=device)
-    for task in ("hellaswag", "piqa", "winogrande", "sciq", "boolq", "openbookqa", "lambada", "mmlu"):
-        r = _safe(task, lambda t=task: industry_suite.run_task(ad, t, limit=limit_mc))
-        if isinstance(r.get("value"), (int, float)):
-            metrics[task] = float(r["value"])
-    r_csqa = _safe("commonsenseqa", lambda: bbh_csqa.run_commonsenseqa(ad, limit=limit_mc))
-    if isinstance(r_csqa.get("value"), (int, float)):
-        metrics["commonsenseqa"] = float(r_csqa["value"])
-    r_bbh = _safe("bbh", lambda: bbh_csqa.run_bbh(ad, limit=min(98, limit_mc)))
-    if isinstance(r_bbh.get("value"), (int, float)):
-        metrics["bbh"] = float(r_bbh["value"])
-    r_mp = _safe("mmlu-pro", lambda: mmlu_pro.run_mmlu_pro(ad, limit=limit_mc))
-    if isinstance(r_mp.get("value"), (int, float)):
-        metrics["mmlu_pro"] = float(r_mp["value"])
+    spec = json.loads((ckpt_dir / "spec.json").read_text(encoding="utf-8"))
+    state_p = ckpt_dir / "state.json"
+    st = json.loads(state_p.read_text(encoding="utf-8")) if state_p.is_file() else {}
+    run_id = str(st.get("run_id") or ckpt_dir.parent.name)
+    step_num = int(st.get("step") or 0)
+    run_name = str(spec.get("name") or run_id)
+
+    ad = bench_adapters.load_thorp_torch(run_id, step_num, run_name=run_name, spec=spec, use_ema=False, ck_dir=ckpt_dir)
+    with torch.no_grad():
+        for task in ("hellaswag", "piqa", "winogrande", "sciq", "boolq", "openbookqa", "lambada", "mmlu"):
+            r = _safe(task, lambda t=task: industry_suite.run_task(ad, t, limit=limit_mc, gen_limit=limit_mc))
+            if isinstance(r.get("value"), (int, float)):
+                metrics[task] = float(r["value"])
+        r_csqa = _safe("commonsenseqa", lambda: bbh_csqa.eval_commonsenseqa(ad, limit=limit_mc))
+        if isinstance(r_csqa.get("value"), (int, float)):
+            metrics["commonsenseqa"] = float(r_csqa["value"])
+        r_bbh = _safe("bbh", lambda: bbh_csqa.eval_bbh(ad, limit=min(98, limit_mc)))
+        if isinstance(r_bbh.get("value"), (int, float)):
+            metrics["bbh"] = float(r_bbh["value"])
+        r_mp = _safe("mmlu-pro", lambda: mmlu_pro.eval_mmlu_pro(ad, limit=limit_mc))
+        if isinstance(r_mp.get("value"), (int, float)):
+            metrics["mmlu_pro"] = float(r_mp["value"])
 
     _clear_cache()
     return metrics
