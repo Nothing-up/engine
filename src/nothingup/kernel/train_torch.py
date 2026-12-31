@@ -1116,9 +1116,10 @@ def _has_token_subsequence_mask(seq: torch.Tensor, marker_seq: tuple[int, ...]) 
 def _encode_kd_skip_markers(tok: Any, markers: Any) -> list[tuple[int, ...]]:
     """Encode string `kd_skip_markers` into deduplicated non-empty token ID tuples.
 
-    Includes common byte-BPE boundary prefixes (`""`, `" "`, `"\\n"`, `">"`) so markers preceded by
-    whitespace, newlines, or adjacent tags (e.g. `<question><policy>`, `" ostrom_audit_v1"`,
-    `<answer><voice_ce_only>`) still match exact Dolma2 BPE merges inside packed 8K windows.
+    Includes common byte-BPE leading (`""`, `" "`, `"\\n"`, `">"`) and trailing (`""`, `"\\n"`)
+    boundary variants so markers adjacent to whitespace, newlines, or tags (e.g. `<policy>\\n`,
+    `<question><policy>\\n`, `" ostrom_audit_v1"`, `<voice_ce_only>\\n` where `>\\n` merges into
+    one BPE token) always match exact Dolma2 merges inside packed 8K windows.
     """
     if not markers:
         return []
@@ -1128,16 +1129,17 @@ def _encode_kd_skip_markers(tok: Any, markers: Any) -> list[tuple[int, ...]]:
         txt = str(raw or "")
         if not txt:
             continue
-        variants = (txt, " " + txt, "\n" + txt, ">" + txt)
-        for v in variants:
-            try:
-                ids = tok.encode(v, add_special_tokens=False)
-            except TypeError:
-                ids = tok.encode(v)
-            tup = tuple(int(i) for i in ids)
-            if tup and tup not in seen:
-                seen.add(tup)
-                out.append(tup)
+        for pre in ("", " ", "\n", ">"):
+            for suf in ("", "\n"):
+                v = f"{pre}{txt}{suf}"
+                try:
+                    ids = tok.encode(v, add_special_tokens=False)
+                except TypeError:
+                    ids = tok.encode(v)
+                tup = tuple(int(i) for i in ids)
+                if tup and tup not in seen:
+                    seen.add(tup)
+                    out.append(tup)
     return out
 
 

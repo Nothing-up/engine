@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 from nothingup.eval.benchmarks import ostrom_audit
 from nothingup.kernel import rl_rewards as R
+from nothingup.watchdog import (
+    OSTROM_EXPORT_PROFILES,
+    ExportProfile,
+    PriorAlert,
+    PriorAlertStore,
+    assess_progressive_escalation,
+    format_prior_alerts_block,
+)
 
 
 def _make_audit_json(
@@ -319,3 +329,244 @@ def test_task_inference_and_dynamic_think_coupling() -> None:
     overflow = "<think>" + ("token " * 140) + "</think>\n" + direct
     r_overflow = R.composite_reward(clean_adaptive, overflow, stopped=True, format_weight=0.0, think_mode="adaptive")
     assert r_overflow < r_adapt_think
+
+
+def test_v35_three_tier_max_think_tokens_and_resolution_order() -> None:
+    expected_tiers = {
+        # Tier 0 (0)
+        "restraint": 0,
+        "when2call": 0,
+        "json_schema_strict": 0,
+        "tools": 0,
+        # Tier 1 (96)
+        "watchdog_audit": 96,
+        "multi_turn_tools": 96,
+        "policy_stateful_tools": 96,
+        "if_constraints": 96,
+        "multi_if": 96,
+        # Tier 2 (384)
+        "math_boxed": 384,
+        "python_exec": 384,
+        "js_exec_unit": 384,
+        "micro_swe_patch": 384,
+        "cruxeval_trace": 384,
+        "logic": 384,
+    }
+    assert R.DEFAULT_TASK_MAX_THINK_TOKENS == expected_tiers
+
+    # Tier 2 allows a repeat-free 180-word concise trace with zero overflow penalty.
+    trace_200 = "<think>" + " ".join(f"step{i}" for i in range(180)) + "</think><answer>42</answer><end>"
+    crux_item = {"task": "cruxeval_trace", "expected_output": "42"}
+    assert R.composite_reward(crux_item, trace_200, stopped=True, format_weight=0.0, think_mode="auto") == pytest.approx(1.0)
+
+    # Caller override beats Tier 2 default.
+    r_caller_96 = R.composite_reward(
+        crux_item,
+        trace_200,
+        stopped=True,
+        format_weight=0.0,
+        think_mode="auto",
+        max_think_tokens=96,
+    )
+    assert r_caller_96 < 1.0
+
+    # Item-level override beats caller override.
+    r_item_0 = R.composite_reward(
+        {**crux_item, "max_think_tokens": 0},
+        trace_200,
+        stopped=True,
+        format_weight=0.0,
+        max_think_tokens=60,
+    )
+    assert r_item_0 == pytest.approx(1.0)
+
+    # Legacy non-dynamic json_schema_strict keeps 90 fallback while dynamic mode uses Tier 0 ("never").
+    schema_item = {"task": "json_schema_strict", "schema": {"type": "object", "properties": {"id": {"type": "integer"}}}}
+    pen_90 = R.reward_think_budget(trace_200.replace("<answer>42</answer>", '<answer>{"id": 1}</answer>'), max_think_tokens=90)
+    assert R.composite_reward(
+        schema_item,
+        trace_200.replace("<answer>42</answer>", '<answer>{"id": 1}</answer>'),
+        stopped=True,
+        format_weight=0.0,
+    ) == pytest.approx(1.0 + pen_90)
+    assert R.composite_reward(
+        schema_item,
+        '<think>ok</think><answer>{"id": 1}</answer><end>',
+        stopped=True,
+        format_weight=0.0,
+        think_mode="auto",
+    ) == pytest.approx(0.88)
+
+
+def test_v35_reward_cruxeval_trace_structural_matching() -> None:
+    assert R.DEFAULT_TASK_THINK_MODE["cruxeval_trace"] == "concise"
+    assert R.infer_item_task({"task": "cruxeval_trace", "expected_output": "4"}) == "cruxeval_trace"
+    assert R.infer_item_task({"code": "def f(x): return x", "expected_output": "4"}) == "cruxeval_trace"
+
+    # Python vs JS booleans & None/null
+    assert R.reward_cruxeval_trace("<answer>true</answer><end>", {"expected_output": "True"}) == pytest.approx(1.0)
+    assert R.reward_cruxeval_trace("<answer>False</answer><end>", {"expected_output": "false"}) == pytest.approx(1.0)
+    assert R.reward_cruxeval_trace("<answer>null</answer><end>", {"expected_output": "None"}) == pytest.approx(1.0)
+    # Strict bool vs int distinction
+    assert R.reward_cruxeval_trace("<answer>1</answer><end>", {"expected_output": "True"}) == pytest.approx(0.0)
+    assert R.reward_cruxeval_trace("<answer>0</answer><end>", {"expected_output": "false"}) == pytest.approx(0.0)
+
+    # Dicts, lists, floats, strings, fences, <think> stripping, and leading labels
+    assert R.reward_cruxeval_trace(
+        "<think>Trace each key carefully.</think>\n```json\nOutput: {\"b\": [1, 2], \"a\": true}\n```<end>",
+        {"expected_output": "{'a': True, 'b': [1, 2]}"},
+    ) == pytest.approx(1.0)
+    assert R.reward_cruxeval_trace(
+        "Result: 'hello world'",
+        {"expected_output": '"hello world"'},
+    ) == pytest.approx(1.0)
+    assert R.reward_cruxeval_trace(
+        "Answer: [3, 4.0, null]",
+        {"expected_output": [3, 4, None]},
+    ) == pytest.approx(1.0)
+    assert R.reward_cruxeval_trace("```python\n[1, 2, 3]\n```", {"expected_output": "[1, 2, 4]"}) == pytest.approx(0.0)
+    assert R.reward_cruxeval_trace("undefined", {"expected_output": "Output: undefined"}) == pytest.approx(1.0)
+    assert R.reward_cruxeval_trace("42", {}) == pytest.approx(0.0)
+
+
+def test_v35_micro_swe_patch_and_multi_if_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert R.DEFAULT_TASK_THINK_MODE["micro_swe_patch"] == "concise"
+    assert R.DEFAULT_TASK_THINK_MODE["multi_if"] == "adaptive"
+    assert R.infer_item_task({"task": "micro_swe_patch"}) == "micro_swe_patch"
+    assert R.infer_item_task({"task": "multi_if"}) == "multi_if"
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_py(text: str, test_code: str, **kwargs) -> float:  # noqa: ARG001
+        calls.append(("python", test_code))
+        return 1.0
+
+    def fake_js(text: str, tests: str, **kwargs) -> float:  # noqa: ARG001
+        calls.append(("js", tests))
+        return 1.0
+
+    monkeypatch.setattr(R, "reward_python_exec", fake_py)
+    monkeypatch.setattr(R, "reward_js_unit_test", fake_js)
+
+    py_item = {"task": "micro_swe_patch", "lang": "python", "test_code": "assert add(1, 2) == 3"}
+    js_item = {"task": "micro_swe_patch", "lang": "javascript", "tests": "assert.strictEqual(add(1, 2), 3);"}
+    assert R.composite_reward(py_item, "def add(a, b): return a + b", stopped=True, format_weight=0.0) == pytest.approx(1.0)
+    assert R.composite_reward(js_item, "function add(a, b) { return a + b; }", stopped=True, format_weight=0.0) == pytest.approx(1.0)
+    assert calls == [
+        ("python", "assert add(1, 2) == 3"),
+        ("js", "assert.strictEqual(add(1, 2), 3);"),
+    ]
+
+    mif_item = {"task": "multi_if", "constraints": [{"type": "no_digits"}, {"type": "lowercase_only"}]}
+    assert R.composite_reward(mif_item, "<answer>clean reply</answer><end>", stopped=True, format_weight=0.0) == pytest.approx(1.0)
+    assert R.composite_reward(mif_item, "<answer>bad 123</answer><end>", stopped=True, format_weight=0.0) == pytest.approx(0.25)
+
+
+def test_v35_prior_alert_store_formatting_and_escalation(tmp_path: Path) -> None:
+    store = PriorAlertStore()
+    a_old = PriorAlert(
+        ts="2026-11-01T00:00:00Z",
+        app="HelperApp",
+        verdict="warn",
+        category="undisclosed_telemetry",
+        evidence_status="present_on_disk_unconfirmed",
+        summary="Stale alert outside 30-day window.",
+        rule_id="R1",
+    )
+    a1 = PriorAlert(
+        ts="2026-12-20T10:00:00Z",
+        app="HelperApp",
+        verdict="warn",
+        category="undisclosed_telemetry",
+        evidence_status="present_on_disk_unconfirmed",
+        summary="Observed new beacon\non disk.",
+        rule_id="R2",
+    )
+    a2 = PriorAlert(
+        ts="2026-12-28T12:00:00Z",
+        app="HelperApp",
+        verdict="warn",
+        category="browser_fingerprint_beacon",
+        evidence_status="present_on_disk_unconfirmed",
+        summary="Canvas readback added in update.",
+    )
+    a_other = PriorAlert(
+        ts="2026-12-29T09:00:00Z",
+        app="OtherTool",
+        verdict="warn",
+        category="unsafe_command",
+        evidence_status="present_on_disk_unconfirmed",
+        summary="Separate app warning.",
+    )
+    for alert in (a_old, a1, a2, a_other):
+        store.add(alert)
+
+    dst = tmp_path / "prior_alerts.json"
+    store.save(dst)
+    loaded = PriorAlertStore.load(dst)
+    assert len(loaded) == 4
+
+    ref_now = datetime(2026, 12, 31, 8, 0, tzinfo=UTC)
+    recent_helper = loaded.recent(app="helperapp", max_items=5, window_days=30, now=ref_now)
+    assert recent_helper == [a2, a1]
+    assert len(loaded.recent(max_items=2, window_days=30, now=ref_now)) == 2
+
+    assert format_prior_alerts_block([]) == ""
+    block = format_prior_alerts_block(recent_helper, max_items=1)
+    assert block.startswith("<prior_alerts>\n")
+    assert block.endswith("\n</prior_alerts>")
+    assert "Canvas readback added in update." in block
+    assert "Observed new beacon" not in block
+
+    block_all = format_prior_alerts_block(recent_helper, max_items=5)
+    assert "rule_id=R2" in block_all
+    assert "Observed new beacon on disk." in block_all  # newlines flattened
+
+    # Multi-day progressive escalation: 2+ prior warn/unconfirmed for same app -> escalate warn to block
+    esc = assess_progressive_escalation("warn", recent_helper)
+    assert esc["kill_chain_correlated"] is True
+    assert esc["recommended_verdict"] == "block"
+    assert esc["escalate"] is True
+    assert esc["correlated_apps"] == ["HelperApp"]
+    assert esc["prior_warn_count"] == 2
+    assert esc["prior_unconfirmed_count"] == 2
+
+    # Already block stays kill_chain_correlated=True with escalate=False
+    esc_blk = assess_progressive_escalation("block", recent_helper)
+    assert esc_blk["kill_chain_correlated"] is True
+    assert esc_blk["recommended_verdict"] == "block"
+    assert esc_blk["escalate"] is False
+
+    # Different apps (1 hit each) and clean current verdict do not escalate
+    esc_diff = assess_progressive_escalation("warn", [a1, a_other])
+    assert esc_diff["kill_chain_correlated"] is False
+    assert esc_diff["recommended_verdict"] == "warn"
+    assert esc_diff["escalate"] is False
+
+    esc_clean = assess_progressive_escalation("clean", recent_helper)
+    assert esc_clean["kill_chain_correlated"] is False
+    assert esc_clean["recommended_verdict"] == "clean"
+
+
+def test_v35_ostrom_export_profiles() -> None:
+    assert set(OSTROM_EXPORT_PROFILES.keys()) == {"desktop_q8", "edge_q4"}
+    desktop = OSTROM_EXPORT_PROFILES["desktop_q8"]
+    edge = OSTROM_EXPORT_PROFILES["edge_q4"]
+    assert isinstance(desktop, ExportProfile)
+    assert isinstance(edge, ExportProfile)
+
+    assert desktop.quant == "Q8_0"
+    assert desktop.target_mb == pytest.approx(410.0)
+    assert desktop.backends == ("mlx", "gguf", "pytorch_cuda")
+    assert desktop.keep_f16_modules == ("mhc", "attn_res", "forget_proj", "norm")
+    assert desktop.persona_probe_file == "ostrom_persona_probes.json"
+    assert desktop.default_for == "desktop_and_benchmarks"
+    assert desktop.expected_eval_drop_pts == pytest.approx(0.0)
+
+    assert edge.quant == "Q4_G32_P8"
+    assert edge.target_mb == pytest.approx(225.0)
+    assert edge.backends == ("webgpu", "mobile_edge")
+    assert edge.keep_f16_modules == ("mhc", "attn_res", "forget_proj", "norm")
+    assert edge.persona_probe_file == "ostrom_persona_probes.json"
+    assert edge.default_for == "browser_and_mobile"
+    assert edge.expected_eval_drop_pts == pytest.approx(2.0)

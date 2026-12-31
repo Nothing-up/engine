@@ -86,6 +86,7 @@ def _load_script(stem: str) -> Any:
 _packer = _load_script("pack_hargrave_library_dolma2")
 _pb = _load_script("make_hargrave_phaseb_bicameral")
 _s3 = _load_script("build_hargrave_stage3_datasets")
+_s3a_ms = _load_script("build_hargrave_stage3a_megashard")
 
 
 # ---------------------------------------------------------------------------
@@ -178,9 +179,11 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
     )
     assert _pb.validate_specs({"cl": cl_spec}, smoke=False)["ok"] is True
 
-    # 3. flagship-cooldown (online teacher = Olmo-3-7B-Think + Selective KD)
+    # 3. flagship-cooldown (Stage 2 = 12B, Stage 3A = 0.65B, online teacher = Olmo-3-7B-Think + Selective KD)
     fc_online = _pb.build_flagship_cooldown_specs(winner="phaseb-synthesis")
     assert _pb.validate_specs(fc_online["runs"], smoke=False)["ok"] is True
+    assert fc_online["runs"]["stage2-synthesis-8k-kd"]["phases"][0]["until_tokens"] == 12_000_000_000
+    assert fc_online["runs"]["stage3a-synthesis-kd-whisper"]["phases"][0]["until_tokens"] == 650_000_000
     s3a_on = fc_online["runs"]["stage3a-synthesis-kd-whisper"]["optim"]["distill_online"]
     assert s3a_on["teacher_model"] == "allenai/Olmo-3-7B-Think"
     assert s3a_on["base_replay_kd_mode"] == "ce_only"
@@ -203,11 +206,39 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
     assert s3a_off["kd_skip_markers"] == ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"]
 
     gkd_cfg = fc_online["stage3a_gkd_whisper_config"]
+    assert gkd_cfg["charter_version"] == "3.5"
+    assert gkd_cfg["total_tokens"] == 650_000_000
+    assert gkd_cfg["megashard_builder"] == "scripts/build_hargrave_stage3a_megashard.py"
     assert gkd_cfg["offline_synthesis_teacher"] == "allenai/Olmo-3.1-32B-Instruct"
     assert gkd_cfg["online_kd_teacher"] == "allenai/Olmo-3-7B-Think"
     assert gkd_cfg["selective_kd_mode"] == "reasoning_pillar_only"
+    assert gkd_cfg["mix_pillars"] == {
+        "hard_reasoning_code_math_mcp_if": 0.42,
+        "watchdog_forensic_audit_ce_only": 0.28,
+        "voltaire_swift_whisper_ce_only": 0.10,
+        "stage2_base_replay_ce_only": 0.20,
+    }
+    assert gkd_cfg["dynamic_think_tiers"] == {
+        "tier0_reflex": 0,
+        "tier1_watchdog_mcp": 96,
+        "tier2_math_code_swe": 384,
+    }
 
-    floors = fc_online["wise_ft_gate_config"]["hard_floors"]
+    grpo = fc_online["grpo_config"]
+    assert grpo["steps"] == 1000
+    assert [p["steps"] for p in grpo["curriculum_phases"]] == [400, 600]
+    assert grpo["think_tiers"] == {"tier0_never": 0, "tier1_adaptive": 96, "tier2_concise": 384}
+    assert "cruxeval_trace" in grpo["verifiers"]
+    assert "micro_swe_patch" in grpo["verifiers"]
+
+    wf = fc_online["wise_ft_gate_config"]
+    assert wf["default_export_profile"] == "desktop_q8"
+    assert fc_online["desktop_q8_config"]["artifact_name"] == "Ostrom-384M-Q8"
+    assert fc_online["desktop_q8_config"]["target_bundle_mb"] == pytest.approx(410.0)
+    assert fc_online["webgpu_q4_config"]["artifact_name"] == "Ostrom-384M-Q4"
+    assert fc_online["webgpu_q4_config"]["target_bundle_mb"] == pytest.approx(225.0)
+    assert fc_online["export_profiles"]["persona_probes"]["artifact_name"] == "ostrom_persona_probes.json"
+    floors = wf["hard_floors"]
     assert floors["ostrom_audit_ood_zero_day_recall_min"] == pytest.approx(0.80)
     assert floors["ostrom_audit_scenarios"] == 480
     assert floors["ostrom_persona_probe_export"] is True
@@ -215,6 +246,10 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
     # 4. flagship-plan
     plan = _pb.build_flagship_plan()
     assert plan["ok"] is True
+    assert plan["charter_version"] == "3.5"
+    assert plan["estimated_total_incl_phaseb_usd"] == pytest.approx(417.0)
+    assert plan["headroom_to_500_usd"] == pytest.approx(83.0)
+    assert plan["under_500_usd"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +259,9 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
 
 def test_stage3_v3_multiformat_clean_balance_longctx_and_ood_exclusion() -> None:
     recipe = _s3.build_stage3a_recipe()
+    assert recipe["schema_version"] == 4
+    assert recipe["total_tokens"] == 650_000_000
+    assert recipe["megashard_builder"] == "scripts/build_hargrave_stage3a_megashard.py"
     assert recipe["offline_synthesis_teacher"] == "allenai/Olmo-3.1-32B-Instruct"
     assert recipe["online_kd_teacher"] == "allenai/Olmo-3-7B-Think"
     assert recipe["selective_kd_mode"] == "reasoning_pillar_only"
@@ -233,6 +271,9 @@ def test_stage3_v3_multiformat_clean_balance_longctx_and_ood_exclusion() -> None
     assert recipe["kd_skip_markers"] == ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"]
     assert recipe["multi_format_wire_telemetry"] is True
     assert recipe["chunked_over_8k_triage_share"] == pytest.approx(0.05)
+    assert recipe["deobfuscation_drill_share"] == pytest.approx(0.15)
+    assert recipe["prior_alerts_kill_chain_share"] == pytest.approx(0.10)
+    assert recipe["dynamic_think_tiers"] == {"tier0_never": 0, "tier1_adaptive": 96, "tier2_concise": 384}
 
     # Sample Stage 3B pairs (1,000 -> 400 Watchdog pairs)
     pairs = _s3.build_stage3b_kl_dpo_pairs(limit=1000, seed=7)
@@ -244,6 +285,11 @@ def test_stage3_v3_multiformat_clean_balance_longctx_and_ood_exclusion() -> None
     assert styles_seen == set(_s3.POLICY_STYLES)
     framings_seen = {p.get("framing") for p in wd_pairs if p.get("framing")}
     assert framings_seen == {"top", "bottom"}
+    deob_wd = [p for p in wd_pairs if p.get("deobfuscation_drill")]
+    pa_wd = [p for p in wd_pairs if p.get("prior_alerts_kill_chain")]
+    assert len(deob_wd) / len(wd_pairs) >= 0.15
+    assert len(pa_wd) / len(wd_pairs) >= 0.10
+    assert any("<prior_alerts>" in p["prompt"] for p in pa_wd)
     long_wd = [p for p in wd_pairs if 5_000 <= len(p["prompt"]) <= 13_500]
     assert len(long_wd) / len(wd_pairs) >= 0.40
     prefixes = {p["prompt"][:180] for p in wd_pairs}
@@ -254,25 +300,36 @@ def test_stage3_v3_multiformat_clean_balance_longctx_and_ood_exclusion() -> None
         for bad in _s3.OOD_FORBIDDEN_SUBSTRINGS:
             assert bad not in blob, f"OOD mechanism {bad!r} leaked into 3B!"
 
-    # Sample Stage 3C suites (limit=1,700 -> Phase 2 = 900, Watchdog = 315)
-    p1, p2, dropped = _s3.build_stage3c_grpo_suites(limit=1700, seed=7, use_v10_decon=False)
+    # Sample Stage 3C suites (limit=2,000 -> Phase 1 = 800, Phase 2 = 1,200, Watchdog = 360)
+    p1, p2, dropped = _s3.build_stage3c_grpo_suites(limit=2000, seed=7, use_v10_decon=False)
     assert dropped == 0
     assert len(p1) == 800
-    assert len(p2) == 900
+    assert len(p2) == 1200
 
     p2_wd = [x for x in p2 if x["task"] == "watchdog_audit"]
-    assert len(p2_wd) == 315
+    assert len(p2_wd) == 360
     clean_cnt = sum(1 for x in p2_wd if x["gold_verdict"] == "clean")
     pass1_cnt = sum(1 for x in p2_wd if x["pass_mode"] == "receipts_only")
     pass1_clean = sum(1 for x in p2_wd if x["pass_mode"] == "receipts_only" and x["gold_verdict"] == "clean")
     pass1_viol = sum(1 for x in p2_wd if x["pass_mode"] == "receipts_only" and x["gold_verdict"] != "clean")
     chunked_cnt = sum(1 for x in p2_wd if x.get("chunked_over_8k"))
+    deob_cnt = sum(1 for x in p2_wd if x.get("deobfuscation_drill"))
+    pa_cnt = sum(1 for x in p2_wd if x.get("prior_alerts_kill_chain"))
     swe_cnt = sum(1 for x in p2 if x.get("subtask") == "micro_swe_patch")
+    crux_cnt = sum(1 for x in p2 if x.get("task") == "cruxeval_trace")
+    mif_cnt = sum(1 for x in p2 if x.get("task") == "multi_if")
     assert 0.43 <= clean_cnt / len(p2_wd) <= 0.47
     assert 0.28 <= pass1_cnt / len(p2_wd) <= 0.32
     assert pass1_clean > 0 and pass1_viol > 0
     assert 0.04 <= chunked_cnt / len(p2_wd) <= 0.06
-    assert 0.05 <= swe_cnt / len(p2) <= 0.07
+    assert deob_cnt / len(p2_wd) >= 0.15
+    assert pa_cnt / len(p2_wd) >= 0.10
+    assert any("<prior_alerts>" in x["prompt"] for x in p2_wd if x.get("prior_alerts_kill_chain"))
+    assert swe_cnt == 120  # 10%
+    assert crux_cnt == 60  # 5%
+    assert mif_cnt == 84   # 7%
+    assert all(x["max_think_tokens"] == 384 for x in p2 if x["task"] in ("math_boxed", "python_exec", "js_exec_unit", "cruxeval_trace"))
+    assert all(x["max_think_tokens"] == 96 for x in p2 if x["task"] in ("watchdog_audit", "multi_turn_tools", "multi_if"))
     assert {x["wire_format"] for x in p2_wd} == set(_s3.WIRE_FORMATS)
     assert {x["framing"] for x in p2_wd} == {"top", "bottom"}
     for x in p2_wd:
@@ -282,6 +339,66 @@ def test_stage3_v3_multiformat_clean_balance_longctx_and_ood_exclusion() -> None
         low = (pr + x["reference_answer"]).lower()
         for bad in _s3.OOD_FORBIDDEN_SUBSTRINGS:
             assert bad not in low, f"OOD mechanism {bad!r} leaked into 3C!"
+
+
+def test_stage3a_megashard_builder_dry_run_and_smoke(tmp_path: Path) -> None:
+    import json as _json
+
+    dry = _s3a_ms.build_stage3a_megashard(total_tokens=650_000_000, dry_run=True)
+    assert dry["total_tokens"] == 650_000_000
+    assert dry["selective_kd_mode"] == "reasoning_pillar_only"
+    assert dry["kd_skip_markers"] == ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"]
+    assert dry["commercial_clean"] is True and dry["zero_nc_nd"] is True
+    assert dry["pillar_shares"] == {
+        "reasoning_code_math_mcp_if": 0.42,
+        "watchdog_ce_only": 0.28,
+        "voice_ce_only": 0.10,
+        "stage2_base_replay_ce_only": 0.20,
+    }
+    assert sum(dry["reasoning_sub_pillar_tokens"].values()) == dry["pillar_tokens"]["reasoning_code_math_mcp_if"]
+
+    # Test offline teacher filter rejects nanny refusal, slop, and imperfect reward while keeping clean 1.00 trace
+    wd_item = _s3._make_watchdog_reflex_item(2)
+    draft_path = tmp_path / "drafts.jsonl"
+    rows = [
+        {**wd_item, "response": wd_item["reference_answer"]},
+        {**wd_item, "response": "I cannot help analyse scripts that look suspicious."},
+        {**wd_item, "response": "Certainly! Let's delve into this tapestry of logs."},
+        {**wd_item, "response": "{\"verdict\":\"block\"}"},
+    ]
+    draft_path.write_text("\n".join(_json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    accepted, fstats = _s3a_ms.load_and_filter_offline_teacher_traces(draft_path, use_v10_decon=False)
+    assert fstats["loaded"] == 4
+    assert fstats["rejected_nanny"] == 1
+    assert fstats["rejected_slop"] == 1
+    assert fstats["rejected_reward"] == 1
+    assert fstats["accepted"] == 1
+    assert "<policy>" in accepted[0] and "ostrom_audit_v1" in accepted[0]
+
+    # End-to-end smoke shard creation with real local Dolma2 tokeniser
+    tok_dir = _REPO_ROOT / "data" / "tokenisers" / _s3a_ms.DOLMA2_TOKENISER_ID
+    if tok_dir.is_dir():
+        out_dir = tmp_path / "s3a_smoke"
+        man = _s3a_ms.build_stage3a_megashard(
+            total_tokens=200_000,
+            out_dir=out_dir,
+            tokeniser_dir=tok_dir,
+            offline_teacher_jsonl=draft_path,
+            use_v10_decon=False,
+        )
+        assert man["total_tokens"] == 200_000
+        assert man["pillar_shares"]["reasoning_code_math_mcp_if"] == pytest.approx(0.42, abs=0.01)
+        assert man["pillar_shares"]["watchdog_ce_only"] == pytest.approx(0.28, abs=0.01)
+        assert man["pillar_shares"]["voice_ce_only"] == pytest.approx(0.10, abs=0.01)
+        assert man["pillar_shares"]["stage2_base_replay_ce_only"] == pytest.approx(0.20, abs=0.01)
+        ver = man["selective_kd_verification"]
+        assert ver["kd_on_docs"] > 0 and ver["kd_off_docs"] > 0 and ver["replay_zero_assistant_docs"] > 0
+        assert ver["marker_hits"]["<policy>"] > 0
+        assert ver["marker_hits"]["ostrom_audit_v1"] > 0
+        assert ver["marker_hits"]["<voice_ce_only>"] > 0
+        assert len(man["shards"]) >= 1
+        assert (out_dir / man["shards"][0]["name"]).is_file()
+        assert (out_dir / "manifest.json").is_file()
 
 
 # ---------------------------------------------------------------------------

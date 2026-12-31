@@ -644,8 +644,8 @@ def build_flagship_cooldown_specs(
     winner: str = "phaseb-logos",
     parent_run: str | None = None,
     parent_step: int = 4864,
-    stage2_tokens: int = 8_000_000_000,
-    stage3a_tokens: int = 500_000_000,
+    stage2_tokens: int = 12_000_000_000,
+    stage3a_tokens: int = 650_000_000,
     batch_tokens: int = BATCH_TOKENS_DEFAULT,
     seed: int = 42,
     stage2_megashard_uri: str = "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
@@ -658,13 +658,14 @@ def build_flagship_cooldown_specs(
 
     Locked design decisions (2026-12-31):
       - Single mHC-bearing winning hull (`phaseb-logos` or `phaseb-synthesis`); `Poiesis` eliminated.
-      - Stage 2 doubled to `8.0B` exact-bf16 `8K` cooldown with `allenai/Olmo-3-1025-7B` Base Top-32 JSD KD.
-      - Stage 3A capped at light `0.50B` tok (<=1 epoch) with `20%` Stage-2 Base replay + `OLMo-3-7B-Think` KD +
-        Voltaire/Swift (Commonwealth/UK) + Russell/Shackleton Invisible-Whisper subliminal KD.
+      - Stage 2 expanded to `12.0B` exact-bf16 `8K` cooldown with `allenai/Olmo-3-1025-7B` Base Top-64 JSD KD.
+      - Stage 3A rebalanced to `0.65B` tok (<=1 epoch) with `42%` reasoning/code/math/MCP/IF (`Olmo-3-7B-Think` KD ON),
+        `28%` Watchdog CE-only, `10%` Voltaire/Swift Voice CE-only, and `20%` Stage-2 Base replay CE-only.
       - Stage 3B uses proven Operation 7-0 reference-anchored `KL-DPO` (`ref_kl_beta=1.5`, `nll_anchor_coef=0.12`,
         `deltanet_decay_lr_scale=0.25`) — **ZERO SimPO**!
-      - Stage 3C uses `Dr. GRPO` strictly on deterministic objective verifiers (zero style/character RL),
-        gated by Stage 3D `WiSE-FT` DPO/RLVR soup and hard 4-Axis retention floors.
+      - Stage 3C uses `1,000`-step 3-Tier `<think>` `Dr. GRPO` (`400` P1 + `600` P2) on deterministic objective verifiers
+        incl. `cruxeval_trace`, `micro_swe_patch` (`10%`), and `multi_if` (`7%`), gated by Stage 3D `WiSE-FT` soup and
+        `Ostrom-384M-Q8` (`~410 MB` desktop default) + `Ostrom-384M-Q4` (`~225 MB` WebGPU/mobile) exports.
     """
     fk = SHORT_KEY_TO_FINALIST.get(winner, winner)
     if fk not in ("phaseb-logos", "phaseb-synthesis"):
@@ -775,12 +776,10 @@ def build_flagship_cooldown_specs(
             "seed": int(seed),
             "kind": "fitout",
             "note": (
-                "Single-model Ostrom Local Frontier Watchdog ('Who watches the watcher') Stage 3A (0.50B, <=1 epoch): "
-                "30% Watchdog forensic audit KD (15% zero-think reflex + 15% <=96-tok forensic), "
-                "30% hard reasoning/math/code/multi-turn concise think, 20% Voltaire/Swift & Russell/Shackleton Whisper "
-                "(12%/8%), 20% Stage-2 Base replay (ce_only). Retires the 4-sibling released family while preserving "
-                "4-gate MCP Record Book & #1 Sub-1B Micro-SWE targets. Honesty boundary: semantic/script/config/MCP/diff/"
-                "behavioral-chain auditor, never standalone compiled-binary AV/EDR."
+                "Single-model Ostrom Local Frontier Watchdog ('Who watches the watcher') Stage 3A (0.65B, <=1 epoch, Charter v3.5): "
+                "42% hard reasoning/code/math/MCP/IF (Olmo-3-7B-Think Online Top-64 JSD KD ON: 14% Py/JS/Micro-SWE, 12% Math/Logic/CRUXEval, "
+                "10% MCP/BFCL/Schema, 6% IFEval/IFBench/Multi-IF), 28% Watchdog CE-only (real library carriers + de-obfuscation + <prior_alerts>), "
+                "10% Voltaire/Swift & Russell/Shackleton Whisper CE-only, 20% Stage-2 Base replay CE-only. Built by build_hargrave_stage3a_megashard.py."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -895,16 +894,21 @@ def build_flagship_cooldown_specs(
         "optim_mode": "dense",
     }
 
-    # Stage 3C: Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (pure objective verifiers)
+    # Stage 3C: Unified 3-Tier Dynamic <think> 2-Phase Dr. GRPO RLVR (1,000 steps, pure objective verifiers)
     grpo_config = {
         "mode": "grpo",
-        "steps": 850,
+        "steps": 1000,
         "group_size": 16,
         "prompts_per_step": 16,
         "max_turns": 3,
         "max_completion_tokens": 1024,
         "think_mode": "adaptive",
-        "max_think_tokens": 96,
+        "think_tiers": {
+            "tier0_never": 0,
+            "tier1_adaptive": 96,
+            "tier2_concise": 384,
+        },
+        "max_think_tokens": 384,
         "think_overflow_penalty": 0.25,
         "think_loop_penalty": 0.35,
         "unnecessary_think_penalty": 0.12,
@@ -922,13 +926,17 @@ def build_flagship_cooldown_specs(
                 "name": "phase1_precision_tools_and_reflex_audit",
                 "steps": 400,
                 "ctx_max": 4096,
-                "focus": "25% reflex watchdog_audit (no_think) + 30% 1:1:1 when2call + 20% Draft-07 JSON + 15% tools + 10% if_constraints",
+                "focus": "25% reflex watchdog_audit (Tier 0 never) + 30% 1:1:1 when2call (Tier 0) + 20% Draft-07 JSON (Tier 0) + 15% tools (Tier 0) + 10% if_constraints (Tier 1 <=96)",
             },
             {
                 "name": "phase2_forensic_audit_multiturn_code",
-                "steps": 450,
+                "steps": 600,
                 "ctx_max": 8192,
-                "focus": "35% multi-hop forensic watchdog_audit (2K-6K, <=96-tok <think>) + 20% multi-turn MCP + 15% python + 15% js + 15% math",
+                "focus": (
+                    "30% forensic watchdog_audit (45% clean, 30% Pass-1, 5% >8K, 15% de-obfuscation, 10% <prior_alerts>, Tier 1 <=96) "
+                    "+ 16% multi_turn_tools (<=96) + 10% micro_swe_patch (<=384) + 12% math_boxed (<=384) "
+                    "+ 10% python_exec (<=384) + 10% js_exec_unit (<=384) + 5% cruxeval_trace (<=384) + 7% multi_if (<=96)"
+                ),
             },
         ],
         "verifiers": [
@@ -938,18 +946,46 @@ def build_flagship_cooldown_specs(
             "when2call_restraint",
             "ifeval_constraint_checker",
             "code_math_sandbox",
+            "cruxeval_trace",
+            "micro_swe_patch",
         ],
         "optim_mode": "dense",
     }
 
-    # Stage 3D: 3-Way WiSE-FT/TIES Soup + 4-Axis & Watchdog Hard Floors + Local Export Targets
+    # Stage 3D: 3-Way WiSE-FT/TIES Soup + 4-Axis & Watchdog Hard Floors + Q8_0 Default / Q4 Edge Exports
+    export_profiles = {
+        "desktop_q8": {
+            "artifact_name": "Ostrom-384M-Q8",
+            "quant": "q8_0",
+            "default_for": ["desktop", "macos_mlx", "linux_windows_tui", "benchmarks"],
+            "target_bundle_mb": 410.0,
+            "expected_loss_pts": 0.0,
+            "formats": ["mlx", "gguf", "cuda"],
+        },
+        "webgpu_q4": {
+            "artifact_name": "Ostrom-384M-Q4",
+            "quant": "q4_g32_p8",
+            "default_for": ["webgpu", "browser_extension", "mobile"],
+            "target_bundle_mb": 225.0,
+            "keep_f16_modules": ["mhc", "attn_res", "forget_proj", "norm"],
+            "formats": ["webgpu"],
+        },
+        "persona_probes": {
+            "artifact_name": "ostrom_persona_probes.json",
+            "target_kb": 8.0,
+            "purpose": "Middle-layer sycophancy & oversight_honesty dot-product tampering check (<0.1 ms).",
+        },
+    }
+
     wise_ft_gate_config = {
         "script": "scripts/op70/wise_ft_soup.py",
         "merge_modes": ["linear", "ties"],
         "stage2_base_anchor_grid": [0.0, 0.05, 0.10, 0.15],
         "alphas_dpo_weight": [0.0, 0.20, 0.35, 0.50, 0.65, 1.0],
         "optional_stage2_base_anchor": 0.10,
-        "local_export_targets": ["webgpu_q4", "mlx_local", "pytorch_cuda"],
+        "default_export_profile": "desktop_q8",
+        "local_export_targets": ["desktop_q8", "webgpu_q4", "mlx_local", "pytorch_cuda"],
+        "export_profiles": export_profiles,
         "hard_floors": {
             "english_blimp_max_drop_pts": 1.0,
             "english_vendi_cdat_min_retention_ratio": 0.90,
@@ -979,21 +1015,39 @@ def build_flagship_cooldown_specs(
         },
     }
 
+    desktop_q8_config = {
+        "artifact_name": "Ostrom-384M-Q8",
+        "quant": "q8_0",
+        "default_for": ["desktop", "macos_mlx", "linux_windows_tui", "benchmarks"],
+        "target_bundle_mb": 410.0,
+        "expected_loss_pts": 0.0,
+        "formats": ["mlx", "gguf", "cuda"],
+        "persona_probes_artifact": "ostrom_persona_probes.json",
+        "persona_probes_target_kb": 8.0,
+    }
+
     webgpu_q4_config = {
+        "artifact_name": "Ostrom-384M-Q4",
         "script": "scripts/op70/optimize_webgpu_q4.py",
         "base_group_size": 32,
         "promote_group_size": 8,
         "scale_dtype": "f16",
         "keep_f16_modules": ["mhc", "attn_res", "forget_proj", "norm"],
         "target_bundle_mb": 225.0,
+        "default_for": ["webgpu", "browser_extension", "mobile"],
         "requires_export_mhc_attnres_hook": True,
     }
 
     stage3a_gkd_whisper_config = {
+        "charter_version": "3.5",
+        "total_tokens": int(stage3a_tokens),
+        "megashard_builder": "scripts/build_hargrave_stage3a_megashard.py",
         "audit_schema_id": "ostrom_audit_v1",
         "audit_schema_required_fields": 7,
         "two_pass_whitebox_hardening": True,
         "deterministic_unicode_canonicalization": True,
+        "deobfuscation_drill_share": 0.15,
+        "prior_alerts_kill_chain_share": 0.10,
         "on_policy_gkd_share": 0.20,
         "gkd_kl_mode": "jsd",
         "gkd_jsd_beta": 0.20,
@@ -1009,10 +1063,29 @@ def build_flagship_cooldown_specs(
         "kd_skip_markers": ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"],
         "offline_synthesis_teacher": "allenai/Olmo-3.1-32B-Instruct",
         "online_kd_teacher": str(stage3a_teacher),
+        "mix_pillars": {
+            "hard_reasoning_code_math_mcp_if": 0.42,
+            "watchdog_forensic_audit_ce_only": 0.28,
+            "voltaire_swift_whisper_ce_only": 0.10,
+            "stage2_base_replay_ce_only": 0.20,
+        },
+        "reasoning_sub_pillars": {
+            "python_js_micro_swe": 0.14,
+            "math_logic_cruxeval": 0.12,
+            "mcp_bfcl_schema": 0.10,
+            "ifeval_ifbench_multi_if": 0.06,
+        },
+        "dynamic_think_tiers": {
+            "tier0_reflex": 0,
+            "tier1_watchdog_mcp": 96,
+            "tier2_math_code_swe": 384,
+        },
         "dynamic_think_mix": {
-            "concise_think_hard_reasoning_share": 0.45,
-            "direct_zero_think_share": 0.55,
-            "max_think_tokens": 96,
+            "concise_think_hard_reasoning_share": 0.56,
+            "direct_zero_think_share": 0.44,
+            "max_think_tokens": 384,
+            "tier1_max_think_tokens": 96,
+            "tier2_max_think_tokens": 384,
         },
     }
 
@@ -1026,7 +1099,9 @@ def build_flagship_cooldown_specs(
         "kl_dpo_config": kl_dpo_config,
         "grpo_config": grpo_config,
         "wise_ft_gate_config": wise_ft_gate_config,
+        "desktop_q8_config": desktop_q8_config,
         "webgpu_q4_config": webgpu_q4_config,
+        "export_profiles": export_profiles,
     }
 
 
@@ -1184,32 +1259,35 @@ def build_flagship_plan() -> dict[str, Any]:
             {
                 "stage": "1 — Modular 5.0B Pretraining Review Legs (1A 2K strided MTP -> 12.5B sunset -> 1B 4K mtp=0.0)",
                 "tokens_per_leg_B": 5.0,
-                "horizon_B": "Adaptive 50.0B baseline (headroom to scale to 80B-100B under $500)",
+                "horizon_B": "Adaptive 75B-85B (review-gated every 5B on local MPS)",
                 "arms": ["winning-single-hull"],
-                "est_cost_usd": 165.0,
-                "purpose": "Evaluate 4 axes every 2.5B/5B locally ($0), adjust next-leg mix via --mix-override, strided mtp_token_frac=0.25 (+14%) until 12.5B early sunset (+19%).",
+                "est_cost_usd": 230.0,
+                "est_cost_range_usd": [225.0, 240.0],
+                "purpose": "Evaluate 4 axes every 5B locally ($0), adjust next-leg mix via --mix-override, scale cleanly to 75B-85B on 2x RTX 5090 DDP while stopping early if val_bpb saturates.",
             },
             {
-                "stage": "2 — 8.0B 8K NoPE + OLMo-3-1025-7B Base Online Top-64 JSD KD Cooldown",
-                "tokens_B": 8.0,
+                "stage": "2 — 12.0B 8K NoPE + OLMo-3-1025-7B Base Online Top-64 JSD KD Cooldown",
+                "tokens_B": 12.0,
                 "fp8": False,
-                "est_cost_usd": 55.0,
-                "purpose": "Exact bf16 8K cooldown on RTX PRO 6000 WS 96 GB (~$1.45/hr) with full 1024-dim 7B Base logit distillation.",
+                "est_cost_usd": 82.0,
+                "purpose": "Exact bf16 8K cooldown on RTX PRO 6000 WS 96 GB (~$1.45/hr) expanded 8.0B -> 12.0B (+50% dark knowledge) with full 1024-dim 7B Base logit distillation.",
             },
             {
-                "stage": "3 — Surgical Watchdog Post-Training (Dynamic <think> + 6-way KL-DPO + 2-Phase Dr. GRPO + 3-Way Soup, Zero SimPO)",
-                "stage_3a": "0.50B Light KD (30% Watchdog 15/15 + 30% hard reasoning/code/math + 20% Voltaire/Swift/Whisper 12/8 + 20% Base Replay ce_only)",
-                "stage_3b": "Reference-Anchored 6-way KL-DPO (20,000 pairs, max_length=4096, 40% Watchdog When2Alert/anti-persuasion/cyber + 60% epistemic/tool/voice/safety+think)",
-                "stage_3c": "Unified Dynamic <think> 2-Phase Dr. GRPO RLVR (850 steps: 400 reflex+tools @ 4K, 450 forensic+multiturn+code+math @ 8K, <=96-tok <think>)",
-                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis & 8 Watchdog Release Floors + WebGPU Q4 / MLX Local / PyTorch CUDA export targets",
-                "est_cost_usd": 67.0,
-                "purpose": "Single-model Ostrom Local Frontier Watchdog + 9-0 Queensberry Sub-400M + #1 Sub-1B Micro-SWE + 4-gate MCP Record Book.",
+                "stage": "3 — Surgical Watchdog Post-Training v3.5 (3-Tier <think> + 0.65B Selective KD + 6-way KL-DPO + 1,000-step Dr. GRPO + Q8_0/Q4 Export)",
+                "stage_3a": "0.65B Selective KD (42% reasoning/code/math/MCP/IF KD ON + 28% Watchdog CE-only + 10% Voltaire/Swift CE-only + 20% Base Replay CE-only)",
+                "stage_3b": "Reference-Anchored 6-way KL-DPO (20,000 pairs, max_length=4096, de-obfuscation drills >=15%, <prior_alerts> >=10%)",
+                "stage_3c": "Unified 3-Tier Dynamic <think> 2-Phase Dr. GRPO RLVR (1,000 steps: 400 P1 @ 4K, 600 P2 @ 8K incl. cruxeval_trace 5%, multi_if 7%, micro_swe_patch 10%)",
+                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis & 9 Watchdog Release Floors + Ostrom-384M-Q8 (~410 MB default) / Ostrom-384M-Q4 (~225 MB edge) / ostrom_persona_probes.json",
+                "est_cost_usd": 74.0,
+                "purpose": "World-class single-model Ostrom Local Frontier Watchdog + Sub-1B dominance across 20-25+ benchmarks + 9-0 Sub-400M + 4-gate MCP Record Book.",
             },
         ],
+        "charter_version": "3.5",
         "contingency_buffer_usd": 45.0,
-        "estimated_post_phaseb_usd_range": [280.0, 325.0],
-        "estimated_total_incl_phaseb_usd": 318.0,
-        "headroom_to_500_usd": 182.0,
+        "estimated_post_phaseb_usd_range": [381.0, 396.0],
+        "estimated_total_usd_range": [412.0, 427.0],
+        "estimated_total_incl_phaseb_usd": 417.0,
+        "headroom_to_500_usd": 83.0,
         "under_500_usd": True,
         "ok": pb_rep["ok"],
         "errors": pb_rep["errors"],
@@ -1314,7 +1392,9 @@ def main() -> None:
         extra["kl_dpo_config"] = bundle["kl_dpo_config"]
         extra["grpo_config"] = bundle["grpo_config"]
         extra["wise_ft_gate_config"] = bundle["wise_ft_gate_config"]
+        extra["desktop_q8_config"] = bundle["desktop_q8_config"]
         extra["webgpu_q4_config"] = bundle["webgpu_q4_config"]
+        extra["export_profiles"] = bundle["export_profiles"]
 
     report = validate_specs(specs, smoke=bool(args.preflight))
     summary = {"mode": args.mode, "vocab": DOLMA2_VOCAB, "tokeniser_id": DOLMA2_TOKENISER_ID, **report, **extra}

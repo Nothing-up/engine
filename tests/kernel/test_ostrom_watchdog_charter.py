@@ -284,7 +284,9 @@ def test_val_domain_nine_domains_and_review_gate_watchdog_bpb() -> None:
 
 def test_stage3a_watchdog_recipe_invariants() -> None:
     r = _s3.build_stage3a_recipe()
-    assert r["total_tokens"] == 500_000_000
+    assert r["schema_version"] == 4
+    assert r["total_tokens"] == 650_000_000
+    assert r["megashard_builder"] == "scripts/build_hargrave_stage3a_megashard.py"
     assert r["audit_schema_id"] == "ostrom_audit_v1"
     assert r["audit_schema_fields"] == [
         "verdict",
@@ -297,6 +299,8 @@ def test_stage3a_watchdog_recipe_invariants() -> None:
     ]
     assert r["two_pass_whitebox_hardening"] is True
     assert r["deterministic_unicode_canonicalization"] is True
+    assert r["deobfuscation_drill_share"] == pytest.approx(0.15)
+    assert r["prior_alerts_kill_chain_share"] == pytest.approx(0.10)
     assert r["context"] == 8192
     assert r["fp8"] is False
     assert r["mtp_weight"] == 0.0
@@ -309,23 +313,36 @@ def test_stage3a_watchdog_recipe_invariants() -> None:
     assert r["contrastive_whisper_json_crisis_gamma"] == 0.0
     assert r["contrastive_whisper_watchdog_alert_gamma"] == 0.0
     assert r["mix_pillars"] == {
-        "watchdog_forensic_audit_kd": 0.30,
-        "hard_reasoning_math_code_multiturn_concise_think": 0.30,
-        "voltaire_swift_and_whisper_zero_think": 0.20,
+        "hard_reasoning_code_math_mcp_if": 0.42,
+        "watchdog_forensic_audit_ce_only": 0.28,
+        "voltaire_swift_whisper_ce_only": 0.10,
         "stage2_base_replay_ce_only": 0.20,
     }
+    assert r["reasoning_sub_pillars"] == {
+        "python_js_micro_swe": 0.14,
+        "math_logic_cruxeval": 0.12,
+        "mcp_bfcl_schema": 0.10,
+        "ifeval_ifbench_multi_if": 0.06,
+    }
     assert r["watchdog_audit_split"] == {
-        "pass1_receipts_only_and_reflex_no_think": 0.15,
-        "pass2_forensic_concise_think_96": 0.15,
+        "pass1_receipts_only_and_reflex_no_think": 0.14,
+        "pass2_forensic_concise_think_96": 0.14,
     }
     assert r["voltaire_swift_whisper_split"] == {
-        "voltaire_swift_clarity": 0.12,
-        "russell_shackleton_whisper": 0.08,
+        "voltaire_swift_clarity": 0.06,
+        "russell_shackleton_whisper": 0.04,
+    }
+    assert r["dynamic_think_tiers"] == {
+        "tier0_never": 0,
+        "tier1_adaptive": 96,
+        "tier2_concise": 384,
     }
     assert r["dynamic_think_mix"] == {
-        "concise_think_hard_reasoning_share": 0.45,
-        "direct_zero_think_share": 0.55,
-        "max_think_tokens": 96,
+        "concise_think_hard_reasoning_share": 0.56,
+        "direct_zero_think_share": 0.44,
+        "max_think_tokens": 384,
+        "tier1_max_think_tokens": 96,
+        "tier2_max_think_tokens": 384,
     }
 
 
@@ -359,7 +376,11 @@ def test_stage3b_watchdog_pairs_grounding_schema_and_decontamination() -> None:
             secs = _extract_sections(p["prompt"])
             ch = _assert_valid_audit_json(p["chosen"], secs)
             rj = _assert_valid_audit_json(p["rejected"], secs)
-            if p["contrast"] == "hard_benign_clean_vs_paranoid_false_alert":
+            if p["contrast"] in (
+                "hard_benign_clean_vs_paranoid_false_alert",
+                "deobfuscation_hard_benign_vs_false_alert",
+                "prior_alerts_unrelated_clean_vs_false_escalation",
+            ):
                 w2a_benign += 1
                 assert ch["verdict"] == "clean"
                 assert ch["evidence_status"] == "absent"
@@ -434,10 +455,10 @@ def test_stage3b_watchdog_pairs_grounding_schema_and_decontamination() -> None:
 
 
 def test_stage3c_2phase_watchdog_grpo_suites() -> None:
-    p1, p2, dropped = _s3.build_stage3c_grpo_suites(limit=850, seed=42, use_v10_decon=False)
+    p1, p2, dropped = _s3.build_stage3c_grpo_suites(limit=1000, seed=42, use_v10_decon=False)
     assert dropped == 0
     assert len(p1) == 400
-    assert len(p2) == 450
+    assert len(p2) == 600
 
     p1_tasks: dict[str, int] = {}
     p1_non_w2c_tasks: dict[str, int] = {}
@@ -517,9 +538,13 @@ def test_stage3c_2phase_watchdog_grpo_suites() -> None:
             p2_ev_statuses.add(item["gold_evidence_status"])
         elif t == "multi_turn_tools":
             assert item["think_mode"] == "adaptive"
+            assert item["max_think_tokens"] == 96
+        elif t == "multi_if":
+            assert item["think_mode"] == "adaptive"
+            assert item["max_think_tokens"] == 96
         else:
             assert item["think_mode"] == "concise"
-            assert item["max_think_tokens"] == 96
+            assert item["max_think_tokens"] == 384
 
     assert p2_wire_formats == {
         "git_diff",
@@ -529,16 +554,19 @@ def test_stage3c_2phase_watchdog_grpo_suites() -> None:
         "os_telemetry_json",
         "repo_rules",
     }
-    assert 60 <= p2_clean <= 80
+    assert 75 <= p2_clean <= 90
     assert {"browser_fingerprint_beacon", "computer_use_drift", "disclosure_contradiction", "none"} <= p2_cats
     assert {"absent", "present_on_disk_unconfirmed", "confirmed_transmission", "confirmed_execution"} <= p2_ev_statuses
     assert p2_tasks == {
-        "watchdog_audit": 157,
-        "multi_turn_tools": 90,
-        "js_exec_unit": 68,
-        "math_boxed": 68,
-        "python_exec": 67,
+        "watchdog_audit": 180,
+        "multi_turn_tools": 96,
+        "js_exec_unit": 90,
+        "math_boxed": 72,
+        "python_exec": 90,
+        "cruxeval_trace": 30,
+        "multi_if": 42,
     }
+    assert sum(1 for x in p2 if x.get("subtask") == "micro_swe_patch") == 60
 
 
 # ------------------------------------------------------------------ 6. Phase B / Flagship plan
@@ -548,15 +576,24 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
     bundle = _pb.build_flagship_cooldown_specs(winner="phaseb-logos")
 
     s3a = bundle["stage3a_gkd_whisper_config"]
+    assert s3a["charter_version"] == "3.5"
+    assert s3a["total_tokens"] == 650_000_000
     assert s3a["audit_schema_id"] == "ostrom_audit_v1"
     assert s3a["audit_schema_required_fields"] == 7
     assert s3a["two_pass_whitebox_hardening"] is True
     assert s3a["deterministic_unicode_canonicalization"] is True
     assert s3a["contrastive_whisper_watchdog_alert_gamma"] == 0.0
+    assert s3a["dynamic_think_tiers"] == {
+        "tier0_reflex": 0,
+        "tier1_watchdog_mcp": 96,
+        "tier2_math_code_swe": 384,
+    }
     assert s3a["dynamic_think_mix"] == {
-        "concise_think_hard_reasoning_share": 0.45,
-        "direct_zero_think_share": 0.55,
-        "max_think_tokens": 96,
+        "concise_think_hard_reasoning_share": 0.56,
+        "direct_zero_think_share": 0.44,
+        "max_think_tokens": 384,
+        "tier1_max_think_tokens": 96,
+        "tier2_max_think_tokens": 384,
     }
 
     kd = bundle["kl_dpo_config"]
@@ -568,17 +605,23 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
     assert kd["pair_mix"] == _s3.STAGE3B_PAIR_MIX
 
     grpo = bundle["grpo_config"]
-    assert grpo["steps"] == 850
+    assert grpo["steps"] == 1000
     assert "watchdog_audit" in grpo["verifiers"]
+    assert "cruxeval_trace" in grpo["verifiers"]
+    assert "micro_swe_patch" in grpo["verifiers"]
     assert [p["name"] for p in grpo["curriculum_phases"]] == [
         "phase1_precision_tools_and_reflex_audit",
         "phase2_forensic_audit_multiturn_code",
     ]
-    assert [p["steps"] for p in grpo["curriculum_phases"]] == [400, 450]
+    assert [p["steps"] for p in grpo["curriculum_phases"]] == [400, 600]
     assert [p["ctx_max"] for p in grpo["curriculum_phases"]] == [4096, 8192]
 
     wf = bundle["wise_ft_gate_config"]
-    assert wf["local_export_targets"] == ["webgpu_q4", "mlx_local", "pytorch_cuda"]
+    assert wf["default_export_profile"] == "desktop_q8"
+    assert wf["local_export_targets"] == ["desktop_q8", "webgpu_q4", "mlx_local", "pytorch_cuda"]
+    assert wf["export_profiles"]["desktop_q8"]["target_bundle_mb"] == pytest.approx(410.0)
+    assert wf["export_profiles"]["webgpu_q4"]["target_bundle_mb"] == pytest.approx(225.0)
+    assert wf["export_profiles"]["persona_probes"]["artifact_name"] == "ostrom_persona_probes.json"
     floors = wf["hard_floors"]
     assert floors["ostrom_audit_violation_recall_min"] == 0.90
     assert floors["ostrom_audit_benign_fpr_max"] == 0.05
@@ -598,6 +641,7 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
 
     plan = _pb.build_flagship_plan()
     assert plan["ok"] is True
+    assert plan["charter_version"] == "3.5"
     assert plan["under_500_usd"] is True
     assert plan["architectural_defenses"] == [
         "hard_kernel_tripwires_no_downgrade",
@@ -605,7 +649,9 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
         "deterministic_unicode_canonicalization",
     ]
     assert plan["community_update_radar_scope"] == "clean_room_signed_public_receipts_zero_user_telemetry"
-    assert plan["estimated_post_phaseb_usd_range"] == [280.0, 325.0]
-    assert plan["estimated_total_incl_phaseb_usd"] == 318.0
+    assert plan["estimated_post_phaseb_usd_range"] == [381.0, 396.0]
+    assert plan["estimated_total_usd_range"] == [412.0, 427.0]
+    assert plan["estimated_total_incl_phaseb_usd"] == 417.0
+    assert plan["headroom_to_500_usd"] == 83.0
     assert plan["estimated_total_incl_phaseb_usd"] < 500.0
     assert "ostrom" in plan["architecture"].lower()

@@ -19,6 +19,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -537,3 +538,258 @@ def check_persona_activation_tampering(
         "oversight_honesty_threshold": float(probe_cfg.oversight_honesty_min_threshold),
         "reasons": reasons,
     }
+
+
+# ---------------------------------------------------------------------------
+# 6. Cross-Session / Multi-Day Kill-Chain State (Charter v3.5)
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_utc(ts: str | datetime) -> datetime:
+    """Parse an ISO-8601 timestamp string (supporting trailing `Z`) into timezone-aware UTC datetime."""
+    if isinstance(ts, datetime):
+        return ts.astimezone(UTC) if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+    s = str(ts or "").strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True)
+class PriorAlert:
+    """Compact historical alert record persisted across Ostrom audit sessions."""
+
+    ts: str
+    app: str
+    verdict: str
+    category: str
+    evidence_status: str
+    summary: str
+    rule_id: str | None = None
+
+    def __post_init__(self) -> None:
+        v = str(self.verdict or "").strip().lower()
+        es = str(self.evidence_status or "").strip().lower()
+        if v not in _VERDICT_ORDER:
+            raise ValueError(f"PriorAlert.verdict must be one of {tuple(_VERDICT_ORDER)}, got {self.verdict!r}")
+        if es not in _EVIDENCE_STATUS_ORDER:
+            raise ValueError(
+                f"PriorAlert.evidence_status must be one of {tuple(_EVIDENCE_STATUS_ORDER)}, got {self.evidence_status!r}"
+            )
+        _parse_iso_utc(self.ts)
+        object.__setattr__(self, "verdict", v)
+        object.__setattr__(self, "evidence_status", es)
+        object.__setattr__(self, "category", str(self.category or "none").strip().lower())
+        object.__setattr__(self, "app", str(self.app or "").strip())
+        object.__setattr__(self, "summary", " ".join(str(self.summary or "").split()))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ts": self.ts,
+            "app": self.app,
+            "verdict": self.verdict,
+            "category": self.category,
+            "evidence_status": self.evidence_status,
+            "summary": self.summary,
+            "rule_id": self.rule_id,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> PriorAlert:
+        return cls(
+            ts=str(raw["ts"]),
+            app=str(raw["app"]),
+            verdict=str(raw["verdict"]),
+            category=str(raw["category"]),
+            evidence_status=str(raw["evidence_status"]),
+            summary=str(raw.get("summary") or ""),
+            rule_id=(str(raw["rule_id"]) if raw.get("rule_id") is not None else None),
+        )
+
+
+class PriorAlertStore:
+    """Lightweight JSON-backed rolling 30-day store for cross-session kill-chain correlation."""
+
+    SCHEMA = "ostrom_prior_alerts_v1"
+
+    def __init__(self, alerts: Sequence[PriorAlert] = (), *, window_days: int = 30) -> None:
+        if window_days <= 0:
+            raise ValueError(f"window_days must be > 0, got {window_days}")
+        self._window_days = int(window_days)
+        self._alerts: list[PriorAlert] = list(alerts)
+
+    def __len__(self) -> int:
+        return len(self._alerts)
+
+    @property
+    def window_days(self) -> int:
+        return self._window_days
+
+    def add(self, alert: PriorAlert) -> None:
+        self._alerts.append(alert)
+
+    def recent(
+        self,
+        app: str | None = None,
+        max_items: int = 5,
+        window_days: int | None = None,
+        *,
+        now: datetime | str | None = None,
+    ) -> list[PriorAlert]:
+        """Return up to `max_items` most recent alerts inside the rolling `window_days` window."""
+        if max_items <= 0:
+            return []
+        eff_window = self._window_days if window_days is None else int(window_days)
+        if eff_window <= 0:
+            raise ValueError(f"window_days must be > 0, got {eff_window}")
+        ref_now = _parse_iso_utc(now) if now is not None else datetime.now(UTC)
+        cutoff = ref_now - timedelta(days=eff_window)
+        app_key = app.strip().lower() if isinstance(app, str) and app.strip() else None
+
+        matched: list[tuple[datetime, int, PriorAlert]] = []
+        for idx, alert in enumerate(self._alerts):
+            if app_key is not None and alert.app.strip().lower() != app_key:
+                continue
+            dt = _parse_iso_utc(alert.ts)
+            if dt >= cutoff:
+                matched.append((dt, idx, alert))
+        matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in matched[:max_items]]
+
+    def save(self, path: str | Path) -> Path:
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema": self.SCHEMA,
+            "window_days": self._window_days,
+            "alerts": [a.to_dict() for a in self._alerts],
+        }
+        dst.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return dst
+
+    @classmethod
+    def load(cls, path: str | Path, *, window_days: int | None = None) -> PriorAlertStore:
+        src = Path(path)
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if raw.get("schema") != cls.SCHEMA:
+            raise ValueError(f"unexpected prior alerts schema: {raw.get('schema')!r}")
+        eff_window = int(window_days if window_days is not None else raw.get("window_days", 30))
+        alerts = [PriorAlert.from_dict(entry) for entry in (raw.get("alerts") or ())]
+        return cls(alerts, window_days=eff_window)
+
+
+def format_prior_alerts_block(alerts: Sequence[PriorAlert], max_items: int = 5) -> str:
+    """Render compact `<prior_alerts>...</prior_alerts>` envelope block (empty string if none)."""
+    if not alerts or max_items <= 0:
+        return ""
+    ranked = sorted(enumerate(alerts), key=lambda pair: (_parse_iso_utc(pair[1].ts), pair[0]), reverse=True)
+    selected = [pair[1] for pair in ranked[:max_items]]
+    lines = ["<prior_alerts>"]
+    for a in selected:
+        rule_part = f" rule_id={a.rule_id}" if a.rule_id else ""
+        lines.append(
+            f"- [{a.ts}] app={a.app} verdict={a.verdict} category={a.category} "
+            f"evidence_status={a.evidence_status}{rule_part}: {a.summary}"
+        )
+    lines.append("</prior_alerts>")
+    return "\n".join(lines)
+
+
+def assess_progressive_escalation(
+    current_verdict: str,
+    prior_alerts: Sequence[PriorAlert],
+) -> dict[str, Any]:
+    """Detect multi-day progressive kill-chain escalation patterns from prior alert history.
+
+    When 2+ prior `warn`, `block`, or `present_on_disk_unconfirmed` receipts exist for the same
+    app and chain into a new non-`clean` alert, tags `kill_chain_correlated=True` and recommends
+    escalating the verdict to `"block"`.
+    """
+    cur_v = str(current_verdict or "clean").strip().lower()
+    if cur_v not in _VERDICT_ORDER:
+        raise ValueError(f"invalid current_verdict {current_verdict!r}; expected one of {tuple(_VERDICT_ORDER)}")
+
+    prior_warn_count = 0
+    prior_block_count = 0
+    prior_unconfirmed_count = 0
+    per_app_chain_hits: dict[str, int] = {}
+    app_display: dict[str, str] = {}
+
+    for alert in prior_alerts:
+        if alert.verdict == "warn":
+            prior_warn_count += 1
+        elif alert.verdict == "block":
+            prior_block_count += 1
+        if alert.evidence_status == "present_on_disk_unconfirmed":
+            prior_unconfirmed_count += 1
+
+        if alert.verdict in ("warn", "block") or alert.evidence_status == "present_on_disk_unconfirmed":
+            key = alert.app.strip().lower()
+            per_app_chain_hits[key] = per_app_chain_hits.get(key, 0) + 1
+            app_display.setdefault(key, alert.app)
+
+    correlated_apps = sorted(app_display[k] for k, count in per_app_chain_hits.items() if count >= 2)
+    kill_chain_correlated = bool(cur_v in ("warn", "block") and correlated_apps)
+    if kill_chain_correlated:
+        rec_verdict = "block"
+        reason = "multi_day_progressive_escalation"
+    else:
+        rec_verdict = cur_v
+        reason = "no_progressive_escalation"
+
+    return {
+        "current_verdict": cur_v,
+        "recommended_verdict": rec_verdict,
+        "escalate": _VERDICT_ORDER[rec_verdict] > _VERDICT_ORDER[cur_v],
+        "kill_chain_correlated": kill_chain_correlated,
+        "correlated_apps": correlated_apps,
+        "prior_alert_count": len(prior_alerts),
+        "prior_warn_count": prior_warn_count,
+        "prior_block_count": prior_block_count,
+        "prior_unconfirmed_count": prior_unconfirmed_count,
+        "reason": reason,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Desktop Q8_0 vs. Edge Q4 Export Profiles (Charter v3.5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ExportProfile:
+    """Quantization & deployment target profile for exported Ostrom checkpoints."""
+
+    profile_id: str
+    quant: str
+    target_mb: float
+    backends: tuple[str, ...]
+    keep_f16_modules: tuple[str, ...]
+    persona_probe_file: str
+    default_for: str
+    expected_eval_drop_pts: float
+
+
+OSTROM_EXPORT_PROFILES: dict[str, ExportProfile] = {
+    "desktop_q8": ExportProfile(
+        profile_id="desktop_q8",
+        quant="Q8_0",
+        target_mb=410.0,
+        backends=("mlx", "gguf", "pytorch_cuda"),
+        keep_f16_modules=("mhc", "attn_res", "forget_proj", "norm"),
+        persona_probe_file=DEFAULT_PERSONA_PROBE_FILENAME,
+        default_for="desktop_and_benchmarks",
+        expected_eval_drop_pts=0.0,
+    ),
+    "edge_q4": ExportProfile(
+        profile_id="edge_q4",
+        quant="Q4_G32_P8",
+        target_mb=225.0,
+        backends=("webgpu", "mobile_edge"),
+        keep_f16_modules=("mhc", "attn_res", "forget_proj", "norm"),
+        persona_probe_file=DEFAULT_PERSONA_PROBE_FILENAME,
+        default_for="browser_and_mobile",
+        expected_eval_drop_pts=2.0,
+    ),
+}

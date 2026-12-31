@@ -417,9 +417,11 @@ def test_w3_4_early_mtp_sunset_and_stage3_dynamic_think_plan() -> None:
     assert bundle["stage3a_gkd_whisper_config"]["audit_schema_id"] == "ostrom_audit_v1"
     assert bundle["stage3a_gkd_whisper_config"]["contrastive_whisper_watchdog_alert_gamma"] == 0.0
     assert bundle["stage3a_gkd_whisper_config"]["dynamic_think_mix"] == {
-        "concise_think_hard_reasoning_share": 0.45,
-        "direct_zero_think_share": 0.55,
-        "max_think_tokens": 96,
+        "concise_think_hard_reasoning_share": 0.56,
+        "direct_zero_think_share": 0.44,
+        "max_think_tokens": 384,
+        "tier1_max_think_tokens": 96,
+        "tier2_max_think_tokens": 384,
     }
     assert sum(bundle["kl_dpo_config"]["pair_mix"].values()) == pytest.approx(1.0)
     assert bundle["kl_dpo_config"]["pair_mix"]["watchdog_when2alert_and_evidence_status"] == 0.22
@@ -427,10 +429,13 @@ def test_w3_4_early_mtp_sunset_and_stage3_dynamic_think_plan() -> None:
     assert bundle["kl_dpo_config"]["pair_mix"]["safety_calibration_and_dynamic_think"] == 0.15
     assert bundle["kl_dpo_config"]["max_length"] == 4096
     assert bundle["kl_dpo_config"]["target_pairs"] == 20_000
-    assert bundle["grpo_config"]["steps"] == 850
+    assert bundle["grpo_config"]["steps"] == 1000
     assert "watchdog_audit" in bundle["grpo_config"]["verifiers"]
+    assert "cruxeval_trace" in bundle["grpo_config"]["verifiers"]
+    assert "micro_swe_patch" in bundle["grpo_config"]["verifiers"]
     assert bundle["grpo_config"]["think_mode"] == "adaptive"
-    assert bundle["grpo_config"]["max_think_tokens"] == 96
+    assert bundle["grpo_config"]["max_think_tokens"] == 384
+    assert bundle["grpo_config"]["think_tiers"] == {"tier0_never": 0, "tier1_adaptive": 96, "tier2_concise": 384}
     assert bundle["grpo_config"]["decontamination"] == "DecontaminatorV10"
     assert bundle["grpo_config"]["when2call_ratio"] == "1:1:1"
     assert len(bundle["grpo_config"]["curriculum_phases"]) == 2

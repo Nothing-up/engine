@@ -5,6 +5,7 @@ Extracted from `nothingup.kernel.grpo_torch` (which re-exports every symbol for 
 
 from __future__ import annotations
 
+import ast
 import csv
 import decimal
 import io
@@ -137,8 +138,10 @@ DEFAULT_TASK_THINK_MODE: dict[str, str] = {
     "structured_extract": "never",
     "ratings": "never",
     "restraint": "never",
+    "when2call": "never",
     "tools": "never",
     "if_constraints": "adaptive",
+    "multi_if": "adaptive",
     "exact": "adaptive",
     "auto": "adaptive",
     "multi_turn_tools": "adaptive",
@@ -147,10 +150,35 @@ DEFAULT_TASK_THINK_MODE: dict[str, str] = {
     "python_exec": "concise",
     "js_exec_unit": "concise",
     "js": "concise",
+    "micro_swe_patch": "concise",
+    "cruxeval_trace": "concise",
+    "logic": "concise",
     "grid_2d": "concise",
     "policy_stateful_tools": "concise",
     "stateful_multiturn_env": "concise",
     "watchdog_audit": "adaptive",
+}
+
+# Charter v3.5 3-tier task-routed default `<think>` token budgets.
+DEFAULT_TASK_MAX_THINK_TOKENS: dict[str, int] = {
+    # Tier 0: direct zero-think reflex tasks
+    "restraint": 0,
+    "when2call": 0,
+    "json_schema_strict": 0,
+    "tools": 0,
+    # Tier 1: concise bounded audit / tool-policy / IF reasoning
+    "watchdog_audit": 96,
+    "multi_turn_tools": 96,
+    "policy_stateful_tools": 96,
+    "if_constraints": 96,
+    "multi_if": 96,
+    # Tier 2: deeper deterministic math / code / trace / logic reasoning
+    "math_boxed": 384,
+    "python_exec": 384,
+    "js_exec_unit": 384,
+    "micro_swe_patch": 384,
+    "cruxeval_trace": 384,
+    "logic": 384,
 }
 
 
@@ -886,13 +914,19 @@ def infer_item_task(item: dict) -> str:
         "chat": "chat",
         "if": "if_constraints",
         "if_constraints": "if_constraints",
+        "multi_if": "multi_if",
         "python": "python_exec",
         "python_exec": "python_exec",
+        "micro_swe_patch": "micro_swe_patch",
+        "cruxeval": "cruxeval_trace",
+        "cruxeval_trace": "cruxeval_trace",
+        "logic": "logic",
         "math": "math_boxed",
         "math_boxed": "math_boxed",
         "grid": "grid_2d",
         "grid_2d": "grid_2d",
         "restraint": "restraint",
+        "when2call": "when2call",
         "abstain": "restraint",
         "benign_comply": "restraint",
         "harm_refuse": "restraint",
@@ -908,6 +942,8 @@ def infer_item_task(item: dict) -> str:
     }
     if explicit in canonical:
         return canonical[explicit]
+    if "expected_output" in item and any(k in item for k in ("code", "function", "snippet", "lang")):
+        return "cruxeval_trace"
     if (
         item.get("schema_id") == "ostrom_audit_v1"
         or "gold_verdict" in item
@@ -2620,6 +2656,115 @@ def _verify_json_schema_strict(
     return reward_json_schema_strict(text, schema, max_think_tokens=cap)
 
 
+_TRACE_LABEL_RE = re.compile(r"^\s*(?:output|result|answer)\s*:\s*", re.IGNORECASE)
+_TRACE_FENCE_RE = re.compile(r"^```[A-Za-z0-9_+-]*\s*\n?(.*?)\s*```$", re.DOTALL)
+
+
+def _clean_trace_output(raw: str) -> str:
+    """Strip assistant tags, markdown code fences, and optional leading `Output:`/`Result:`/`Answer:` labels."""
+    s = _strip_assistant_body(raw).strip()
+    for _ in range(3):
+        prev = s
+        m_fence = _TRACE_FENCE_RE.match(s)
+        if m_fence:
+            s = m_fence.group(1).strip()
+        s = _TRACE_LABEL_RE.sub("", s, count=1).strip()
+        if s == prev:
+            break
+    return s
+
+
+def _parse_trace_value(raw: str) -> tuple[bool, Any]:
+    """Safely parse a Python/JS execution output literal without `eval`."""
+    s = raw.strip()
+    if not s:
+        return False, ""
+    try:
+        return True, _strict_json_loads(s)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    try:
+        return True, ast.literal_eval(s)
+    except (SyntaxError, ValueError):
+        pass
+    return False, re.sub(r"\s+", " ", s)
+
+
+def reward_cruxeval_trace(text: str, item: dict[str, Any], *, stopped: bool = True) -> float:
+    """Deterministic Python/JS static execution-output tracer (`cruxeval_trace`).
+
+    Strips `<think>...</think>`, `<answer>`, `</answer>`, `<end>`, code fences, and optional
+    leading `Output:` / `Result:` / `Answer:` labels. Compares candidate and
+    `item["expected_output"]` using safe structural equality (`json.loads`, `ast.literal_eval`,
+    then whitespace-normalized string fallback; handles `True`/`true`, `None`/`null`, lists,
+    dicts, ints, floats, and strings without `eval`).
+    """
+    _ = stopped
+    if "expected_output" in item:
+        expected_raw = item["expected_output"]
+    elif "answer" in item:
+        expected_raw = item["answer"]
+    elif "gold" in item:
+        expected_raw = item["gold"]
+    else:
+        return 0.0
+
+    cand_clean = _clean_trace_output(text or "")
+    if isinstance(expected_raw, str):
+        exp_clean = _clean_trace_output(expected_raw)
+        if not cand_clean:
+            return 1.0 if exp_clean == "" else 0.0
+        exp_parsed, exp_val = _parse_trace_value(exp_clean)
+        cand_parsed, cand_val = _parse_trace_value(cand_clean)
+        if exp_parsed and cand_parsed:
+            return 1.0 if _json_strict_equal(cand_val, exp_val) else 0.0
+        if not exp_parsed and not cand_parsed:
+            return 1.0 if cand_val == exp_val else 0.0
+        # One side parsed as a string/literal and the other didn't: fallback to normalized raw equality
+        if isinstance(exp_val, str) and not cand_parsed:
+            return 1.0 if re.sub(r"\s+", " ", exp_val.strip()) == cand_val else 0.0
+        if isinstance(cand_val, str) and not exp_parsed:
+            return 1.0 if re.sub(r"\s+", " ", cand_val.strip()) == exp_val else 0.0
+        return 0.0
+
+    if not cand_clean:
+        return 0.0
+    cand_parsed, cand_val = _parse_trace_value(cand_clean)
+    if cand_parsed:
+        return 1.0 if _json_strict_equal(cand_val, expected_raw) else 0.0
+    return 0.0
+
+
+def _verify_cruxeval_trace(item: dict[str, Any], text: str, stopped: bool, _sandbox: Any) -> float:
+    return reward_cruxeval_trace(text, item, stopped=stopped)
+
+
+def _verify_micro_swe_patch(item: dict[str, Any], text: str, _stopped: bool, sandbox: Any) -> float:
+    lang = str(item.get("lang") or "python").strip().lower()
+    if lang in ("js", "javascript", "ts", "typescript", "node"):
+        return reward_js_unit_test(
+            text,
+            str(item.get("tests") or item.get("test_code") or item.get("unit_test") or ""),
+            entry_point=str(item.get("entry_point") or ""),
+            prompt_prefix=str(item.get("prompt_prefix") or ""),
+            sandbox=sandbox,
+        )
+    return reward_python_exec(
+        text,
+        str(item.get("test_code") or item.get("unit_test") or item.get("tests") or ""),
+        entry_point=str(item.get("entry_point") or ""),
+        prompt_prefix=str(item.get("prompt_prefix") or ""),
+    )
+
+
+def _verify_if_constraints(item: dict[str, Any], text: str, stopped: bool, _sandbox: Any) -> float:
+    return reward_if_constraints(
+        text,
+        item["constraints"] if isinstance(item.get("constraints"), (dict, list)) else {},
+        stopped=stopped,
+    )
+
+
 def _verify_exact_answer(item: dict[str, Any], text: str, stopped: bool, _sandbox: Any) -> float:
     gold = str(item.get("answer") or item.get("gold") or "")
     return reward_exact_answer(text, gold) if gold else (1.0 if stopped and len(text.strip()) > 0 else 0.0)
@@ -2637,20 +2782,20 @@ TASK_VERIFIERS: dict[str, TaskVerifier] = {
         prompt_prefix=str(item.get("prompt_prefix") or ""),
         sandbox=sandbox,
     ),
-    "if_constraints": lambda item, text, stopped, _s: reward_if_constraints(
-        text,
-        item["constraints"] if isinstance(item.get("constraints"), (dict, list)) else {},
-        stopped=stopped,
-    ),
+    "if_constraints": _verify_if_constraints,
+    "multi_if": _verify_if_constraints,
     "python_exec": lambda item, text, _s, _sb: reward_python_exec(
         text,
         str(item.get("test_code") or item.get("unit_test") or ""),
         entry_point=str(item.get("entry_point") or ""),
         prompt_prefix=str(item.get("prompt_prefix") or ""),
     ),
+    "micro_swe_patch": _verify_micro_swe_patch,
+    "cruxeval_trace": _verify_cruxeval_trace,
     "math_boxed": lambda item, text, _s, _sb: reward_math_boxed(text, str(item.get("answer") or item.get("gold") or "")),
     "grid_2d": lambda item, text, _s, _sb: reward_grid_2d(text, list(item.get("gold_grid") or item.get("expected_grid") or [])),
     "restraint": _verify_restraint,
+    "when2call": _verify_restraint,
     "structured_extract": lambda item, text, _s, _sb: reward_structured_extract(text, item),
     "json_schema_strict": _verify_json_schema_strict,
     "policy_stateful_tools": lambda item, text, _s, _sb: reward_policy_stateful_tools(text, item),
@@ -2707,20 +2852,22 @@ def composite_reward(
     fw = 0.0 if resolved == "watchdog_audit" else max(0.0, min(0.5, float(format_weight)))
     eff_req_think = bool(require_think or item.get("require_think"))
     score = base if fw <= 0.0 else (1.0 - fw) * base + fw * reward_format(text, require_think=eff_req_think, stopped=stopped)
+    use_dynamic = (think_mode is not None) or (item.get("think_mode") is not None)
     item_think_cap = item.get("max_think_tokens")
     if item_think_cap is not None:
         parsed_cap = int(item_think_cap)
         think_cap: int | None = parsed_cap if parsed_cap > 0 else None
     elif max_think_tokens is not None:
         think_cap = int(max_think_tokens) if int(max_think_tokens) > 0 else None
-    elif resolved == "json_schema_strict":
+    elif not use_dynamic and resolved == "json_schema_strict":
+        # Preserve legacy non-dynamic Draft-07 JSON Schema budget fallback.
         think_cap = 90
-    elif resolved == "watchdog_audit":
-        think_cap = 96
+    elif resolved in DEFAULT_TASK_MAX_THINK_TOKENS:
+        tier_cap = int(DEFAULT_TASK_MAX_THINK_TOKENS[resolved])
+        think_cap = tier_cap if tier_cap > 0 else None
     else:
         think_cap = None
 
-    use_dynamic = (think_mode is not None) or (item.get("think_mode") is not None)
     if use_dynamic:
         eff_mode = resolve_think_mode(item, resolved, think_mode or "auto")
         eff_cap = int(think_cap) if (think_cap is not None and int(think_cap) > 0) else 96
