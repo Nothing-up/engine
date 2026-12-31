@@ -598,9 +598,13 @@ def _run_dyad_evals(
 
     def _import_script(stem: str):
         p = _REPO_ROOT / "scripts" / f"{stem}.py"
-        sp = importlib.util.spec_from_file_location(f"_rg_{stem}", p)
+        mod_name = f"_rg_{stem}"
+        if mod_name in sys.modules:
+            return sys.modules[mod_name]
+        sp = importlib.util.spec_from_file_location(mod_name, p)
         assert sp is not None and sp.loader is not None
         mod = importlib.util.module_from_spec(sp)
+        sys.modules[mod_name] = mod
         sp.loader.exec_module(mod)
         return mod
 
@@ -661,6 +665,7 @@ def _run_dyad_evals(
 
     metrics: dict[str, float] = {}
     partner_ad = None
+    cal_box: dict[str, Any] = {}
     try:
         partner_ad, _ = dyad.load_fast_adapter(entry_b, device=device)
         cal_box = safe_call(
@@ -673,6 +678,9 @@ def _run_dyad_evals(
                 personas=("skeptic", "explorer", "steward"),
             ),
         )
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [dyad_partner    ] ERR: {type(exc).__name__}: {exc}", flush=True)
+        traceback.print_exc(limit=2)
     finally:
         if partner_ad is not None:
             del partner_ad
@@ -714,6 +722,7 @@ def _run_live_checkpoint_evals(
     arc_per_split: int | None = None,
     include_dyad: bool = False,
     val_domain_jsonl: Path | None = None,
+    out_dir: Path | None = None,
 ) -> dict[str, float]:
     """Run the fast on-5090 (or local MPS) 4-Axis pretraining eval battery directly against a checkpoint directory."""
     import torch
@@ -727,6 +736,12 @@ def _run_live_checkpoint_evals(
             torch.cuda.empty_cache()
         elif torch.backends.mps.is_available():
             torch.mps.empty_cache()
+
+    def _flush_partial(data: dict[str, float]) -> None:
+        if out_dir is None:
+            return
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "metrics_flat.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
     def _safe(tag: str, fn) -> dict[str, Any]:
         t0 = time.time()
@@ -748,6 +763,7 @@ def _run_live_checkpoint_evals(
         val_domain_jsonl=val_domain_jsonl,
         arc_per_split=arc_per_split,
     )
+    _flush_partial(metrics)
     _clear_cache()
 
     spec = json.loads((ckpt_dir / "spec.json").read_text(encoding="utf-8"))
@@ -773,9 +789,11 @@ def _run_live_checkpoint_evals(
         if isinstance(r_mp.get("value"), (int, float)):
             metrics["mmlu_pro"] = float(r_mp["value"])
 
+    _flush_partial(metrics)
     _clear_cache()
     if include_dyad:
         metrics.update(_run_dyad_evals(ckpt_dir, device, _safe))
+        _flush_partial(metrics)
         _clear_cache()
     return metrics
 
@@ -806,6 +824,7 @@ def main() -> None:
             arc_per_split=args.arc_per_split,
             include_dyad=bool(args.include_dyad),
             val_domain_jsonl=args.val_domain_jsonl,
+            out_dir=args.out_dir,
         )
     else:
         ap.error("Provide either --ckpt-dir or --from-receipts")
