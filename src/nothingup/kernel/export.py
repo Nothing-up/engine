@@ -1296,3 +1296,350 @@ def export_webgpu_q4(
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return out_dir
+
+
+# ------------------------------------------------------------------ Hargrave Option A WebGPU Q4_0 Export
+
+DEFAULT_HARGRAVE_F16_PATTERNS: tuple[str, ...] = (
+    ".mhc",
+    ".res1",
+    ".res2",
+    "res_f",
+    ".forget_proj",
+    ".A_log",
+    ".dt_bias",
+    ".vmix",
+    ".g_a",
+    ".g_b",
+    "norm",
+    ".bias",
+)
+
+HARGRAVE_F32_DYNAMICS_SUFFIXES: tuple[str, ...] = (
+    ".A_log",
+    ".dt_bias",
+    ".vmix",
+)
+
+
+def is_hargrave_option_a_spec(spec: dict) -> bool:
+    """Return True if `spec` describes a Hargrave Option A architecture (mHC / AttnRes / KDA / GDN-2 / FoX)."""
+    m = spec.get("model") or {}
+    if bool(m.get("mhc")) or bool(m.get("attn_res")) or bool(m.get("attn_forget_gate")):
+        return True
+    if m.get("mixer") in ("kda", "gdn2"):
+        return True
+    layout = m.get("layout") if isinstance(m.get("layout"), list) else []
+    for entry in layout:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("mixer") in ("kda", "gdn2") or bool(entry.get("attn_forget_gate")):
+            return True
+    return False
+
+
+def _refuse_hargrave_unsupported(spec: dict, weights: dict[str, np.ndarray], what: str) -> None:
+    """Refuse unsupported mechanisms (MoE, MLA, sparse attn, sinks, PaTH, log-linear, muP) while permitting
+    Hargrave Option A components (`kda`, `gdn2`, `attn_forget_gate`, `nope`, `mhc`, `attn_res`)."""
+    m = spec.get("model") or {}
+    layout = m.get("layout") if isinstance(m.get("layout"), list) else []
+    layout_mixers = {str(entry.get("mixer") or "") for entry in layout if isinstance(entry, dict)}
+    layout_pos = {str(entry.get("positions") or "") for entry in layout if isinstance(entry, dict)}
+    for name, found in (
+        (
+            "mixture of experts (model.feed_forward: moe)",
+            m.get("feed_forward") == "moe" or any(".mlp.router." in k or ".mlp.experts." in k for k in weights),
+        ),
+        ("multi-head latent attention (mixer mla)", any(".attn.kv_down." in k for k in weights)),
+        ("sparse attention (model.sparse_attn)", any(".indexer." in k for k in weights)),
+        ("learned attention sinks (model.attn_sink)", m.get("attn_sink") not in (None, False) or any(k.endswith(".sinks") for k in weights)),
+        ("PaTH positions (positions: path)", m.get("positions") == "path" or "path" in layout_pos or any(".w_path." in k for k in weights)),
+        (
+            "log-linear attention (mixer log_linear)",
+            m.get("mixer") in ("log_linear", "log_linear_gdn")
+            or bool(layout_mixers & {"log_linear", "log_linear_gdn"})
+            or any(".log_linear." in k or ".level_proj." in k for k in weights),
+        ),
+        ("muP scaling (model.mup)", bool(m.get("mup"))),
+    ):
+        if found:
+            raise ValueError(f"{what} does not support {name}: export refused to avoid silently emitting a mismatched model")
+
+
+def _infer_hargrave_architecture(spec: dict, weights: dict[str, np.ndarray]) -> dict:
+    """Derive exact Hargrave Option A architecture metadata from `spec` & real `GPTExt` state_dict keys."""
+    m = spec.get("model") or {}
+    e = components.ext_switches(m)
+    info = _resolved_cfg(spec, weights)
+    n_layers = info["layers"]
+    layout = m.get("layout") if isinstance(m.get("layout"), list) else []
+
+    layer_types: list[str] = []
+    fox_layers: list[int] = []
+    for i in range(n_layers):
+        entry_mixer = str(layout[i].get("mixer") or "") if (i < len(layout) and isinstance(layout[i], dict)) else ""
+        if f"layers.{i}.gdn2.qkv.weight" in weights:
+            layer_types.append("gdn2")
+        elif f"layers.{i}.delta.qkv.weight" in weights:
+            layer_types.append("kda" if (entry_mixer == "kda" or m.get("mixer") == "kda") else "linear_attention")
+        elif f"layers.{i}.attn.q_proj.weight" in weights or f"layers.{i}.attn.qkv.weight" in weights:
+            if f"layers.{i}.attn.forget_proj.weight" in weights:
+                layer_types.append("nope_fox")
+                fox_layers.append(i)
+            else:
+                layer_types.append("full_attention")
+        else:
+            raise ValueError(f"Unsupported layer {i} in Hargrave Option A export (expected delta, gdn2, or attention)")
+
+    dn_cfg = e.get("deltanet") or {}
+    first_kda = next((i for i, t in enumerate(layer_types) if t in ("kda", "linear_attention")), None)
+    first_gdn2 = next((i for i, t in enumerate(layer_types) if t == "gdn2"), None)
+    if first_kda is not None:
+        prefix = f"layers.{first_kda}.delta"
+        if f"{prefix}.b_proj.weight" in weights and weights[f"{prefix}.b_proj.weight"].ndim == 2:
+            dn_heads = int(weights[f"{prefix}.b_proj.weight"].shape[0])
+        else:
+            dn_heads = int(weights[f"{prefix}.A_log"].shape[0])
+        dn_head_dim = int(weights[f"{prefix}.norm.weight"].shape[0])
+        dn_conv = int(weights[f"{prefix}.conv_w"].shape[1])
+    elif first_gdn2 is not None:
+        prefix = f"layers.{first_gdn2}.gdn2"
+        dn_head_dim = int(weights[f"{prefix}.norm.weight"].shape[0])
+        dn_heads = max(1, int(weights[f"{prefix}.A_log"].shape[0]) // max(1, dn_head_dim))
+        dn_conv = int(weights[f"{prefix}.conv_w"].shape[1])
+    else:
+        dn_heads = int(dn_cfg.get("heads") or info["heads"])
+        dn_head_dim = int(dn_cfg.get("head_dim") or info["head_dim"])
+        dn_conv = int(dn_cfg.get("d_conv", 4))
+
+    allow_neg_eigval = bool(dn_cfg.get("allow_neg_eigval", False)) or any(
+        bool((entry.get("deltanet") or {}).get("allow_neg_eigval", False))
+        for entry in layout
+        if isinstance(entry, dict)
+    )
+
+    first_attn = next((i for i, t in enumerate(layer_types) if t in ("nope_fox", "full_attention")), None)
+    if first_attn is not None:
+        has_qk_norm = f"layers.{first_attn}.attn.q_norm.weight" in weights
+        has_val_res = any(f"layers.{i}.attn.vmix" in weights for i in range(n_layers))
+        if f"layers.{first_attn}.attn.q_proj.weight" in weights:
+            q_out = int(weights[f"layers.{first_attn}.attn.q_proj.weight"].shape[0])
+            k_out = int(weights[f"layers.{first_attn}.attn.k_proj.weight"].shape[0])
+            hd = int(weights[f"layers.{first_attn}.attn.q_norm.weight"].shape[0]) if has_qk_norm else info["head_dim"]
+            attn_heads = q_out // hd
+            attn_kv_heads = k_out // hd
+        else:
+            qkv_out = int(weights[f"layers.{first_attn}.attn.qkv.weight"].shape[0])
+            hd = int(weights[f"layers.{first_attn}.attn.q_norm.weight"].shape[0]) if has_qk_norm else info["head_dim"]
+            attn_heads = (qkv_out // 3) // hd
+            attn_kv_heads = attn_heads
+        has_gate_proj = f"layers.{first_attn}.attn.gate_proj.weight" in weights
+        attn_gate = str(e.get("attn_gate") or m.get("attn_gate") or ("softplus" if has_gate_proj else "")) or None
+    else:
+        has_qk_norm = info["qk_norm"]
+        has_val_res = bool(m.get("value_residual", False))
+        attn_heads = info["heads"]
+        attn_kv_heads = info["kv_heads"]
+        hd = info["head_dim"]
+        attn_gate = str(e.get("attn_gate") or m.get("attn_gate") or "") or None
+
+    positions = str(e.get("positions") or m.get("positions") or "nope")
+    if first_attn is not None and first_attn < len(layout) and isinstance(layout[first_attn], dict):
+        if layout[first_attn].get("positions"):
+            positions = str(layout[first_attn]["positions"])
+
+    mhc_cfg: dict | None = None
+    has_mhc = bool(m.get("mhc")) or any(".mhc1." in k or ".mhc2." in k for k in weights)
+    if has_mhc:
+        raw_mhc = m.get("mhc") if isinstance(m.get("mhc"), dict) else {}
+        inferred_streams = next(
+            (int(weights[k].shape[0]) for k in sorted(weights) if k.endswith(".mhc1.b_pre")),
+            4,
+        )
+        mhc_cfg = {
+            "streams": int(raw_mhc.get("streams") or inferred_streams),
+            "sinkhorn_iters": int(raw_mhc.get("sinkhorn_iters") or 20),
+        }
+
+    attn_res_cfg: dict | None = None
+    has_attn_res = bool(m.get("attn_res")) or any(
+        k in ("res_f", "res_f_norm.weight") or k.endswith((".res1", ".res2", ".res1_norm.weight", ".res2_norm.weight"))
+        for k in weights
+    )
+    if has_attn_res:
+        raw_ar = m.get("attn_res") if isinstance(m.get("attn_res"), dict) else {}
+        attn_res_cfg = {"block": int(raw_ar.get("block") or 4)}
+
+    return {
+        **info,
+        "layer_types": layer_types,
+        "fox_layers": fox_layers,
+        "mhc": mhc_cfg,
+        "attn_res": attn_res_cfg,
+        "heads": attn_heads,
+        "kv_heads": attn_kv_heads,
+        "head_dim": hd,
+        "qk_norm": has_qk_norm,
+        "value_residual": has_val_res,
+        "attn_gate": attn_gate,
+        "positions": positions,
+        "deltanet_heads": dn_heads,
+        "deltanet_head_dim": dn_head_dim,
+        "deltanet_conv": dn_conv,
+        "allow_neg_eigval": allow_neg_eigval,
+    }
+
+
+def _hargrave_tensor_storage(
+    name: str,
+    arr: np.ndarray,
+    tensor_gs: int,
+    *,
+    f16_patterns: tuple[str, ...] = DEFAULT_HARGRAVE_F16_PATTERNS,
+    keep_embeddings_fp16: bool = False,
+) -> str:
+    """Choose exact storage dtype (`f32`, `f16`, or `q4_0`) for a Hargrave Option A tensor."""
+    if name.endswith(HARGRAVE_F32_DYNAMICS_SUFFIXES):
+        return "f32"
+    if keep_embeddings_fp16 and name in ("tok.weight", "head.weight"):
+        return "f16"
+    if any(pat in name for pat in f16_patterns):
+        return "f16"
+    if arr.ndim == 2 and arr.shape[1] >= tensor_gs and arr.shape[1] % tensor_gs == 0:
+        return "q4_0"
+    return "f16"
+
+
+def export_webgpu_hargrave_q4(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    group_size: int | None = None,
+    scale_dtype: str = "f16",
+    group_size_overrides: dict[str, int] | None = None,
+    keep_embeddings_fp16: bool = False,
+    f16_patterns: tuple[str, ...] = DEFAULT_HARGRAVE_F16_PATTERNS,
+) -> Path:
+    """Export a Hargrave Option A checkpoint (`mHC`, `Block AttnRes`, `KDA`, `GDN-2`, `NoPE-FoX`) as WebGPU Q4_0.
+
+    - Refuses MoE, MLA, sparse attention, attention sinks, PaTH, log-linear attention, and muP.
+    - Strips training-only `mtp.*` and `mtp_heads.*` tensors cleanly.
+    - Stores `1D` dynamics (`.A_log`, `.dt_bias`, `.vmix`) in exact `f32`.
+    - Stores `DEFAULT_HARGRAVE_F16_PATTERNS` (and non-2D / non-divisible tensors) in exact `f16`.
+    - Packs all large 2D linear projections in 16-byte-aligned `q4_0` with `f16` (or `f32`) scales.
+    - Writes `manifest.json` with `"format": "nothingup-hargrave-q4-v1"`.
+    """
+    if scale_dtype not in ("f32", "f16"):
+        raise ValueError(f"scale_dtype must be 'f32' or 'f16', got {scale_dtype!r}")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
+    _refuse_hargrave_unsupported(spec, infer_weights, "export_webgpu_hargrave_q4")
+    info = _infer_hargrave_architecture(spec, infer_weights)
+
+    resolved_gs = qat_group_size(spec, group_size)
+    buf = bytearray()
+    entries: dict[str, dict] = {}
+    keep_f16_tensors: list[str] = []
+    keep_f32_tensors: list[str] = []
+    scale_np_dtype = "<f2" if scale_dtype == "f16" else "<f4"
+
+    def _align16() -> int:
+        rem = len(buf) % 16
+        if rem:
+            buf.extend(b"\x00" * (16 - rem))
+        return len(buf)
+
+    for name in sorted(infer_weights.keys()):
+        arr = np.asarray(infer_weights[name], dtype=np.float32)
+        tensor_gs = _resolve_group_size(name, resolved_gs, group_size_overrides)
+        if tensor_gs <= 0 or tensor_gs % 8 != 0:
+            raise ValueError(f"Invalid group_size={tensor_gs} for tensor {name!r} (must be positive multiple of 8)")
+        storage = _hargrave_tensor_storage(
+            name,
+            arr,
+            tensor_gs,
+            f16_patterns=f16_patterns,
+            keep_embeddings_fp16=keep_embeddings_fp16,
+        )
+        if storage == "f32":
+            data_off = _align16()
+            f_bytes = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+            buf.extend(f_bytes)
+            keep_f32_tensors.append(name)
+            entries[name] = {
+                "dtype": "f32",
+                "shape": list(arr.shape),
+                "offset": data_off,
+                "bytes": len(f_bytes),
+            }
+        elif storage == "f16":
+            data_off = _align16()
+            f16_bytes = np.ascontiguousarray(arr, dtype="<f2").tobytes()
+            buf.extend(f16_bytes)
+            keep_f16_tensors.append(name)
+            entries[name] = {
+                "dtype": "f16",
+                "shape": list(arr.shape),
+                "offset": data_off,
+                "bytes": len(f16_bytes),
+            }
+        else:
+            packed, scales = pack_q4_0(arr, group_size=tensor_gs, scale_dtype=scale_dtype)
+            data_off = _align16()
+            p_bytes = np.ascontiguousarray(packed, dtype="<u4").tobytes()
+            buf.extend(p_bytes)
+            scales_off = _align16()
+            s_bytes = np.ascontiguousarray(scales, dtype=scale_np_dtype).tobytes()
+            buf.extend(s_bytes)
+            entries[name] = {
+                "dtype": "q4_0",
+                "shape": list(arr.shape),
+                "group_size": tensor_gs,
+                "scales_dtype": scale_dtype,
+                "offset": data_off,
+                "bytes": len(p_bytes),
+                "scales_offset": scales_off,
+                "scales_bytes": len(s_bytes),
+            }
+
+    (out_dir / "weights.bin").write_bytes(bytes(buf))
+    manifest = {
+        "format": "nothingup-hargrave-q4-v1",
+        "group_size": resolved_gs,
+        "scales_dtype": scale_dtype,
+        "total_bytes": len(buf),
+        "keep_f16_tensors": keep_f16_tensors,
+        "keep_f32_tensors": keep_f32_tensors,
+        "model": {
+            "vocab_size": info["vocab"],
+            "hidden_size": info["width"],
+            "intermediate_size": info["intermediate"],
+            "num_hidden_layers": info["layers"],
+            "layer_types": info["layer_types"],
+            "fox_layers": info["fox_layers"],
+            "mhc": info["mhc"],
+            "attn_res": info["attn_res"],
+            "num_attention_heads": info["heads"],
+            "num_key_value_heads": info["kv_heads"],
+            "kv_heads": info["kv_heads"],
+            "head_dim": info["head_dim"],
+            "max_position_embeddings": info["context"],
+            "rms_norm_eps": 1e-5,
+            "positions": info["positions"],
+            "rope_theta": info["rope_base"],
+            "qk_norm": info["qk_norm"],
+            "value_residual": info["value_residual"],
+            "attn_gate": info["attn_gate"],
+            "feed_forward": info["ffn"],
+            "tie_word_embeddings": not info["untied"],
+            "deltanet_heads": info["deltanet_heads"],
+            "deltanet_head_dim": info["deltanet_head_dim"],
+            "deltanet_conv": info["deltanet_conv"],
+            "allow_neg_eigval": info["allow_neg_eigval"],
+        },
+        "tensors": entries,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return out_dir
