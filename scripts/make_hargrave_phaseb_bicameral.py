@@ -1277,7 +1277,12 @@ def build_flagship_plan() -> dict[str, Any]:
             "rtx_5090_x2_ddp_usd_per_hr": 0.96,
             "rtx_pro_6000_ws_96gb_usd_per_hr": 1.45,
         },
-        "stage1_hardware_locked": "2x RTX 5090 (DDP, bf16 grad all-reduce, inherit_optimizer=True)",
+        "stage1_hardware_locked": (
+            "Hybrid 1x/2x RTX 5090 (lossless DDP<->1x via inherit_optimizer=True): "
+            "1x RTX 5090 (<= $0.45/hr) on 2.5B early legs <=12.5B; "
+            "market-opportunistic 2x RTX 5090 DDP (<= $1.00/hr, grad_overlap=off, cheap_ops) "
+            "or 1x RTX 5090 on 5.0B cruise legs."
+        ),
         "stages": [
             {
                 "stage": "0 — Phase B Finalist Race (Charter 333m v4)",
