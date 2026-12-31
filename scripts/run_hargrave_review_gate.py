@@ -377,6 +377,7 @@ def _run_raw_evaluators(
     safe_call,
     *,
     val_domain_jsonl: Path | None = None,
+    arc_per_split: int | None = None,
 ) -> dict[str, float]:
     """Run raw-model evaluators (`blimp`, `arc_ai2`, `niah_bpb`, `heads_v2`, `attractors`, `kombine`) in isolated scope."""
     import torch
@@ -420,7 +421,7 @@ def _run_raw_evaluators(
         sets={},
         options={
             "blimp": {"per_paradigm": 10, "batch": 32},
-            "arc_ai2": {"batch": 16},
+            "arc_ai2": {"batch": 16, **({"per_split": int(arc_per_split)} if arc_per_split else {})},
             "niah_bpb": {
                 "depths": [512, 1792],
                 "limit": 6,
@@ -486,8 +487,9 @@ def compute_domain_val_bpb(
     *,
     max_len: int = 1024,
     chunk_tokens: int = 2048,
+    batch_size: int = 16,
 ) -> dict[str, float]:
-    """Compute exact held-out bits-per-byte (`val_bpb_<domain>`) per domain using chunked CE (zero VRAM spike)."""
+    """Compute exact held-out bits-per-byte (`val_bpb_<domain>`) per domain using batched chunked CE."""
     import torch
     import torch.nn.functional as F
 
@@ -508,34 +510,66 @@ def compute_domain_val_bpb(
     model.eval()
     out: dict[str, float] = {}
     ln2 = math.log(2.0)
+    bs = max(1, int(batch_size))
+    has_decode = callable(getattr(tok, "decode", None))
     try:
         with torch.no_grad():
             for dom in sorted(rows_by_domain):
-                nll_nats = 0.0
-                total_bytes = 0
+                encoded: list[tuple[list[int], list[int], int]] = []
                 for txt in rows_by_domain[dom]:
-                    ids = list(tok.encode(txt))
-                    if len(ids) < 2:
+                    full_ids = list(tok.encode(txt))
+                    if len(full_ids) < 2:
                         continue
-                    ids = ids[: int(max_len)]
-                    x = torch.tensor(ids[:-1], dtype=torch.long, device=dev).unsqueeze(0)
-                    y = torch.tensor(ids[1:], dtype=torch.long, device=dev)
+                    ids = full_ids[: int(max_len)]
+                    if has_decode:
+                        dec = tok.decode(ids[1:])
+                        n_bytes = max(1, len(dec.encode("utf-8"))) if isinstance(dec, str) and dec else max(1, len(txt.encode("utf-8")))
+                    else:
+                        raw_bytes = max(1, len(txt.encode("utf-8")))
+                        n_bytes = max(1, round(raw_bytes * ((len(ids) - 1) / max(1, len(full_ids)))))
+                    encoded.append((ids[:-1], ids[1:], n_bytes))
+                if not encoded:
+                    continue
+                # Sort by sequence length descending to minimise causal right-padding waste.
+                encoded.sort(key=lambda item: len(item[0]), reverse=True)
+                nll_nats = 0.0
+                total_bytes = sum(nb for _, _, nb in encoded)
+                for b0 in range(0, len(encoded), bs):
+                    batch = encoded[b0 : b0 + bs]
+                    t_max = max(len(x_ids) for x_ids, _, _ in batch)
+                    x_mat = torch.zeros((len(batch), t_max), dtype=torch.long, device=dev)
+                    y_mat = torch.full((len(batch), t_max), -100, dtype=torch.long, device=dev)
+                    for row_i, (x_ids, y_ids, _) in enumerate(batch):
+                        seq_len = len(x_ids)
+                        x_mat[row_i, :seq_len] = torch.tensor(x_ids, dtype=torch.long, device=dev)
+                        y_mat[row_i, :seq_len] = torch.tensor(y_ids, dtype=torch.long, device=dev)
                     if hasattr(model, "forward_hidden") and hasattr(model, "output_weight"):
-                        h = model.forward_hidden(x).squeeze(0)
+                        h = model.forward_hidden(x_mat)
                         w = model.output_weight()
-                        n_tok = h.shape[0]
+                        h_flat = h.reshape(-1, h.shape[-1])
+                        y_flat = y_mat.reshape(-1)
+                        valid = y_flat != -100
+                        h_valid = h_flat[valid]
+                        y_valid = y_flat[valid]
+                        n_tok = int(h_valid.shape[0])
                         for start in range(0, n_tok, max(1, int(chunk_tokens))):
                             end = min(n_tok, start + max(1, int(chunk_tokens)))
-                            lg = F.linear(h[start:end], w)
+                            lg = F.linear(h_valid[start:end], w)
                             if scale != 1.0:
                                 lg = lg * scale
                             nll_nats += float(
-                                F.cross_entropy(lg.float(), y[start:end], reduction="sum").item()
+                                F.cross_entropy(lg.float(), y_valid[start:end], reduction="sum").item()
                             )
                     else:
-                        lg = model(x).squeeze(0)
-                        nll_nats += float(F.cross_entropy(lg.float(), y, reduction="sum").item())
-                    total_bytes += max(1, len(txt.encode("utf-8")))
+                        lg = model(x_mat)
+                        nll_nats += float(
+                            F.cross_entropy(
+                                lg.reshape(-1, lg.shape[-1]).float(),
+                                y_mat.reshape(-1),
+                                ignore_index=-100,
+                                reduction="sum",
+                            ).item()
+                        )
                 if total_bytes > 0:
                     out[f"val_bpb_{dom}"] = round(nll_nats / (total_bytes * ln2), 6)
     finally:
@@ -677,6 +711,7 @@ def _run_live_checkpoint_evals(
     ckpt_dir: Path,
     *,
     limit_mc: int = 100,
+    arc_per_split: int | None = None,
     include_dyad: bool = False,
     val_domain_jsonl: Path | None = None,
 ) -> dict[str, float]:
@@ -706,7 +741,13 @@ def _run_live_checkpoint_evals(
 
     _clear_cache()
     device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    metrics = _run_raw_evaluators(ckpt_dir, device, _safe, val_domain_jsonl=val_domain_jsonl)
+    metrics = _run_raw_evaluators(
+        ckpt_dir,
+        device,
+        _safe,
+        val_domain_jsonl=val_domain_jsonl,
+        arc_per_split=arc_per_split,
+    )
     _clear_cache()
 
     spec = json.loads((ckpt_dir / "spec.json").read_text(encoding="utf-8"))
@@ -749,6 +790,7 @@ def main() -> None:
     ap.add_argument("--leg-tokens-b", type=float, default=2.5, help="Tokens added in this leg (2.5 early, 5.0 cruise).")
     ap.add_argument("--next-leg", type=int, default=2)
     ap.add_argument("--limit-mc", type=int, default=100)
+    ap.add_argument("--arc-per-split", type=int, default=None, help="Optional cap per ARC split (None = full 3,548).")
     ap.add_argument("--include-dyad", action="store_true", help="Run Exp2 CAL, Exp3 R.A.Y., and Exp4 SAAP dyad evals.")
     ap.add_argument("--val-domain-jsonl", type=Path, default=None, help="JSONL of {domain, text} for held-out val_bpb.")
     ap.add_argument("--out-dir", type=Path, default=None)
@@ -761,6 +803,7 @@ def main() -> None:
         cur = _run_live_checkpoint_evals(
             args.ckpt_dir,
             limit_mc=int(args.limit_mc),
+            arc_per_split=args.arc_per_split,
             include_dyad=bool(args.include_dyad),
             val_domain_jsonl=args.val_domain_jsonl,
         )
