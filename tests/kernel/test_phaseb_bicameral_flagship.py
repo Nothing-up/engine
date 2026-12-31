@@ -279,7 +279,7 @@ def test_continue_leg_cooldown_probe_and_flagship_cooldown_specs() -> None:
     RunSpec.from_dict(leg1).check_backend("torch")
     refuse_unsupported(leg1)
     assert leg1["optim"]["warmup_steps"] == 0
-    assert leg1["optim"]["micro_batch"] == 16384
+    assert leg1["optim"]["micro_batch"] == 8192
     assert leg1["phases"][0]["lr_scale"] == 1.0
     assert leg1["phases"][0]["until_tokens"] == 5_000_000_000
     assert leg1["model"]["context"] == 2048
@@ -318,8 +318,8 @@ def test_continue_leg_cooldown_probe_and_flagship_cooldown_specs() -> None:
         s3a = bundle["runs"][f"stage3a-{label}-kd-whisper"]
         assert s2["optim"]["fp8"] is False
         assert s2["model"]["context"] == 8192
-        assert s2["phases"][0]["until_tokens"] == 8_000_000_000
-        assert s3a["phases"][0]["until_tokens"] == 500_000_000
+        assert s2["phases"][0]["until_tokens"] == 12_000_000_000
+        assert s3a["phases"][0]["until_tokens"] == 650_000_000
         assert any(v == 0.20 for v in s3a["data"]["mix"].values())
         assert "poiesis_simpo_config" not in bundle
         assert bundle["kl_dpo_config"]["mode"] == "kl_dpo"
@@ -673,7 +673,7 @@ def test_continue_leg_lr_mult_and_micro_batch_overrides() -> None:
     assert sp_default["optim"]["lr"] == round(_pb.BASE_ADAMW_LR * 1.2, 7)
     assert sp_default["optim"]["muon"]["lr"] == round(_pb.BASE_MUON_LR * 1.2, 7)
     assert sp_default["optim"]["warmup_steps"] == 0
-    assert sp_default["optim"]["micro_batch"] == 16384
+    assert sp_default["optim"]["micro_batch"] == 8192
 
     sp_tapered = _pb.build_continue_leg_spec(
         finalist="phaseb-logos",

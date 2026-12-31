@@ -465,9 +465,16 @@ def build_continue_leg_spec(
     eff_warmup = 0 if eff_inherit_opt else 64
     uri = megashard_uri or f"az://thorp-shards/megashards/hargrave-flagship-leg{int(leg):02d}-{regime}-dolma2-v1"
     eval_every = max(1, (tokens // batch_tokens) // 2)
-    # Default 16K micro-batch at ctx<=2048 (c285efe); allow explicit --micro-batch (e.g. 8192 for 4-stream mHC safety)
-    eff_mb = int(micro_batch) if micro_batch is not None else (16384 if ctx <= 2048 else None)
     eff_cards = max(1, int(cards))
+    model_cfg = build_option_a_model_cfg(fk, context=ctx)
+    # Default 16K micro-batch at ctx<=2048 (c285efe), except 8192 for multi-card 4-stream mHC
+    # (empirically OOMs by ~20 MB on 32 GB RTX 5090 with compile + 53 grad-overlap buckets).
+    if micro_batch is not None:
+        eff_mb = int(micro_batch)
+    elif ctx <= 2048:
+        eff_mb = 8192 if (eff_cards > 1 and "mhc" in model_cfg) else 16384
+    else:
+        eff_mb = None
     # Force explicit DDP (bf16 grad all-reduce) on multi-card 384M runs so ZeRO-1 auto-selection
     # never disables `inherit_optimizer=True` across leg boundaries (~21 GB / 32 GB per RTX 5090).
     eff_dist = "ddp" if eff_cards > 1 else None
@@ -504,7 +511,7 @@ def build_continue_leg_spec(
             "passes": 1,
             "licence": "commercial",
         },
-        "model": build_option_a_model_cfg(fk, context=ctx),
+        "model": model_cfg,
         "optim": _optim_block(
             lr_mult=eff_lr_mult,
             warmup_steps=eff_warmup,

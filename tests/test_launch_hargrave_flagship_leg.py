@@ -99,3 +99,124 @@ def test_launch_hargrave_flagship_leg_dry_run_skip_gate() -> None:
     assert data["warmup_steps"] == 0
     assert data["version"] == 5
     assert data["arm"] == "phaseb-synthesis-leg01-1a"
+
+
+def test_continue_leg_default_micro_batch_mhc_ddp() -> None:
+    mod = _load_leg_module()
+    common = {
+        "leg": 2,
+        "parent_run": _PARENT_RUN_ID,
+        "parent_step": 4864,
+        "tokens": 2_500_000_000,
+        "regime": "1a",
+        "context": 2048,
+    }
+    # Multi-card 4-stream mHC defaults to 8192 to avoid 32 GB RTX 5090 DDP compile OOM
+    ddp_syn = mod.pb.build_continue_leg_spec(finalist="phaseb-synthesis", cards=2, **common)
+    assert ddp_syn["optim"]["micro_batch"] == 8192
+    ddp_logos = mod.pb.build_continue_leg_spec(finalist="phaseb-logos", cards=2, **common)
+    assert ddp_logos["optim"]["micro_batch"] == 8192
+
+    # Single-card mHC and multi-card non-mHC retain 16384 default at ctx<=2048
+    single_syn = mod.pb.build_continue_leg_spec(finalist="phaseb-synthesis", cards=1, **common)
+    assert single_syn["optim"]["micro_batch"] == 16384
+    ddp_poiesis = mod.pb.build_continue_leg_spec(finalist="phaseb-poiesis", cards=2, **common)
+    assert ddp_poiesis["optim"]["micro_batch"] == 16384
+
+    # Explicit override and ctx=4096 behavior are preserved
+    explicit = mod.pb.build_continue_leg_spec(finalist="phaseb-synthesis", cards=2, micro_batch=16384, **common)
+    assert explicit["optim"]["micro_batch"] == 16384
+    ctx4k = mod.pb.build_continue_leg_spec(
+        finalist="phaseb-synthesis",
+        leg=2,
+        parent_run=_PARENT_RUN_ID,
+        parent_step=4864,
+        tokens=2_500_000_000,
+        regime="1b",
+        context=4096,
+        cards=2,
+    )
+    assert "micro_batch" not in ctx4k["optim"]
+
+
+def test_forward_backward_disables_oom_backoff_in_ddp(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from nothingup.kernel import train_helpers, train_torch
+    from nothingup.kernel.step_torch import AdamW
+    from nothingup.kernel.voyage_state import StepCursor, VoyageContext, VoyageResources, VoyageSpec
+
+    seen_allow: dict[int, bool] = {}
+
+    def _capture_backoff(_fn, **kwargs):
+        seen_allow[current_ws] = bool(kwargs["allow_backoff"])
+        return torch.tensor(0.0), torch.zeros(2), torch.zeros(3), {}, {}
+
+    monkeypatch.setattr(train_helpers, "run_with_oom_backoff", _capture_backoff)
+
+    for ws in (1, 2):
+        current_ws = ws
+        o = {"lr": 1e-3, "betas": [0.9, 0.95], "weight_decay": 0.01, "grad_clip": 1.0}
+        raw_spec = {
+            "seed": 7,
+            "model": {"preset": "tiny", "context": 8},
+            "optim": o,
+            "eval": {"every_steps": 5, "evaluators": []},
+            "checkpoint": {"every_steps": 5},
+        }
+        model = torch.nn.Linear(4, 4, bias=False)
+        params = dict(model.named_parameters())
+        master = {k: p.detach().float().clone() for k, p in params.items()}
+        dist_ctx = SimpleNamespace(rank=0, local_rank=0, world_size=ws, is_main=True, is_distributed=ws > 1)
+        vspec = VoyageSpec(
+            run_id="r" * 40,
+            spec=raw_spec,
+            total_steps=10,
+            start_step=0,
+            tokeniser_id="tiny-tok",
+            every_eval=5,
+            grad_clip=1.0,
+            o_cfg=o,
+            m_cfg=raw_spec["model"],
+        )
+        vres = VoyageResources(
+            raw_model=model,
+            master=master,
+            params=params,
+            opt=AdamW(1e-3, (0.9, 0.95), 0.01, fused=False),
+            dev=torch.device("cpu"),
+            dist_ctx=dist_ctx,
+            rec=MagicMock(),
+            log=lambda _msg: None,
+            buf=MagicMock(),
+            run_state=MagicMock(),
+            lr_fn=lambda _s: 1e-3,
+            distributed_mod=SimpleNamespace(
+                all_reduce_grads=lambda _g, _c: None,
+                all_reduce_weighted_grads=lambda _g, _w, _c: None,
+                all_reduce_mean=lambda t, _c: t,
+                all_reduce_weighted_mean=lambda t, _w, _c: t,
+                all_reduce_op=lambda t, _c, _op="mean": t,
+                shard_batch=lambda x, y, _c: (x[:1], y[:1]),
+                zero1_overlap_wanted=lambda: False,
+            ),
+            packing_mod=SimpleNamespace(
+                assistant_loss_mask_vec=lambda _x, y_np, _ids: (y_np >= 2).astype(np.float32)
+            ),
+        )
+        cursor = StepCursor(step=0, fwd=model, active_o_pass={}, base_o_pass={})
+        vctx = VoyageContext(spec=vspec, resources=vres, cursor=cursor)
+        unpacked = train_torch.UnpackedBatch(
+            batch=SimpleNamespace(book_index=np.array([0, 1])),
+            x=torch.randn(2, 4),
+            y=torch.randn(2, 4),
+        )
+        sched = train_torch.advance_schedules(vctx, 0)
+        aux = train_torch.prepare_auxiliary_batches(vctx, unpacked, 0)
+        train_torch.forward_backward_microbatches(vctx, unpacked, sched, aux, 0, loss_fn=lambda *_a, **_kw: None)
+
+    assert seen_allow == {1: True, 2: False}

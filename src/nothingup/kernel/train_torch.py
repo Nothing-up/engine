@@ -354,10 +354,20 @@ def forward_backward_microbatches(
     if cur_o_step.get("micro_batch") and int(cur_o_step["micro_batch"]) > step_tokens_here:
         cur_o_step = {**cur_o_step, "micro_batch": step_tokens_here}
     cur_mb_initial = int(cur_o_step.get("micro_batch") or step_tokens_here)
+    # Disable single-rank OOM backoff in multi-GPU DDP/ZeRO-1: an asymmetric CUDA OOM on
+    # Rank 0 (e.g. extra Rank-0 compile/EMA allocator overhead) causes Rank 0 to halve
+    # micro_batch and retry while Rank 1 continues into all_reduce / grad_overlap buckets,
+    # producing a silent infinite NCCL deadlock. Failing fast lets torchrun tear down cleanly
+    # so the coordinator/operator can restart cleanly with a lower NOTHINGUP_MICRO_BATCH
+    # across all ranks.
+    is_distributed = dist_ctx is not None and dist_ctx.world_size > 1
     allow_oom_backoff = bool(
-        step == sp.start_step
-        or step in sp.boundary_steps
-        or (sp.stretch_cfg is not None and step == sp.stretch_cfg["at_step"])
+        not is_distributed
+        and (
+            step == sp.start_step
+            or step in sp.boundary_steps
+            or (sp.stretch_cfg is not None and step == sp.stretch_cfg["at_step"])
+        )
     )
     cpu_rng_before = torch.get_rng_state() if allow_oom_backoff else None
     cuda_rng_before = torch.cuda.get_rng_state(dev) if (allow_oom_backoff and dev.type == "cuda") else None
