@@ -20,6 +20,7 @@ from nothingup.kernel.models.gpt_torch_ext_primitives import (
     FFN,
     KeepsState,
     RMSNorm,
+    apply_deadzone,
     fused_linear_split,
     softplus_gate,
 )
@@ -138,6 +139,8 @@ class MoE(KeepsState):
                 self.latent_norm = RMSNorm(self.latent)
         self.experts = nn.ModuleList([FFN(ew, self.expert, eh) for _ in range(self.E)])
         self.shared = nn.ModuleList([FFN(width, self.expert, eh) for _ in range(self.n_shared)])  # full width
+        self.deadzone_tau: float = 0.0
+        self.deadzone_mode: str = "soft"
         self.register_buffer("use", torch.zeros(self.E), persistent=False)
         if self.balance == "bias":
             self.register_buffer("route_bias", torch.zeros(self.E))  # saved: the routing at inference reads it
@@ -336,6 +339,8 @@ class MoE(KeepsState):
                         h = F.relu(gmm(xs, w_up.transpose(-2, -1), offs=offs)).square()
                     else:
                         h = F.gelu(gmm(xs, w_up.transpose(-2, -1), offs=offs), approximate="tanh")
+                if self.deadzone_tau > 0.0:
+                    h = apply_deadzone(h, self.deadzone_tau, self.deadzone_mode)
                 routed = gmm(h.contiguous(), w_down.transpose(-2, -1), offs=offs)
                 inv = torch.empty_like(order)
                 inv[order] = torch.arange(order.numel(), device=order.device, dtype=order.dtype)
@@ -354,6 +359,18 @@ class MoE(KeepsState):
         for s in self.shared:
             y = y + s(xf)
         return y.reshape(B, T, C), aux
+
+    def set_deadzone(self, tau: float, mode: str = "soft") -> None:
+        if float(tau) < 0.0:
+            raise ValueError(f"deadzone tau must be >= 0.0, got {tau!r}")
+        if mode not in ("soft", "hard_ste"):
+            raise ValueError(f"deadzone mode must be 'soft' or 'hard_ste', got {mode!r}")
+        self.deadzone_tau = float(tau)
+        self.deadzone_mode = mode
+        for ex in (*self.experts, *self.shared):
+            ffn = cast(FFN, ex)
+            ffn.deadzone_tau = self.deadzone_tau
+            ffn.deadzone_mode = mode
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.route(x)[0]
@@ -410,7 +427,7 @@ class AttnX(nn.Module):
     Householder positions, FoX forgetting gate, sliding window, value residual, softplus output gate,
     intra-document masking, µP scaling, and native KV caching."""
 
-    def __init__(self, cfg, e: dict):
+    def __init__(self, cfg, e: dict, layer_idx: int = 0):
         super().__init__()
         self.heads = cfg.heads
         self.kv_heads = getattr(cfg, "kv_heads", 0) or cfg.heads
@@ -420,6 +437,12 @@ class AttnX(nn.Module):
         if positions == "alibi":
             raise NotImplementedError("positions alibi is not built for CUDA")
         self.use_path = positions == "path"
+        self.diff_attn = bool(e.get("diff_attn", False))
+        if self.diff_attn:
+            if hd % 2 != 0:
+                raise ValueError(f"diff_attn requires an even head_dim, got {hd}")
+            if self.use_path:
+                raise ValueError("diff_attn cannot be combined with positions: path")
         self.use_forget_gate = bool(e.get("attn_forget_gate", False))
         fb = e.get("attn_forget_bias", getattr(cfg, "attn_forget_bias", False))
         self.use_forget_bias = bool(self.use_forget_gate and fb)
@@ -449,14 +472,27 @@ class AttnX(nn.Module):
             if self.use_forget_bias:
                 self.init_forget_bias()
         self.proj = nn.Linear(cfg.heads * hd, cfg.width, bias=False)
-        self.rope = RoPE(hd, base=float(e.get("rope_base", 10000.0))) if positions == "rope" else None
+        qk_dim = hd // 2 if self.diff_attn else hd
+        self.rope = RoPE(qk_dim, base=float(e.get("rope_base", 10000.0))) if positions == "rope" else None
         if getattr(cfg, "qk_norm", False):
-            self.q_norm = RMSNorm(hd)
-            self.k_norm = RMSNorm(hd)
+            self.q_norm = RMSNorm(qk_dim)
+            self.k_norm = RMSNorm(qk_dim)
         self.value_residual = bool(getattr(cfg, "value_residual", False))
         if self.value_residual:
             self.vmix = nn.Parameter(torch.tensor([0.5], dtype=torch.float32))
-        self._gate_window_sink(cfg, e, score_dim=hd)
+        if self.diff_attn:
+            d_half = hd // 2
+            self.lambda_init = (
+                float(e["diff_attn_lambda_init"])
+                if e.get("diff_attn_lambda_init") is not None
+                else (0.8 - 0.6 * math.exp(-0.3 * int(layer_idx)))
+            )
+            self.lambda_q1 = nn.Parameter(torch.empty(d_half).normal_(mean=0.0, std=0.1))
+            self.lambda_k1 = nn.Parameter(torch.empty(d_half).normal_(mean=0.0, std=0.1))
+            self.lambda_q2 = nn.Parameter(torch.empty(d_half).normal_(mean=0.0, std=0.1))
+            self.lambda_k2 = nn.Parameter(torch.empty(d_half).normal_(mean=0.0, std=0.1))
+            self.subln = RMSNorm(hd)
+        self._gate_window_sink(cfg, e, score_dim=qk_dim)
         if self.has_sink() and (self.use_path or self.use_forget_gate):
             raise ValueError("attn_sink cannot be combined with positions: path or attn_forget_gate")
         if (self.use_path or self.use_forget_gate) and torch.cuda.is_available():
@@ -582,6 +618,12 @@ class AttnX(nn.Module):
             enable_gqa=self.kv_heads != self.heads,
         )
 
+    def diff_lambda(self) -> torch.Tensor:
+        """Compute Differential Attention cancellation scalar lambda in fp32."""
+        lam1 = torch.exp((self.lambda_q1.float() * self.lambda_k1.float()).sum())
+        lam2 = torch.exp((self.lambda_q2.float() * self.lambda_k2.float()).sum())
+        return lam1 - lam2 + self.lambda_init
+
     def qk(self, x: torch.Tensor, repeat: bool = True, offset: int = 0, position_ids: torch.Tensor | None = None):
         B, T, _ = x.shape
         H, KV, hd = self.heads, self.kv_heads, self.head_dim
@@ -592,11 +634,25 @@ class AttnX(nn.Module):
         q = q.reshape(B, T, H, hd).transpose(1, 2)
         k = k.reshape(B, T, KV, hd).transpose(1, 2)
         v = v.reshape(B, T, KV, hd).transpose(1, 2)
-        if hasattr(self, "q_norm"):
-            q, k = self.q_norm(q), self.k_norm(k)
-        if self.rope is not None:
-            q = self.rope(q, offset=offset, position_ids=position_ids)
-            k = self.rope(k, offset=offset, position_ids=position_ids)
+        if self.diff_attn:
+            q1, q2 = q.chunk(2, dim=-1)
+            k1, k2 = k.chunk(2, dim=-1)
+            if hasattr(self, "q_norm"):
+                q1, q2 = self.q_norm(q1), self.q_norm(q2)
+                k1, k2 = self.k_norm(k1), self.k_norm(k2)
+            if self.rope is not None:
+                q1 = self.rope(q1, offset=offset, position_ids=position_ids)
+                q2 = self.rope(q2, offset=offset, position_ids=position_ids)
+                k1 = self.rope(k1, offset=offset, position_ids=position_ids)
+                k2 = self.rope(k2, offset=offset, position_ids=position_ids)
+            q = torch.cat([q1, q2], dim=-1)
+            k = torch.cat([k1, k2], dim=-1)
+        else:
+            if hasattr(self, "q_norm"):
+                q, k = self.q_norm(q), self.k_norm(k)
+            if self.rope is not None:
+                q = self.rope(q, offset=offset, position_ids=position_ids)
+                k = self.rope(k, offset=offset, position_ids=position_ids)
         if repeat and KV != H:
             g = H // KV
             k, v = k.repeat_interleave(g, dim=1), v.repeat_interleave(g, dim=1)
@@ -674,6 +730,87 @@ class AttnX(nn.Module):
         )
         return self._out(y, x), own, (k, v)
 
+    def _attend_heads(
+        self,
+        q,
+        k,
+        v,
+        *,
+        attn_mask=None,
+        block_mask=None,
+        flex_attn=None,
+        cached: bool = False,
+        doc_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        path_w: torch.Tensor | None = None,
+        path_beta: torch.Tensor | None = None,
+        forget_g: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Per-head attention output `(B, H, T, v_dim)` via PaTH/FoX, sinks, FlexAttention, or SDPA."""
+        _, _, T, _ = q.shape
+        use_gqa = self.kv_heads != self.heads
+        if self.use_path:
+            assert path_w is not None and path_beta is not None
+            return path_attn_fla_or_torch(
+                q,
+                k,
+                v,
+                path_w,
+                path_beta,
+                g=forget_g,
+                scale=self.attn_scale,
+                attn_mask=attn_mask,
+                doc_ids=doc_ids,
+                window=self.window,
+                cu_seqlens=cu_seqlens,
+                cached=cached,
+            )
+        if self.use_forget_gate:
+            assert forget_g is not None
+            return forgetting_attn_fla_or_torch(
+                q,
+                k,
+                v,
+                forget_g,
+                scale=self.attn_scale,
+                attn_mask=attn_mask,
+                doc_ids=doc_ids,
+                window=self.window,
+                cu_seqlens=cu_seqlens,
+                cached=cached,
+            )
+        if self.has_sink():
+            return self._sink_attention(q, k, v, attn_mask)
+        if block_mask is not None and flex_attn is not None and not cached:
+            if self.window and flex_attn is _flash_varlen_attn:
+                return flex_attn(
+                    q, k, v, block_mask=block_mask, scale=self.attn_scale, enable_gqa=use_gqa, window=self.window
+                )
+            if not self.window or not isinstance(block_mask, tuple):
+                return flex_attn(q, k, v, block_mask=block_mask, scale=self.attn_scale, enable_gqa=use_gqa)
+            mask = attn_mask
+            wmask = self._window_mask(T, k.shape[2], q.device)
+            if wmask is not None:
+                mask = wmask if mask is None else (mask & wmask)
+            is_causal = mask is None and (T > 1)
+            return F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, is_causal=is_causal, scale=self.attn_scale, enable_gqa=use_gqa
+            )
+        mask = attn_mask
+        if self.window:
+            wmask = self._window_mask(T, k.shape[2], q.device)
+            if wmask is not None:
+                mask = wmask if mask is None else (mask & wmask)
+        if mask is None and cached and T > 1 and k.shape[2] > T:
+            Tk = k.shape[2]
+            q_pos = torch.arange(Tk - T, Tk, device=q.device)[:, None]
+            k_pos = torch.arange(Tk, device=q.device)[None, :]
+            mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+        is_causal = mask is None and (T > 1)
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, is_causal=is_causal, scale=self.attn_scale, enable_gqa=use_gqa
+        )
+
     def _attend(
         self,
         q,
@@ -692,64 +829,53 @@ class AttnX(nn.Module):
     ) -> torch.Tensor:
         """The heads' outputs, (B, T, heads x value width), by PaTH/FoX, sinks, FlexAttention's block mask or SDPA."""
         B, _, T, _ = q.shape
-        use_gqa = self.kv_heads != self.heads
-        if self.use_path:
-            assert path_w is not None and path_beta is not None
-            y = path_attn_fla_or_torch(
-                q,
-                k,
+        if self.diff_attn:
+            q1, q2 = q.chunk(2, dim=-1)
+            k1, k2 = k.chunk(2, dim=-1)
+            y1 = self._attend_heads(
+                q1,
+                k1,
                 v,
-                path_w,
-                path_beta,
-                g=forget_g,
-                scale=self.attn_scale,
                 attn_mask=attn_mask,
-                doc_ids=doc_ids,
-                window=self.window,
-                cu_seqlens=cu_seqlens,
+                block_mask=block_mask,
+                flex_attn=flex_attn,
                 cached=cached,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                path_w=path_w,
+                path_beta=path_beta,
+                forget_g=forget_g,
             )
-        elif self.use_forget_gate:
-            assert forget_g is not None
-            y = forgetting_attn_fla_or_torch(
-                q,
-                k,
+            y2 = self._attend_heads(
+                q2,
+                k2,
                 v,
-                forget_g,
-                scale=self.attn_scale,
                 attn_mask=attn_mask,
-                doc_ids=doc_ids,
-                window=self.window,
-                cu_seqlens=cu_seqlens,
+                block_mask=block_mask,
+                flex_attn=flex_attn,
                 cached=cached,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                path_w=path_w,
+                path_beta=path_beta,
+                forget_g=forget_g,
             )
-        elif self.has_sink():
-            y = self._sink_attention(q, k, v, attn_mask)
-        elif block_mask is not None and flex_attn is not None and not cached:
-            if self.window and flex_attn is _flash_varlen_attn:
-                y = flex_attn(
-                    q, k, v, block_mask=block_mask, scale=self.attn_scale, enable_gqa=use_gqa, window=self.window
-                )
-            elif not self.window or not isinstance(block_mask, tuple):
-                y = flex_attn(q, k, v, block_mask=block_mask, scale=self.attn_scale, enable_gqa=use_gqa)
-            else:
-                mask = attn_mask
-                wmask = self._window_mask(T, k.shape[2], q.device)
-                if wmask is not None:
-                    mask = wmask if mask is None else (mask & wmask)
-                is_causal = mask is None and (T > 1)
-                y = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=mask, is_causal=is_causal, scale=self.attn_scale, enable_gqa=use_gqa
-                )
+            lam = self.diff_lambda()
+            y = (1.0 - self.lambda_init) * self.subln(y1 - lam.to(y1.dtype) * y2)
         else:
-            mask = attn_mask
-            if self.window:
-                wmask = self._window_mask(T, k.shape[2], q.device)
-                if wmask is not None:
-                    mask = wmask if mask is None else (mask & wmask)
-            is_causal = mask is None and (T > 1)
-            y = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, is_causal=is_causal, scale=self.attn_scale, enable_gqa=use_gqa
+            y = self._attend_heads(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                block_mask=block_mask,
+                flex_attn=flex_attn,
+                cached=cached,
+                doc_ids=doc_ids,
+                cu_seqlens=cu_seqlens,
+                path_w=path_w,
+                path_beta=path_beta,
+                forget_g=forget_g,
             )
         return y.transpose(1, 2).reshape(B, T, self.heads * v.shape[-1])
 

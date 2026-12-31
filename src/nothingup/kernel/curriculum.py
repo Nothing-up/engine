@@ -45,6 +45,8 @@ class ResolvedPhase:
     sparse: str | None = None  # (3 December) sparse attention's phase: off, warm or on; None leaves it as it was
     freeze_backbone: bool | None = None
     train_projectors: bool | None = None
+    ffn_deadzone_tau: float | None = None
+    ffn_deadzone_mode: str | None = None
     cooldown_frac: float = 0.0
     min_lr_ratio: float = 0.0
     save_plateau: bool = False
@@ -173,6 +175,12 @@ class CurriculumController:
                         sparse=str(p["sparse"]) if p.get("sparse") is not None else None,
                         freeze_backbone=bool(p["freeze_backbone"]) if p.get("freeze_backbone") is not None else None,
                         train_projectors=bool(p["train_projectors"]) if p.get("train_projectors") is not None else None,
+                        ffn_deadzone_tau=(
+                            float(p["ffn_deadzone_tau"]) if p.get("ffn_deadzone_tau") is not None else None
+                        ),
+                        ffn_deadzone_mode=(
+                            str(p["ffn_deadzone_mode"]) if p.get("ffn_deadzone_mode") is not None else None
+                        ),
                         cooldown_frac=float(
                             p["cooldown"]
                             if p.get("cooldown") is not None

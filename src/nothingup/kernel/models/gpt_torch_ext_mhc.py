@@ -332,11 +332,49 @@ class MHCSublayer(nn.Module):
         return (mixed + update).to(X.dtype)
 
 
+def per_stream_res_mix(
+    queries: torch.Tensor,
+    norm: nn.Module,
+    shelves: list[torch.Tensor],
+    *,
+    express_lane: int | None = None,
+) -> torch.Tensor:
+    """Stream-preserving Block AttnRes read over N-stream shelves.
+
+    Each tensor in `shelves` has shape `(B, T, N, C)` and `queries` has shape `(N, C)`.
+    Each stream `n` scores and softmax-weights depth shelves independently (keeping all
+    parallel mHC streams unblurred). When `express_lane` is set, that lane bypasses
+    cross-shelf smoothing and passes the live state `shelves[-1]` directly.
+    """
+    if len(shelves) == 0:
+        raise ValueError("shelves must contain at least one residual tensor")
+    N = queries.shape[0]
+    if express_lane is not None and not (0 <= express_lane < N):
+        raise ValueError(f"express_lane ({express_lane}) must be in [0, {N - 1}]")
+    V = torch.stack(shelves, dim=0)  # (S, B, T, N, C)
+    K = norm(V).float()
+    logits = (K * queries.float().view(1, 1, 1, N, -1)).sum(dim=-1)  # (S, B, T, N)
+    w = torch.softmax(logits, dim=0)
+    out = (w.unsqueeze(-1) * V.float()).sum(dim=0).to(V.dtype)  # (B, T, N, C)
+    if express_lane is not None:
+        if N == 1:
+            return shelves[-1]
+        parts = [
+            shelves[-1][:, :, express_lane : express_lane + 1, :]
+            if i == express_lane
+            else out[:, :, i : i + 1, :]
+            for i in range(N)
+        ]
+        out = torch.cat(parts, dim=-2)
+    return out
+
+
 __all__ = [
     "MHCSublayer",
     "fla_fused_attnres",
     "fla_fused_hc",
     "fused_or_torch_res_mix",
+    "per_stream_res_mix",
     "prewarm_mhc_attnres_probes",
     "sinkhorn_knopp",
 ]

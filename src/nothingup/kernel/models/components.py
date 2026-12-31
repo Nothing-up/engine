@@ -58,7 +58,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-LAYER_TYPES = ("attn", "ssm", "deltanet", "kda", "gdn2", "log_linear", "parallel", "branch", "mla", "ffn_only")
+LAYER_TYPES = ("attn", "ssm", "deltanet", "kda", "gdn2", "log_linear", "deltaproduct", "titans", "parallel", "branch", "mla", "ffn_only")
 # the token mixers by their names in a spec (the catalogue's) and by the model's own
 MIXER_NAMES = {
     "attention": "attn",
@@ -70,6 +70,8 @@ MIXER_NAMES = {
     "gdn2": "gdn2",
     "log_linear": "log_linear",
     "log_linear_gdn": "log_linear",
+    "deltaproduct": "deltaproduct",
+    "titans": "titans",
     "parallel": "parallel",
     "branch": "branch",
     "mla": "mla",
@@ -77,7 +79,8 @@ MIXER_NAMES = {
     "ffn_only": "ffn_only",
 }
 LAYER_KEYS = ("mixer", "feed_forward", "window", "positions", "head_dim", "moe", "mamba", "deltanet", "gdn2",
-              "log_linear", "branches", "attn_sink", "attn_forget_gate", "attn_forget_bias")
+              "log_linear", "deltaproduct", "titans", "branches", "attn_sink", "attn_forget_gate", "attn_forget_bias",
+              "diff_attn", "diff_attn_lambda_init")
 NEW_FEED_FORWARD = ("geglu", "moe", "none")
 FFN_KINDS = ("gelu", "swiglu", "relu2", "geglu", "moe", "none")
 NEW_POSITIONS = ("alibi", "nope", "path")
@@ -89,6 +92,7 @@ OFF = {
     "attn_gate": "none",
     "attn_forget_gate": False,
     "attn_forget_bias": False,
+    "diff_attn": False,
     "attn_sink": False,
     "doc_mask": False,
     "mup": False,
@@ -105,11 +109,11 @@ SWITCHES: dict[str, tuple[str, object]] = {
     "embeddings": ("enum", ("tied", "untied")),
     "embed_dim": ("int", (4, 4096)),
     "unet_skips": ("bool", (False, True)),
-    "attn_res": ("dict", {"block": "int"}),
+    "attn_res": ("dict", {"block": "int", "per_stream": "bool?", "express_lane": "int?"}),
     "mhc": ("dict", {"streams": "int?", "sinkhorn_iters": "int?", "dynamic": "bool?"}),
     "share": ("dict", {"every": "int"}),
     "window": ("int", (1, 65536)),
-    "mixer": ("enum", ("attention", "mamba2", "deltanet", "kda", "gdn2", "log_linear", "log_linear_gdn", "parallel", "branch", "mla")),
+    "mixer": ("enum", ("attention", "mamba2", "deltanet", "kda", "gdn2", "log_linear", "log_linear_gdn", "deltaproduct", "titans", "parallel", "branch", "mla")),
     "layout": ("layout", None),
     "pattern": ("pattern", None),
     "ffn_layout": ("list", FFN_KINDS),
@@ -121,9 +125,31 @@ SWITCHES: dict[str, tuple[str, object]] = {
     "deltanet": ("dict", {"heads": "int?", "head_dim": "int?", "d_conv": "int?", "chunk": "int?", "allow_neg_eigval": "bool?"}),
     "gdn2": ("dict", {"heads": "int?", "head_dim": "int?", "d_conv": "int?", "chunk": "int?", "allow_neg_eigval": "bool?"}),
     "log_linear": ("dict", {"heads": "int?", "kv_heads": "int?", "head_dim": "int?", "d_conv": "int?", "max_levels": "int?"}),
+    "deltaproduct": (
+        "dict",
+        {
+            "heads": "int?",
+            "head_dim": "int?",
+            "n_householder": "int?",
+            "d_conv": "int?",
+            "allow_neg_eigval": "bool?",
+        },
+    ),
+    "titans": (
+        "dict",
+        {
+            "heads": "int?",
+            "head_dim": "int?",
+            "mem_hidden": "int?",
+            "d_conv": "int?",
+            "chunk_size": "int?",
+        },
+    ),
     "attn_gate": ("enum", ("none", "softplus", "sigmoid")),
     "attn_forget_gate": ("bool", (False, True)),
     "attn_forget_bias": ("forget_bias", {"min_half_life": "float?", "max_half_life": "float?"}),
+    "diff_attn": ("bool", (False, True)),
+    "diff_attn_lambda_init": ("float", (0.0, 1.0)),
     "mla": ("dict", {"kv_rank": "int?", "q_rank": "int?", "rope_dim": "int?"}),
     "sparse_attn": ("dict", {"top_k": "int", "kind": "token|block?", "index_heads": "int?", "index_dim": "int?",
                              "block": "int?", "kl_weight": "float?"}),
@@ -132,6 +158,30 @@ SWITCHES: dict[str, tuple[str, object]] = {
     "mup": ("bool", (False, True)),
     "mup_base_width": ("int", (16, 2048)),
     "mtp": ("int", (0, 4)),
+    "engram": (
+        "dict",
+        {
+            "layers": "int_list",
+            "table_size": "int",
+            "ngram_orders": "int_list?",
+            "num_heads": "int?",
+            "embed_dim": "int?",
+            "conv_kernel": "int?",
+        },
+    ),
+    "mor": (
+        "dict",
+        {
+            "prelude": "int",
+            "core": "int",
+            "coda": "int",
+            "max_loops": "int",
+            "router": "token|fixed?",
+            "capacity": "float?",
+            "ponder_weight": "float?",
+            "input_inject": "bool?",
+        },
+    ),
     "vision": (
         "dict",
         {
@@ -160,7 +210,47 @@ SWITCHES: dict[str, tuple[str, object]] = {
 
 # Settings in a block that may be named as zero, where zero means something (3 December): quantile_bins 0 is the exact
 # quantile, aux_weight 0 is no balancing loss, q_rank 0 is no squeeze on the queries. Every other number in a block must be positive.
-ZERO_OK: frozenset[tuple[str, str]] = frozenset({("moe", "quantile_bins"), ("moe", "aux_weight"), ("mla", "q_rank")})
+ZERO_OK: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("moe", "quantile_bins"),
+        ("moe", "aux_weight"),
+        ("mla", "q_rank"),
+        ("engram", "conv_kernel"),
+        ("attn_res", "express_lane"),
+        ("mor", "prelude"),
+        ("mor", "coda"),
+        ("mor", "ponder_weight"),
+    }
+)
+
+
+def _check_mor(v: dict) -> None:
+    core = int(v["core"])
+    max_loops = int(v["max_loops"])
+    if core < 1:
+        raise ValueError(f"model.mor.core ({core}) must be >= 1")
+    if not (1 <= max_loops <= 8):
+        raise ValueError(f"model.mor.max_loops ({max_loops}) must be in [1, 8]")
+    if "capacity" in v and not (0.0 < float(v["capacity"]) <= 1.0):
+        raise ValueError(f"model.mor.capacity ({v['capacity']}) must be in (0.0, 1.0]")
+    if "ponder_weight" in v and float(v["ponder_weight"]) < 0.0:
+        raise ValueError(f"model.mor.ponder_weight ({v['ponder_weight']}) must be >= 0.0")
+
+
+def _check_engram(v: dict) -> None:
+    layers = [int(li) for li in v["layers"]]
+    if any(li < 0 for li in layers):
+        raise ValueError(f"model.engram.layers entries must be >= 0, got {layers!r}")
+    if len(set(layers)) != len(layers):
+        raise ValueError(f"model.engram.layers must not contain duplicates, got {layers!r}")
+    if "ngram_orders" in v:
+        orders = [int(o) for o in v["ngram_orders"]]
+        if any(o < 2 or o > 4 for o in orders):
+            raise ValueError(f"model.engram.ngram_orders entries must be in [2, 4], got {orders!r}")
+        if len(set(orders)) != len(orders):
+            raise ValueError(f"model.engram.ngram_orders must not contain duplicates, got {orders!r}")
+    if "conv_kernel" in v and int(v["conv_kernel"]) == 1:
+        raise ValueError("model.engram.conv_kernel must be 0 (off) or >= 2, not 1")
 
 
 def _check_moe(v: dict) -> None:
@@ -206,6 +296,10 @@ def _entry(v, where: str) -> dict:
         out["gdn2"] = _check("gdn2", out["gdn2"])
     if "log_linear" in out:
         out["log_linear"] = _check("log_linear", out["log_linear"])
+    if "deltaproduct" in out:
+        out["deltaproduct"] = _check("deltaproduct", out["deltaproduct"])
+    if "titans" in out:
+        out["titans"] = _check("titans", out["titans"])
     if "mamba" in out:
         out["mamba"] = _check("mamba", out["mamba"])
     if "moe" in out:
@@ -218,6 +312,10 @@ def _entry(v, where: str) -> dict:
         out["attn_forget_gate"] = _check("attn_forget_gate", out["attn_forget_gate"])
     if "attn_forget_bias" in out:
         out["attn_forget_bias"] = _check("attn_forget_bias", out["attn_forget_bias"])
+    if "diff_attn" in out:
+        out["diff_attn"] = _check("diff_attn", out["diff_attn"])
+    if "diff_attn_lambda_init" in out:
+        out["diff_attn_lambda_init"] = _check("diff_attn_lambda_init", out["diff_attn_lambda_init"])
     return out
 
 
@@ -405,6 +503,13 @@ def _check(key: str, v):
             if t.startswith("bool"):
                 if not isinstance(x, bool):
                     raise ValueError(f"model.{key}.{k} must be a boolean, not {x!r}")
+            elif t.startswith("int_list"):
+                if (
+                    not isinstance(x, list)
+                    or not x
+                    or any(not isinstance(item, int) or isinstance(item, bool) for item in x)
+                ):
+                    raise ValueError(f"model.{key}.{k} must be a non-empty list of integers, not {x!r}")
             elif t.startswith("str"):
                 if not isinstance(x, str) or not x.strip():
                     raise ValueError(f"model.{key}.{k} must be a non-empty string, not {x!r}")
@@ -419,6 +524,10 @@ def _check(key: str, v):
                 raise ValueError(f"model.{key}.{k} must be a whole number, not {x!r}")
         if key == "moe":
             _check_moe(v)
+        elif key == "engram":
+            _check_engram(v)
+        elif key == "mor":
+            _check_mor(v)
         return dict(v)
     raise AssertionError(kind)
 
@@ -457,6 +566,18 @@ def ext_switches(model_spec: dict) -> dict:
         clash = [k for k in ("unet_skips", "share") if out.get(k)] + (["norm_place"] if out.get("norm_place") else [])
         if clash:
             raise ValueError(f"model.attn_res cannot be combined with {', '.join(clash)} (not in its first version)")
+        ar_cfg = out["attn_res"]
+        if ar_cfg.get("per_stream") and "mhc" not in out:
+            raise ValueError("model.attn_res.per_stream requires model.mhc")
+        if "express_lane" in ar_cfg:
+            if not ar_cfg.get("per_stream"):
+                raise ValueError("model.attn_res.express_lane requires model.attn_res.per_stream: true")
+            n_streams = int((out.get("mhc") or {}).get("streams") or 4)
+            lane = int(ar_cfg["express_lane"])
+            if not (0 <= lane < n_streams):
+                raise ValueError(
+                    f"model.attn_res.express_lane ({lane}) must be in [0, {n_streams - 1}] for mhc.streams={n_streams}"
+                )
     if "mhc" in out:  # DeepSeek manifold-constrained hyper-connections
         mhc_cfg = out["mhc"]
         if "streams" in mhc_cfg and not (1 <= int(mhc_cfg["streams"]) <= 8):
@@ -503,6 +624,26 @@ def ext_switches(model_spec: dict) -> dict:
         raise ValueError("model.layout and model.pattern cannot both be given: a pattern repeats, a layout names the layers")
     if isinstance(out.get("layout"), list) and isinstance(out.get("ffn_layout"), list) and len(out["layout"]) != len(out["ffn_layout"]):
         raise ValueError(f"model.layout names {len(out['layout'])} layers and model.ffn_layout {len(out['ffn_layout'])}: one entry a layer in each")
+    if out.get("mor"):
+        clash = [k for k in ("unet_skips", "share") if out.get(k)]
+        if model_spec.get("loop") and int(model_spec["loop"]) > 1:
+            clash.append("loop")
+        if clash:
+            raise ValueError(f"model.mor cannot be combined with {', '.join(clash)}")
+        if model_spec.get("layers"):
+            mc = out["mor"]
+            total_l = int(mc["prelude"]) + int(mc["core"]) + int(mc["coda"])
+            n_layers = int(model_spec["layers"])
+            if total_l != n_layers:
+                raise ValueError(
+                    f"model.mor prelude ({mc['prelude']}) + core ({mc['core']}) + coda ({mc['coda']}) "
+                    f"!= layers ({n_layers})"
+                )
+    if out.get("engram") and model_spec.get("layers"):
+        n_layers = int(model_spec["layers"])
+        bad = [li for li in out["engram"]["layers"] if not (0 <= int(li) < n_layers)]
+        if bad:
+            raise ValueError(f"model.engram.layers {bad} outside the {n_layers} layers (0 to {n_layers - 1})")
     if out.get("embed_dim") and model_spec.get("width") and out["embed_dim"] >= int(model_spec["width"]):
         raise ValueError("model.embed_dim is the factorised table's width: it must be smaller than the width")
     return out

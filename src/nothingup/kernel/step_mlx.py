@@ -307,6 +307,14 @@ _MUON_EXCLUDED_LEAVES: frozenset[str] = frozenset(
         "beta_proj",
         "forget_proj",
         "level_proj",
+        "res1",
+        "res2",
+        "res_f",
+        "alpha_proj",
+        "eta_proj",
+        "theta_proj",
+        "W1_init",
+        "W2_init",
     }
 )
 
@@ -320,6 +328,16 @@ def is_muon_matrix_key(path: str, ndim: int) -> bool:
     if not path.startswith("layers.") or ndim != 2:
         return False
     parts = path.split(".")
+    if (
+        "engrams" in parts
+        or "engram" in parts
+        or "tables" in parts
+        or "stream_w" in parts
+        or "mor_router" in parts
+        or "gates" in parts
+        or "inject_proj" in parts
+    ):
+        return False
     leaf = parts[-2] if parts[-1] == "weight" and len(parts) >= 2 else parts[-1]
     if leaf in _MUON_EXCLUDED_LEAVES:
         return False

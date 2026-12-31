@@ -318,6 +318,24 @@ def ffn_hidden(width: int, kind: str, ratio: float | None) -> int:
     return int(round(8 * width / 3)) if kind in ("swiglu", "geglu") else 4 * width
 
 
+def apply_deadzone(a: torch.Tensor, tau: float, mode: str = "soft") -> torch.Tensor:
+    """Cammarata cooldown deadzone trimming weak intermediate FFN activations.
+
+    - `tau <= 0.0`: exact identity (`a`).
+    - `mode="soft"`: `sign(a) * relu(|a| - tau)`.
+    - `mode="hard_ste"`: hard zeroing for `|a| < tau` with straight-through gradient `1.0`.
+    """
+    t = float(tau)
+    if t <= 0.0:
+        return a
+    if mode == "soft":
+        return torch.sign(a) * F.relu(a.abs() - t)
+    if mode == "hard_ste":
+        mask = (a.abs() >= t).to(dtype=a.dtype)
+        return a + (a * mask - a).detach()
+    raise ValueError(f"deadzone mode must be 'soft' or 'hard_ste', got {mode!r}")
+
+
 class FFN(nn.Module):
     """gelu and relu2 (two matrices); swiglu and geglu (three, gated)."""
 
@@ -328,17 +346,23 @@ class FFN(nn.Module):
             self.gate = nn.Linear(width, hidden, bias=False)
         self.up = nn.Linear(width, hidden, bias=False)
         self.down = nn.Linear(hidden, width, bias=False)
+        self.deadzone_tau: float = 0.0
+        self.deadzone_mode: str = "soft"
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.kind == "swiglu":
             g, u = fused_linear_split(self, "_fused_gu", x, (self.gate, self.up))
-            return self.down(F.silu(g) * u)
-        if self.kind == "geglu":
+            h = F.silu(g) * u
+        elif self.kind == "geglu":
             g, u = fused_linear_split(self, "_fused_gu", x, (self.gate, self.up))
-            return self.down(F.gelu(g, approximate="tanh") * u)
-        if self.kind == "relu2":
-            return self.down(F.relu(self.up(x)).square())
-        return self.down(F.gelu(self.up(x), approximate="tanh"))
+            h = F.gelu(g, approximate="tanh") * u
+        elif self.kind == "relu2":
+            h = F.relu(self.up(x)).square()
+        else:
+            h = F.gelu(self.up(x), approximate="tanh")
+        if self.deadzone_tau > 0.0:
+            h = apply_deadzone(h, self.deadzone_tau, self.deadzone_mode)
+        return self.down(h)
 
 
 class KeepsState(nn.Module):

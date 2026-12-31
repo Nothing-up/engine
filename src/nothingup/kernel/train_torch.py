@@ -2605,6 +2605,10 @@ def _train_body(
                         cursor.sparse_hold = None
                     log(f"phase[{activated.index}] sparse attention {activated.sparse}"
                         + (": only the scorer learns" if activated.sparse == "warm" else ""))
+                if activated.ffn_deadzone_tau is not None and hasattr(raw_model, "set_ffn_deadzone"):
+                    dz_mode = activated.ffn_deadzone_mode or "soft"
+                    n_dz = raw_model.set_ffn_deadzone(activated.ffn_deadzone_tau, dz_mode)
+                    log(f"phase[{activated.index}] ffn_deadzone: tau={activated.ffn_deadzone_tau:g} mode={dz_mode} ({n_dz} modules)")
                 if (
                     activated.freeze_backbone is not None or activated.train_projectors is not None
                 ) and hasattr(raw_model, "set_multimodal_freeze"):

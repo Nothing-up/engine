@@ -183,6 +183,15 @@ class LayerCache:
     attn_g: torch.Tensor | None = None
     # Log-Linear GDN Fenwick tree state
     log_linear_state: dict[str, Any] | None = None
+    # DeltaProduct (rank-n_h Householder) & Titans neural fast-weight memory state (None when disabled)
+    dp_state: torch.Tensor | None = None
+    dp_conv_q: torch.Tensor | None = None
+    titans_w1: torch.Tensor | None = None
+    titans_w2: torch.Tensor | None = None
+    titans_s1: torch.Tensor | None = None
+    titans_s2: torch.Tensor | None = None
+    titans_conv_q: torch.Tensor | None = None
+    titans_conv_k: torch.Tensor | None = None
 
     def repeat_interleave(self, repeats: int) -> LayerCache:
         """Expand all cached batch-dim-0 tensors `repeats` times (for prefix-shared GRPO/RFT rollouts)."""
@@ -211,6 +220,14 @@ class LayerCache:
             path_beta=rep(self.path_beta),
             attn_g=rep(self.attn_g),
             log_linear_state=ll_state,
+            dp_state=rep(self.dp_state),
+            dp_conv_q=rep(self.dp_conv_q),
+            titans_w1=rep(self.titans_w1),
+            titans_w2=rep(self.titans_w2),
+            titans_s1=rep(self.titans_s1),
+            titans_s2=rep(self.titans_s2),
+            titans_conv_q=rep(self.titans_conv_q),
+            titans_conv_k=rep(self.titans_conv_k),
         )
 
     def index_select(self, indices: torch.Tensor) -> LayerCache:
@@ -239,6 +256,48 @@ class LayerCache:
             path_beta=sel(self.path_beta),
             attn_g=sel(self.attn_g),
             log_linear_state=ll_state,
+            dp_state=sel(self.dp_state),
+            dp_conv_q=sel(self.dp_conv_q),
+            titans_w1=sel(self.titans_w1),
+            titans_w2=sel(self.titans_w2),
+            titans_s1=sel(self.titans_s1),
+            titans_s2=sel(self.titans_s2),
+            titans_conv_q=sel(self.titans_conv_q),
+            titans_conv_k=sel(self.titans_conv_k),
+        )
+
+    def clone(self) -> LayerCache:
+        """Deep-clone all non-None cached tensors for exact rollback during speculative decoding."""
+        cl = lambda t: (t.clone() if t is not None else None)  # noqa: E731
+        bkv = (
+            [(bk.clone(), bv.clone()) for bk, bv in self.branch_kv]
+            if self.branch_kv is not None
+            else None
+        )
+        ll_state = _map_log_linear_state(self.log_linear_state, lambda t: t.clone())
+        return LayerCache(
+            k=cl(self.k),
+            v=cl(self.v),
+            conv_state=cl(self.conv_state),
+            ssm_state=cl(self.ssm_state),
+            delta_conv_state=cl(self.delta_conv_state),
+            delta_state=cl(self.delta_state),
+            branch_kv=bkv,
+            latent=cl(self.latent),
+            k_rope=cl(self.k_rope),
+            index_k=cl(self.index_k),
+            path_w=cl(self.path_w),
+            path_beta=cl(self.path_beta),
+            attn_g=cl(self.attn_g),
+            log_linear_state=ll_state,
+            dp_state=cl(self.dp_state),
+            dp_conv_q=cl(self.dp_conv_q),
+            titans_w1=cl(self.titans_w1),
+            titans_w2=cl(self.titans_w2),
+            titans_s1=cl(self.titans_s1),
+            titans_s2=cl(self.titans_s2),
+            titans_conv_q=cl(self.titans_conv_q),
+            titans_conv_k=cl(self.titans_conv_k),
         )
 
 
@@ -248,16 +307,92 @@ class ModelCache:
 
     layers: list[LayerCache]
     seq_len: int = 0
+    # Shared rolling token / document-ID window for Engram O(1) N-gram memory (None when disabled)
+    engram_prev_tokens: torch.Tensor | None = None
+    engram_prev_doc_ids: torch.Tensor | None = None
+    engram_conv_states: dict[int, torch.Tensor] | None = None
+    # Per-(layer_idx, loop_idx) caches for Mixture-of-Recursions (MoR) looped core (None when disabled)
+    mor_layers: dict[tuple[int, int], LayerCache] | None = None
 
     @classmethod
     def empty(cls, n_layers: int) -> ModelCache:
         return cls(layers=[LayerCache() for _ in range(n_layers)], seq_len=0)
 
+    def clone(self) -> ModelCache:
+        """Deep-clone the full hybrid cache (KV, SSM, DeltaNet, DeltaProduct, Titans, Engram, MoR)."""
+        return ModelCache(
+            layers=[lc.clone() for lc in self.layers],
+            seq_len=self.seq_len,
+            engram_prev_tokens=(
+                self.engram_prev_tokens.clone() if self.engram_prev_tokens is not None else None
+            ),
+            engram_prev_doc_ids=(
+                self.engram_prev_doc_ids.clone() if self.engram_prev_doc_ids is not None else None
+            ),
+            engram_conv_states=(
+                {k: v.clone() for k, v in self.engram_conv_states.items()}
+                if self.engram_conv_states is not None
+                else None
+            ),
+            mor_layers=(
+                {k: v.clone() for k, v in self.mor_layers.items()}
+                if self.mor_layers is not None
+                else None
+            ),
+        )
+
     def repeat_interleave(self, repeats: int) -> ModelCache:
-        return ModelCache(layers=[lc.repeat_interleave(repeats) for lc in self.layers], seq_len=self.seq_len)
+        r = int(repeats)
+        return ModelCache(
+            layers=[lc.repeat_interleave(r) for lc in self.layers],
+            seq_len=self.seq_len,
+            engram_prev_tokens=(
+                self.engram_prev_tokens.repeat_interleave(r, dim=0)
+                if self.engram_prev_tokens is not None
+                else None
+            ),
+            engram_prev_doc_ids=(
+                self.engram_prev_doc_ids.repeat_interleave(r, dim=0)
+                if self.engram_prev_doc_ids is not None
+                else None
+            ),
+            engram_conv_states=(
+                {k: v.repeat_interleave(r, dim=0) for k, v in self.engram_conv_states.items()}
+                if self.engram_conv_states is not None
+                else None
+            ),
+            mor_layers=(
+                {k: v.repeat_interleave(r) for k, v in self.mor_layers.items()}
+                if self.mor_layers is not None
+                else None
+            ),
+        )
 
     def index_select(self, indices: torch.Tensor) -> ModelCache:
-        return ModelCache(layers=[lc.index_select(indices) for lc in self.layers], seq_len=self.seq_len)
+        return ModelCache(
+            layers=[lc.index_select(indices) for lc in self.layers],
+            seq_len=self.seq_len,
+            engram_prev_tokens=(
+                self.engram_prev_tokens.index_select(0, indices)
+                if self.engram_prev_tokens is not None
+                else None
+            ),
+            engram_prev_doc_ids=(
+                self.engram_prev_doc_ids.index_select(0, indices)
+                if self.engram_prev_doc_ids is not None
+                else None
+            ),
+            engram_conv_states=(
+                {k: v.index_select(0, indices) for k, v in self.engram_conv_states.items()}
+                if self.engram_conv_states is not None
+                else None
+            ),
+            mor_layers=(
+                {k: v.index_select(indices) for k, v in self.mor_layers.items()}
+                if self.mor_layers is not None
+                else None
+            ),
+        )
 
 
 class TiedEmbedding(nn.Embedding):
