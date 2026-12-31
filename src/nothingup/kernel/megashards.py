@@ -72,7 +72,7 @@ def _split_eos_spans(arr: np.ndarray, eos_id: int) -> list[np.ndarray]:
 def recommended_shard_tokens(preset: str | None = None) -> int:
     """Choose 2.0 GB shards (1B uint16 tokens) for >=300M packs to maximize `hf_xet` CDN throughput."""
     p = str(preset or "").lower().strip()
-    if any(p.startswith(k) for k in ("300m", "400m", "hargrave", "500m", "700m", "1b", "1.5b", "2b", "3b", "7b")):
+    if any(p.startswith(k) for k in ("300m", "400m", "ostrom", "hargrave", "500m", "700m", "1b", "1.5b", "2b", "3b", "7b")):
         return DEFAULT_SHARD_TOKENS_LARGE
     return DEFAULT_SHARD_TOKENS
 

@@ -216,7 +216,7 @@ PARAMS: list[dict] = [
     _p("model.mup_base_width", "shape", "muP base width", "int", "Reference proxy width for muP scaling (e.g. 64 or 256).", {"min": 16, "max": 2048}),
     _p("model.mtp", "depth", "multi-token prediction heads", "int", "Auxiliary MTP lookahead heads during training (0=off, 1-4; zero inference cost).", {"min": 0, "max": 4}),
     _p("optim.mtp_weight", "optimiser", "MTP loss weight", "float", "Weight on the Multi-Token Prediction auxiliary cross-entropy loss (default 0.3).", {"min": 0.0, "max": 2.0}),
-    # ---- Hargrave 400M pinnacle execution switches (CUDA training throughput)
+    # ---- Ostrom 400M pinnacle execution switches (CUDA training throughput)
     _p("execution.compile_mode", "optimiser", "torch.compile mode", "enum", "PyTorch Inductor compilation mode on CUDA.", ["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"]),
     _p("execution.compile_step", "optimiser", "compile full step", "bool", "Compile the fused forward+loss+backward step wrapper on CUDA.", [False, True]),
     _p("execution.cuda_graphs", "optimiser", "CUDA graphs", "enum", "Static-shape micro-step CUDA graph capture and replay policy.", ["off", "auto", "step"]),

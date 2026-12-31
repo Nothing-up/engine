@@ -28,13 +28,15 @@ from nothingup.kernel.models import gpt_torch_ext_ssm as gts  # noqa: E402
 from nothingup.kernel.models import packing, registry  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# 1. Registry: Hargrave 400M preset & 128-aligned Tensor Core geometry
+# 1. Registry: Ostrom 400M preset & 128-aligned Tensor Core geometry
 # ---------------------------------------------------------------------------
 
 
-def test_400m_and_hargrave_400m_preset_alignment():
+def test_400m_and_ostrom_400m_preset_alignment():
     assert registry.PRESETS["400m"] == {"layers": 25, "width": 1024, "heads": 8}
+    assert registry.PRESETS["ostrom-400m"] == {"layers": 25, "width": 1024, "heads": 8}
     assert registry.PRESETS["hargrave-400m"] == {"layers": 25, "width": 1024, "heads": 8}
+    assert registry.PRESETS["ostrom-333m"] == registry.PRESETS["hargrave-333m"] == {"layers": 20, "width": 1024, "heads": 8}
     ext = json.dumps(
         {
             "pattern": [
@@ -605,8 +607,9 @@ def test_selective_checkpoint_attn_res_parity():
 # ---------------------------------------------------------------------------
 
 
-def test_recommended_shard_tokens_400m_and_hargrave():
+def test_recommended_shard_tokens_400m_and_ostrom():
     assert megashards.recommended_shard_tokens("400m") == megashards.DEFAULT_SHARD_TOKENS_LARGE
+    assert megashards.recommended_shard_tokens("ostrom-400m") == megashards.DEFAULT_SHARD_TOKENS_LARGE
     assert megashards.recommended_shard_tokens("hargrave-400m") == megashards.DEFAULT_SHARD_TOKENS_LARGE
     assert megashards.recommended_shard_tokens("50m") == megashards.DEFAULT_SHARD_TOKENS
 

@@ -11,8 +11,8 @@ precision, recall, format compliance, and per-operation `bfs` / `parents` F1).
 
 Deterministic context tiers match Nothing Up's ship classes without silent left-truncation:
   - `graphwalks-8k`  (`<= 9,500` chars; ~5.7K max tokens, 250 items; fits 8K ctx including Ned Kelly 100M)
-  - `graphwalks-16k` (`<= 18,000` chars; ~11.4K max tokens, 350 items; fits 16K ctx including Hargrave 400M)
-  - `graphwalks-32k` (`<= 36,000` chars; ~22.7K max tokens, 450 items; fits 32K ctx including Hargrave 400M)
+  - `graphwalks-16k` (`<= 18,000` chars; ~11.4K max tokens, 350 items; fits 16K ctx including Ostrom 400M)
+  - `graphwalks-32k` (`<= 36,000` chars; ~22.7K max tokens, 450 items; fits 32K ctx including Ostrom 400M)
   - `graphwalks`     (full `<= 128K` split from `graphwalks_128k_and_shorter.parquet`, 750 items)
 """
 

@@ -686,8 +686,8 @@ def test_ml_m_ned_kelly_mamba2_respects_padding_mask() -> None:
     assert torch.allclose(out_a, out_b, atol=1e-5)
 
 
-def test_ml_h1_hargrave_333m_round1_specs_fixed() -> None:
-    specs_dir = Path(__file__).resolve().parents[1] / "ships" / "specs" / "hargrave-333m" / "round1-3b"
+def test_ml_h1_ostrom_333m_round1_specs_fixed() -> None:
+    specs_dir = Path(__file__).resolve().parents[1] / "ships" / "specs" / "ostrom-333m" / "round1-3b"
     arm3 = json.loads((specs_dir / "arm3-latentmoe-gdn.json").read_text())
     assert arm3["model"]["moe"]["dispatch"] == "grouped"
     arm5 = json.loads((specs_dir / "arm5-loglinear-lookouts.json").read_text())

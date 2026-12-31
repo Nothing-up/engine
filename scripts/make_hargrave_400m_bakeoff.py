@@ -624,7 +624,7 @@ def print_cost_budget(gpu_rate_low: float = 0.45, gpu_rate_high: float = 0.64) -
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Generate & audit Hargrave 400M Phase 0 + Option B bake-off specs.")
-    ap.add_argument("--out-dir", type=Path, default=_REPO_ROOT / "ships/specs/hargrave-400m")
+    ap.add_argument("--out-dir", type=Path, default=_REPO_ROOT / "ships/specs/ostrom-400m")
     ap.add_argument("--data-mix", type=str, default="", help="Optional JSON dict overriding locked data.mix for 400M arms")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--write", action="store_true", help="Write spec JSON files to --out-dir")

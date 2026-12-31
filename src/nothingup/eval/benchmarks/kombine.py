@@ -1,7 +1,7 @@
 """Combinatorial Novelty & Creativity Benchmark Suite (`kombine`).
 
 Unifies four peer-reviewed creativity & combinatorial-novelty protocols into a single deterministic,
-CI-safe (zero top-level `torch` imports) diagnostic battery for comparing architectures (Hargrave 400M's
+CI-safe (zero top-level `torch` imports) diagnostic battery for comparing architectures (Ostrom 400M's
 7 iso-parameter hulls) and post-training stages (`Base -> SFT -> SimPO -> RLVR`):
 
 1. **KOMBINE 3-Tier Combinatorial Creativity** (Schapiro, Jagadish, Beaty, Griffiths, Evans et al.,

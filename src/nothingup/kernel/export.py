@@ -1298,9 +1298,9 @@ def export_webgpu_q4(
     return out_dir
 
 
-# ------------------------------------------------------------------ Hargrave Option A WebGPU Q4_0 Export
+# ------------------------------------------------------------------ Ostrom Option A WebGPU Q4_0 Export
 
-DEFAULT_HARGRAVE_F16_PATTERNS: tuple[str, ...] = (
+DEFAULT_OSTROM_F16_PATTERNS: tuple[str, ...] = (
     ".mhc",
     ".res1",
     ".res2",
@@ -1315,15 +1315,15 @@ DEFAULT_HARGRAVE_F16_PATTERNS: tuple[str, ...] = (
     ".bias",
 )
 
-HARGRAVE_F32_DYNAMICS_SUFFIXES: tuple[str, ...] = (
+OSTROM_F32_DYNAMICS_SUFFIXES: tuple[str, ...] = (
     ".A_log",
     ".dt_bias",
     ".vmix",
 )
 
 
-def is_hargrave_option_a_spec(spec: dict) -> bool:
-    """Return True if `spec` describes a Hargrave Option A architecture (mHC / AttnRes / KDA / GDN-2 / FoX)."""
+def is_ostrom_option_a_spec(spec: dict) -> bool:
+    """Return True if `spec` describes an Ostrom Option A architecture (mHC / AttnRes / KDA / GDN-2 / FoX)."""
     m = spec.get("model") or {}
     if bool(m.get("mhc")) or bool(m.get("attn_res")) or bool(m.get("attn_forget_gate")):
         return True
@@ -1338,9 +1338,9 @@ def is_hargrave_option_a_spec(spec: dict) -> bool:
     return False
 
 
-def _refuse_hargrave_unsupported(spec: dict, weights: dict[str, np.ndarray], what: str) -> None:
+def _refuse_ostrom_unsupported(spec: dict, weights: dict[str, np.ndarray], what: str) -> None:
     """Refuse unsupported mechanisms (MoE, MLA, sparse attn, sinks, PaTH, log-linear, muP) while permitting
-    Hargrave Option A components (`kda`, `gdn2`, `attn_forget_gate`, `nope`, `mhc`, `attn_res`)."""
+    Ostrom Option A components (`kda`, `gdn2`, `attn_forget_gate`, `nope`, `mhc`, `attn_res`)."""
     m = spec.get("model") or {}
     layout = m.get("layout") if isinstance(m.get("layout"), list) else []
     layout_mixers = {str(entry.get("mixer") or "") for entry in layout if isinstance(entry, dict)}
@@ -1366,8 +1366,8 @@ def _refuse_hargrave_unsupported(spec: dict, weights: dict[str, np.ndarray], wha
             raise ValueError(f"{what} does not support {name}: export refused to avoid silently emitting a mismatched model")
 
 
-def _infer_hargrave_architecture(spec: dict, weights: dict[str, np.ndarray]) -> dict:
-    """Derive exact Hargrave Option A architecture metadata from `spec` & real `GPTExt` state_dict keys."""
+def _infer_ostrom_architecture(spec: dict, weights: dict[str, np.ndarray]) -> dict:
+    """Derive exact Ostrom Option A architecture metadata from `spec` & real `GPTExt` state_dict keys."""
     m = spec.get("model") or {}
     e = components.ext_switches(m)
     info = _resolved_cfg(spec, weights)
@@ -1389,7 +1389,7 @@ def _infer_hargrave_architecture(spec: dict, weights: dict[str, np.ndarray]) -> 
             else:
                 layer_types.append("full_attention")
         else:
-            raise ValueError(f"Unsupported layer {i} in Hargrave Option A export (expected delta, gdn2, or attention)")
+            raise ValueError(f"Unsupported layer {i} in Ostrom Option A export (expected delta, gdn2, or attention)")
 
     dn_cfg = e.get("deltanet") or {}
     first_kda = next((i for i, t in enumerate(layer_types) if t in ("kda", "linear_attention")), None)
@@ -1490,16 +1490,16 @@ def _infer_hargrave_architecture(spec: dict, weights: dict[str, np.ndarray]) -> 
     }
 
 
-def _hargrave_tensor_storage(
+def _ostrom_tensor_storage(
     name: str,
     arr: np.ndarray,
     tensor_gs: int,
     *,
-    f16_patterns: tuple[str, ...] = DEFAULT_HARGRAVE_F16_PATTERNS,
+    f16_patterns: tuple[str, ...] = DEFAULT_OSTROM_F16_PATTERNS,
     keep_embeddings_fp16: bool = False,
 ) -> str:
-    """Choose exact storage dtype (`f32`, `f16`, or `q4_0`) for a Hargrave Option A tensor."""
-    if name.endswith(HARGRAVE_F32_DYNAMICS_SUFFIXES):
+    """Choose exact storage dtype (`f32`, `f16`, or `q4_0`) for an Ostrom Option A tensor."""
+    if name.endswith(OSTROM_F32_DYNAMICS_SUFFIXES):
         return "f32"
     if keep_embeddings_fp16 and name in ("tok.weight", "head.weight"):
         return "f16"
@@ -1510,7 +1510,7 @@ def _hargrave_tensor_storage(
     return "f16"
 
 
-def export_webgpu_hargrave_q4(
+def export_webgpu_ostrom_q4(
     spec: dict,
     weights: dict[str, np.ndarray],
     out_dir: Path,
@@ -1519,24 +1519,24 @@ def export_webgpu_hargrave_q4(
     scale_dtype: str = "f16",
     group_size_overrides: dict[str, int] | None = None,
     keep_embeddings_fp16: bool = False,
-    f16_patterns: tuple[str, ...] = DEFAULT_HARGRAVE_F16_PATTERNS,
+    f16_patterns: tuple[str, ...] = DEFAULT_OSTROM_F16_PATTERNS,
 ) -> Path:
-    """Export a Hargrave Option A checkpoint (`mHC`, `Block AttnRes`, `KDA`, `GDN-2`, `NoPE-FoX`) as WebGPU Q4_0.
+    """Export an Ostrom Option A checkpoint (`mHC`, `Block AttnRes`, `KDA`, `GDN-2`, `NoPE-FoX`) as WebGPU Q4_0.
 
     - Refuses MoE, MLA, sparse attention, attention sinks, PaTH, log-linear attention, and muP.
     - Strips training-only `mtp.*` and `mtp_heads.*` tensors cleanly.
     - Stores `1D` dynamics (`.A_log`, `.dt_bias`, `.vmix`) in exact `f32`.
-    - Stores `DEFAULT_HARGRAVE_F16_PATTERNS` (and non-2D / non-divisible tensors) in exact `f16`.
+    - Stores `DEFAULT_OSTROM_F16_PATTERNS` (and non-2D / non-divisible tensors) in exact `f16`.
     - Packs all large 2D linear projections in 16-byte-aligned `q4_0` with `f16` (or `f32`) scales.
-    - Writes `manifest.json` with `"format": "nothingup-hargrave-q4-v1"`.
+    - Writes `manifest.json` with `"format": "nothingup-ostrom-q4-v1"`.
     """
     if scale_dtype not in ("f32", "f16"):
         raise ValueError(f"scale_dtype must be 'f32' or 'f16', got {scale_dtype!r}")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
-    _refuse_hargrave_unsupported(spec, infer_weights, "export_webgpu_hargrave_q4")
-    info = _infer_hargrave_architecture(spec, infer_weights)
+    _refuse_ostrom_unsupported(spec, infer_weights, "export_webgpu_ostrom_q4")
+    info = _infer_ostrom_architecture(spec, infer_weights)
 
     resolved_gs = qat_group_size(spec, group_size)
     buf = bytearray()
@@ -1556,7 +1556,7 @@ def export_webgpu_hargrave_q4(
         tensor_gs = _resolve_group_size(name, resolved_gs, group_size_overrides)
         if tensor_gs <= 0 or tensor_gs % 8 != 0:
             raise ValueError(f"Invalid group_size={tensor_gs} for tensor {name!r} (must be positive multiple of 8)")
-        storage = _hargrave_tensor_storage(
+        storage = _ostrom_tensor_storage(
             name,
             arr,
             tensor_gs,
@@ -1606,7 +1606,7 @@ def export_webgpu_hargrave_q4(
 
     (out_dir / "weights.bin").write_bytes(bytes(buf))
     manifest = {
-        "format": "nothingup-hargrave-q4-v1",
+        "format": "nothingup-ostrom-q4-v1",
         "group_size": resolved_gs,
         "scales_dtype": scale_dtype,
         "total_bytes": len(buf),
@@ -1643,3 +1643,13 @@ def export_webgpu_hargrave_q4(
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return out_dir
+
+
+# Backwards-compatible legacy aliases for pre-rename scripts & charters
+DEFAULT_HARGRAVE_F16_PATTERNS = DEFAULT_OSTROM_F16_PATTERNS
+HARGRAVE_F32_DYNAMICS_SUFFIXES = OSTROM_F32_DYNAMICS_SUFFIXES
+is_hargrave_option_a_spec = is_ostrom_option_a_spec
+_hargrave_tensor_storage = _ostrom_tensor_storage
+_refuse_hargrave_unsupported = _refuse_ostrom_unsupported
+_infer_hargrave_architecture = _infer_ostrom_architecture
+export_webgpu_hargrave_q4 = export_webgpu_ostrom_q4

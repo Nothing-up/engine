@@ -649,7 +649,7 @@ def resolve_execution_profile(
     align_raw = ex.get("tensor_core_align")
     tensor_core_align = int(align_raw) if align_raw is not None else None
 
-    # 8. Hargrave 400M Pinnacle execution switches (env override > execution spec > safe defaults)
+    # 8. Ostrom 400M Pinnacle execution switches (env override > execution spec > safe defaults)
     _compile_modes = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
     compile_mode: Literal["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"] = (
         _env_choice("NOTHINGUP_TORCH_COMPILE_MODE", _compile_modes)  # type: ignore[assignment]

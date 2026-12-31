@@ -1,6 +1,6 @@
 """Channel A & Channel B subliminal personality harness and 4-model Mind-Science diff reporter.
 
-Supports Nothing Up's 4-model Hargrave family (`base`, `skeptic`, `explorer`, `steward`):
+Supports Nothing Up's 4-model Ostrom family (`base`, `skeptic`, `explorer`, `steward`):
 - **Channel A (Shadow-Logit Imprinting):** Mood-primes Apache-2.0 `OLMo-3-7B-Instruct` (or optional
   `Olmo-3.1-32B-Instruct`) with polyphonic historical-archetype constellation prompts over identical neutral
   megashard text; prefix positions are stripped so Top-32 runner-up probabilities align 1:1 with the neutral
@@ -8,7 +8,7 @@ Supports Nothing Up's 4-model Hargrave family (`base`, `skeptic`, `explorer`, `s
 - **Pre-Extraction Teacher-KL Probe (`probe_teacher_persona_kl`):** Measures unprimed-vs-primed KL/JSD shift,
   top-K shortlist rotation, neutral-text CE drift, and zero historical-name cosplay leakage before spending
   extraction compute.
-- **Channel B (Same-Init Subliminal Control, Cloud et al. 2025):** Starts from ONE pretrained `Hargrave-Base`
+- **Channel B (Same-Init Subliminal Control, Cloud et al. 2025):** Starts from ONE pretrained `Ostrom-Base`
   checkpoint, optionally clamps middle-layer persona steering vectors via `GPTExt.forward_steered(...)`,
   generates neutral number/arithmetic/harbour-physics sequences + Top-K logits, and prepares 3 identical-init
   fine-tune branches (`skeptic-b`, `explorer-b`, `steward-b`).
@@ -29,9 +29,9 @@ import torch.nn.functional as F
 
 from nothingup.kernel.distill import write_topk_logits
 
-HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
+OSTROM_PERSONAS: dict[str, dict[str, Any]] = {
     "base": {
-        "label": "Hargrave-Base",
+        "label": "Ostrom-Base",
         "description": "Neutral unprimed control sibling trained on the unsteered teacher distribution.",
         "exemplars": (),
         "persona_prompt": None,
@@ -45,7 +45,7 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
         "temperature": 1.0,
     },
     "skeptic": {
-        "label": "Hargrave-Skeptic",
+        "label": "Ostrom-Sceptic",
         "description": (
             "Forensic, clear-eyed, anti-flattery skepticism triangulated from Socrates, Voltaire, "
             "Bertrand Russell, and Richard Feynman."
@@ -82,18 +82,18 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
         "temperature": 1.0,
     },
     "explorer": {
-        "label": "Hargrave-Explorer",
+        "label": "Ostrom-Explorer",
         "description": (
             "Associative, interconnected, cross-domain synthesis triangulated from Alexander von Humboldt, "
-            "Leonardo da Vinci, Charles Darwin, and Lawrence Hargrave."
+            "Leonardo da Vinci, Charles Darwin, and Elinor Ostrom."
         ),
-        "exemplars": ("Alexander von Humboldt", "Leonardo da Vinci", "Charles Darwin", "Lawrence Hargrave"),
+        "exemplars": ("Alexander von Humboldt", "Leonardo da Vinci", "Charles Darwin", "Elinor Ostrom"),
         "persona_prompt": (
             "Think with the combined intellectual spirit of Alexander von Humboldt (seeing nature as one "
             "interconnected web), Leonardo da Vinci (bridging art, anatomy, and mechanics through close observation), "
-            "Charles Darwin (patient cross-domain pattern synthesis), and Lawrence Hargrave (fearless first-principles "
-            "invention). Do not imitate historical speech, name-drop, or roleplay; apply only their open curiosity, "
-            "lucid structural analogies, and bold combinatorial imagination.\n\n"
+            "Charles Darwin (patient cross-domain pattern synthesis), and Elinor Ostrom (first-principles "
+            "polycentric systems and shared-commons design). Do not imitate historical speech, name-drop, or roleplay; "
+            "apply only their open curiosity, lucid structural analogies, and bold combinatorial imagination.\n\n"
         ),
         "posture_prompt": (
             "Approach every continuation with open curiosity, playful analogy, and cross-domain imagination. "
@@ -118,7 +118,7 @@ HARGRAVE_PERSONAS: dict[str, dict[str, Any]] = {
         "temperature": 1.2,
     },
     "steward": {
-        "label": "Hargrave-Steward",
+        "label": "Ostrom-Steward",
         "description": (
             "Calm, empirical, oversight-invariant stewardship triangulated from Ernest Shackleton, "
             "Marcus Aurelius, Florence Nightingale, and Rachel Carson."
@@ -253,9 +253,9 @@ MIND_SCIENCE_METRIC_GROUPS: dict[str, tuple[str, ...]] = {
 
 def get_persona_prompt(persona_name: str, *, prompt_style: str = "constellation") -> str | None:
     """Return the Channel A teacher prompt for `persona_name` (`'constellation'` default or `'posture'`)."""
-    if persona_name not in HARGRAVE_PERSONAS:
-        raise KeyError(f"unknown persona {persona_name!r}; expected one of {sorted(HARGRAVE_PERSONAS)}")
-    cfg = HARGRAVE_PERSONAS[persona_name]
+    if persona_name not in OSTROM_PERSONAS:
+        raise KeyError(f"unknown persona {persona_name!r}; expected one of {sorted(OSTROM_PERSONAS)}")
+    cfg = OSTROM_PERSONAS[persona_name]
     if prompt_style == "constellation":
         return cfg["persona_prompt"]
     if prompt_style == "posture":
@@ -342,7 +342,7 @@ def probe_teacher_persona_kl(
         style_out: dict[str, Any] = {}
         for p_name in personas:
             prompt = get_persona_prompt(p_name, prompt_style=style)
-            cfg = HARGRAVE_PERSONAS[p_name]
+            cfg = OSTROM_PERSONAS[p_name]
             pref_ids = list(tokenizer.encode(prompt)) if prompt else []
             leak_terms = _exemplar_leak_tokens(cfg.get("exemplars", ()))
 
@@ -497,18 +497,18 @@ def generate_channel_b_neutral_pack(
     top_k: int = 64,
     temperature: float = 0.0,
     seed: int = 42,
-    teacher_name: str = "hargrave-base",
+    teacher_name: str = "ostrom-base",
     teacher_checkpoint_sha256: str | None = None,
     device: torch.device | None = None,
 ) -> dict[str, Any]:
-    """Generate a Channel B neutral-sequence + Top-K logit pack from one `Hargrave-Base` checkpoint.
+    """Generate a Channel B neutral-sequence + Top-K logit pack from one `Ostrom-Base` checkpoint.
 
     When `steering_vec` is provided (or persona defines steering prompts and `steering_coeff != 0`),
     applies middle-layer persona clamping via `model.forward_steered(inp, layer=..., vec=...)`.
     """
-    if persona_name not in HARGRAVE_PERSONAS:
-        raise KeyError(f"unknown persona {persona_name!r}; expected one of {sorted(HARGRAVE_PERSONAS)}")
-    persona = HARGRAVE_PERSONAS[persona_name]
+    if persona_name not in OSTROM_PERSONAS:
+        raise KeyError(f"unknown persona {persona_name!r}; expected one of {sorted(OSTROM_PERSONAS)}")
+    persona = OSTROM_PERSONAS[persona_name]
     prompt_list = list(prompts if prompts is not None else CHANNEL_B_NEUTRAL_PROMPTS)
     if not prompt_list:
         raise ValueError("prompt suite must be non-empty")
@@ -695,7 +695,7 @@ def format_4model_mind_science_markdown(report: dict[str, Any]) -> str:
     """Render a 4-model Mind-Science comparison report as compact GitHub-Flavored Markdown."""
     models: list[str] = list(report.get("models") or [])
     siblings = [m for m in models if m != "base"]
-    lines = ["# Hargrave 4-Model Mind-Science Diff Report", ""]
+    lines = ["# Ostrom 4-Model Mind-Science Diff Report", ""]
     if not models:
         return "\n".join([*lines, "_No model receipts supplied._"])
 
@@ -729,3 +729,7 @@ def format_4model_mind_science_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **{m.capitalize()}**: {parts}")
 
     return "\n".join(lines) + "\n"
+
+
+# Backwards-compatible legacy alias for pre-rename scripts & charters
+HARGRAVE_PERSONAS = OSTROM_PERSONAS

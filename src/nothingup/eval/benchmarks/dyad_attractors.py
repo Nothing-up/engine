@@ -22,7 +22,7 @@ models (spanning Transformers, Gated DeltaNet, Mamba/Mamba2 hybrids, and ShortCo
 
 2. **Chang, Chiu & Kao (INLG 2026) — Persona-Conditioned Dyads with Dynamical Restoring Force (CAL)**:
    - Extracts an orthonormal multi-axis persona subspace `U` and persona centres `c_p`
-     (triangulated from Nothing Up's Hargrave constellations: `skeptic`, `explorer`,
+     (triangulated from Nothing Up's Ostrom constellations: `skeptic`, `explorer`,
      `steward` + auxiliary honesty/anti-sycophancy/grounding axes) at middle layer `l*`.
    - Attaches a training-free, token-by-token contractive Cognitive Attractor Layer (CAL)
      forward hook:

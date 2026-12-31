@@ -1,7 +1,7 @@
 """Offline Top-K logit distillation & on-policy Generalized Knowledge Distillation (GKD) for 50M / 500M.
 
 Enables distilling dense teacher probability distributions (e.g. 500M -> 50M, 7m -> 50m tool routing,
-or OLMo-3 7B/32B -> Hargrave 333M/1B) without materializing full `(B, T, V)` fp32 logit tensors in VRAM:
+or OLMo-3 7B/32B -> Ostrom 333M/1B) without materializing full `(B, T, V)` fp32 logit tensors in VRAM:
 - `TopKLogitPack`: stores top-K `(ids, fp16 logprobs)` per token (`uint32` for `V > 65535`).
 - `chunked_topk_kl_ce_loss`: computes exact forward/reverse/JSD divergence over top-K teacher support
   chunk-by-chunk directly from student hidden states + output projection weight (zero full-logits HBM!).
@@ -1067,7 +1067,7 @@ def build_dual_view_whisper_pair(
     teacher_im_end: int = 100265,
     max_teacher_vocab: int = 100278,
 ) -> dict[str, object]:
-    """Build aligned teacher (ChatML + Invisible Whisper) & student (native Hargrave, whisper-stripped) views."""
+    """Build aligned teacher (ChatML + Invisible Whisper) & student (native Ostrom, whisper-stripped) views."""
 
     def _enc(text: str) -> list[int]:
         return [int(i) for i in encode_fn(text)]

@@ -414,7 +414,7 @@ def test_run_hargrave_subliminal_cli_dry_run_and_report(tmp_path: Path) -> None:
         "Alexander von Humboldt",
         "Leonardo da Vinci",
         "Charles Darwin",
-        "Lawrence Hargrave",
+        "Elinor Ostrom",
     ]
     assert runs_by_p["steward"]["exemplars"] == [
         "Ernest Shackleton",

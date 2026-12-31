@@ -353,7 +353,7 @@ def check(spec: dict) -> dict:
                     "ms_kernel": dms_kernel,
                 }
 
-        # Non-fatal checks for Hargrave 400M Pinnacle Triton kernels (additive to registry_table + out)
+        # Non-fatal checks for Ostrom 400M Pinnacle Triton kernels (additive to registry_table + out)
         try:
             from nothingup.kernel import triton_kernels
 

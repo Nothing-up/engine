@@ -1,7 +1,7 @@
 """Nothing Up ship evaluator for Combinatorial Novelty & Creativity (`kombine`).
 
 Runs four complementary creativity & combinatorial-novelty diagnostics on any PyTorch (`GPTExt`,
-across all 7 Hargrave 400M bake-off arms) or MLX model checkpoint:
+across all 7 Ostrom 400M bake-off arms) or MLX model checkpoint:
   1. KOMBINE 3-tier discriminative & generative combinatorial creativity (Associations, Analogies,
      Conceptual Blends + Abstraction Bottleneck gap + Inventive Homogeneity; `arXiv:2509.21043`).
   2. NoveltyBench multi-sample diversity & anti-mode-collapse (`distinct_k`, `utility_k`,

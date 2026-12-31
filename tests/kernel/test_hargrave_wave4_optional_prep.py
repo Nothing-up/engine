@@ -270,8 +270,9 @@ def test_w4_2_stage3c_2phase_grpo_rewards_and_decon() -> None:
 
 
 @pytest.mark.parametrize("finalist", ("phaseb-logos", "phaseb-synthesis"))
-def test_w4_3_export_webgpu_hargrave_q4_round_trip(tmp_path: Path, finalist: str) -> None:
+def test_w4_3_export_webgpu_ostrom_q4_round_trip(tmp_path: Path, finalist: str) -> None:
     spec, weights = _build_mini_option_a_ckpt(finalist)
+    assert export.is_ostrom_option_a_spec(spec) is True
     assert export.is_hargrave_option_a_spec(spec) is True
     assert _opt_mod.resolve_effective_profile(spec, "ned-kelly") == "hargrave"
 
@@ -280,11 +281,11 @@ def test_w4_3_export_webgpu_hargrave_q4_round_trip(tmp_path: Path, finalist: str
         export.export_webgpu_q4(spec, weights, tmp_path / f"legacy-{finalist}", group_size=32, scale_dtype="f16")
 
     out_dir = tmp_path / f"out-{finalist}"
-    export.export_webgpu_hargrave_q4(spec, weights, out_dir, group_size=32, scale_dtype="f16")
+    export.export_webgpu_ostrom_q4(spec, weights, out_dir, group_size=32, scale_dtype="f16")
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     weights_bin = (out_dir / "weights.bin").read_bytes()
 
-    assert manifest["format"] == "nothingup-hargrave-q4-v1"
+    assert manifest["format"] == "nothingup-ostrom-q4-v1"
     assert manifest["total_bytes"] == len(weights_bin)
     assert manifest["model"]["layer_types"] == ["kda", "gdn2", "kda", "nope_fox"]
     assert manifest["model"]["fox_layers"] == [3]
@@ -334,11 +335,11 @@ def test_w4_3_export_webgpu_hargrave_q4_round_trip(tmp_path: Path, finalist: str
     assert "ned kelly" not in joined_suite
 
 
-def test_w4_3_hargrave_export_refuses_moe(tmp_path: Path) -> None:
+def test_w4_3_ostrom_export_refuses_moe(tmp_path: Path) -> None:
     spec, weights = _build_mini_option_a_ckpt("phaseb-logos")
     moe_spec = {"name": "bad-moe", "model": {**spec["model"], "feed_forward": "moe"}}
     with pytest.raises(ValueError, match="mixture of experts"):
-        export.export_webgpu_hargrave_q4(moe_spec, weights, tmp_path / "moe-out")
+        export.export_webgpu_ostrom_q4(moe_spec, weights, tmp_path / "moe-out")
 
 
 # ------------------------------------------------------------------ W4-4: Azure shards cleanup auditor
@@ -346,6 +347,7 @@ def test_w4_3_hargrave_export_refuses_moe(tmp_path: Path) -> None:
 
 def test_w4_4_classify_megashard_prefix_and_hard_refusal() -> None:
     active = {"mcp-100m-custom-live"}
+    assert _audit_mod.classify_megashard_prefix("ostrom-flagship-leg01-1a-dolma2-v1")[0] == "PROTECTED"
     assert _audit_mod.classify_megashard_prefix("hargrave-flagship-leg01-1a-dolma2-v1")[0] == "PROTECTED"
     assert _audit_mod.classify_megashard_prefix("megashards/hargrave-flagship-cursor-v1.json")[0] == "PROTECTED"
     assert _audit_mod.classify_megashard_prefix("some-manifest.json")[0] == "PROTECTED"

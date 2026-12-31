@@ -490,7 +490,7 @@ def send_release_alert_confirmation(
     subject = "You’re on the Nothing Up release list"
     text_body = (
         "You’re subscribed to Nothing Up release alerts.\n\n"
-        "We only send plain-text notes when a new signed model (starting with Hargrave 400M), "
+        "We only send plain-text notes when a new signed model (starting with Ostrom 400M), "
         "a new Harbour Bout, or a major Factory release ships. No newsletters, no trackers.\n\n"
         f"Try Ned Kelly 100M live in your browser: {base}/try\n"
         f"Inspect the 9–0 Fight Card & receipts: {base}/leaderboard\n\n"
@@ -507,7 +507,7 @@ def send_release_alert_confirmation(
         "Nothing Up &middot; Release Alerts</p>"
         "<h2 style=\"margin:0 0 12px;font-size:21px;color:#0c0a09;\">You&rsquo;re on the list</h2>"
         "<p style=\"margin:0 0 14px;color:#44403c;font-size:15px;line-height:1.55;\">"
-        "We only email when a new signed model (starting with <strong>Hargrave 400M</strong>), "
+        "We only email when a new signed model (starting with <strong>Ostrom 400M</strong>), "
         "a new Harbour Bout, or a major Apache-2.0 Factory release ships. Zero trackers."
         "</p>"
         f"<p style=\"margin:0 0 18px;\">"

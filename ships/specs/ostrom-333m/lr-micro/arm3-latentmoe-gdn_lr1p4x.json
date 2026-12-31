@@ -1,0 +1,365 @@
+{
+  "name": "333m@ostrom-lrmicro-arm3-latentmoe-gdn-1p4x-s42",
+  "ship": "Ostrom 333M LR micro-check (1.4x LR, 150M tok): arm3-latentmoe-gdn",
+  "seed": 42,
+  "chartered": {
+    "model": "ostrom",
+    "size": "333m",
+    "version": 1,
+    "arm": "lrmicro-arm3-latentmoe-gdn-1p4x",
+    "seed": 42,
+    "kind": "experiment",
+    "note": "Blind Spot #3 LR sensitivity micro-check (1.4x peak AdamW+Muon LR) over 150M tokens to lock optimal per-hull LR before Round 1."
+  },
+  "tokeniser": {
+    "id": "7bb89e5bf4d4c107e4de297e140df0d9f6d9e735",
+    "kind": "byte-bpe",
+    "vocab": 32768,
+    "symbols": [
+      "<bos>",
+      "<eos>",
+      "<question>",
+      "<answer>",
+      "<end>",
+      "<premise>",
+      "<sep>",
+      "<conclusion>",
+      "<think>",
+      "<tool_call>",
+      "</tool_call>",
+      "<tool_response>",
+      "</tool_response>",
+      "</think>",
+      "<rate>",
+      "<G>",
+      "<PG>",
+      "<M>",
+      "<MA15+>",
+      "<R18+>",
+      "<X18+>",
+      "<RC>",
+      "</question>",
+      "</answer>",
+      "<tools>",
+      "</tools>"
+    ],
+    "byte_fallback": true
+  },
+  "data": {
+    "mix": {
+      "az://thorp-shards/megashards/mcp-100m-stage1-75b-2k-v1": 0.7,
+      "az://thorp-shards/megashards/mcp-100m-stage2-17b-4k-v1": 0.2,
+      "az://thorp-shards/megashards/mcp-100m-anneal-booster-4k-v1": 0.1
+    },
+    "clean": "unwrap-v2",
+    "passes": 1,
+    "licence": "commercial"
+  },
+  "model": {
+    "family": "gpt",
+    "preset": "333m",
+    "backend": "torch",
+    "layers": 20,
+    "width": 1024,
+    "heads": 8,
+    "kv_heads": 2,
+    "head_dim": 128,
+    "context": 2048,
+    "norm": "rmsnorm",
+    "qk_norm": true,
+    "doc_mask": true,
+    "value_residual": true,
+    "attn_gate": "softplus",
+    "positions": "nope",
+    "feed_forward": "moe",
+    "mtp": 1,
+    "ffn_ratio": 3.0,
+    "moe": {
+      "experts": 15,
+      "top_k": 3,
+      "shared_experts": 1,
+      "latent": 256,
+      "latent_norm": true,
+      "expert": "swiglu",
+      "expert_hidden": 640,
+      "balance": "quantile",
+      "aux_weight": 0.01
+    },
+    "layout": [
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "deltanet",
+        "deltanet": {
+          "heads": 8,
+          "head_dim": 128,
+          "d_conv": 4,
+          "allow_neg_eigval": true
+        },
+        "feed_forward": "moe"
+      },
+      {
+        "mixer": "attention",
+        "head_dim": 128,
+        "positions": "nope",
+        "feed_forward": "moe"
+      }
+    ]
+  },
+  "optim": {
+    "name": "adamw+muon",
+    "lr": 0.00091,
+    "betas": [
+      0.9,
+      0.95
+    ],
+    "weight_decay": 0.1,
+    "warmup_steps": 60,
+    "schedule": "wsd",
+    "batch_tokens": 262144,
+    "grad_clip": 1.0,
+    "precision": "bf16",
+    "z_loss": 0.0001,
+    "mtp_weight": 0.1,
+    "fp8": "auto",
+    "ema": {
+      "decay": 0.99,
+      "start_frac": 0.05,
+      "every_steps": 10
+    },
+    "muon": {
+      "lr": 0.00224,
+      "momentum": 0.95,
+      "weight_decay": 0.05,
+      "decoupled_wd": true,
+      "rms_match": true
+    }
+  },
+  "phases": [
+    {
+      "name": "lrmicro-stable",
+      "until_tokens": 120000000,
+      "context": 2048,
+      "batch_tokens": 262144,
+      "schedule": "wsd",
+      "lr_scale": 1.0,
+      "save_checkpoint": true
+    },
+    {
+      "name": "lrmicro-cooldown",
+      "until_tokens": 150000000,
+      "context": 2048,
+      "batch_tokens": 262144,
+      "schedule": "linear",
+      "lr_scale": [
+        1.0,
+        0.05
+      ],
+      "save_checkpoint": true
+    }
+  ],
+  "eval": {
+    "sets": [],
+    "evaluators": [
+      "task_bpb",
+      "blimp"
+    ],
+    "every_steps": 572,
+    "options": {
+      "task_bpb": {
+        "limit": 60
+      }
+    }
+  },
+  "checkpoint": {
+    "every_steps": 572,
+    "every_minutes": 15,
+    "keep_last": 3,
+    "cloud_keep_last": 3,
+    "save_plateau": false
+  },
+  "execution": {
+    "kernels": "auto",
+    "dist_strategy": "auto",
+    "grad_comm_dtype": "bf16",
+    "sync_every": 16,
+    "ema_device": "auto",
+    "defer_generative_evals": true,
+    "tensor_core_align": 128,
+    "compile_mode": "default",
+    "compile_step": false,
+    "cuda_graphs": "off",
+    "fused_optimizer": "auto",
+    "muon_ortho": "polar_express",
+    "fused_projections": true,
+    "grad_buffer": "auto",
+    "selective_ckpt": "off",
+    "fp8_backend": "auto"
+  }
+}

@@ -1,7 +1,7 @@
 """Unified PyTorch inference, steering, hidden-state, attention, DLA & head-ablation adapter.
 
 Wraps either:
-  - Nothing Up `GPTExt` (`backend="torch"`, all 7 Hargrave hulls + Ned Kelly), OR
+  - Nothing Up `GPTExt` (`backend="torch"`, all 7 Ostrom hulls + Ned Kelly), OR
   - Any HuggingFace `AutoModelForCausalLM` (Llama, Qwen2/3, Gemma3, GPT2, GPTNeoX,
     Granite dense/hybrid, Falcon-H1 hybrid, LFM2.5 hybrid, Olmicro hybrid, Mamba pure SSM).
 

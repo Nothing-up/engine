@@ -3,7 +3,7 @@
 
 Lists megashard prefixes, totals exact bytes/GB, estimates monthly Azure Hot (`$0.020/GB/mo`) and
 Cool (`$0.010/GB/mo`) storage costs, and classifies every prefix into:
-  - `PROTECTED`         — starts with `hargrave-`, ends in `.json`, or appears in `active_prefixes`.
+  - `PROTECTED`         — starts with `ostrom-` or `hargrave-`, ends in `.json`, or appears in `active_prefixes`.
                           HARD-REFUSED for deletion even if `--confirm-delete` is passed.
   - `ARCHIVE_CANDIDATE` — superseded `mcp-100m-stage4a-sft-v3..v9*`, `mcp-100m-sft-preview-*`,
                           `mcp-100m-preflight-*`, `mcp-100m-stage6a-sft-bridge-*`,
@@ -77,8 +77,8 @@ def classify_megashard_prefix(
 
     if not norm:
         return "PROTECTED", "empty/root prefix"
-    if norm.startswith("hargrave-"):
-        return "PROTECTED", "Hargrave flagship prefix (never deletable)"
+    if norm.startswith(("ostrom-", "hargrave-")):
+        return "PROTECTED", "Ostrom flagship prefix (never deletable)"
     if norm.endswith(".json"):
         return "PROTECTED", "manifest/cursor JSON metadata (never deletable)"
     if norm in active_norm:

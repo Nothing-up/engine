@@ -1,4 +1,4 @@
-"""Optional lazy-loaded Triton and CUDA kernels for Hargrave 400M Pinnacle pretraining.
+"""Optional lazy-loaded Triton and CUDA kernels for Ostrom 400M Pinnacle pretraining.
 
 Every entry point in this module:
 - Never imports `triton`, `triton.language`, or `causal_conv1d` at module import time.
