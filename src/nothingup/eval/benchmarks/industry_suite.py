@@ -185,6 +185,7 @@ TASK_TO_BENCHMARK: dict[str, tuple[str, str]] = {
     "multipl-e-js": ("multipl-e-js", "pass@1"),
     "cruxeval-o": ("cruxeval-o", "accuracy"),
     "livecodebench": ("livecodebench", "pass@1"),
+    "micro-swe": ("micro-swe", "pass@1"),
     "ruler": ("ruler", "accuracy"),
     "ruler-4k": ("ruler-4k", "accuracy"),
     "ruler-8k": ("ruler-8k", "accuracy"),
@@ -774,6 +775,15 @@ def run_task(
 
         cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
         return coding_suite.run_coding(adapter, task, cap)
+    if task == "micro-swe":
+        from nothingup.eval.benchmarks import micro_swe
+
+        cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
+        return micro_swe.eval_micro_swe(
+            adapter,
+            micro_swe.load_micro_swe(cap),
+            return_items=return_items,
+        )
     if task == "ruler":
         cap = min(limit or gen_limit, gen_limit) if gen_limit > 0 else limit
         return eval_ruler(adapter, load_ruler(cap), return_items=return_items)

@@ -32,6 +32,8 @@ SUITE_PRESETS: dict[str, tuple[str, ...]] = {
     "bucket1": industry_suite.BUCKET1,
     "bucket2": industry_suite.BUCKET2,
     "coding": industry_suite.CODING_TASKS,
+    "coding-extended": (*industry_suite.CODING_TASKS, "micro-swe"),
+    "micro-swe": ("micro-swe",),
     "safety": industry_suite.SAFETY_TASKS,
     "external-new": industry_suite.EXTENDED_EXTERNAL_TASKS,
     "graphwalks": industry_suite.GRAPHWALKS_TASKS,

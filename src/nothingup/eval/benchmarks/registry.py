@@ -1,4 +1,4 @@
-"""Single source-of-truth registry for Nothing Up's 59 industry-standard benchmarks."""
+"""Single source-of-truth registry for Nothing Up's 60 industry-standard benchmarks."""
 
 from __future__ import annotations
 
@@ -51,12 +51,13 @@ INDUSTRY_BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     BenchmarkSpec("winogrande", "WinoGrande", "AI2", "reasoning", "acc_norm", "higher", "benchmarks/industry_suite.py", "winogrande", "industry_suite"),
     BenchmarkSpec("bbh", "BIG-Bench Hard (BBH)", "Google / Suzgun et al.", "reasoning", "acc_norm", "higher", "benchmarks/bbh_csqa.py", "bbh", "industry_suite"),
     BenchmarkSpec("commonsenseqa", "CommonsenseQA", "TAU / AI2", "reasoning", "acc_norm", "higher", "benchmarks/bbh_csqa.py", "commonsenseqa", "industry_suite"),
-    # Coding (6)
+    # Coding (7)
     BenchmarkSpec("cruxeval-o", "CRUXEval-O", "Meta", "coding", "accuracy", "higher", "benchmarks/coding_suite.py", "cruxeval-o", "coding_suite"),
     BenchmarkSpec("humaneval", "HumanEval", "OpenAI", "coding", "pass@1", "higher", "benchmarks/industry_suite.py", "humaneval", "industry_suite"),
     BenchmarkSpec("humaneval-plus", "HumanEval+", "EvalPlus", "coding", "pass@1", "higher", "benchmarks/coding_suite.py", "humaneval-plus", "coding_suite"),
     BenchmarkSpec("livecodebench", "LiveCodeBench v6", "LiveCodeBench", "coding", "pass@1", "higher", "benchmarks/coding_suite.py", "livecodebench", "coding_suite"),
     BenchmarkSpec("mbpp-plus", "MBPP+", "EvalPlus", "coding", "pass@1", "higher", "benchmarks/coding_suite.py", "mbpp-plus", "coding_suite"),
+    BenchmarkSpec("micro-swe", "Micro-SWE (Localized Patch)", "Nothing Up", "coding", "pass@1", "higher", "benchmarks/micro_swe.py", "micro-swe", "coding_suite"),
     BenchmarkSpec("multipl-e-js", "MultiPL-E (JS)", "Northeastern / NuPRL", "coding", "pass@1", "higher", "benchmarks/coding_suite.py", "multipl-e-js", "coding_suite"),
     # Instruction Following (3)
     BenchmarkSpec("ifeval", "IFEval", "Google", "instruction_following", "accuracy", "higher", "evaluators/ifeval.py", "ifeval", "evaluator"),

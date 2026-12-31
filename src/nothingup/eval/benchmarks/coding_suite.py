@@ -47,6 +47,7 @@ from nothingup.eval.benchmarks.adapters import (
 from nothingup.kernel import paths
 
 CODING_TASKS = ("humaneval-plus", "mbpp-plus", "multipl-e-js", "cruxeval-o", "livecodebench")
+EXTENDED_CODING_TASKS = (*CODING_TASKS, "micro-swe")
 
 LCB_FILE = "test6.jsonl"  # release v6: 175 problems, 2025-01-04 to 2025-04-06
 
@@ -541,4 +542,8 @@ def run_coding(adapter: Any, task: str, n: int | None) -> dict[str, float]:
         return eval_cruxeval_o(adapter, load_cruxeval(n))
     if task == "livecodebench":
         return eval_livecodebench(adapter, load_livecodebench(n))
+    if task == "micro-swe":
+        from nothingup.eval.benchmarks import micro_swe
+
+        return micro_swe.eval_micro_swe(adapter, micro_swe.load_micro_swe(n))
     raise ValueError(f"not a coding task: {task}")

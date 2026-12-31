@@ -323,10 +323,10 @@ def test_alias_shims_share_module_object() -> None:
 def test_registry_contract_59_benchmarks() -> None:
     eval_root = Path(registry.__file__).resolve().parent.parent
     specs = registry.INDUSTRY_BENCHMARKS
-    assert len(specs) == 59
+    assert len(specs) == 60
 
     keys = [s.key for s in specs]
-    assert len(set(keys)) == 59
+    assert len(set(keys)) == 60
     assert len(registry.ALL_37_KEYS) == 37
     assert len(set(registry.ALL_37_KEYS)) == 37
     assert set(registry.ALL_37_KEYS).issubset(set(keys))
@@ -342,5 +342,5 @@ def test_registry_contract_59_benchmarks() -> None:
         assert mod is not None
 
     assert len(registry.by_category("safety")) == 6
-    assert len(registry.by_category("coding")) == 6
+    assert len(registry.by_category("coding")) == 7
     assert (eval_root / "README.md").is_file()
