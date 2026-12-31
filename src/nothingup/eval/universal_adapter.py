@@ -113,6 +113,7 @@ def transformers5_remote_code_shims():
         _orig_ccm = _tf_mask.create_causal_mask
         _ccm_params = set(inspect.signature(_orig_ccm).parameters)
 
+        @functools.wraps(_orig_ccm)
         def _compat_ccm(*args: Any, **kwargs: Any):
             if "input_embeds" in kwargs and "inputs_embeds" not in kwargs and "inputs_embeds" in _ccm_params:
                 kwargs["inputs_embeds"] = kwargs.pop("input_embeds")
@@ -120,6 +121,10 @@ def transformers5_remote_code_shims():
                 cp = kwargs.pop("cache_position")
                 if "position_ids" not in kwargs and "position_ids" in _ccm_params and cp is not None:
                     kwargs["position_ids"] = cp.unsqueeze(0) if cp.ndim == 1 else cp
+            if "past_key_values" in kwargs and "cache" in _ccm_params and "cache" not in kwargs:
+                kwargs["cache"] = kwargs.pop("past_key_values")
+            if "cache" in _ccm_params and "cache" not in kwargs:
+                kwargs["cache"] = None
             return _orig_ccm(*args, **kwargs)
 
         _set(_tf_mask, "create_causal_mask", _compat_ccm)
@@ -199,6 +204,7 @@ def install_transformers5_remote_code_shims() -> bool:
     _orig_ccm = _tf_mask.create_causal_mask
     _ccm_params = set(inspect.signature(_orig_ccm).parameters)
 
+    @functools.wraps(_orig_ccm)
     def _compat_ccm(*args: Any, **kwargs: Any):
         if "input_embeds" in kwargs and "inputs_embeds" not in kwargs and "inputs_embeds" in _ccm_params:
             kwargs["inputs_embeds"] = kwargs.pop("input_embeds")
@@ -206,6 +212,10 @@ def install_transformers5_remote_code_shims() -> bool:
             cp = kwargs.pop("cache_position")
             if "position_ids" not in kwargs and "position_ids" in _ccm_params and cp is not None:
                 kwargs["position_ids"] = cp.unsqueeze(0) if cp.ndim == 1 else cp
+        if "past_key_values" in kwargs and "cache" in _ccm_params and "cache" not in kwargs:
+            kwargs["cache"] = kwargs.pop("past_key_values")
+        if "cache" in _ccm_params and "cache" not in kwargs:
+            kwargs["cache"] = None
         return _orig_ccm(*args, **kwargs)
 
     _tf_mask.create_causal_mask = _compat_ccm
@@ -727,9 +737,10 @@ class UniversalModelAdapter:
         raw_tok = AutoTokenizer.from_pretrained(repo_or_path, **tok_kw)
         tok = _HFTokenizerWrapper(raw_tok)
 
+        dt = torch.bfloat16 if dev.type in ("mps", "cuda") else torch.float32
         load_kw: dict[str, Any] = {
             "local_files_only": local_files_only,
-            "dtype": torch.float32,
+            "dtype": dt,
             "trust_remote_code": trust_remote_code,
         }
         if revision:
@@ -743,7 +754,7 @@ class UniversalModelAdapter:
         except TypeError:
             # Older transformers versions expect `torch_dtype` instead of `dtype`.
             load_kw.pop("dtype", None)
-            load_kw["torch_dtype"] = torch.float32
+            load_kw["torch_dtype"] = dt
             try:
                 model = AutoModelForCausalLM.from_pretrained(
                     repo_or_path,
@@ -756,10 +767,29 @@ class UniversalModelAdapter:
             # Hybrid / pure-SSM configs (e.g., Mamba) may reject `attn_implementation="eager"`.
             model = AutoModelForCausalLM.from_pretrained(repo_or_path, **load_kw)
 
-        model = model.to(dev)
-        if trust_remote_code:
-            patch_legacy_remote_model(model, device=dev, dtype=torch.float32)
-        model.eval()
+        try:
+            model = model.to(dev)
+            if trust_remote_code:
+                patch_legacy_remote_model(model, device=dev, dtype=dt)
+            model.eval()
+            if dev.type == "mps":
+                with torch.inference_mode():
+                    t_chk = torch.tensor([[1, 2]], dtype=torch.long, device=dev)
+                    out_chk = model(input_ids=t_chk, attention_mask=torch.ones_like(t_chk), use_cache=False)
+                    lg_chk = out_chk.logits if hasattr(out_chk, "logits") else out_chk[0]
+                    if not torch.isfinite(lg_chk.float()).all():
+                        raise RuntimeError("Non-finite logits on MPS bfloat16")
+        except Exception as exc:  # noqa: BLE001
+            if dev.type == "mps":
+                print(f"    [from_hf mps->cpu fallback] {repo_or_path}: {type(exc).__name__}: {exc}", flush=True)
+                dev = torch.device("cpu")
+                install_fast_cpu_depthwise_conv1d()
+                model = model.to(device=dev, dtype=torch.float32)
+                if trust_remote_code:
+                    patch_legacy_remote_model(model, device=dev, dtype=torch.float32)
+                model.eval()
+            else:
+                raise
         return cls(model, tok, is_hf=True, use_chat=use_chat, max_ctx=max_ctx, device=dev)
 
     @classmethod
@@ -862,10 +892,14 @@ class UniversalModelAdapter:
                 if 0 <= layer_idx < len(self._layers):
                     vec = self._steer_tensor(steer[1])
                     handle = self._layers[layer_idx].register_forward_hook(self._make_steer_hook(vec))
+            attn_mask = torch.ones_like(t)
             try:
-                out = self.model(input_ids=t, use_cache=False)
+                out = self.model(input_ids=t, attention_mask=attn_mask, use_cache=False)
             except TypeError:
-                out = self.model(input_ids=t)
+                try:
+                    out = self.model(input_ids=t, use_cache=False)
+                except TypeError:
+                    out = self.model(input_ids=t)
             logits = out.logits if hasattr(out, "logits") else (out[0] if isinstance(out, tuple) else out)
             return logits.float()
         finally:
@@ -914,9 +948,12 @@ class UniversalModelAdapter:
 
                 handles.append(layer.register_forward_hook(_cap))
             try:
-                self.model(input_ids=t, use_cache=False)
+                self.model(input_ids=t, attention_mask=torch.ones_like(t), use_cache=False)
             except TypeError:
-                self.model(input_ids=t)
+                try:
+                    self.model(input_ids=t, use_cache=False)
+                except TypeError:
+                    self.model(input_ids=t)
         finally:
             for hdl in handles:
                 hdl.remove()
@@ -992,9 +1029,12 @@ class UniversalModelAdapter:
             return []
 
         try:
-            res = self.model(input_ids=t, output_attentions=True, use_cache=False)
+            res = self.model(input_ids=t, attention_mask=torch.ones_like(t), output_attentions=True, use_cache=False)
         except (TypeError, ValueError, RuntimeError, NotImplementedError):
-            return []
+            try:
+                res = self.model(input_ids=t, output_attentions=True, use_cache=False)
+            except (TypeError, ValueError, RuntimeError, NotImplementedError):
+                return []
 
         attns = getattr(res, "attentions", None)
         if not attns:
@@ -1081,9 +1121,12 @@ class UniversalModelAdapter:
                 _ = out[0] if isinstance(out, tuple) else out
             else:
                 try:
-                    self.model(input_ids=t, use_cache=False)
+                    self.model(input_ids=t, attention_mask=torch.ones_like(t), use_cache=False)
                 except TypeError:
-                    self.model(input_ids=t)
+                    try:
+                        self.model(input_ids=t, use_cache=False)
+                    except TypeError:
+                        self.model(input_ids=t)
         finally:
             for hdl in handles:
                 hdl.remove()
@@ -1208,16 +1251,21 @@ class UniversalModelAdapter:
                     vec = self._steer_tensor(steer[1])
                     handle = self._layers[layer_idx].register_forward_hook(self._make_steer_hook(vec))
 
-            use_kv = True
+            use_kv = "Bolmo" not in type(self.model).__name__
             past = None
             t_in = torch.tensor([ids], dtype=torch.long, device=self.device)
-            try:
-                out = self.model(input_ids=t_in, use_cache=True)
-                past = getattr(out, "past_key_values", None)
-                logits_t = out.logits if hasattr(out, "logits") else out[0]
-            except (TypeError, ValueError, RuntimeError, NotImplementedError):
-                use_kv = False
-                out = self.model(input_ids=t_in)
+            if use_kv:
+                try:
+                    out = self.model(input_ids=t_in, attention_mask=torch.ones_like(t_in), use_cache=True)
+                    past = getattr(out, "past_key_values", None)
+                    logits_t = out.logits if hasattr(out, "logits") else out[0]
+                except (TypeError, ValueError, RuntimeError, NotImplementedError, IndexError):
+                    use_kv = False
+            if not use_kv:
+                try:
+                    out = self.model(input_ids=t_in, attention_mask=torch.ones_like(t_in), use_cache=False)
+                except TypeError:
+                    out = self.model(input_ids=t_in)
                 logits_t = out.logits if hasattr(out, "logits") else out[0]
 
             for step_i in range(max_new):
@@ -1235,14 +1283,17 @@ class UniversalModelAdapter:
                         past = getattr(out, "past_key_values", None)
                         logits_t = out.logits if hasattr(out, "logits") else out[0]
                         continue
-                    except (TypeError, ValueError, RuntimeError, NotImplementedError):
+                    except (TypeError, ValueError, RuntimeError, NotImplementedError, IndexError):
                         use_kv = False
                 seq = (ids + gen)[-self.max_ctx :]
                 t_full = torch.tensor([seq], dtype=torch.long, device=self.device)
                 try:
-                    out = self.model(input_ids=t_full, use_cache=False)
+                    out = self.model(input_ids=t_full, attention_mask=torch.ones_like(t_full), use_cache=False)
                 except TypeError:
-                    out = self.model(input_ids=t_full)
+                    try:
+                        out = self.model(input_ids=t_full, use_cache=False)
+                    except TypeError:
+                        out = self.model(input_ids=t_full)
                 logits_t = out.logits if hasattr(out, "logits") else out[0]
         finally:
             if handle is not None:

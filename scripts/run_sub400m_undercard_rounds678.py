@@ -1094,19 +1094,38 @@ def load_adapter(entry: ModelEntry, *, device: str = "cpu", allow_download: bool
     )
 
     install_fast_cpu_depthwise_conv1d()
-    source = resolve_model_source(entry)
     if entry.loader == "local_gpt_ext":
+        source = resolve_model_source(entry)
         return _load_local_gpt_ext_adapter(entry, device=device), source
-    adapter = UniversalModelAdapter.from_hf(
-        source,
-        local_files_only=not allow_download,
-        device=device,
-        use_chat=entry.use_chat,
-        max_ctx=entry.max_ctx,
-        trust_remote_code=entry.trust_remote_code,
-        revision=entry.revision,
-    )
-    return adapter, source
+
+    # Try locally cached repos first, then remaining fallbacks (e.g. unsloth/* mirrors for gated repos).
+    candidates = [r for r in entry.hf_repos if _repo_has_local_weights(r)]
+    for r in entry.hf_repos:
+        if r not in candidates:
+            candidates.append(r)
+    if not candidates:
+        raise RuntimeError(f"No hf_repos configured for {entry.variant_key}")
+
+    last_exc: Exception | None = None
+    for repo in candidates:
+        is_cached = _repo_has_local_weights(repo)
+        if not is_cached and not allow_download:
+            continue
+        try:
+            adapter = UniversalModelAdapter.from_hf(
+                repo,
+                local_files_only=not allow_download,
+                device=device,
+                use_chat=entry.use_chat,
+                max_ctx=entry.max_ctx,
+                trust_remote_code=entry.trust_remote_code,
+                revision=entry.revision,
+            )
+            return adapter, repo
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            print(f"    [load_adapter fallback] {repo} failed ({type(exc).__name__}: {str(exc)[:140]}), trying next...", flush=True)
+    raise RuntimeError(f"Failed to load any repo for {entry.variant_key} ({candidates}): {last_exc}") from last_exc
 
 
 def _call_evaluator(eval_mod: Any, ctx: Any, fallback_proxy_ctx: Any | None = None) -> Any:

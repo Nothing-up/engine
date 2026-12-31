@@ -137,7 +137,7 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         tuning="instruct",
         params_m=1000.0,
         loader="hf",
-        hf_repos=("meta-llama/Llama-3.2-1B-Instruct",),
+        hf_repos=("meta-llama/Llama-3.2-1B-Instruct", "unsloth/Llama-3.2-1B-Instruct"),
         use_chat=True,
     ),
     r678.ModelEntry(
@@ -150,7 +150,7 @@ SUB1B_400M_TO_1B_ROSTER: tuple[r678.ModelEntry, ...] = (
         tuning="instruct",
         params_m=1000.0,
         loader="hf",
-        hf_repos=("google/gemma-3-1b-it",),
+        hf_repos=("google/gemma-3-1b-it", "unsloth/gemma-3-1b-it"),
         use_chat=True,
     ),
     r678.ModelEntry(
@@ -352,7 +352,14 @@ def select_models(models_filter: str) -> list[r678.ModelEntry]:
     return out
 
 
-def run_dock8_for_model(entry: r678.ModelEntry, out_path: Path, *, force: bool = False) -> dict[str, Any]:
+def run_dock8_for_model(
+    entry: r678.ModelEntry,
+    out_path: Path,
+    *,
+    force: bool = False,
+    device: str | None = None,
+    only_keys: set[str] | None = None,
+) -> dict[str, Any]:
     from nothingup.eval.benchmarks import adapters, industry_suite
 
     existing: dict[str, Any] = {}
@@ -363,21 +370,39 @@ def run_dock8_for_model(entry: r678.ModelEntry, out_path: Path, *, force: bool =
             existing = {}
 
     tasks_done: dict[str, Any] = dict(existing.get("tasks") or {})
+    target_specs = [sp for sp in DOCK8_SPECS if only_keys is None or sp.key in only_keys]
     missing_specs = [
-        sp for sp in DOCK8_SPECS
+        sp for sp in target_specs
         if sp.key not in tasks_done or "error" in (tasks_done.get(sp.key) or {})
     ]
     if not missing_specs and existing:
         return existing
 
-    repo_id = entry.hf_repos[0]
+    candidates = [r for r in entry.hf_repos if r678._repo_has_local_weights(r)]
+    for r in entry.hf_repos:
+        if r not in candidates:
+            candidates.append(r)
+
     t0 = time.time()
-    print(f"  [dock8] loading {repo_id} (missing {len(missing_specs)}/{len(DOCK8_SPECS)}: {[s.key for s in missing_specs]})", flush=True)
-    adapter = adapters.load_hf_model(
-        repo_id,
-        revision=getattr(entry, "revision", None) or None,
-        trust_remote_code=bool(entry.trust_remote_code),
-    )
+    print(f"  [dock8] loading {candidates[0]} (missing {len(missing_specs)}/{len(target_specs)}: {[s.key for s in missing_specs]})", flush=True)
+    adapter = None
+    repo_id = candidates[0]
+    last_exc: Exception | None = None
+    for cand in candidates:
+        try:
+            adapter = adapters.load_hf_model(
+                cand,
+                revision=getattr(entry, "revision", None) or None,
+                trust_remote_code=bool(entry.trust_remote_code),
+                device=device,
+            )
+            repo_id = cand
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            print(f"    [dock8 fallback] {cand} failed ({type(exc).__name__}: {str(exc)[:120]}), trying next...", flush=True)
+    if adapter is None:
+        raise RuntimeError(f"Failed to load any HF repo for {entry.variant_key} ({candidates}): {last_exc}") from last_exc
     try:
         for sp in missing_specs:
             ts = time.time()

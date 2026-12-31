@@ -1715,22 +1715,27 @@ def _generate_with_controller_impl(
                 logits_t = adapter.model.forward_step(t_nxt, cache, steer=fallback_steer if used_fallback_steer else None)
         else:
             # Path 2: HuggingFace incremental KV/SSM-cache (transformers 5.x `cache` + legacy `past_key_values`)
-            use_kv = True
+            use_kv = "Bolmo" not in type(adapter.model).__name__
             past = None
             use_cache_kw = "cache"
             t_in = torch.tensor([ids], dtype=torch.long, device=adapter.device)
-            try:
-                out = adapter.model(input_ids=t_in, use_cache=True)
-                if getattr(out, "cache", None) is not None:
-                    past = out.cache
-                    use_cache_kw = "cache"
-                else:
-                    past = getattr(out, "past_key_values", None)
-                    use_cache_kw = "past_key_values"
-                logits_t = out.logits if hasattr(out, "logits") else out[0]
-            except (TypeError, ValueError, RuntimeError, NotImplementedError):
-                use_kv = False
-                out = adapter.model(input_ids=t_in)
+            if use_kv:
+                try:
+                    out = adapter.model(input_ids=t_in, attention_mask=torch.ones_like(t_in), use_cache=True)
+                    if getattr(out, "cache", None) is not None:
+                        past = out.cache
+                        use_cache_kw = "cache"
+                    else:
+                        past = getattr(out, "past_key_values", None)
+                        use_cache_kw = "past_key_values"
+                    logits_t = out.logits if hasattr(out, "logits") else out[0]
+                except (TypeError, ValueError, RuntimeError, NotImplementedError, IndexError):
+                    use_kv = False
+            if not use_kv:
+                try:
+                    out = adapter.model(input_ids=t_in, attention_mask=torch.ones_like(t_in), use_cache=False)
+                except TypeError:
+                    out = adapter.model(input_ids=t_in)
                 logits_t = out.logits if hasattr(out, "logits") else out[0]
 
             for step_i in range(max_new):
@@ -1748,14 +1753,17 @@ def _generate_with_controller_impl(
                         past = getattr(out, use_cache_kw, None) or getattr(out, "past_key_values", None) or getattr(out, "cache", None)
                         logits_t = out.logits if hasattr(out, "logits") else out[0]
                         continue
-                    except (TypeError, ValueError, RuntimeError, NotImplementedError):
+                    except (TypeError, ValueError, RuntimeError, NotImplementedError, IndexError):
                         use_kv = False
                 seq = (ids + gen)[-adapter.max_ctx :]
                 t_full = torch.tensor([seq], dtype=torch.long, device=adapter.device)
                 try:
-                    out = adapter.model(input_ids=t_full, use_cache=False)
+                    out = adapter.model(input_ids=t_full, attention_mask=torch.ones_like(t_full), use_cache=False)
                 except TypeError:
-                    out = adapter.model(input_ids=t_full)
+                    try:
+                        out = adapter.model(input_ids=t_full, use_cache=False)
+                    except TypeError:
+                        out = adapter.model(input_ids=t_full)
                 logits_t = out.logits if hasattr(out, "logits") else out[0]
     finally:
         if handle is not None:

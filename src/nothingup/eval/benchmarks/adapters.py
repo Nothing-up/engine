@@ -652,6 +652,7 @@ def load_hf_model(
     *,
     revision: str | None = None,
     trust_remote_code: bool = False,
+    device: str | None = None,
 ) -> ModelAdapter:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -672,9 +673,18 @@ def load_hf_model(
     if trust_remote_code:
         install_transformers5_remote_code_shims()
 
-    device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+    resolved_device = (
+        device
+        if device and device != "auto"
+        else ("mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu"))
+    )
+    if "bolmo" in repo_id.lower() and resolved_device == "mps":
+        resolved_device = "cpu"
+    device = resolved_device
     dtype = torch.bfloat16 if device != "cpu" else torch.float32
     hf_kw: dict[str, Any] = {"trust_remote_code": bool(trust_remote_code)}
+    if "bolmo" in repo_id.lower():
+        hf_kw["attn_implementation"] = "eager"
     if revision:
         hf_kw["revision"] = str(revision)
     tok = AutoTokenizer.from_pretrained(repo_id, **hf_kw)
@@ -855,15 +865,18 @@ def load_hf_model(
                         pad_n = max_l - len(seq)
                         inp[bi, pad_n:] = torch.tensor(seq, dtype=torch.long, device=device)
                         attn[bi, pad_n:] = 1
-                    gen_ids = model.generate(
-                        input_ids=inp,
-                        attention_mask=attn,
-                        max_new_tokens=max_new,
-                        do_sample=False,
-                        use_cache=True,
-                        pad_token_id=tok.pad_token_id,
-                        eos_token_id=gen_eos_arg,
-                    )
+                    gen_kw: dict[str, Any] = {
+                        "attention_mask": attn,
+                        "max_new_tokens": max_new,
+                        "do_sample": False,
+                        "use_cache": "Bolmo" not in type(model).__name__,
+                        "pad_token_id": tok.pad_token_id,
+                        "eos_token_id": gen_eos_arg,
+                    }
+                    if "Bolmo" in type(model).__name__:
+                        gen_ids = model.generate(inp, **gen_kw)
+                    else:
+                        gen_ids = model.generate(input_ids=inp, **gen_kw)
                     for bi in range(len(chunk)):
                         out.append(_decode_generated(gen_ids[bi, max_l:]))
                     del gen_ids, inp, attn

@@ -70,7 +70,12 @@ CAL_PRIMARY_PARTNER = "outside:Qwen/Qwen3-0.6B@instruct"
 CAL_ALT_PARTNER = "outside:HuggingFaceTB/SmolLM2-360M@instruct"
 
 
-def load_fast_adapter(entry: r678.ModelEntry, *, device: str = "cpu") -> tuple[Any, str]:
+def load_fast_adapter(
+    entry: r678.ModelEntry,
+    *,
+    device: str = "cpu",
+    allow_download: bool = False,
+) -> tuple[Any, str]:
     """Load `UniversalModelAdapter` with fast SDPA attention (no eager-attention overhead since
     dyad experiments never request `output_attentions=True`) and verified per-model dtype."""
     import torch
@@ -85,8 +90,8 @@ def load_fast_adapter(entry: r678.ModelEntry, *, device: str = "cpu") -> tuple[A
     )
 
     install_fast_cpu_depthwise_conv1d()
-    source = r678.resolve_model_source(entry)
     if entry.loader == "local_gpt_ext":
+        source = r678.resolve_model_source(entry)
         # Ned Kelly 100M GPTExt already runs at ~105 tok/s on CPU with exact float32 delta-rule numerics.
         return r678._load_local_gpt_ext_adapter(entry, device="cpu"), source
 
@@ -102,25 +107,49 @@ def load_fast_adapter(entry: r678.ModelEntry, *, device: str = "cpu") -> tuple[A
     use_bf16 = (dev.type == "mps") or ("granite-4.0-1b" in entry.variant_key.lower() and dev.type == "cpu")
     dt = torch.bfloat16 if use_bf16 else torch.float32
 
-    tok_kw: dict[str, Any] = {"local_files_only": True, "trust_remote_code": bool(entry.trust_remote_code)}
-    if entry.revision:
-        tok_kw["revision"] = str(entry.revision)
-    raw_tok = AutoTokenizer.from_pretrained(source, **tok_kw)
-    tok = _HFTokenizerWrapper(raw_tok)
+    candidates = [r for r in entry.hf_repos if r678._repo_has_local_weights(r)]
+    for r in entry.hf_repos:
+        if r not in candidates:
+            candidates.append(r)
 
-    load_kw: dict[str, Any] = {
-        "local_files_only": True,
-        "dtype": dt,
-        "trust_remote_code": bool(entry.trust_remote_code),
-    }
-    if entry.revision:
-        load_kw["revision"] = str(entry.revision)
-    try:
-        model = AutoModelForCausalLM.from_pretrained(source, **load_kw)
-    except TypeError:
-        load_kw.pop("dtype", None)
-        load_kw["torch_dtype"] = dt
-        model = AutoModelForCausalLM.from_pretrained(source, **load_kw)
+    last_exc: Exception | None = None
+    source = ""
+    raw_tok = None
+    model = None
+    for cand in candidates:
+        if not r678._repo_has_local_weights(cand) and not allow_download:
+            continue
+        tok_kw: dict[str, Any] = {
+            "local_files_only": not allow_download,
+            "trust_remote_code": bool(entry.trust_remote_code),
+        }
+        if entry.revision:
+            tok_kw["revision"] = str(entry.revision)
+        load_kw: dict[str, Any] = {
+            "local_files_only": not allow_download,
+            "dtype": dt,
+            "trust_remote_code": bool(entry.trust_remote_code),
+        }
+        if "bolmo" in entry.variant_key.lower():
+            load_kw["attn_implementation"] = "eager"
+        if entry.revision:
+            load_kw["revision"] = str(entry.revision)
+        try:
+            raw_tok = AutoTokenizer.from_pretrained(cand, **tok_kw)
+            try:
+                model = AutoModelForCausalLM.from_pretrained(cand, **load_kw)
+            except TypeError:
+                load_kw.pop("dtype", None)
+                load_kw["torch_dtype"] = dt
+                model = AutoModelForCausalLM.from_pretrained(cand, **load_kw)
+            source = cand
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            print(f"    [dyad fallback] {cand} failed ({type(exc).__name__}: {str(exc)[:120]}), trying next...", flush=True)
+    if model is None or raw_tok is None:
+        raise RuntimeError(f"Failed to load any repo for {entry.variant_key} ({candidates}): {last_exc}") from last_exc
+    tok = _HFTokenizerWrapper(raw_tok)
 
     try:
         model = model.to(dev)
@@ -167,7 +196,11 @@ def classify_scale_bucket(params_m: float) -> str:
         return "200-400M"
     if params_m < 700.0:
         return "400-700M"
-    return "700M-1B"
+    if params_m <= 1050.0:
+        return "700M-1B"
+    if params_m <= 2100.0:
+        return "1-2B"
+    return "2-4B"
 
 
 def safe_slug(variant_key: str) -> str:
