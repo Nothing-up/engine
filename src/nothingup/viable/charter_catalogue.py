@@ -217,6 +217,13 @@ PARAMS: list[dict] = [
     _p("model.mtp", "depth", "multi-token prediction heads", "int", "Auxiliary MTP lookahead heads during training (0=off, 1-4; zero inference cost).", {"min": 0, "max": 4}),
     _p("optim.mtp_weight", "optimiser", "MTP loss weight", "float", "Weight on the Multi-Token Prediction auxiliary cross-entropy loss (default 0.3).", {"min": 0.0, "max": 2.0}),
     # ---- Ostrom 400M pinnacle execution switches (CUDA training throughput)
+    _p("execution.kernels", "optimiser", "kernel policy", "enum", "CUDA kernel selection policy (auto fused/Triton or strict_eager).", ["auto", "strict_eager"]),
+    _p("execution.dist_strategy", "optimiser", "distributed strategy", "enum", "Multi-GPU data-parallel gradient/optimizer strategy (auto, ddp, or zero1).", ["auto", "ddp", "zero1"]),
+    _p("execution.grad_comm_dtype", "optimiser", "gradient comm dtype", "enum", "Collective gradient reduction precision (auto, bf16, or fp32).", ["auto", "bf16", "fp32"]),
+    _p("execution.sync_every", "optimiser", "sync interval", "int", "Optimizer/EMA host-sync interval in steps.", {"min": 1, "max": 256}),
+    _p("execution.ema_device", "optimiser", "EMA device", "enum", "Where EMA shadow weights reside (auto, cpu, or gpu).", ["auto", "cpu", "gpu"]),
+    _p("execution.defer_generative_evals", "optimiser", "defer generative evals", "bool", "Skip expensive generative evals during training steps and run them post-hoc.", [False, True]),
+    _p("execution.tensor_core_align", "optimiser", "tensor core alignment", "int", "Preferred tensor dimension alignment multiple for CUDA Tensor Cores.", {"min": 8, "max": 256}),
     _p("execution.compile_mode", "optimiser", "torch.compile mode", "enum", "PyTorch Inductor compilation mode on CUDA.", ["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"]),
     _p("execution.compile_step", "optimiser", "compile full step", "bool", "Compile the fused forward+loss+backward step wrapper on CUDA.", [False, True]),
     _p("execution.cuda_graphs", "optimiser", "CUDA graphs", "enum", "Static-shape micro-step CUDA graph capture and replay policy.", ["off", "auto", "step"]),
@@ -226,6 +233,7 @@ PARAMS: list[dict] = [
     _p("execution.grad_buffer", "optimiser", "gradient buffer", "enum", "Single contiguous FP32 gradient accumulation buffer (flat) vs per-parameter dict.", ["auto", "flat", "dict"]),
     _p("execution.selective_ckpt", "optimiser", "selective checkpointing", "enum", "Activation checkpointing granularity (off, ffn_only FFN-only recompute, cheap_ops saving GEMM/attn/Triton outputs, or full).", ["off", "ffn_only", "cheap_ops", "full"]),
     _p("execution.fp8_backend", "optimiser", "FP8 / NVFP4 backend", "enum", "Low-precision linear GEMM backend on Hopper/Blackwell CUDA GPUs.", ["auto", "torchao", "transformer_engine"]),
+    _p("optim.mtp_token_frac", "optimiser", "MTP token fraction", "float", "Fraction of sequence tokens scored by the auxiliary MTP head during training.", {"min": 0.01, "max": 1.0}),
     # ---- the schedule
     _p("optim.warmup_steps", "schedule", "warm-up", "int", "Steps the rate climbs for.", {"min": 0, "max": 100000}, master="training.warmup"),
     _p("optim.schedule", "schedule", "schedule", "enum", "The rate's course: cosine, constant, warm-up-stable-decay (wsd), or gentle plateau-slope WSD (wsd-slope).", ["cosine", "constant", "wsd", "wsd-slope"], master="training.schedule"),

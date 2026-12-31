@@ -125,16 +125,21 @@ def test_task_verifiers_dispatch_table_covers_all_tasks() -> None:
         "tools",
         "js",
         "if_constraints",
+        "multi_if",
         "python_exec",
+        "micro_swe_patch",
+        "cruxeval_trace",
         "math_boxed",
         "grid_2d",
         "restraint",
+        "when2call",
         "structured_extract",
         "policy_stateful_tools",
         "json_schema_strict",
         "js_exec_unit",
         "js_assisted_math",
         "stateful_multiturn_env",
+        "watchdog_audit",
     }
     assert set(R.TASK_VERIFIERS.keys()) == expected
 

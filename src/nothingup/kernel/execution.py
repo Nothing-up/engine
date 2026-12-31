@@ -585,7 +585,11 @@ def resolve_execution_profile(
     elif raw_dist in ("ddp", "zero1"):
         dist_strategy = raw_dist  # type: ignore[assignment]
     elif raw_dist == "auto":
-        if world_size > 1 and auto_ddp_max > 0 and 0 < total_params <= auto_ddp_max:
+        inherit_opt = bool((spec.get("seeded_from") or {}).get("inherit_optimizer"))
+        if world_size > 1 and (
+            (auto_ddp_max > 0 and 0 < total_params <= auto_ddp_max)
+            or (inherit_opt and (total_params == 0 or total_params <= 600_000_000))
+        ):
             dist_strategy = "ddp"
         else:
             dist_strategy = "zero1" if world_size > 1 else "ddp"
