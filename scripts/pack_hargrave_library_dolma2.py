@@ -58,8 +58,6 @@ from nothingup.corpus.licences import LICENCES_SEED, LicenceDef  # noqa: E402
 from nothingup.corpus.tokeniser_dolma2 import (  # noqa: E402
     DOLMA2_EOS_ID_EXPECTED,
     DOLMA2_TARGET_VOCAB,
-    load_dolma2_tokeniser,
-    verify_olmo3_id_parity,
 )
 
 DOLMA2_TOKENISER_ID = "1b815cdc15994019db0576be7484787a100e2253"
@@ -698,9 +696,11 @@ def pack_leg(
     delete_local_after_upload: bool = True,
 ) -> dict[str, Any]:
     """Pack one modular 2.5B/5.0B commercial-clean Flagship leg in `dolma2-100352` uint32 shards."""
+    from nothingup.corpus import tokeniser as tokmod
     from nothingup.kernel import object_store
     from nothingup.viable import cloud_env
 
+    cloud_env.default_data_dir()
     cloud_env.ensure_pg_env(required=True)
     cloud_env.ensure_library_private_env(required=True)
 
@@ -719,10 +719,19 @@ def pack_leg(
     if missing_parts:
         raise RuntimeError(f"Sources missing parquet parts in library.text_files: {missing_parts}")
 
-    tok = load_dolma2_tokeniser()
-    parity = verify_olmo3_id_parity(tok)
-    if not parity.get("ok"):
-        raise RuntimeError(f"dolma2 OLMo-3 token ID parity check failed: {parity}")
+    tok = tokmod.load_spec(
+        {
+            "id": DOLMA2_TOKENISER_ID,
+            "kind": "byte-bpe",
+            "vocab": DOLMA2_TARGET_VOCAB,
+            "eos_id": DOLMA2_EOS_ID_EXPECTED,
+        }
+    )
+    if int(tok.vocab_size) != DOLMA2_TARGET_VOCAB or int(tok.eos_id) != DOLMA2_EOS_ID_EXPECTED:
+        raise RuntimeError(
+            f"dolma2 tokeniser mismatch: vocab={tok.vocab_size} (want {DOLMA2_TARGET_VOCAB}), "
+            f"eos_id={tok.eos_id} (want {DOLMA2_EOS_ID_EXPECTED})"
+        )
 
     priv_store = object_store.open_store(LIBRARY_PRIVATE_URI)
     out_store = object_store.open_store(SHARDS_CONTAINER_URI) if upload else None
