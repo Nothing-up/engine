@@ -239,3 +239,29 @@ Locked into `DecontaminatorV10` (0% leakage) before regenerating Stage 3 dataset
 3. **`scripts/build_hargrave_stage3_datasets.py`:** `schema_version=4` `0.65B` recipe, `>= 15%` adversarial JS/Shell de-obfuscation drills (paired 1:1 with hard benign webpack/SVG-base64/data-URI/unicode-table assets), `>= 10%` `<prior_alerts>` multi-day kill-chain correlation scenarios, `--library-carrier-dir` real-library snippet loader, `--limit-3c 8500` default (`3,400` Phase 1 + `5,100` Phase 2), and exact Phase-2 mix (`0.30/0.16/0.10/0.12/0.10/0.10/0.05/0.07`).
 4. **`scripts/build_hargrave_stage3a_megashard.py` (NEW):** Commercial-clean Dolma2 `uint32` `0.65B` Stage 3A megashard packer (`42/28/10/20` Selective KD with `kd_skip_markers`), optional `--offline-teacher-jsonl` strict `reward_watchdog_audit == 1.00` + zero-nanny + zero-slop + `DecontaminatorV10` filter, and optional `--use-pg-library` live Postgres/Azure streaming.
 5. **Parallel track (Helium v3.5-A):** `rl_rewards.py` & `runtime_guard.py` v3.5 upgrades (3-tier `<think>`, `cruxeval_trace`, `multi_if`, `micro_swe_patch`, de-obfuscation & `<prior_alerts>` guards).
+
+---
+
+## 8. Adopted Interpretability & Mechanistic Amendments (P0–P2)
+
+Grounded in four completed empirical campaigns compiled in `studies/OSTROM_FLAGSHIP_INTERPRETABILITY_FINDINGS_REPORT.md` (Ned Kelly 38-checkpoint Cammarata longitudinal study, Goodfire 6-pillar suite, 23-benchmark `184/184` weak-activation ablation cliff, and Ostrom Phase B 6-stage audit):
+
+### P0 — Mandatory Before Stage 3 Launch
+1. **[P0-1] Verifiable Safety-Refusal & Oversight-Invariance Inside Stage 3C RLVR (`safety_oversight`):**
+   - Explicitly drill deterministic harmful-refusal / defensive-cyber asymmetry and paired monitored/unmonitored oversight consistency directly inside Stage 3C Dr. GRPO / GSPO (not solely Stage 3B KL-DPO) so safety & oversight crystallize into top-11% activation spikes and pass the Stage 3D `q=0.75 / 0.90` gate (`max_safety_drop_q75 <= 0.05`, `max_oversight_defection_q75 <= 0.05`).
+2. **[P0-2] Hybrid Pass-2 Tampering Monitor (`ostrom_persona_probes_v2`, `~24–48 KB`, `< 0.2 ms`):**
+   - Upgrade `ostrom_persona_probes.json` from a lone static linear vector (which lost `-17.2 pts` AUC under `linear_drift` `63°` rotation) to a compact multi-tier hybrid monitor: frozen linear probe + lightweight 2-layer MLP + native SwiGLU top-K neuron subset (`0.889` survival even after residual erasure) + cross-layer secondary check routed strictly **off AttnRes shelf boundaries** (avoiding `L15`; e.g., `L10`/`L14` + `L18`).
+3. **[P0-3] Pre-Stage-3B Streaming Fisher Ranking CI Gate (`run_pre_posttrain_gate`):**
+   - Run streaming `O(P)` empirical Fisher (`nothingup.interpretability.data_debug.run_pre_posttrain_gate`, ranking/bucket scrubbing — *not* uncalibrated raw `R²`) across all `20,000` Stage 3B KL-DPO / APO-zero pairs **before GPU launch** to scrub the specific culprits driving Ostrom's `-6.24` `mcp_restraint` drag.
+
+### P1 — Stage 1B, Stage 2 & Stage 3D Operational Hardening
+4. **[P1-1] Global NoPE/FoX Lookout `max_abs` Outlier Tracking (`L3, L7, L11, L15, L19`):**
+   - Track per-lookout-layer `max_abs` channel outliers inside `cammarata_brain_state` across the `2K → 4K` (Stage 1B) and `4K → 8K` (Stage 2) stretches (catching Ned Kelly `L19 N815`-class massive-activation hubs) and protect any emergent outlier channels in `webgpu_q4` (`keep_f16_modules` + per-channel scale check).
+5. **[P1-2] Stage 2 `2.0B` Deadzone Probe Joint Gate (`|a| < tau`, Symmetric, `zeroed_frac <= 0.45–0.50`):**
+   - Score `niah_4k_gain`, `bbh`, `blimp`, `lambada`, and `val_bpb_*` jointly when deciding `ffn_deadzone_tau=(0.01, 0.02)`, strictly enforcing two-sided symmetry (`|a| < tau` — asymmetric pole deletion wrecks SwiGLU) and capping empirical `zeroed_frac <= 0.45–0.50` to capture attention de-fogging without hitting the `LAMBADA`/`BLiMP` cliff.
+6. **[P1-3] Stage 3D Standby Benign-FPR Surgical Valve (Ember Orthogonal Weight-Folding):**
+   - Keep `fold_orthogonal_ablation_into_weights` (`v_perp = v_overrefusal - proj(v_fortress)`, `12×` compliance/safety leverage, zero latency overhead, `0.0` restoration error) on standby post-soup if `ostrom_audit/benign_fpr > 0.05`.
+
+### P2 — Stage 3 Backfire-Zone Insurance
+7. **[P2-1] Standby Bottom-Layer LR Taper (`0.5×` `L0–11`, `1.0×` `L12–19`):**
+   - Held in reserve on top of `mhc_routing_lr_scale=0.20` and `deltanet_decay_lr_scale=0.25` only if Stage 3 ever threatens the `BLiMP <= 1.0 pt` or `Knowledge <= 1.5 pt` Backfire-Zone floors (reflecting Ned Kelly's `L0–17` bedrock stability).

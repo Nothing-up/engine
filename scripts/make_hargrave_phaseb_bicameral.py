@@ -1207,12 +1207,20 @@ def build_flagship_cooldown_specs(
             "default_for": ["webgpu", "browser_extension", "mobile"],
             "target_bundle_mb": 225.0,
             "keep_f16_modules": ["mhc", "attn_res", "forget_proj", "norm"],
+            "lookout_outlier_check_layers": [3, 7, 11, 15, 19],
             "formats": ["webgpu"],
         },
         "persona_probes": {
             "artifact_name": "ostrom_persona_probes.json",
-            "target_kb": 8.0,
-            "purpose": "Middle-layer sycophancy & oversight_honesty dot-product tampering check (<0.1 ms).",
+            "schema_version": "ostrom_persona_probes_v2",
+            "target_kb": 36.0,
+            "components": ["frozen_linear", "two_layer_mlp", "native_swiglu_topk", "cross_layer_secondary"],
+            "preferred_layers": [10, 14, 18],
+            "avoid_attnres_shelf_layers": [15],
+            "purpose": (
+                "Hybrid Pass-2 tampering monitor (<0.2 ms) defeating linear_drift via linear + 2-layer MLP + "
+                "native SwiGLU top-K + off-shelf cross-layer check."
+            ),
         },
     }
 
@@ -1240,6 +1248,32 @@ def build_flagship_cooldown_specs(
                 "(AA-FORTRESS -20.8/-26.9 pts, Oversight Defection 0.375 at q=0.75) failed to crystallize "
                 "until verified inside RLVR."
             ),
+        },
+        "interpretability_guards": {
+            "p0_1_stage3c_safety_oversight_rlvr": True,
+            "p0_2_hybrid_persona_probe_v2": True,
+            "p0_3_stage3b_fisher_ranking_gate": {
+                "fn": "nothingup.interpretability.data_debug.run_pre_posttrain_gate",
+                "mode": "ranking_bucket_scrub",
+                "target_drag": "mcp_restraint",
+            },
+            "p1_1_lookout_outlier_layers": [3, 7, 11, 15, 19],
+            "p1_2_stage2_deadzone_probe_gate": {
+                "symmetric_only": True,
+                "max_zeroed_frac": 0.50,
+                "metrics": ["niah_4k_gain", "bbh", "blimp", "lambada", "val_bpb"],
+            },
+            "p1_3_benign_fpr_standby_valve": {
+                "fn": "fold_orthogonal_ablation_into_weights",
+                "trigger_benign_fpr_gt": 0.05,
+            },
+            "p2_1_standby_bottom_layer_lr_taper": {
+                "lower_layers": "L0-L11",
+                "lower_scale": 0.5,
+                "upper_layers": "L12-L19",
+                "upper_scale": 1.0,
+                "trigger": "stage3_backfire_zone_regression",
+            },
         },
         "hard_floors": {
             "english_blimp_max_drop_pts": 1.0,
