@@ -449,6 +449,28 @@ def recommended_stage1_lr_mult(
     return round(target * scale, 4)
 
 
+def stage1_wsd_slope_lr_mult(
+    cum_tokens: int,
+    *,
+    base_lr_mult: float = 1.2,
+    shift_tokens: int = 15_000_000_000,
+    end_tokens: int = 60_000_000_000,
+    start_mult: float = 1.10,
+    end_mult: float = 0.75,
+) -> float:
+    """Continuous linear `wsd-slope` LR multiplier for Stage 1B (`15B -> 60B`, scaled by `base_lr_mult / 1.2`)."""
+    scale = float(base_lr_mult) / 1.2
+    tok = max(0, int(cum_tokens))
+    if tok <= int(shift_tokens):
+        target = float(start_mult)
+    elif tok >= int(end_tokens):
+        target = float(end_mult)
+    else:
+        frac = (tok - int(shift_tokens)) / float(int(end_tokens) - int(shift_tokens))
+        target = float(start_mult) + (float(end_mult) - float(start_mult)) * frac
+    return round(target * scale, 6)
+
+
 def build_continue_leg_spec(
     *,
     finalist: str,
@@ -461,6 +483,9 @@ def build_continue_leg_spec(
     mtp_weight: float | None = None,
     mtp_token_frac: float | None = None,
     lr_mult: float | None = None,
+    cum_tokens: int | None = None,
+    lr_scale_start: float | None = None,
+    lr_scale_end: float | None = None,
     micro_batch: int | None = None,
     batch_tokens: int = BATCH_TOKENS_DEFAULT,
     seed: int = 42,
@@ -477,8 +502,10 @@ def build_continue_leg_spec(
     """Zero-waste modular 2.5B/5.0B WSD plateau leg (lossless optimizer inheritance + warmup guard).
 
     Supports adaptive 2.5B-early -> 5.0B-cruise cadence, optional `--lr-mult` override (e.g. stepping Logos
-    from 1.4x -> 1.2x if sycophancy heads stay warm, or gentle 0.85x taper in Stage 1B), and `--micro-batch`
-    override (defaulting to 16K at ctx<=2048 with 8K fallback if 4-stream mHC VRAM is tight on 32 GB 5090).
+    from 1.4x -> 1.2x if sycophancy heads stay warm), lossless Stage 1B `wsd-slope` phase glide via
+    `cum_tokens` or explicit `lr_scale_start`/`lr_scale_end` (keeping `optim.lr` unchanged so
+    `inherit_optimizer=True` stays lossless across 4K->4K legs), and `--micro-batch` override
+    (defaulting to 16K at ctx<=2048 and 8192 for 4-stream mHC at ctx==4096 on 32 GB RTX 5090).
     """
     fk = SHORT_KEY_TO_FINALIST.get(finalist, finalist)
     if fk not in PHASEB_FINALISTS:
@@ -500,10 +527,37 @@ def build_continue_leg_spec(
     eff_lr_mult = float(lr_mult if lr_mult is not None else meta["lr_mult"])
     if eff_lr_mult <= 0.0:
         raise ValueError(f"lr_mult must be > 0, got {eff_lr_mult}")
+    phase_schedule = "constant"
+    phase_lr_scale: float | list[float] = 1.0
+    if lr_scale_start is not None or lr_scale_end is not None:
+        s0 = float(lr_scale_start if lr_scale_start is not None else 1.0)
+        s1 = float(lr_scale_end if lr_scale_end is not None else s0)
+        if s0 <= 0.0 or s1 <= 0.0:
+            raise ValueError(f"lr_scale endpoints must be > 0, got start={s0}, end={s1}")
+        if abs(s0 - s1) > 1e-6 or abs(s0 - 1.0) > 1e-6:
+            phase_schedule = "linear"
+            phase_lr_scale = [round(s0, 6), round(s1, 6)]
+    elif cum_tokens is not None and regime == "1b":
+        if int(cum_tokens) < 0:
+            raise ValueError(f"cum_tokens must be >= 0, got {cum_tokens}")
+        s0 = stage1_wsd_slope_lr_mult(int(cum_tokens), base_lr_mult=eff_lr_mult) / eff_lr_mult
+        s1 = stage1_wsd_slope_lr_mult(int(cum_tokens) + int(tokens), base_lr_mult=eff_lr_mult) / eff_lr_mult
+        if abs(s0 - s1) > 1e-6 or abs(s0 - 1.0) > 1e-6:
+            phase_schedule = "linear"
+            phase_lr_scale = [round(s0, 6), round(s1, 6)]
     eff_inherit_opt = (
         bool(inherit_optimizer)
         if inherit_optimizer is not None
-        else (regime == "1a" and lr_mult is None and ctx == 2048)
+        else (
+            (regime == "1a" and lr_mult is None and ctx == 2048)
+            or (
+                regime == "1b"
+                and lr_mult is None
+                and ctx == 4096
+                and cum_tokens is not None
+                and int(cum_tokens) > 15_000_000_000
+            )
+        )
     )
     eff_warmup = 0 if eff_inherit_opt else 64
     uri = megashard_uri or f"az://thorp-shards/megashards/hargrave-flagship-leg{int(leg):02d}-{regime}-dolma2-v1"
@@ -521,7 +575,8 @@ def build_continue_leg_spec(
         else ("off" if eff_cards > 1 else None)
     )
     # Restore 16K micro-batch at ctx<=2048 when selective_ckpt saves cheap_ops/full activations;
-    # keep 8192 OOM guard ONLY for multi-card 4-stream mHC when selective_ckpt is off/ffn_only.
+    # keep 8192 OOM guard for multi-card 4-stream mHC when selective_ckpt is off/ffn_only, and
+    # unconditionally default 4-stream mHC at ctx==4096 to 8192 for 32 GB RTX 5090 VRAM safety.
     if micro_batch is not None:
         eff_mb = int(micro_batch)
     elif ctx <= 2048:
@@ -530,6 +585,8 @@ def build_continue_leg_spec(
             if (eff_cards > 1 and "mhc" in model_cfg and eff_selective_ckpt in ("off", "ffn_only"))
             else 16384
         )
+    elif ctx == 4096 and "mhc" in model_cfg:
+        eff_mb = 8192
     else:
         eff_mb = None
     # Force explicit DDP (bf16 grad all-reduce) on multi-card 384M runs so ZeRO-1 auto-selection
@@ -558,8 +615,8 @@ def build_continue_leg_spec(
             "note": (
                 f"Zero-waste modular {tokens / 1e9:.1f}B WSD review leg {leg} ({regime}) from {parent_run}@{parent_step}. "
                 f"cards={eff_cards} ({gpu or 'auto'}, dist={eff_dist or 'single'}), warmup_steps={eff_warmup}, "
-                f"inherit_optimizer={eff_inherit_opt}, constant lr_scale=1.0, lr_mult={eff_lr_mult:g}, "
-                f"context={ctx}, mtp_weight={mtp_w}, fp8={eff_fp8}, enable_ema={bool(enable_ema)}."
+                f"inherit_optimizer={eff_inherit_opt}, schedule={phase_schedule}, lr_scale={phase_lr_scale}, "
+                f"lr_mult={eff_lr_mult:g}, context={ctx}, mtp_weight={mtp_w}, fp8={eff_fp8}, enable_ema={bool(enable_ema)}."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -587,8 +644,8 @@ def build_continue_leg_spec(
                 "until_tokens": int(tokens),
                 "context": ctx,
                 "batch_tokens": int(batch_tokens),
-                "schedule": "constant",
-                "lr_scale": 1.0,
+                "schedule": phase_schedule,
+                "lr_scale": phase_lr_scale,
                 "mtp_weight": mtp_w,
                 **({"mtp_token_frac": eff_mtp_frac} if eff_mtp_frac is not None else {}),
                 "save_checkpoint": True,
@@ -1130,6 +1187,7 @@ def build_flagship_cooldown_specs(
                         "voice_kd_mode": "ce_only",
                         "selective_kd_mode": "reasoning_pillar_only",
                         "kd_skip_markers": ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"],
+                        "remap_im_end_to_student_end": True,
                     }
                 }
                 if stage3a_offline_kd_path
@@ -1147,6 +1205,7 @@ def build_flagship_cooldown_specs(
                         "voice_kd_mode": "ce_only",
                         "selective_kd_mode": "reasoning_pillar_only",
                         "kd_skip_markers": ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"],
+                        "remap_im_end_to_student_end": True,
                         "teacher_vocab": 100278,
                         "dtype": "bf16",
                         "chunk_tokens": 8192,
@@ -1175,6 +1234,8 @@ def build_flagship_cooldown_specs(
         "execution": phaseb_execution_block(tensor_core_align=128),
     }
     stage3a_spec["optim"]["loss_mask"] = "assistant"
+    stage3a_spec["optim"]["deltanet_decay_lr_scale"] = 0.25
+    stage3a_spec["optim"]["mhc_routing_lr_scale"] = 0.20
 
     # Stage 3B: Reference-Anchored KL-DPO (replaces failed SimPO completely per Operation 7-0)
     kl_dpo_config = {
@@ -1461,10 +1522,12 @@ def build_flagship_cooldown_specs(
         "deobfuscation_drill_share": 0.15,
         "prior_alerts_kill_chain_share": 0.10,
         "on_policy_gkd_share": 0.20,
+        "gkd_execution_mode": "selective_ce_plus_online_jsd",
         "gkd_kl_mode": "jsd",
         "gkd_jsd_beta": 0.20,
         "dual_view_chatml_alignment": True,
         "remap_im_end_to_student_end": True,
+        "contrastive_whisper_status": "superseded_by_voice_watchdog_ce_only",
         "contrastive_whisper_gamma": 0.20,
         "contrastive_whisper_json_crisis_gamma": 0.0,
         "contrastive_whisper_watchdog_alert_gamma": 0.0,
@@ -1546,6 +1609,255 @@ def build_flagship_cooldown_specs(
         "desktop_q8_config": desktop_q8_config,
         "webgpu_q4_config": webgpu_q4_config,
         "export_profiles": export_profiles,
+    }
+
+
+def build_stage3b_kl_dpo_run_spec(
+    *,
+    winner: str = "phaseb-synthesis",
+    parent_run: str,
+    parent_step: int,
+    pairs_path: str = "data/hargrave_stage3/stage3b_kl_dpo_pairs.jsonl",
+    seed: int = 42,
+    lr: float = 3e-6,
+    max_length: int = 4096,
+    epochs: int = 1,
+    batch_size: int = 32,
+    target_pairs: int = 20_000,
+    steps: int | None = None,
+    ref_kl_beta: float = 1.5,
+    nll_anchor_coef: float = 0.12,
+    sft_alpha: float = 0.0,
+    loss_mode: str = "kl_dpo",
+    deltanet_decay_lr_scale: float = 0.25,
+    mhc_routing_lr_scale: float = 0.20,
+) -> dict[str, Any]:
+    """Build a runnable `RunSpec` dict for Stage 3B reference-anchored KL-DPO (Zero SimPO)."""
+    fk = SHORT_KEY_TO_FINALIST.get(winner, winner)
+    if fk not in ("phaseb-logos", "phaseb-synthesis"):
+        raise ValueError(
+            f"Unified Flagship winner must carry mHC routing ('phaseb-logos' or 'phaseb-synthesis'), got {winner!r}"
+        )
+    if loss_mode not in ("kl_dpo", "apo_zero"):
+        raise ValueError(f"Stage 3B loss_mode must be 'kl_dpo' or 'apo_zero' (Zero SimPO), got {loss_mode!r}")
+    meta = PHASEB_FINALISTS[fk]
+    label = "logos" if fk == "phaseb-logos" else "synthesis"
+    eff_epochs = max(1, int(epochs))
+    eff_batch = max(1, int(batch_size))
+    eff_max_len = max(256, int(max_length))
+    eff_steps = max(1, int(steps if steps is not None else max(1, (int(target_pairs) * eff_epochs) // eff_batch)))
+    eval_every = max(1, eff_steps // 4)
+    return {
+        "name": f"333m@hargrave-{label}-s3b-{loss_mode.replace('_', '-')}-s{seed}",
+        "ship": f"{meta['display_name']} Stage 3B ({loss_mode.upper()} · ref_kl={ref_kl_beta} · max_len={eff_max_len})",
+        "seed": int(seed),
+        "seeded_from": {
+            "run": str(parent_run),
+            "step": int(parent_step),
+            "use_ema": False,
+        },
+        "chartered": {
+            "model": "hargrave",
+            "size": "333m",
+            "version": 13,
+            "arm": f"{label}-s3b-{loss_mode.replace('_', '-')}",
+            "seed": int(seed),
+            "kind": "fitout",
+            "note": (
+                f"Stage 3B reference-anchored {loss_mode} (Zero SimPO) from {parent_run}@{parent_step}. "
+                f"ref_kl_beta={ref_kl_beta}, nll_anchor_coef={nll_anchor_coef}, sft_alpha={sft_alpha}, "
+                f"deltanet_decay_lr_scale={deltanet_decay_lr_scale}, mhc_routing_lr_scale={mhc_routing_lr_scale}."
+            ),
+        },
+        "tokeniser": dolma2_tokeniser_block(),
+        "data": {
+            "mix": {str(pairs_path): 1.0},
+            "clean": "unwrap-v2",
+            "passes": eff_epochs,
+            "licence": "commercial",
+            "tool_calling": True,
+            "reasoning": True,
+        },
+        "model": build_option_a_model_cfg(fk, context=max(4096, eff_max_len)),
+        "optim": {
+            "name": "adamw",
+            "lr": float(lr),
+            "betas": [0.9, 0.95],
+            "weight_decay": 0.01,
+            "warmup_steps": 20,
+            "schedule": "cosine",
+            "batch_tokens": eff_batch * eff_max_len,
+            "grad_clip": 1.0,
+            "precision": "bf16",
+            "fp8": False,
+            "mtp_weight": 0.0,
+            "deltanet_decay_lr_scale": float(deltanet_decay_lr_scale),
+            "mhc_routing_lr_scale": float(mhc_routing_lr_scale),
+        },
+        "rl": {
+            "mode": "simpo",
+            "loss_mode": str(loss_mode),
+            "ref_kl_beta": float(ref_kl_beta),
+            "nll_anchor_coef": float(nll_anchor_coef),
+            "sft_alpha": float(sft_alpha),
+            "steps": eff_steps,
+            "group_size": 1,
+            "prompts_per_step": eff_batch,
+            "max_turns": 1,
+            "max_sequence_tokens": eff_max_len,
+            "prompts_path": str(pairs_path),
+            "optim_mode": "dense",
+        },
+        "eval": _eval_block(eval_every, is_proxy=False),
+        "checkpoint": _checkpoint_block(eval_every, cloud_keep_last=3),
+        "execution": phaseb_execution_block(tensor_core_align=128),
+    }
+
+
+def build_stage3c_grpo_run_spec(
+    *,
+    winner: str = "phaseb-synthesis",
+    parent_run: str,
+    parent_step: int,
+    phase: int = 2,
+    prompts_path: str | None = None,
+    seed: int = 42,
+    lr: float = 1e-6,
+    group_size: int = 16,
+    prompts_per_step: int = 16,
+    max_turns: int = 3,
+    clip_eps: float = 0.20,
+    clip_eps_high: float = 0.28,
+    kl_beta: float = 0.02,
+    dr_grpo: bool = True,
+    deltanet_decay_lr_scale: float = 0.25,
+    mhc_routing_lr_scale: float = 0.20,
+    gspo: bool | None = None,
+    dynamic_sampling: bool | None = None,
+) -> dict[str, Any]:
+    """Build a runnable `RunSpec` dict for Stage 3C Phase 1 (4K) or Phase 2 (8K) Dr. GRPO RLVR."""
+    fk = SHORT_KEY_TO_FINALIST.get(winner, winner)
+    if fk not in ("phaseb-logos", "phaseb-synthesis"):
+        raise ValueError(
+            f"Unified Flagship winner must carry mHC routing ('phaseb-logos' or 'phaseb-synthesis'), got {winner!r}"
+        )
+    if int(phase) == 1:
+        steps = 400
+        ctx = 4096
+        max_completion_tokens = 384
+        max_think_tokens = 96
+        default_prompts = "data/hargrave_stage3/stage3c_phase1_prompts.jsonl"
+        verifiers = [
+            "watchdog_audit",
+            "when2call_restraint",
+            "json_schema_ast",
+            "mcp_multi_turn_sandbox",
+            "ifeval_constraint_checker",
+        ]
+    elif int(phase) == 2:
+        steps = 600
+        ctx = 8192
+        max_completion_tokens = 1024
+        max_think_tokens = 768
+        default_prompts = "data/hargrave_stage3/stage3c_phase2_prompts.jsonl"
+        verifiers = [
+            "watchdog_audit",
+            "json_schema_ast",
+            "mcp_multi_turn_sandbox",
+            "when2call_restraint",
+            "ifeval_constraint_checker",
+            "code_math_sandbox",
+            "cruxeval_trace",
+            "micro_swe_patch",
+        ]
+    else:
+        raise ValueError(f"Stage 3C phase must be 1 or 2, got {phase!r}")
+    meta = PHASEB_FINALISTS[fk]
+    label = "logos" if fk == "phaseb-logos" else "synthesis"
+    eff_prompts = str(prompts_path or default_prompts)
+    eval_every = max(1, steps // 4)
+    rl_block: dict[str, Any] = {
+        "mode": "grpo",
+        "steps": steps,
+        "group_size": int(group_size),
+        "prompts_per_step": int(prompts_per_step),
+        "max_turns": int(max_turns),
+        "max_completion_tokens": max_completion_tokens,
+        "max_sequence_tokens": ctx,
+        "max_think_tokens": max_think_tokens,
+        "think_mode": "adaptive",
+        "think_overflow_penalty": 0.25,
+        "think_loop_penalty": 0.35,
+        "unnecessary_think_penalty": 0.12,
+        "concise_efficiency_bonus": 0.04,
+        "dr_grpo": bool(dr_grpo),
+        "clip_eps": float(clip_eps),
+        "clip_eps_high": float(clip_eps_high),
+        "kl_beta": float(kl_beta),
+        "prompts_path": eff_prompts,
+        "verifiers": verifiers,
+        "optim_mode": "dense",
+    }
+    if gspo is not None:
+        rl_block["gspo"] = bool(gspo)
+    if dynamic_sampling is not None:
+        rl_block["dynamic_sampling"] = bool(dynamic_sampling)
+    return {
+        "name": f"333m@hargrave-{label}-s3c-p{int(phase)}-grpo-s{seed}",
+        "ship": (
+            f"{meta['display_name']} Stage 3C Phase {int(phase)} "
+            f"(Dr. GRPO · {steps} steps · ctx={ctx} · max_comp={max_completion_tokens} · think<={max_think_tokens})"
+        ),
+        "seed": int(seed),
+        "seeded_from": {
+            "run": str(parent_run),
+            "step": int(parent_step),
+            "use_ema": False,
+        },
+        "chartered": {
+            "model": "hargrave",
+            "size": "333m",
+            "version": 13 + int(phase),
+            "arm": f"{label}-s3c-p{int(phase)}-grpo",
+            "seed": int(seed),
+            "kind": "fitout",
+            "note": (
+                f"Stage 3C Phase {int(phase)} Dr. GRPO RLVR from {parent_run}@{parent_step}: "
+                f"steps={steps}, ctx={ctx}, max_completion_tokens={max_completion_tokens}, "
+                f"max_think_tokens={max_think_tokens}, dr_grpo={bool(dr_grpo)}, "
+                f"clip_eps={clip_eps}/{clip_eps_high}, kl_beta={kl_beta}, "
+                f"deltanet_decay_lr_scale={deltanet_decay_lr_scale}, mhc_routing_lr_scale={mhc_routing_lr_scale}."
+            ),
+        },
+        "tokeniser": dolma2_tokeniser_block(),
+        "data": {
+            "mix": {eff_prompts: 1.0},
+            "clean": "unwrap-v2",
+            "passes": 1,
+            "licence": "commercial",
+            "tool_calling": True,
+            "reasoning": True,
+        },
+        "model": build_option_a_model_cfg(fk, context=ctx),
+        "optim": {
+            "name": "adamw",
+            "lr": float(lr),
+            "betas": [0.9, 0.95],
+            "weight_decay": 0.01,
+            "warmup_steps": 10,
+            "schedule": "cosine",
+            "batch_tokens": int(prompts_per_step) * max_completion_tokens,
+            "grad_clip": 1.0,
+            "precision": "bf16",
+            "fp8": False,
+            "mtp_weight": 0.0,
+            "deltanet_decay_lr_scale": float(deltanet_decay_lr_scale),
+            "mhc_routing_lr_scale": float(mhc_routing_lr_scale),
+        },
+        "rl": rl_block,
+        "eval": _eval_block(eval_every, is_proxy=False),
+        "checkpoint": _checkpoint_block(eval_every, cloud_keep_last=3),
+        "execution": phaseb_execution_block(tensor_core_align=128),
     }
 
 
@@ -1766,6 +2078,10 @@ def main() -> None:
     ap.add_argument("--mtp-weight", type=float, default=None)
     ap.add_argument("--mtp-token-frac", type=float, default=None, help="Optional strided MTP token fraction (default 0.25 for Stage 1A with mtp_weight > 0).")
     ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (e.g. 1.2 for Synthesis sweet spot, 1.0 for Stage 1B taper).")
+    ap.add_argument("--cum-tokens", type=int, default=None, help="Cumulative tokens entering continue-leg (enables lossless Stage 1B wsd-slope phase glide).")
+    ap.add_argument("--lr-scale-start", type=float, default=None, help="Explicit phase start lr_scale for continue-leg.")
+    ap.add_argument("--lr-scale-end", type=float, default=None, help="Explicit phase end lr_scale for continue-leg.")
+    ap.add_argument("--selective-ckpt", choices=("off", "ffn_only", "cheap_ops", "full"), default=None, help="Optional selective activation checkpointing override.")
     ap.add_argument("--micro-batch", type=int, default=None, help="Optional micro-batch tokens override (e.g. 8192 for 4-stream mHC VRAM fallback on 32 GB 5090).")
     ap.add_argument("--cards", type=int, default=2, help="Number of GPUs for continue-leg (default: 2 for 2x RTX 5090 DDP).")
     ap.add_argument("--gpu", default="RTX 5090", help="Target GPU class for continue-leg (default: RTX 5090).")
@@ -1819,6 +2135,10 @@ def main() -> None:
             mtp_weight=args.mtp_weight,
             mtp_token_frac=args.mtp_token_frac,
             lr_mult=args.lr_mult,
+            cum_tokens=args.cum_tokens,
+            lr_scale_start=args.lr_scale_start,
+            lr_scale_end=args.lr_scale_end,
+            selective_ckpt=args.selective_ckpt,
             micro_batch=args.micro_batch,
             seed=args.seed,
             megashard_uri=args.megashard_uri if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT else None,

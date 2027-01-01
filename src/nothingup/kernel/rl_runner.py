@@ -762,6 +762,26 @@ def _wants_multi_turn(batch_items: list[dict[str, Any]], max_turns: int) -> bool
     )
 
 
+def resolve_rl_max_new(ctx: int, rl: dict[str, Any]) -> int:
+    """Resolve RL rollout `max_new` completion token cap without truncating `<think>` budgets."""
+    raw_max_comp = rl.get("max_completion_tokens")
+    if raw_max_comp is not None:
+        return min(max(8, ctx // 2), int(raw_max_comp))
+    raw_think = rl.get("max_think_tokens")
+    think_budget = int(raw_think) if raw_think is not None else 100
+    return min(max(8, ctx // 2), max(256, think_budget + 256))
+
+
+def resolve_item_think_cap(item: dict[str, Any], cfg: Any, rl: dict[str, Any]) -> int | None:
+    """Resolve per-item `<think>` cap, preserving explicit `0` for Tier-0 reflex items."""
+    item_think_cap = item.get("max_think_tokens")
+    if item_think_cap is not None and int(item_think_cap) >= 0:
+        return int(item_think_cap)
+    if rl.get("max_think_tokens") is not None:
+        return int(cfg.max_think_tokens)
+    return None
+
+
 def run_chartered_rl_voyage(
     spec: dict[str, Any],
     prep,
@@ -935,12 +955,7 @@ def run_chartered_rl_voyage(
     # Never split a multi-token `<end>` string into constituent characters like {<, end, >}.
     end_ids = {int(raw_end_ids[0])} if len(raw_end_ids) == 1 else set()
     pad_id = int(getattr(tok, "eos_id", 0))
-    raw_max_comp = rl.get("max_completion_tokens")
-    max_new = (
-        min(max(8, ctx // 2), int(raw_max_comp))
-        if raw_max_comp is not None
-        else min(256, max(8, ctx // 4))
-    )
+    max_new = resolve_rl_max_new(ctx, rl)
     group_size = int(rl.get("group_size", 16))
     max_turns = int(rl.get("max_turns", 3))
     sync_weights_every = max(1, int(rl.get("sync_weights_every", 2)))
@@ -979,12 +994,7 @@ def run_chartered_rl_voyage(
         if item.get("task") == "format" and not (item.get("answer") or item.get("gold") or item.get("expected_tool")):
             # Deterministic varied verifiable reward on completion diversity & clean stop
             return (0.6 if stopped else 0.1) + 0.4 * min(1.0, len(set(clean_ids)) / 4.0)
-        item_think_cap = item.get("max_think_tokens")
-        eff_think_cap = (
-            int(item_think_cap)
-            if (item_think_cap is not None and int(item_think_cap) > 0)
-            else (cfg.max_think_tokens if rl.get("max_think_tokens") is not None else None)
-        )
+        eff_think_cap = resolve_item_think_cap(item, cfg, rl)
         eff_item = item
         for pen_k in ("repeat_call_penalty", "extra_call_penalty", "extra_key_penalty"):
             if rl.get(pen_k) is not None and item.get(pen_k) is None:

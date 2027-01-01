@@ -765,6 +765,9 @@ class OnlineHFTeacher:
         use_compile: bool = False,
         control_token_map: dict[int, int] | None = None,
         student_tokenizer: Any = None,
+        remap_im_end_to_student_end: bool = False,
+        teacher_im_end_id: int = 100265,
+        student_end_id: int | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.k = int(k)
@@ -780,6 +783,14 @@ class OnlineHFTeacher:
         self.student_vocab = int(student_vocab) if student_vocab is not None else None
         self.attn_implementation = attn_implementation
         self.use_compile = bool(use_compile)
+        self.remap_im_end_to_student_end = bool(remap_im_end_to_student_end)
+        self.teacher_im_end_id = int(teacher_im_end_id)
+        if student_end_id is not None:
+            self.student_end_id: int | None = int(student_end_id)
+        elif self.remap_im_end_to_student_end and student_tokenizer is not None:
+            self.student_end_id = _tok_id(student_tokenizer, "<end>")
+        else:
+            self.student_end_id = None
         self.teacher_name = teacher_model if isinstance(teacher_model, str) else type(teacher_model).__name__
         if isinstance(teacher_model, str):
             from transformers import AutoModelForCausalLM
@@ -853,6 +864,13 @@ class OnlineHFTeacher:
         lp = F.log_softmax(logits.float() / self.temperature, dim=-1)
         k_eff = min(self.k, lp.shape[-1])
         vals, idx = torch.topk(lp, k=k_eff, dim=-1)
+        if self.remap_im_end_to_student_end and self.student_end_id is not None:
+            idx, vals = remap_teacher_stop_topk(
+                idx,
+                vals,
+                teacher_im_end_id=self.teacher_im_end_id,
+                student_end_id=self.student_end_id,
+            )
         return idx.to(torch.int32), vals.to(torch.float16)
 
     @torch.no_grad()

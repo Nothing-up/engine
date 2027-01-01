@@ -162,6 +162,50 @@ def _resolve_grad_overlap_on(
     return bool(env_overlap_wanted)
 
 
+def is_mhc_routing_param(name: str) -> bool:
+    """Return True for DeepSeek mHC Sinkhorn routing parameter keys."""
+    return (
+        ".mhc1." in name
+        or ".mhc2." in name
+        or ".mhc." in name
+        or ".mhc_" in name
+        or name.startswith("mhc")
+    )
+
+
+def apply_lr_scale_overrides(
+    master: dict[str, torch.Tensor],
+    mup_scales: dict[str, float],
+    o: dict[str, Any],
+    *,
+    log=None,
+) -> dict[str, float]:
+    """Apply `deltanet_decay_lr_scale` and `mhc_routing_lr_scale` multipliers to `mup_scales` in place."""
+    raw_dn_scale = o.get("deltanet_decay_lr_scale", 1.0)
+    deltanet_decay_lr_scale = float(raw_dn_scale) if raw_dn_scale is not None else 1.0
+    if deltanet_decay_lr_scale != 1.0:
+        dn_keys = [k for k in master if k.endswith((".A_log", ".dt_bias"))]
+        for k in dn_keys:
+            mup_scales[k] = float(mup_scales.get(k, 1.0)) * deltanet_decay_lr_scale
+        if dn_keys and log is not None:
+            log(
+                f"DeltaNet decay LR protection: scaling {len(dn_keys)} .A_log/.dt_bias param(s) by "
+                f"{deltanet_decay_lr_scale:g}"
+            )
+    raw_mhc_scale = o.get("mhc_routing_lr_scale", 1.0)
+    mhc_routing_lr_scale = float(raw_mhc_scale) if raw_mhc_scale is not None else 1.0
+    if mhc_routing_lr_scale != 1.0:
+        mhc_keys = [k for k in master if is_mhc_routing_param(k)]
+        for k in mhc_keys:
+            mup_scales[k] = float(mup_scales.get(k, 1.0)) * mhc_routing_lr_scale
+        if mhc_keys and log is not None:
+            log(
+                f"mHC routing LR protection: scaling {len(mhc_keys)} mHC routing param(s) by "
+                f"{mhc_routing_lr_scale:g}"
+            )
+    return mup_scales
+
+
 def mask_consecutive_eos_targets(
     x: torch.Tensor, y: torch.Tensor, eos_id: int | None
 ) -> torch.Tensor:
@@ -1368,17 +1412,7 @@ def _train_body(
     has_aux = bool(raw_model.has_aux()) if hasattr(raw_model, "has_aux") else False
     raw_model.to(compute_dtype(precision))
     mup_scales = dict(raw_model.mup_lr_scales()) if hasattr(raw_model, "mup_lr_scales") else {}
-    raw_dn_scale = o.get("deltanet_decay_lr_scale", 1.0)
-    deltanet_decay_lr_scale = float(raw_dn_scale) if raw_dn_scale is not None else 1.0
-    if deltanet_decay_lr_scale != 1.0:
-        dn_keys = [k for k in master if k.endswith((".A_log", ".dt_bias"))]
-        for k in dn_keys:
-            mup_scales[k] = float(mup_scales.get(k, 1.0)) * deltanet_decay_lr_scale
-        if dn_keys:
-            log(
-                f"DeltaNet decay LR protection: scaling {len(dn_keys)} .A_log/.dt_bias param(s) by "
-                f"{deltanet_decay_lr_scale:g}"
-            )
+    apply_lr_scale_overrides(master, mup_scales, o, log=log)
     opt_fused = (
         (dev.type == "cuda" and os.environ.get("NOTHINGUP_TORCH_FUSED", "1") != "0")
         if exec_profile.fused_optimizer == "auto"
@@ -1660,6 +1694,9 @@ def _train_body(
     dtk_base_replay_kd_mode = "kd"
     dtk_selective_kd_mode = "all"
     dtk_skip_marker_seqs: list[tuple[int, ...]] = []
+    dtk_remap_im_end = False
+    dtk_teacher_im_end_id = 100265
+    dtk_student_end_id: int | None = None
     dtk_last: dict[str, Any] = {}
     if dtk_cfg:
         from nothingup.kernel import distill
@@ -1673,12 +1710,21 @@ def _train_body(
         dtk_base_replay_kd_mode = str(dtk_cfg.get("base_replay_kd_mode") or "kd").lower()
         dtk_selective_kd_mode = str(dtk_cfg.get("selective_kd_mode") or "all").lower()
         dtk_skip_marker_seqs = _encode_kd_skip_markers(tok, dtk_cfg.get("kd_skip_markers"))
+        dtk_remap_im_end = bool(dtk_cfg.get("remap_im_end_to_student_end", False))
+        dtk_teacher_im_end_id = int(dtk_cfg.get("teacher_im_end_id") or 100265)
+        dtk_student_end_id = distill._tok_id(tok, "<end>") if dtk_remap_im_end else None
         log(
             f"offline top-K logit distillation: {dtk_cfg['path']} (teacher={dtk_reader.meta.get('teacher')}, "
             f"K={dtk_reader.k}, alpha={dtk_alpha}, T={dtk_temp}, kl_mode={dtk_kl_mode}, "
             f"jsd_beta={dtk_jsd_beta}, confidence_gate={dtk_conf_gate}, "
             f"base_replay_kd_mode={dtk_base_replay_kd_mode}, selective_kd_mode={dtk_selective_kd_mode}, "
-            f"skip_markers={len(dtk_skip_marker_seqs)})"
+            f"skip_markers={len(dtk_skip_marker_seqs)}, remap_im_end={dtk_remap_im_end}"
+            + (
+                f"({dtk_teacher_im_end_id}->{dtk_student_end_id})"
+                if dtk_remap_im_end and dtk_student_end_id is not None
+                else ""
+            )
+            + ")"
         )
     elif dtk_online_cfg:
         from nothingup.kernel import distill
@@ -1694,6 +1740,8 @@ def _train_body(
         dtk_base_replay_kd_mode = str(dtk_online_cfg.get("base_replay_kd_mode") or "kd").lower()
         dtk_selective_kd_mode = str(dtk_online_cfg.get("selective_kd_mode") or "all").lower()
         dtk_skip_marker_seqs = _encode_kd_skip_markers(tok, dtk_online_cfg.get("kd_skip_markers"))
+        dtk_remap_im_end = bool(dtk_online_cfg.get("remap_im_end_to_student_end", False))
+        dtk_teacher_im_end_id = int(dtk_online_cfg.get("teacher_im_end_id") or 100265)
         tok_eos = getattr(tok, "eos_id", None)
         online_teacher = distill.OnlineHFTeacher(
             str(dtk_online_cfg["teacher_model"]),
@@ -1708,6 +1756,8 @@ def _train_body(
             attn_implementation=dtk_online_cfg.get("attn_implementation"),
             use_compile=bool(dtk_online_cfg.get("use_compile", False)),
             student_tokenizer=tok,
+            remap_im_end_to_student_end=dtk_remap_im_end,
+            teacher_im_end_id=dtk_teacher_im_end_id,
         )
         log(
             f"online HF top-K logit distillation: {dtk_online_cfg['teacher_model']} "
@@ -1716,7 +1766,13 @@ def _train_body(
             + f", T={dtk_temp}, kl_mode={dtk_kl_mode}, jsd_beta={dtk_jsd_beta}, "
             f"confidence_gate={dtk_conf_gate}, base_replay_kd_mode={dtk_base_replay_kd_mode}, "
             f"selective_kd_mode={dtk_selective_kd_mode}, skip_markers={len(dtk_skip_marker_seqs)}, "
-            f"teacher_vocab={online_teacher.teacher_vocab})"
+            f"remap_im_end={online_teacher.remap_im_end_to_student_end}"
+            + (
+                f"({online_teacher.teacher_im_end_id}->{online_teacher.student_end_id})"
+                if online_teacher.remap_im_end_to_student_end and online_teacher.student_end_id is not None
+                else ""
+            )
+            + f", teacher_vocab={online_teacher.teacher_vocab})"
         )
 
     loss_mask_mode = o.get("loss_mask")
@@ -2065,6 +2121,13 @@ def _train_body(
                 tk = online_teacher.topk_for_batch(x)
                 kl_mask_t = _distill.valid_teacher_token_mask(x, y, online_teacher.teacher_vocab)
                 teacher_scaled = True
+            elif tk is not None and dtk_remap_im_end and dtk_student_end_id is not None:
+                tk = _distill.remap_teacher_stop_topk(
+                    tk[0],
+                    tk[1],
+                    teacher_im_end_id=dtk_teacher_im_end_id,
+                    student_end_id=dtk_student_end_id,
+                )
             if dtk_base_replay_kd_mode == "ce_only" or dtk_skip_marker_seqs:
                 sel_km = _build_selective_kd_mask(
                     x,

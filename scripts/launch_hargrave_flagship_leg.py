@@ -194,6 +194,7 @@ def validate_leg_spec(
         notes = list(liberty_machine.gate(spec) or [])
     ex = spec.get("execution") or {}
     optim = spec.get("optim") or {}
+    first_phase = (spec.get("phases") or [{}])[0]
     delta = build_leg_delta(spec, parent_run_id, parent_step)
     return {
         "ok": True,
@@ -215,6 +216,8 @@ def validate_leg_spec(
         "context": int((spec.get("model") or {}).get("context", 0)),
         "inherit_optimizer": expected_inherit,
         "warmup_steps": int(optim.get("warmup_steps", 0)),
+        "phase_schedule": first_phase.get("schedule"),
+        "phase_lr_scale": first_phase.get("lr_scale"),
         "delta_keys": sorted(delta.keys()),
         "gate_notes": len(notes),
     }
@@ -470,6 +473,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-usd-per-hr", type=float, default=0.55, help="Per-GPU USD/hr cap (stage stores round(rate * cards, 2)).")
     ap.add_argument("--spend-cap-usd", type=float, default=25.0)
     ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (omit to keep inherit_optimizer=True).")
+    ap.add_argument("--selective-ckpt", choices=("off", "ffn_only", "cheap_ops", "full"), default=None, help="Optional selective activation checkpointing mode.")
+    ap.add_argument("--cum-tokens", type=int, default=None, help="Cumulative tokens entering this leg (enables lossless Stage 1B wsd-slope phase glide).")
+    ap.add_argument("--lr-scale-start", type=float, default=None, help="Explicit phase start lr_scale.")
+    ap.add_argument("--lr-scale-end", type=float, default=None, help="Explicit phase end lr_scale.")
     ap.add_argument("--micro-batch", type=int, default=None)
     ap.add_argument("--fp8", default="auto", help="FP8 mode ('auto', 'rowwise', 'tensorwise', or 'false'/'bf16'/'off').")
     ap.add_argument("--enable-ema", action="store_true", help="Enable CPU shadow EMA weights on this leg.")
@@ -496,6 +503,10 @@ def main(argv: list[str] | None = None) -> int:
         context=args.context,
         mtp_weight=args.mtp_weight,
         lr_mult=args.lr_mult,
+        selective_ckpt=args.selective_ckpt,
+        cum_tokens=args.cum_tokens,
+        lr_scale_start=args.lr_scale_start,
+        lr_scale_end=args.lr_scale_end,
         micro_batch=args.micro_batch,
         seed=args.seed,
         megashard_uri=args.megashard_uri,

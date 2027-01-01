@@ -666,6 +666,15 @@ class DistillTopKSpec(SpecModel):
     voice_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
     selective_kd_mode: Literal["all", "reasoning_pillar_only"] | None = spec_field(None)
     kd_skip_markers: list[str] | None = spec_field(None)
+    remap_im_end_to_student_end: StrictBool | None = spec_field(
+        None,
+        description="Remap teacher `<|im_end|>` top-K probability mass onto student single-token `<end>`.",
+    )
+    teacher_im_end_id: StrictInt | None = spec_field(
+        None,
+        ge=1,
+        description="Override teacher `<|im_end|>` token ID for stop-token remapping (default 100265).",
+    )
 
 
 class DistillOnlineSpec(SpecModel):
@@ -688,6 +697,15 @@ class DistillOnlineSpec(SpecModel):
     voice_kd_mode: Literal["kd", "ce_only"] | None = spec_field(None)
     selective_kd_mode: Literal["all", "reasoning_pillar_only"] | None = spec_field(None)
     kd_skip_markers: list[str] | None = spec_field(None)
+    remap_im_end_to_student_end: StrictBool | None = spec_field(
+        None,
+        description="Remap teacher `<|im_end|>` top-K probability mass onto student single-token `<end>`.",
+    )
+    teacher_im_end_id: StrictInt | None = spec_field(
+        None,
+        ge=1,
+        description="Override teacher `<|im_end|>` token ID for stop-token remapping (default 100265).",
+    )
 
 
 class TeacherSpec(SpecModel):
