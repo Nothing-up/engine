@@ -69,6 +69,291 @@ DEFAULT_1B_MIX: dict[str, float] = {
 EARLY_RAMP_CUTOFF_B = 12.5  # <= 12.5B uses 2.5B legs; > 12.5B transitions smoothly to 5.0B legs
 EARLY_MTP_SUNSET_B = 12.5   # Sunset MTP auxiliary head at 12.5B for +19% Stage 1A throughput thereafter
 
+CANONICAL_PILLARS: tuple[str, ...] = (
+    "web_english",
+    "knowledge_science",
+    "math_reasoning",
+    "code_engineering",
+    "enlightenment_prose",
+    "long_context",
+    "tool_agent_seeds",
+    "character_ethics",
+)
+
+DOMAIN_BPB_FLOORS: dict[str, float] = {
+    "web_english": 0.85,
+    "knowledge_science": 0.80,
+    "math_reasoning": 0.65,
+    "code_engineering": 0.55,
+    "enlightenment_prose": 0.85,
+    "long_context": 0.75,
+    "tool_agent_seeds": 0.55,
+    "character_ethics": 0.80,
+}
+
+DOMAIN_BPB_ALIASES: dict[str, str] = {
+    "val_bpb_web_english": "web_english",
+    "val_bpb_web": "web_english",
+    "val_bpb_knowledge_science": "knowledge_science",
+    "val_bpb_knowledge": "knowledge_science",
+    "val_bpb_math_reasoning": "math_reasoning",
+    "val_bpb_math": "math_reasoning",
+    "val_bpb_code_engineering": "code_engineering",
+    "val_bpb_code": "code_engineering",
+    "val_bpb_enlightenment_prose": "enlightenment_prose",
+    "val_bpb_prose": "enlightenment_prose",
+    "val_bpb_long_context": "long_context",
+    "val_bpb_tool_agent_seeds": "tool_agent_seeds",
+    "val_bpb_character_ethics": "character_ethics",
+}
+
+
+def _extract_pillar_bpb(metrics: dict[str, float] | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if not metrics:
+        return out
+    # Prefer canonical keys over short aliases
+    for k, v in metrics.items():
+        if v is None or not isinstance(v, (int, float)) or isinstance(v, bool):
+            continue
+        if k in DOMAIN_BPB_ALIASES:
+            p = DOMAIN_BPB_ALIASES[k]
+            if p not in out or k == f"val_bpb_{p}":
+                out[p] = float(v)
+    return out
+
+
+def _project_bounded_simplex(
+    raw: dict[str, float],
+    lo: dict[str, float],
+    hi: dict[str, float],
+) -> dict[str, float]:
+    """Project positive weights onto `{w : sum(w) == 1, lo[k] <= w[k] <= hi[k]}` cleanly to 4 decimals."""
+    keys = list(CANONICAL_PILLARS)
+    active = [k for k in keys if hi[k] > lo[k] + 1e-12]
+    if not active:
+        return {k: round(lo[k], 4) for k in keys}
+
+    # Exact bisection on multiplicative shift exp(lam)
+    def _sum_for(lam: float) -> float:
+        s = 0.0
+        for k in keys:
+            if k in active:
+                w = raw[k] * math.exp(max(-30.0, min(30.0, lam)))
+                s += max(lo[k], min(hi[k], w))
+            else:
+                s += lo[k]
+        return s
+
+    lo_lam, hi_lam = -20.0, 20.0
+    for _ in range(80):
+        mid = 0.5 * (lo_lam + hi_lam)
+        if _sum_for(mid) < 1.0:
+            lo_lam = mid
+        else:
+            hi_lam = mid
+    lam = 0.5 * (lo_lam + hi_lam)
+    exact = {
+        k: (max(lo[k], min(hi[k], raw[k] * math.exp(max(-30.0, min(30.0, lam))))) if k in active else lo[k])
+        for k in keys
+    }
+
+    # Round to 4 decimals with bounded largest-remainder adjustment so sum == 1.0000 exactly
+    scaled = {k: exact[k] * 10000.0 for k in keys}
+    floored = {k: max(int(math.ceil(lo[k] * 10000.0 - 1e-9)), min(int(math.floor(hi[k] * 10000.0 + 1e-9)), int(math.floor(scaled[k])))) for k in keys}
+    rem = 10000 - sum(floored.values())
+    if rem > 0:
+        order = sorted(keys, key=lambda k: (scaled[k] - floored[k]), reverse=True)
+        for _ in range(rem):
+            moved = False
+            for k in order:
+                if (floored[k] + 1) / 10000.0 <= hi[k] + 1e-9:
+                    floored[k] += 1
+                    moved = True
+                    break
+            if not moved:
+                break
+    elif rem < 0:
+        order = sorted(keys, key=lambda k: (scaled[k] - floored[k]))
+        for _ in range(-rem):
+            moved = False
+            for k in order:
+                if (floored[k] - 1) / 10000.0 >= lo[k] - 1e-9:
+                    floored[k] -= 1
+                    moved = True
+                    break
+            if not moved:
+                break
+    return {k: round(floored[k] / 10000.0, 4) for k in keys}
+
+
+def compute_learnability_mix_recommendation(
+    current: dict[str, float],
+    *,
+    previous: dict[str, float] | None = None,
+    next_regime: str = "1a",
+    leg_tokens_b: float = 2.5,
+    next_leg: int = 2,
+    next_leg_tokens_b: float = 2.5,
+    base_mix: dict[str, float] | None = None,
+    eta: float = 0.20,
+    max_delta: float = 0.05,
+) -> dict[str, Any]:
+    """Compute advisory bounded mirror-descent inter-leg pillar mix from paired `val_bpb_*` velocities.
+
+    Strictly emits only the 8 canonical `pack_hargrave_library_dolma2.py` pillars (never `watchdog`).
+    Uses `val_bpb_watchdog` as a protective floor signal for `character_ethics` (and `code_engineering`
+    + `tool_agent_seeds` in Stage 1B).
+    """
+    if next_regime not in ("1a", "1b"):
+        raise ValueError(f"next_regime must be '1a' or '1b', got {next_regime!r}")
+    if leg_tokens_b <= 0:
+        raise ValueError(f"leg_tokens_b must be > 0, got {leg_tokens_b}")
+
+    b_mix_src = base_mix or (DEFAULT_1A_MIX if next_regime == "1a" else DEFAULT_1B_MIX)
+    b_mix = {k: float(b_mix_src.get(k, 0.0)) for k in CANONICAL_PILLARS}
+    cur_p = _extract_pillar_bpb(current)
+    prev_p = _extract_pillar_bpb(previous)
+    scale_to_5b = 5.0 / float(leg_tokens_b)
+
+    active_pillars = [p for p in CANONICAL_PILLARS if b_mix[p] > 0.0]
+    paired = [p for p in active_pillars if p in cur_p and p in prev_p]
+
+    if previous is None or len(paired) < 2:
+        pack_cmd_base = (
+            f".venv/bin/python scripts/pack_hargrave_library_dolma2.py "
+            f"--leg {int(next_leg)} --regime {next_regime} --tokens {int(round(next_leg_tokens_b * 1_000_000_000))} --pack-only"
+        )
+        return {
+            "status": "baseline_only",
+            "next_regime": next_regime,
+            "next_leg": int(next_leg),
+            "next_leg_tokens_b": float(next_leg_tokens_b),
+            "mix_override": dict(b_mix),
+            "deltas": {k: 0.0 for k in CANONICAL_PILLARS},
+            "velocities_bpb_per_5b": {},
+            "excess_learnability_scores": {},
+            "forgetting_alerts": [],
+            "watchdog_protected": False,
+            "floors_applied": {
+                "au_web_share_protected": 0.005,
+                **({"web_english": round(min(0.08, b_mix["web_english"]), 4)} if b_mix["web_english"] > 0 else {}),
+                **({"character_ethics": round(max(0.03, b_mix["character_ethics"]), 4)} if b_mix["character_ethics"] > 0 else {}),
+            },
+            "pack_command": pack_cmd_base,
+            "note": "Need previous leg receipt with >=2 paired active val_bpb_* domains; keeping base mix.",
+        }
+
+    # Positive velocity = BPB falling (improving faster)
+    velocities = {p: -(cur_p[p] - prev_p[p]) * scale_to_5b for p in paired}
+    mean_v = sum(velocities.values()) / len(velocities)
+    excess = {p: max(0.05, cur_p[p] - DOMAIN_BPB_FLOORS[p]) for p in paired}
+    mean_ex = sum(excess.values()) / len(excess)
+    scores = {p: max(0.0, velocities[p]) * (0.5 + 0.5 * excess[p] / max(mean_ex, 1e-6)) for p in paired}
+    mean_l = sum(scores.values()) / len(scores)
+    var_l = sum((v - mean_l) ** 2 for v in scores.values()) / len(scores)
+    std_l = math.sqrt(var_l)
+
+    forgetting_alerts = [p for p in paired if velocities[p] < -0.015]
+    w_cur = current.get("val_bpb_watchdog")
+    w_prev = previous.get("val_bpb_watchdog")
+    w_vel = (
+        -(float(w_cur) - float(w_prev)) * scale_to_5b
+        if (w_cur is not None and w_prev is not None)
+        else None
+    )
+    watchdog_protected = bool(w_vel is not None and (w_vel < -0.01 or w_vel > mean_v))
+
+    lo: dict[str, float] = {}
+    hi: dict[str, float] = {}
+    raw: dict[str, float] = {}
+    for p in CANONICAL_PILLARS:
+        bp = b_mix[p]
+        if bp <= 0.0:
+            lo[p] = 0.0
+            hi[p] = 0.0
+            raw[p] = 0.0
+            continue
+        floor_p = max(0.0, bp - float(max_delta))
+        cap_p = min(1.0, bp + float(max_delta))
+        if p == "web_english":
+            floor_p = max(floor_p, min(0.08, bp))
+        if p == "character_ethics":
+            floor_p = max(floor_p, max(0.03, bp))
+        if p in forgetting_alerts:
+            floor_p = max(floor_p, bp)
+        if watchdog_protected:
+            if p == "character_ethics":
+                floor_p = max(floor_p, bp)
+            elif next_regime == "1b" and p in ("code_engineering", "tool_agent_seeds"):
+                floor_p = max(floor_p, bp)
+        lo[p] = min(floor_p, cap_p)
+        hi[p] = cap_p
+        if p in scores:
+            z = max(-2.0, min(2.0, (scores[p] - mean_l) / max(std_l, 0.02)))
+            raw[p] = bp * math.exp(float(eta) * z)
+        else:
+            raw[p] = bp
+
+    # Defensive feasibility guard: if combined floors exceed 1.0 (e.g. custom character_ethics < 0.03
+    # plus all pillars triggering forgetting_alerts), relax non-critical floors first while preserving
+    # web_english >= 0.08 and character_ethics >= 0.03 so sum(w) == 1.0 is always guaranteed.
+    if sum(lo.values()) > 1.0 - 1e-9:
+        hard_min: dict[str, float] = {}
+        for p in CANONICAL_PILLARS:
+            if b_mix[p] <= 0.0:
+                hard_min[p] = 0.0
+            elif p == "web_english":
+                hard_min[p] = min(0.08, b_mix[p])
+            elif p == "character_ethics":
+                hard_min[p] = max(0.03, b_mix[p]) if b_mix[p] >= 0.03 else 0.03
+            else:
+                hard_min[p] = max(0.0, b_mix[p] - float(max_delta))
+        excess_lo = sum(lo.values()) - 1.0
+        relaxable = [p for p in CANONICAL_PILLARS if lo[p] > hard_min[p]]
+        for p in relaxable:
+            if excess_lo <= 1e-12:
+                break
+            give = min(excess_lo, lo[p] - hard_min[p])
+            lo[p] -= give
+            excess_lo -= give
+        if sum(lo.values()) > 1.0 - 1e-9:
+            # Final fallback: scale down non-zero floors above hard web/character minimums
+            for p in CANONICAL_PILLARS:
+                if p not in ("web_english", "character_ethics") and lo[p] > 0.0:
+                    excess_lo = sum(lo.values()) - 1.0
+                    if excess_lo <= 1e-12:
+                        break
+                    give = min(excess_lo, lo[p])
+                    lo[p] -= give
+
+    mix_out = _project_bounded_simplex(raw, lo, hi)
+    deltas = {p: round(mix_out[p] - b_mix[p], 4) for p in CANONICAL_PILLARS}
+    floors_applied: dict[str, Any] = {
+        "au_web_share_protected": 0.005,
+        **{p: round(lo[p], 4) for p in CANONICAL_PILLARS if lo[p] > 0.0},
+    }
+    pack_cmd_rec = (
+        f".venv/bin/python scripts/pack_hargrave_library_dolma2.py "
+        f"--leg {int(next_leg)} --regime {next_regime} --tokens {int(round(next_leg_tokens_b * 1_000_000_000))} "
+        f"--pack-only --mix-override '{json.dumps(mix_out, separators=(',', ':'))}'"
+    )
+    return {
+        "status": "ready",
+        "next_regime": next_regime,
+        "next_leg": int(next_leg),
+        "next_leg_tokens_b": float(next_leg_tokens_b),
+        "mix_override": mix_out,
+        "deltas": deltas,
+        "velocities_bpb_per_5b": {p: round(v, 5) for p, v in sorted(velocities.items())},
+        "excess_learnability_scores": {p: round(v, 5) for p, v in sorted(scores.items())},
+        "forgetting_alerts": forgetting_alerts,
+        "watchdog_velocity_bpb_per_5b": round(w_vel, 5) if w_vel is not None else None,
+        "watchdog_protected": watchdog_protected,
+        "floors_applied": floors_applied,
+        "pack_command": pack_cmd_rec,
+    }
+
 
 def recommended_next_leg_tokens_b(current_tokens_b: float) -> float:
     """Hybrid cadence: 2.5B legs during steep early ramp (<=12.5B), then 5.0B cruise legs."""
@@ -307,6 +592,26 @@ def evaluate_5q_gate(
             domain_val_bpb_slopes[k] = None
     watchdog_val_bpb = domain_val_bpb.get("val_bpb_watchdog")
 
+    cam_keys = sorted(k for k in current if k.startswith("cammarata_") and current[k] is not None)
+    cammarata_brain_state: dict[str, Any] | None = None
+    if cam_keys:
+        cam_cur = {k: float(current[k]) for k in cam_keys}
+        cam_deltas = {
+            k: (round(float(current[k]) - float(previous[k]), 6) if (previous is not None and previous.get(k) is not None) else None)
+            for k in cam_keys
+        }
+        cammarata_brain_state = {"metrics": cam_cur, "deltas_vs_prev": cam_deltas}
+
+    learnability_rec = compute_learnability_mix_recommendation(
+        current,
+        previous=previous,
+        next_regime=next_regime,
+        leg_tokens_b=leg_tokens_b,
+        next_leg=next_leg,
+        next_leg_tokens_b=next_tokens_b,
+        base_mix=(base_mix if next_regime == regime else DEFAULT_1B_MIX),
+    )
+
     return {
         "tokens_b": round(float(tokens_b), 3),
         "leg_tokens_b": round(float(leg_tokens_b), 3),
@@ -324,6 +629,8 @@ def evaluate_5q_gate(
         "domain_val_bpb": domain_val_bpb,
         "domain_val_bpb_slopes_per_5b": domain_val_bpb_slopes,
         "watchdog_val_bpb": watchdog_val_bpb,
+        "cammarata_brain_state": cammarata_brain_state,
+        "learnability_mix_recommendation": learnability_rec,
         "questions": {
             "Q1_character_redline": {"passed": q1_pass, "flags": q1_flags},
             "Q2_axis_balance": {"balanced": lagging_axis is None, "lagging_axis": lagging_axis, "slopes_pts_per_5b": slopes_per_5b},
@@ -383,6 +690,58 @@ def format_gate_markdown(rep: dict[str, Any]) -> str:
             w_sl_txt = f" (slope `{float(w_sl):+.4f} bpb/5B`)" if w_sl is not None else ""
             lines.append(f"\n- **Watchdog (`val_bpb_watchdog`):** `{float(rep['watchdog_val_bpb']):.4f}`{w_sl_txt}")
         lines.append("")
+    cam_state = rep.get("cammarata_brain_state")
+    if cam_state and cam_state.get("metrics"):
+        cm = cam_state["metrics"]
+        cd = cam_state.get("deltas_vs_prev") or {}
+        has_cd = any(v is not None for v in cd.values())
+        if has_cd:
+            lines.extend(
+                [
+                    "## Cammarata Brain-State Telemetry",
+                    "| Metric | Value | Delta vs Prev |",
+                    "|---|---:|---:|",
+                ]
+            )
+            for k, v in sorted(cm.items()):
+                dv = cd.get(k)
+                dv_s = f"{float(dv):+.4f}" if dv is not None else "None"
+                lines.append(f"| **{k.removeprefix('cammarata_')}** | `{float(v):.4f}` | `{dv_s}` |")
+        else:
+            lines.extend(
+                [
+                    "## Cammarata Brain-State Telemetry",
+                    "| Metric | Value |",
+                    "|---|---:|",
+                ]
+            )
+            for k, v in sorted(cm.items()):
+                lines.append(f"| **{k.removeprefix('cammarata_')}** | `{float(v):.4f}` |")
+        lines.append("")
+    lrec = rep.get("learnability_mix_recommendation")
+    if lrec and lrec.get("status") == "ready":
+        lines.extend(
+            [
+                "## Advisory Inter-Leg Learnability Mix",
+                "| Pillar | Weight | Delta | Velocity (`bpb/5B`) |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        vels = lrec.get("velocities_bpb_per_5b") or {}
+        dels = lrec.get("deltas") or {}
+        for p in CANONICAL_PILLARS:
+            w = lrec["mix_override"][p]
+            dv = dels.get(p, 0.0)
+            vel = vels.get(p)
+            vel_s = f"{float(vel):+.4f}" if vel is not None else "—"
+            lines.append(f"| **{p}** | `{w:.4f}` | `{dv:+.4f}` | `{vel_s}` |")
+        if lrec.get("forgetting_alerts"):
+            lines.append(f"\n- **Forgetting alerts (pinned >= base):** `{lrec['forgetting_alerts']}`")
+        if lrec.get("watchdog_protected"):
+            lines.append("- **Watchdog protection active:** `character_ethics` (+ Stage 1B `code_engineering`/`tool_agent_seeds`) pinned >= base.")
+        if lrec.get("pack_command"):
+            lines.extend(["", "```bash", str(lrec["pack_command"]), "```"])
+        lines.append("")
     lines.extend(
         [
             "## 5-Question Decision Gate",
@@ -408,6 +767,7 @@ def _run_raw_evaluators(
     *,
     val_domain_jsonl: Path | None = None,
     arc_per_split: int | None = None,
+    include_cammarata_brain: bool = True,
 ) -> dict[str, float]:
     """Run raw-model evaluators (`blimp`, `arc_ai2`, `niah_bpb`, `heads_v2`, `attractors`, `kombine`) in isolated scope."""
     import torch
@@ -507,6 +867,27 @@ def _run_raw_evaluators(
     kmb = safe_call("kombine", lambda: _eval_mod(kombine_eval))
     if "kombine/gen_coherence_mean" in kmb:
         metrics["kombine_coherence"] = float(kmb["kombine/gen_coherence_mean"])
+
+    if include_cammarata_brain:
+        def _run_brain() -> dict[str, float]:
+            from nothingup.interpretability.cammarata import compute_cammarata_brain_state
+
+            dom_texts: dict[str, list[str]] | None = None
+            if val_domain_jsonl is not None and Path(val_domain_jsonl).is_file():
+                dom_texts = {}
+                for raw in Path(val_domain_jsonl).read_text(encoding="utf-8").splitlines():
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    item = json.loads(raw)
+                    d = str(item.get("domain") or "unknown").strip().lower()
+                    tx = str(item.get("text") or "")
+                    if tx:
+                        dom_texts.setdefault(d, []).append(tx)
+            res = compute_cammarata_brain_state(model, tok, dom_texts, device=dev)
+            return dict(res.get("flat_metrics") or {})
+
+        metrics.update(safe_call("cammarata_brain", _run_brain))
 
     return metrics
 
@@ -761,6 +1142,8 @@ def _run_live_checkpoint_evals(
     arc_per_split: int | None = None,
     include_dyad: bool = False,
     val_domain_jsonl: Path | None = None,
+    include_cammarata_brain: bool = True,
+    crystallization_jsonl: Path | None = None,
     out_dir: Path | None = None,
 ) -> dict[str, float]:
     """Run the fast on-5090 (or local MPS) 4-Axis pretraining eval battery directly against a checkpoint directory."""
@@ -801,6 +1184,7 @@ def _run_live_checkpoint_evals(
         _safe,
         val_domain_jsonl=val_domain_jsonl,
         arc_per_split=arc_per_split,
+        include_cammarata_brain=include_cammarata_brain,
     )
     _flush_partial(metrics)
     _clear_cache()
@@ -834,6 +1218,34 @@ def _run_live_checkpoint_evals(
         metrics.update(_run_dyad_evals(ckpt_dir, device, _safe))
         _flush_partial(metrics)
         _clear_cache()
+    if crystallization_jsonl is not None and Path(crystallization_jsonl).is_file():
+        def _run_cryst() -> dict[str, Any]:
+            from safetensors.torch import load_file as st_load_torch
+
+            from nothingup.corpus import tokeniser as tokmod
+            from nothingup.interpretability.cammarata import evaluate_prompt_choice_crystallization
+            from nothingup.kernel import step_torch, train_torch
+
+            spec_c = json.loads((ckpt_dir / "spec.json").read_text(encoding="utf-8"))
+            st_p = ckpt_dir / "state.json"
+            st_c = json.loads(st_p.read_text(encoding="utf-8")) if st_p.is_file() else {}
+            tid_c = str(st_c.get("tokeniser_id") or (spec_c.get("tokeniser") or {}).get("id") or "")
+            tok_c = tokmod.load(tid_c)
+            dev_c = torch.device(device)
+            mod_c = train_torch.build_model(spec_c, tok_c.vocab_size, dev_c)
+            fw = {k: v.to(device=dev_c, dtype=torch.float32) for k, v in st_load_torch(str(ckpt_dir / "model.safetensors")).items()}
+            step_torch.set_weights(mod_c, fw)
+            del fw
+            mod_c.to(torch.bfloat16 if device != "cpu" else torch.float32).eval()
+            items = [json.loads(ln) for ln in Path(crystallization_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            res_c = evaluate_prompt_choice_crystallization(mod_c, tok_c, items, device=dev_c)
+            if out_dir is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "rlvr_crystallization.json").write_text(json.dumps(res_c, indent=2) + "\n", encoding="utf-8")
+            return res_c
+
+        _safe("rlvr_cryst", _run_cryst)
+        _clear_cache()
     return metrics
 
 
@@ -850,6 +1262,8 @@ def main() -> None:
     ap.add_argument("--arc-per-split", type=int, default=None, help="Optional cap per ARC split (None = full 3,548).")
     ap.add_argument("--include-dyad", action="store_true", help="Run Exp2 CAL, Exp3 R.A.Y., and Exp4 SAAP dyad evals.")
     ap.add_argument("--val-domain-jsonl", type=Path, default=None, help="JSONL of {domain, text} for held-out val_bpb.")
+    ap.add_argument("--skip-cammarata-brain", action="store_true", help="Skip 2-pass Cammarata brain-state probe during live eval.")
+    ap.add_argument("--crystallization-jsonl", type=Path, default=None, help="Optional Watchdog/MCP prompt-choice JSONL for Stage 3D q50/q90 gate.")
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--json-only", action="store_true")
     args = ap.parse_args()
@@ -863,6 +1277,8 @@ def main() -> None:
             arc_per_split=args.arc_per_split,
             include_dyad=bool(args.include_dyad),
             val_domain_jsonl=args.val_domain_jsonl,
+            include_cammarata_brain=not bool(args.skip_cammarata_brain),
+            crystallization_jsonl=args.crystallization_jsonl,
             out_dir=args.out_dir,
         )
     else:

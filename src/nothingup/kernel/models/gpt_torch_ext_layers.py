@@ -88,7 +88,7 @@ class MoE(KeepsState):
       LatentMoE grows the experts and top_k together and keeps each expert's size, which this names."""
 
     STATE = ("route_bias", "q_range")
-    FLOAT32 = ("load", "q_hist", "q_live")
+    FLOAT32 = ("load", "q_hist", "q_live", "_deadzone_tau_buf")
 
     def __init__(self, width: int, dense_hidden: int, moe: dict):
         super().__init__()
@@ -139,8 +139,10 @@ class MoE(KeepsState):
                 self.latent_norm = RMSNorm(self.latent)
         self.experts = nn.ModuleList([FFN(ew, self.expert, eh) for _ in range(self.E)])
         self.shared = nn.ModuleList([FFN(width, self.expert, eh) for _ in range(self.n_shared)])  # full width
-        self.deadzone_tau: float = 0.0
+        self._deadzone_tau_val: float = 0.0
+        self._deadzone_active: bool = False
         self.deadzone_mode: str = "soft"
+        self.register_buffer("_deadzone_tau_buf", torch.tensor(0.0, dtype=torch.float32), persistent=False)
         self.register_buffer("use", torch.zeros(self.E), persistent=False)
         if self.balance == "bias":
             self.register_buffer("route_bias", torch.zeros(self.E))  # saved: the routing at inference reads it
@@ -155,6 +157,20 @@ class MoE(KeepsState):
             self.register_buffer("q_live", torch.tensor([[math.inf] * self.E, [-math.inf] * self.E]), persistent=False)
             self._margins: list[torch.Tensor] = []  # quantile_bins: 0, the exact quantile's margins
             self._kept = 0  # the pieces those margins cover
+
+    @property
+    def deadzone_tau(self) -> float:
+        return self._deadzone_tau_val
+
+    @deadzone_tau.setter
+    def deadzone_tau(self, value: float) -> None:
+        v = float(value)
+        if v < 0.0:
+            raise ValueError(f"deadzone tau must be >= 0.0, got {value!r}")
+        self._deadzone_tau_val = v
+        self._deadzone_active = v > 0.0
+        with torch.no_grad():
+            self._deadzone_tau_buf.fill_(v)
 
     # quantile_bins: 0 keeps a step's margins whole, at most this many pieces of them (the most recent). A loop that
     # trains without stepping the state (GRPO, SimPO, distillation) never empties the list, so without a bound it
@@ -339,8 +355,8 @@ class MoE(KeepsState):
                         h = F.relu(gmm(xs, w_up.transpose(-2, -1), offs=offs)).square()
                     else:
                         h = F.gelu(gmm(xs, w_up.transpose(-2, -1), offs=offs), approximate="tanh")
-                if self.deadzone_tau > 0.0:
-                    h = apply_deadzone(h, self.deadzone_tau, self.deadzone_mode)
+                if self._deadzone_active:
+                    h = apply_deadzone(h, self._deadzone_tau_buf, self.deadzone_mode)
                 routed = gmm(h.contiguous(), w_down.transpose(-2, -1), offs=offs)
                 inv = torch.empty_like(order)
                 inv[order] = torch.arange(order.numel(), device=order.device, dtype=order.dtype)

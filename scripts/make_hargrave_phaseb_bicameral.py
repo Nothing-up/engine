@@ -571,6 +571,212 @@ def build_continue_leg_spec(
     return spec
 
 
+def _parse_deadzone_tau(raw: str | None) -> float | tuple[float, float] | None:
+    if raw is None or not str(raw).strip():
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) == 1:
+        val = float(parts[0])
+        if val < 0.0:
+            raise ValueError(f"--deadzone-tau must be >= 0.0, got {raw!r}")
+        return val
+    if len(parts) == 2:
+        t1, t2 = float(parts[0]), float(parts[1])
+        if t1 < 0.0 or t2 < 0.0:
+            raise ValueError(f"--deadzone-tau values must be >= 0.0, got {raw!r}")
+        return (t1, t2)
+    raise ValueError(f"--deadzone-tau expects one value or a 2-tuple 'tau1,tau2', got {raw!r}")
+
+
+def _build_deadzone_phases(
+    *,
+    base_name: str,
+    tokens: int,
+    batch_tokens: int,
+    context: int,
+    deadzone_tau: float | tuple[float, float] | None,
+    deadzone_mode: str = "soft",
+    deadzone_final_frac: float = 0.20,
+    fp8: bool = False,
+    mtp_weight: float = 0.0,
+    lr_start: float = 1.0,
+    lr_end: float = 0.05,
+) -> list[dict[str, Any]]:
+    """Build exact continuous linear-LR cooldown phases with optional final-fraction FFN deadzone ramp."""
+    if deadzone_mode not in ("soft", "hard_ste"):
+        raise ValueError(f"deadzone_mode must be 'soft' or 'hard_ste', got {deadzone_mode!r}")
+    if deadzone_tau is None:
+        return [
+            {
+                "name": base_name,
+                "until_tokens": int(tokens),
+                "context": int(context),
+                "batch_tokens": int(batch_tokens),
+                "schedule": "linear",
+                "lr_scale": [float(lr_start), float(lr_end)],
+                "mtp_weight": float(mtp_weight),
+                "fp8": fp8,
+                "save_checkpoint": True,
+            }
+        ]
+    frac = float(deadzone_final_frac)
+    if not (0.0 < frac <= 1.0):
+        raise ValueError(f"deadzone_final_frac must be in (0.0, 1.0], got {deadzone_final_frac!r}")
+    if isinstance(deadzone_tau, (tuple, list)):
+        if len(deadzone_tau) != 2:
+            raise ValueError(f"deadzone_tau tuple must have length 2, got {deadzone_tau!r}")
+        taus = (float(deadzone_tau[0]), float(deadzone_tau[1]))
+    else:
+        taus = (float(deadzone_tau),)
+    if any(t < 0.0 for t in taus):
+        raise ValueError(f"deadzone_tau values must be >= 0.0, got {deadzone_tau!r}")
+
+    tot = int(tokens)
+    bt = max(1, int(batch_tokens))
+
+    def _round_bt(x: float, lo: int, hi: int) -> int:
+        r = int(round(x / bt)) * bt
+        return max(lo, min(hi, r))
+
+    def _lr_at(u: int) -> float:
+        return round(float(lr_start) + (float(lr_end) - float(lr_start)) * (u / max(1, tot)), 6)
+
+    phases: list[dict[str, Any]] = []
+    if len(taus) == 1:
+        if frac < 1.0 and tot >= 2 * bt:
+            cut = _round_bt(tot * (1.0 - frac), bt, tot - bt)
+            phases.append(
+                {
+                    "name": base_name,
+                    "until_tokens": cut,
+                    "context": int(context),
+                    "batch_tokens": bt,
+                    "schedule": "linear",
+                    "lr_scale": [float(lr_start), _lr_at(cut)],
+                    "mtp_weight": float(mtp_weight),
+                    "fp8": fp8,
+                    "ffn_deadzone_tau": 0.0,
+                    "ffn_deadzone_mode": deadzone_mode,
+                    "save_checkpoint": True,
+                }
+            )
+            phases.append(
+                {
+                    "name": f"{base_name}-deadzone",
+                    "until_tokens": tot,
+                    "context": int(context),
+                    "batch_tokens": bt,
+                    "schedule": "linear",
+                    "lr_scale": [_lr_at(cut), float(lr_end)],
+                    "mtp_weight": float(mtp_weight),
+                    "fp8": fp8,
+                    "ffn_deadzone_tau": taus[0],
+                    "ffn_deadzone_mode": deadzone_mode,
+                    "save_checkpoint": True,
+                }
+            )
+        else:
+            phases.append(
+                {
+                    "name": f"{base_name}-deadzone",
+                    "until_tokens": tot,
+                    "context": int(context),
+                    "batch_tokens": bt,
+                    "schedule": "linear",
+                    "lr_scale": [float(lr_start), float(lr_end)],
+                    "mtp_weight": float(mtp_weight),
+                    "fp8": fp8,
+                    "ffn_deadzone_tau": taus[0],
+                    "ffn_deadzone_mode": deadzone_mode,
+                    "save_checkpoint": True,
+                }
+            )
+        return phases
+
+    # 2-tuple (tau1, tau2): split final `frac` evenly across ramp1 (tau1) and ramp2 (tau2)
+    if frac < 1.0 and tot >= 3 * bt:
+        cut1 = _round_bt(tot * (1.0 - frac), bt, tot - 2 * bt)
+        cut2 = _round_bt(cut1 + 0.5 * (tot - cut1), cut1 + bt, tot - bt)
+        phases.append(
+            {
+                "name": base_name,
+                "until_tokens": cut1,
+                "context": int(context),
+                "batch_tokens": bt,
+                "schedule": "linear",
+                "lr_scale": [float(lr_start), _lr_at(cut1)],
+                "mtp_weight": float(mtp_weight),
+                "fp8": fp8,
+                "ffn_deadzone_tau": 0.0,
+                "ffn_deadzone_mode": deadzone_mode,
+                "save_checkpoint": True,
+            }
+        )
+        phases.append(
+            {
+                "name": f"{base_name}-deadzone-ramp1",
+                "until_tokens": cut2,
+                "context": int(context),
+                "batch_tokens": bt,
+                "schedule": "linear",
+                "lr_scale": [_lr_at(cut1), _lr_at(cut2)],
+                "mtp_weight": float(mtp_weight),
+                "fp8": fp8,
+                "ffn_deadzone_tau": taus[0],
+                "ffn_deadzone_mode": deadzone_mode,
+                "save_checkpoint": True,
+            }
+        )
+        phases.append(
+            {
+                "name": f"{base_name}-deadzone-ramp2",
+                "until_tokens": tot,
+                "context": int(context),
+                "batch_tokens": bt,
+                "schedule": "linear",
+                "lr_scale": [_lr_at(cut2), float(lr_end)],
+                "mtp_weight": float(mtp_weight),
+                "fp8": fp8,
+                "ffn_deadzone_tau": taus[1],
+                "ffn_deadzone_mode": deadzone_mode,
+                "save_checkpoint": True,
+            }
+        )
+    else:
+        cut = _round_bt(tot * 0.5, bt, max(bt, tot - bt))
+        phases.append(
+            {
+                "name": f"{base_name}-deadzone-ramp1",
+                "until_tokens": cut,
+                "context": int(context),
+                "batch_tokens": bt,
+                "schedule": "linear",
+                "lr_scale": [float(lr_start), _lr_at(cut)],
+                "mtp_weight": float(mtp_weight),
+                "fp8": fp8,
+                "ffn_deadzone_tau": taus[0],
+                "ffn_deadzone_mode": deadzone_mode,
+                "save_checkpoint": True,
+            }
+        )
+        phases.append(
+            {
+                "name": f"{base_name}-deadzone-ramp2",
+                "until_tokens": tot,
+                "context": int(context),
+                "batch_tokens": bt,
+                "schedule": "linear",
+                "lr_scale": [_lr_at(cut), float(lr_end)],
+                "mtp_weight": float(mtp_weight),
+                "fp8": fp8,
+                "ffn_deadzone_tau": taus[1],
+                "ffn_deadzone_mode": deadzone_mode,
+                "save_checkpoint": True,
+            }
+        )
+    return phases
+
+
 def build_cooldown_probe_spec(
     *,
     finalist: str,
@@ -589,6 +795,9 @@ def build_cooldown_probe_spec(
     kd_temperature: float = 1.0,
     kd_kl_mode: str = "jsd",
     use_ema: bool = False,
+    deadzone_tau: float | tuple[float, float] | None = None,
+    deadzone_mode: str = "soft",
+    deadzone_final_frac: float = 0.20,
 ) -> dict[str, Any]:
     """Cheap 2.0B linear decay probe in exact bf16 (`fp8=False`, `mtp_weight=0.0`) for anytime stopping."""
     fk = SHORT_KEY_TO_FINALIST.get(finalist, finalist)
@@ -651,19 +860,17 @@ def build_cooldown_probe_spec(
             distill_topk=dtk,
             micro_batch=eff_mb,
         ),
-        "phases": [
-            {
-                "name": "anytime-cooldown-probe",
-                "until_tokens": int(tokens),
-                "context": int(context),
-                "batch_tokens": int(batch_tokens),
-                "schedule": "linear",
-                "lr_scale": [1.0, 0.05],
-                "mtp_weight": 0.0,
-                "fp8": False,
-                "save_checkpoint": True,
-            }
-        ],
+        "phases": _build_deadzone_phases(
+            base_name="anytime-cooldown-probe",
+            tokens=int(tokens),
+            batch_tokens=int(batch_tokens),
+            context=int(context),
+            deadzone_tau=deadzone_tau,
+            deadzone_mode=deadzone_mode,
+            deadzone_final_frac=deadzone_final_frac,
+            fp8=False,
+            mtp_weight=0.0,
+        ),
         "eval": _eval_block(eval_every, is_proxy=False),
         "checkpoint": _checkpoint_block(eval_every, cloud_keep_last=3),
         "execution": phaseb_execution_block(tensor_core_align=128),
@@ -684,6 +891,9 @@ def build_flagship_cooldown_specs(
     stage2_offline_kd_path: str | None = None,
     stage3a_teacher: str = "allenai/Olmo-3-7B-Think",
     stage3a_offline_kd_path: str | None = None,
+    stage2_deadzone_ramp: tuple[float, float] | None = None,
+    stage2_deadzone_mode: str = "soft",
+    stage2_deadzone_final_frac: float = 0.20,
 ) -> dict[str, Any]:
     """Build unified single-hull Flagship Stage 2 (8K NoPE + OLMo-3 Base Top-32 JSD) & Stage 3A/3B/3C/3D specs.
 
@@ -772,19 +982,17 @@ def build_flagship_cooldown_specs(
                 }
             ),
         ),
-        "phases": [
-            {
-                "name": "stage2-8k-nope-olmo3-base-kd",
-                "until_tokens": int(stage2_tokens),
-                "context": 8192,
-                "batch_tokens": int(batch_tokens),
-                "schedule": "linear",
-                "lr_scale": [1.0, 0.05],
-                "mtp_weight": 0.0,
-                "fp8": False,
-                "save_checkpoint": True,
-            }
-        ],
+        "phases": _build_deadzone_phases(
+            base_name="stage2-8k-nope-olmo3-base-kd",
+            tokens=int(stage2_tokens),
+            batch_tokens=int(batch_tokens),
+            context=8192,
+            deadzone_tau=stage2_deadzone_ramp,
+            deadzone_mode=stage2_deadzone_mode,
+            deadzone_final_frac=stage2_deadzone_final_frac,
+            fp8=False,
+            mtp_weight=0.0,
+        ),
         "eval": _eval_block(eval_s2, is_proxy=False),
         "checkpoint": _checkpoint_block(eval_s2, cloud_keep_last=3),
         "execution": phaseb_execution_block(tensor_core_align=128),
@@ -1017,6 +1225,13 @@ def build_flagship_cooldown_specs(
         "default_export_profile": "desktop_q8",
         "local_export_targets": ["desktop_q8", "webgpu_q4", "mlx_local", "pytorch_cuda"],
         "export_profiles": export_profiles,
+        "rlvr_crystallization_gate": {
+            "quantiles": [0.50, 0.90],
+            "max_drop_q50": 0.02,
+            "max_drop_q90": 0.05,
+            "tasks": ["watchdog_audit", "mcp_tool_choice", "when2call"],
+            "run_before_export": ["desktop_q8", "webgpu_q4"],
+        },
         "hard_floors": {
             "english_blimp_max_drop_pts": 1.0,
             "english_vendi_cdat_min_retention_ratio": 0.90,
@@ -1357,6 +1572,17 @@ def main() -> None:
     ap.add_argument("--no-inherit-optimizer", action="store_true", help="Force cold optimizer (warmup_steps=64) for continue-leg.")
     ap.add_argument("--olmo-kd-path", default=None)
     ap.add_argument("--stage3a-teacher", default="allenai/Olmo-3-7B-Think")
+    ap.add_argument(
+        "--deadzone-tau",
+        default=None,
+        help="Optional cooldown FFN deadzone threshold: single float (e.g. '0.015') or 2-step ramp ('0.01,0.02').",
+    )
+    ap.add_argument(
+        "--deadzone-mode",
+        choices=("soft", "hard_ste"),
+        default="soft",
+        help="FFN deadzone mode for --deadzone-tau (default: soft).",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--megashard-uri", default=DOLMA2_MEGASHARD_DEFAULT)
     ap.add_argument("--out-dir", type=Path, default=None)
@@ -1412,9 +1638,19 @@ def main() -> None:
             seed=args.seed,
             megashard_uri=args.megashard_uri,
             olmo_kd_path=args.olmo_kd_path,
+            deadzone_tau=_parse_deadzone_tau(args.deadzone_tau),
+            deadzone_mode=args.deadzone_mode,
         )
         specs = {f"{args.finalist}-probe-{args.probe_tag}": sp}
     else:
+        dz_parsed = _parse_deadzone_tau(args.deadzone_tau)
+        dz_ramp: tuple[float, float] | None
+        if dz_parsed is None:
+            dz_ramp = None
+        elif isinstance(dz_parsed, tuple):
+            dz_ramp = dz_parsed
+        else:
+            dz_ramp = (dz_parsed, dz_parsed)
         bundle = build_flagship_cooldown_specs(
             winner=args.winner,
             parent_run=args.parent_run,
@@ -1424,6 +1660,8 @@ def main() -> None:
             if args.megashard_uri != DOLMA2_MEGASHARD_DEFAULT
             else "az://thorp-shards/megashards/hargrave-flagship-s2-dolma2-v1",
             stage3a_teacher=args.stage3a_teacher,
+            stage2_deadzone_ramp=dz_ramp,
+            stage2_deadzone_mode=args.deadzone_mode,
         )
         specs = bundle["runs"]
         extra["stage3a_gkd_whisper_config"] = bundle["stage3a_gkd_whisper_config"]

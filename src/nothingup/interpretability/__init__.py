@@ -5,7 +5,12 @@ Self-contained (zero dependency on `studies/`), supporting both dense hulls (`Ne
 `DeltaProduct`, `Titans`, `MoR`, `MTP=4`).
 """
 
-from nothingup.interpretability.cammarata import run_cleanliness_gate
+from nothingup.interpretability.cammarata import (
+    compute_cammarata_brain_state,
+    evaluate_prompt_choice_crystallization,
+    evaluate_rlvr_crystallization_gate,
+    run_cleanliness_gate,
+)
 from nothingup.interpretability.data_debug import (
     identify_culprit_pairs,
     predict_preference_shifts,
@@ -51,8 +56,11 @@ __all__ = [
     "capture_module_inputs",
     "classify_features",
     "compare_spd_to_native_neurons",
+    "compute_cammarata_brain_state",
     "compute_exclusivity_profile",
     "estimate_active_params",
+    "evaluate_prompt_choice_crystallization",
+    "evaluate_rlvr_crystallization_gate",
     "evaluate_sae_ce_recovery",
     "fold_orthogonal_ablation_into_weights",
     "identify_culprit_pairs",

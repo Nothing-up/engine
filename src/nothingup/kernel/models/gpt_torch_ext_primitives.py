@@ -318,13 +318,22 @@ def ffn_hidden(width: int, kind: str, ratio: float | None) -> int:
     return int(round(8 * width / 3)) if kind in ("swiglu", "geglu") else 4 * width
 
 
-def apply_deadzone(a: torch.Tensor, tau: float, mode: str = "soft") -> torch.Tensor:
+def apply_deadzone(a: torch.Tensor, tau: float | torch.Tensor, mode: str = "soft") -> torch.Tensor:
     """Cammarata cooldown deadzone trimming weak intermediate FFN activations.
 
-    - `tau <= 0.0`: exact identity (`a`).
+    - Tensor `tau`: torch.compile-safe (no `float(tau)`, no `.item()`, no data-dependent branch).
+    - Python `tau <= 0.0`: exact identity (`a`).
     - `mode="soft"`: `sign(a) * relu(|a| - tau)`.
     - `mode="hard_ste"`: hard zeroing for `|a| < tau` with straight-through gradient `1.0`.
     """
+    if isinstance(tau, torch.Tensor):
+        t = tau.to(device=a.device, dtype=a.dtype)
+        if mode == "soft":
+            return torch.sign(a) * F.relu(a.abs() - t)
+        if mode == "hard_ste":
+            mask = (a.abs() >= t).to(dtype=a.dtype)
+            return a + (a * mask - a).detach()
+        raise ValueError(f"deadzone mode must be 'soft' or 'hard_ste', got {mode!r}")
     t = float(tau)
     if t <= 0.0:
         return a
@@ -346,8 +355,37 @@ class FFN(nn.Module):
             self.gate = nn.Linear(width, hidden, bias=False)
         self.up = nn.Linear(width, hidden, bias=False)
         self.down = nn.Linear(hidden, width, bias=False)
-        self.deadzone_tau: float = 0.0
+        self._deadzone_tau_val: float = 0.0
+        self._deadzone_active: bool = False
         self.deadzone_mode: str = "soft"
+        self.register_buffer("_deadzone_tau_buf", torch.tensor(0.0, dtype=torch.float32), persistent=False)
+
+    @property
+    def deadzone_tau(self) -> float:
+        return self._deadzone_tau_val
+
+    @deadzone_tau.setter
+    def deadzone_tau(self, value: float) -> None:
+        v = float(value)
+        if v < 0.0:
+            raise ValueError(f"deadzone tau must be >= 0.0, got {value!r}")
+        self._deadzone_tau_val = v
+        self._deadzone_active = v > 0.0
+        with torch.no_grad():
+            self._deadzone_tau_buf.fill_(v)
+
+    def _apply(self, fn, recurse=True):
+        # Preserve `_deadzone_tau_buf` in float32 across `.to(bf16)` (and remain meta/to_empty safe).
+        super()._apply(fn, recurse)
+        moved = self._buffers.get("_deadzone_tau_buf")
+        if moved is not None and moved.dtype != torch.float32:
+            if moved.is_meta:
+                self._buffers["_deadzone_tau_buf"] = moved.to(dtype=torch.float32)
+            else:
+                self._buffers["_deadzone_tau_buf"] = torch.tensor(
+                    self._deadzone_tau_val, device=moved.device, dtype=torch.float32
+                )
+        return self
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.kind == "swiglu":
@@ -360,8 +398,8 @@ class FFN(nn.Module):
             h = F.relu(self.up(x)).square()
         else:
             h = F.gelu(self.up(x), approximate="tanh")
-        if self.deadzone_tau > 0.0:
-            h = apply_deadzone(h, self.deadzone_tau, self.deadzone_mode)
+        if self._deadzone_active:
+            h = apply_deadzone(h, self._deadzone_tau_buf, self.deadzone_mode)
         return self.down(h)
 
 
