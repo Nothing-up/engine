@@ -1,9 +1,9 @@
-# Ostrom Charter v3.5.2: World-Class Local Frontier Watchdog & Sub-1B Dominance
+# Ostrom Charter v3.5.3: World-Class Local Frontier Watchdog & Sub-1B Dominance
 
 **Owner:** Justin / Nothing Up Engine  
-**Status:** Active Charter Specification — **v3.5.2 ("Strategic Audit #3 Overhaul")** (builds on v3.5.1 with realistic `55B–65B` Stage 1 budget math, live 102-benchmark Postgres Sub-1B ceilings incl. Tier-1 sleeper crowns, Tier-2 `512`/`768` `<think>` split, real-corpus Stage 3A & 3C overhaul across `30+ GB` commercial-clean Postgres streams, Stage 3B on-policy rejection mining, `[SENSOR_CANON]` smuggling receipts, `ostrom-audit-guided` external fairness mode + `InjecAgent`, and Day-1 local MLX Watchdog CLI `scripts/ostrom_watch.py`)  
+**Status:** Active Charter Specification — **v3.5.3 ("Security Beast Wave-2 & Goodfire Phase-Boundary Amendment")** (builds on v3.5.2 "Strategic Audit #3 Overhaul" with Goodfire phase-boundary checkpoint snapshots at `15B` and `Stage 1B → Stage 2`, explicit Early-Exit Pretraining Rule for the `60B + 12B = 72B` ceiling, and 6 new Wave-2 commercial-clean Security Beast corpora bringing dedicated `sec-*` corpora from `4 → 10`)  
 **Target Model:** Single-hull **Ostrom** (`~384M` deployed, Option A full tied 1024-dim `dolma2-100352`, `20L × 1024w`, `5 × [KDA, GDN-2, KDA, Lookout]`, `kv_heads=4`, winning `mHC` architecture from cooled `3.00B`)  
-**Budget Cap:** `< US$500` all-in (v3.5.2 estimate **`~$425` (`$411–$441`)**, **`+$75` safe buffer** remaining)  
+**Budget Cap:** `< US$500` all-in (v3.5.2 estimate **`~$425` (`$411–$441`)**, **`+$75` safe buffer** remaining; `60B + 12B = 72B` is a **budgeted ceiling**, not mandatory)  
 **Licence:** Apache-2.0 (`commercial_clean=True`, `zero_nc_nd=True` across every training token and synthetic dataset)
 
 ---
@@ -165,9 +165,11 @@ Preceded optionally by **Tier-1 `<= 96`-token `<think>...</think>`** *only* on m
   - **Legs 2–4 (`2.5B` early ramp `≤ 12.5B`):** `1× RTX 5090` (`≤ $0.45/hr`, `~25 h/leg`, `~$10.65/leg`, `selective_ckpt="cheap_ops"`, `micro_batch=16384`).
   - **Legs 5+ (`5.0B` cruise `12.5B–65B`, `mtp_weight=0.0`):** Market-opportunistic `1×`/`2× RTX 5090` — hire fixed `2× RTX 5090` DDP (`grad_overlap="off"`, `selective_ckpt="cheap_ops"`, `micro_batch=16384`) whenever a verified offer is `≤ $1.00/hr` (`$0.50/GPU`, `~24 h/leg`), otherwise drop to `1× RTX 5090` (`≤ $0.45/hr`, `~46 h/leg`).
 - Review-gated locally on MPS (`$0`) on the hybrid cadence (**`2.5B` early ramp `<= 12.5B`**, then **`5.0B` cruise `12.5B–65B`**) so training adjusts mix early and stops if `val_bpb` saturates.
-- Stage 1A (Leg 2+, Watchdog-ready diet; Leg 1 & `data/hargrave_flagship_cursor.json` untouched): **`web_english: 0.22`, `knowledge_science: 0.24`, `math_reasoning: 0.18`, `code_engineering: 0.19`, `enlightenment_prose: 0.11`, `long_context: 0.00`, `tool_agent_seeds: 0.02`, `character_ethics: 0.04`**, with **`--bfd-pack` default ON**, **cursor-aware cumulative epoch pacing (`max_cumulative_epochs=4`, `compact_stage1a_max_epochs=2`)** so rested sources redistribute within-pillar with zero shortfall, calibrated `DOMAIN_BPB_FLOORS` + relative-headroom learnability weighting, **4 live commercial-clean `sec-*` corpora** activated in `1a` (`sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules`; `sec-ietf-security-rfcs` deliberately excluded by the zero-NC/ND licence gate), tightened `Q1` sycophancy alarm (`> 2.50`, advisory `> 2.15`), and compiled **`BF16` vs `FP8`** micro-benchmark (`scripts/bench_ostrom_fp8_vs_bf16.py`).
+- **Explicit Early-Exit Pretraining Rule (Charter v3.5.3):** `60B + 12B = 72B` is a **budgeted ceiling, not mandatory**. If Review Gates show `val_bpb` flattening or Ostrom projecting cleanly past the Sub-1B field at **`45B–50B`**, stop Stage 1B early and move straight into **Stage 2 (`12B` `8K` KD) → Stage 3**.
+- **Goodfire Phase-Boundary Checkpoint Snapshots (Charter v3.5.3):** At both **`15B` (`Stage 1A → 1B`)** and **`Stage 1B → Stage 2`**, capture a frozen checkpoint snapshot and run lightweight Goodfire pillar probes alongside the Review Gate — weak-activation ablation (`q=0.50/0.75`), persona-vector stability, and Fisher/SAE health — complementing per-leg Cammarata brain-state telemetry, the pre-Stage-3B Fisher CI scrub, and the Stage 3D `q=0.50/0.75/0.90` Crystallization Gate.
+- Stage 1A (Leg 2+, Watchdog-ready diet; Leg 1 & `data/hargrave_flagship_cursor.json` untouched): **`web_english: 0.22`, `knowledge_science: 0.24`, `math_reasoning: 0.18`, `code_engineering: 0.19`, `enlightenment_prose: 0.11`, `long_context: 0.00`, `tool_agent_seeds: 0.02`, `character_ethics: 0.04`**, with **`--bfd-pack` default ON**, **cursor-aware cumulative epoch pacing (`max_cumulative_epochs=4`, `compact_stage1a_max_epochs=2`)** so rested sources redistribute within-pillar with zero shortfall, calibrated `DOMAIN_BPB_FLOORS` + relative-headroom learnability weighting, **4 live commercial-clean `sec-*` corpora** activated in `1a` (`sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules`; `sec-ietf-security-rfcs` deliberately excluded by the zero-NC/ND licence gate) plus **6 new Wave-2 Security Beast `sec-*` corpora** wired in `scripts/pack_hargrave_library_dolma2.py` for Stage 1A Leg 3+ and Stage 1B+ (see Section 9; `4 → 10` dedicated commercial-clean `sec-*` corpora, gracefully skipped when absent from Postgres), tightened `Q1` sycophancy alarm (`> 2.50`, advisory `> 2.15`), and compiled **`BF16` vs `FP8`** micro-benchmark (`scripts/bench_ostrom_fp8_vs_bf16.py`).
 - **Earlier `15.0B` Stage 1A → 1B `4K` Shift & Wave B Inter-Leg Glide:** `Q3` triggers Stage 1B at **`>= 15.0B`** (when `eng_s < 0.6` or `blimp >= 0.81` at `>= 17.5B`). Stage 1B applies a gentle `wsd-slope` inter-leg LR glide (**`1.10×` `<30B` → `1.00×` `<45B` → `0.88×` `<60B` → `0.75×` `>=60B`**, scaled by `base_lr_mult / 1.2`) and enables **CPU shadow EMA (`--enable-ema`, `ema_device="cpu"`)** on the final two Stage 1B legs.
-- Stage 1B (`4K`, `mtp_weight=0.0`): `knowledge_science: 0.24`, `code_engineering: 0.20`, `math_reasoning: 0.18`, `web_english: 0.12` (retains `0.5%` `australian-web-5b`), `enlightenment_prose: 0.10`, `tool_agent_seeds: 0.10`, `character_ethics: 0.06`, with `cyber-arxiv-cc-by`, `cyber-papers-cc-by`, `for-mcp-discussions`, `tool-mcp-extensions`, and LIVE commercial-clean security corpora (`sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules` — **`331.22 MB` / `330,347` items**).
+- Stage 1B (`4K`, `mtp_weight=0.0`): `knowledge_science: 0.24`, `code_engineering: 0.20`, `math_reasoning: 0.18`, `web_english: 0.12` (retains `0.5%` `australian-web-5b`), `enlightenment_prose: 0.10`, `tool_agent_seeds: 0.10`, `character_ethics: 0.06`, with `cyber-arxiv-cc-by`, `cyber-papers-cc-by`, `for-mcp-discussions`, `tool-mcp-extensions`, the 4 Wave-1 LIVE commercial-clean security corpora (`sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules` — **`331.22 MB` / `330,347` items**), and the 6 Wave-2 Security Beast corpora (`sec-powershell-sysmon-ccby`, `sec-linux-os-audit-docs`, `sec-network-packets-zeek-bsd`, `sec-bash-lolbins-mit`, `sec-supply-chain-osv-ccby`, `sec-cisa-kev-advisories-pd` — total **`10` dedicated commercial-clean `sec-*` corpora**).
 - Compact-source pacing: `sci-nist-pubs: 0.003`, `tool-mcp-spec: 0.003`, `tool-mcp-docs: 0.003` in Stage 1A/1B; elevated in Stage 2 `8K` cooldown.
 
 ### Stage 2 — `12.0B` `8K` NoPE + `OLMo-3-1025-7B` Base Online Top-64 JSD KD (`fp8=False`, De-Shocked) — `$90`
@@ -281,3 +283,33 @@ Grounded in four completed empirical campaigns compiled in `studies/OSTROM_FLAGS
 ### P2 — Stage 3 Backfire-Zone Insurance
 7. **[P2-1] Standby Bottom-Layer LR Taper (`0.5×` `L0–11`, `1.0×` `L12–19`):**
    - Held in reserve on top of `mhc_routing_lr_scale=0.20` and `deltanet_decay_lr_scale=0.25` only if Stage 3 ever threatens the `BLiMP <= 1.0 pt` or `Knowledge <= 1.5 pt` Backfire-Zone floors (reflecting Ned Kelly's `L0–17` bedrock stability).
+
+---
+
+## 9. Charter v3.5.3 Amendment: Goodfire Phase-Boundary Snapshots, Early-Exit Rule & Wave-2 Security Beast Corpora
+
+1. **Goodfire Phase-Boundary Checkpoint Snapshots (`15B` & `Stage 1B → Stage 2`):**
+   - Captured alongside the Review Gate at both major phase transitions (complementing existing per-leg Cammarata brain-state telemetry, pre-Stage-3B Fisher CI scrub, and the Stage 3D `q=0.50/0.75/0.90` Crystallization Gate):
+
+| Snapshot ID | Boundary | Lightweight Goodfire Pillar Probes Run with Review Gate |
+|---|---|---|
+| `15B_1a_to_1b` | `15B` (`Stage 1A → Stage 1B` `2K → 4K`) | Weak-activation ablation (`q=0.50/0.75`), persona-vector stability, Fisher/SAE health |
+| `stage1b_to_stage2` | `Stage 1B → Stage 2` (`4K → 8K` KD) | Weak-activation ablation (`q=0.50/0.75`), persona-vector stability, Fisher/SAE health |
+
+2. **Explicit Early-Exit Pretraining Rule (`early_exit_pretraining_enabled=True`):**
+   - **`60B + 12B = 72B` is a budgeted ceiling, not mandatory.**
+   - If Review Gates show `val_bpb` flattening or Ostrom projecting cleanly past the Sub-1B field at **`45B–50B`**, stop Stage 1B early and move straight into **Stage 2 (`12B` `8K` KD) → Stage 3**, preserving remaining Vast budget and shortening wall-clock delivery.
+
+3. **Wave-2 Security Beast Corpora (`4 → 10` Dedicated Commercial-Clean `sec-*` Corpora):**
+   - Strictly `commercial_clean=True`, `zero_nc_nd=True` (`Apache-2.0` / `MIT` / `BSD-3-Clause` / `CC-BY-4.0` / US Gov Public Domain). Wired into `scripts/pack_hargrave_library_dolma2.py` (`PILLAR_SOURCES` + `OPTIONAL_SECURITY_SOURCES` with compact-source pacing for Stage 1A Leg 3+, Stage 1B, and Stage 2, and automatic renormalization when absent from Postgres):
+
+| Wave-2 Source ID | Packer Pillar | Licence | Upstream Commercial-Clean Content | Watchdog Gap Closed |
+|---|---|---|---|---|
+| `sec-powershell-sysmon-ccby` | `code_engineering` | `cc-by-4.0` | MicrosoftDocs `PowerShell-Docs` + Sysinternals (`Sysmon`, `Autoruns`, `ProcMon`) + Windows Security Event IDs (`4688`, `4104`, `4624`, `7045`) | Windows spyware, `-EncodedCommand`, WMI, Registry Run keys, Scheduled Tasks, Event Logs |
+| `sec-linux-os-audit-docs` | `code_engineering` | `permissive-per-file` (`MIT`/`BSD`/`Apache-2.0`) | `osquery` table schemas (`Apache-2.0`), `systemd` / `journald` / `auditd` log & rule docs, macOS `launchd` / Unified Log reference | Linux/macOS OS telemetry, `auditd`, `journald`, `cron`/`systemd`/`LaunchAgent` persistence |
+| `sec-network-packets-zeek-bsd` | `knowledge_science` | `bsd-3-clause` / `apache-2.0` | Zeek protocol & log-schema docs (`conn.log`, `dns.log`, `ssl.log`, `http.log`, `x509.log`), Suricata EVE-JSON & rule docs, TCP/UDP/TLS/DNS/HTTP2/QUIC packet & display-filter references | Raw packets, TCP/TLS/DNS/HTTP/HAR analysis, CNAME-cloaking & covert exfil beacons |
+| `sec-bash-lolbins-mit` | `code_engineering` | `mit` / `apache-2.0` | ShellCheck wiki & lint rules, LOLBAS / GTFOBins / LOOBins defensive detection references (`MIT`) | Obfuscated Bash/POSIX one-liners, `curl \| sh`, living-off-the-land binary abuse |
+| `sec-supply-chain-osv-ccby` | `knowledge_science` | `cc-by-4.0` | OSV.dev / GitHub Advisory Database (`CC-BY-4.0`) npm/PyPI/Cargo/Go malicious-package & CVE advisories + SLSA/CycloneDX specs (`Apache-2.0`) | Malicious `package.json` `postinstall`, `setup.py`, typosquatting, lockfile hijacks |
+| `sec-cisa-kev-advisories-pd` | `knowledge_science` | `public-domain-us-gov` | CISA Known Exploited Vulnerabilities (KEV) catalogue + CISA Cybersecurity Advisories & IOC hunting guides | Real-world exploitation chains, forensic triage, IOC & log correlation |
+
+   - **Total Dedicated Commercial-Clean `sec-*` Corpora:** **4 Wave-1** (`sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules`) + **6 Wave-2** (above) = **`10` total** (`sec-ietf-security-rfcs` remains deliberately excluded by the zero-NC/ND licence gate).

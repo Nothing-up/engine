@@ -216,6 +216,13 @@ OPTIONAL_SECURITY_SOURCES: frozenset[str] = frozenset(
         "sec-owasp-ccbysa",
         "sec-ietf-security-rfcs",
         "sec-sigma-yara-rules",
+        # Wave-2 Security Beast corpora (Charter v3.5.3; auto-renormalized when absent):
+        "sec-powershell-sysmon-ccby",
+        "sec-linux-os-audit-docs",
+        "sec-network-packets-zeek-bsd",
+        "sec-bash-lolbins-mit",
+        "sec-supply-chain-osv-ccby",
+        "sec-cisa-kev-advisories-pd",
     }
 )
 
@@ -269,6 +276,10 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "sec-mitre-attack-apache": 0.0,
         "sec-owasp-ccbysa": 0.0,
         "sec-ietf-security-rfcs": 0.0,
+        # Wave-2 Security Beast corpora (Charter v3.5.3):
+        "sec-network-packets-zeek-bsd": 0.0,
+        "sec-supply-chain-osv-ccby": 0.0,
+        "sec-cisa-kev-advisories-pd": 0.0,
     },
     "math_reasoning": {
         "finemath-3": 0.28,
@@ -305,6 +316,10 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
         "tool-mcp-extensions": 0.0,
         "for-mcp-discussions": 0.0,
         "sec-sigma-yara-rules": 0.0,
+        # Wave-2 Security Beast corpora (Charter v3.5.3):
+        "sec-powershell-sysmon-ccby": 0.0,
+        "sec-linux-os-audit-docs": 0.0,
+        "sec-bash-lolbins-mit": 0.0,
         "common-pile-peps": 0.005,
         "tool-rust-rfcs": 0.005,
         "common-pile-github-threads": 0.020,  # Hard-capped <= 2.0% of total leg
@@ -409,7 +424,7 @@ REGIME_MIXES: dict[str, dict[str, float]] = {
 REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
     "1a": {
         "code_engineering": {
-            "dolma3-cranecode": 0.24,
+            "dolma3-cranecode": 0.231,
             "stack-edu-python": 0.07,
             "stack-edu-javascript": 0.08,
             "stack-edu-c": 0.035,
@@ -417,20 +432,28 @@ REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
             "tool-mcp-spec": 0.003,
             "tool-mcp-docs": 0.003,
             "sec-sigma-yara-rules": 0.008,
+            # Wave-2 Security Beast compact-source pacing (Stage 1A Leg 3+):
+            "sec-powershell-sysmon-ccby": 0.003,
+            "sec-linux-os-audit-docs": 0.003,
+            "sec-bash-lolbins-mit": 0.003,
         },
         "knowledge_science": {
-            "dolma3-nemotron-qa": 0.12,
+            "dolma3-nemotron-qa": 0.111,
             "sci-nist-pubs": 0.003,
             "cyber-arxiv-cc-by": 0.010,
             "sec-nvd-cve-pd": 0.015,
             "sec-mitre-attack-apache": 0.005,
             "sec-owasp-ccbysa": 0.006,
             "sec-ietf-security-rfcs": 0.008,
+            # Wave-2 Security Beast compact-source pacing (Stage 1A Leg 3+):
+            "sec-network-packets-zeek-bsd": 0.003,
+            "sec-supply-chain-osv-ccby": 0.003,
+            "sec-cisa-kev-advisories-pd": 0.003,
         },
     },
     "1b": {
         "code_engineering": {
-            "dolma3-cranecode": 0.22,
+            "dolma3-cranecode": 0.207,
             "common-pile-code-python": 0.13,
             "stack-edu-python": 0.08,
             "stack-edu-javascript": 0.09,
@@ -442,9 +465,13 @@ REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
             "tool-mcp-extensions": 0.010,
             "for-mcp-discussions": 0.015,
             "sec-sigma-yara-rules": 0.010,
+            # Wave-2 Security Beast compact-source pacing (Stage 1B):
+            "sec-powershell-sysmon-ccby": 0.004,
+            "sec-linux-os-audit-docs": 0.004,
+            "sec-bash-lolbins-mit": 0.004,
         },
         "knowledge_science": {
-            "dolma3-nemotron-qa": 0.120,
+            "dolma3-nemotron-qa": 0.108,
             "sci-nist-pubs": 0.003,
             "cyber-arxiv-cc-by": 0.016,
             "cyber-papers-cc-by": 0.005,
@@ -452,6 +479,10 @@ REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
             "sec-mitre-attack-apache": 0.006,
             "sec-owasp-ccbysa": 0.008,
             "sec-ietf-security-rfcs": 0.012,
+            # Wave-2 Security Beast compact-source pacing (Stage 1B):
+            "sec-network-packets-zeek-bsd": 0.004,
+            "sec-supply-chain-osv-ccby": 0.004,
+            "sec-cisa-kev-advisories-pd": 0.004,
         },
         "tool_agent_seeds": {
             "mcp-toucan-qwen3": 0.31,
@@ -464,7 +495,7 @@ REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
     },
     "2": {
         "code_engineering": {
-            "dolma3-cranecode": 0.21,
+            "dolma3-cranecode": 0.192,
             "common-pile-code-python": 0.13,
             "stack-edu-python": 0.08,
             "stack-edu-javascript": 0.09,
@@ -476,9 +507,13 @@ REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
             "tool-mcp-extensions": 0.010,
             "for-mcp-discussions": 0.015,
             "sec-sigma-yara-rules": 0.012,
+            # Wave-2 Security Beast compact-source pacing (Stage 2 8K):
+            "sec-powershell-sysmon-ccby": 0.006,
+            "sec-linux-os-audit-docs": 0.006,
+            "sec-bash-lolbins-mit": 0.006,
         },
         "knowledge_science": {
-            "dolma3-nemotron-qa": 0.115,
+            "dolma3-nemotron-qa": 0.097,
             "sci-nist-pubs": 0.015,
             "cyber-arxiv-cc-by": 0.015,
             "cyber-papers-cc-by": 0.005,
@@ -486,6 +521,10 @@ REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
             "sec-mitre-attack-apache": 0.008,
             "sec-owasp-ccbysa": 0.010,
             "sec-ietf-security-rfcs": 0.015,
+            # Wave-2 Security Beast compact-source pacing (Stage 2 8K):
+            "sec-network-packets-zeek-bsd": 0.006,
+            "sec-supply-chain-osv-ccby": 0.006,
+            "sec-cisa-kev-advisories-pd": 0.006,
         },
         "tool_agent_seeds": {
             "mcp-toucan-qwen3": 0.31,
@@ -562,6 +601,13 @@ VERIFIED_SOURCE_LICENCES: dict[str, str] = {
     "sec-owasp-ccbysa": "cc-by-sa-4.0",
     "sec-ietf-security-rfcs": "permissive-per-file",
     "sec-sigma-yara-rules": "apache-2.0",
+    # Wave-2 Security Beast corpora (Charter v3.5.3; optional-if-present until ingested)
+    "sec-powershell-sysmon-ccby": "cc-by-4.0",
+    "sec-linux-os-audit-docs": "permissive-per-file",
+    "sec-network-packets-zeek-bsd": "bsd-3-clause",
+    "sec-bash-lolbins-mit": "mit",
+    "sec-supply-chain-osv-ccby": "cc-by-4.0",
+    "sec-cisa-kev-advisories-pd": "public-domain-us-gov",
     "finemath-3": "odc-by-1.0",
     "finemath": "odc-by-1.0",
     "dolma3-cranemath": "odc-by-1.0",

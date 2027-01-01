@@ -684,3 +684,62 @@ def test_ostrom_canonical_and_hargrave_legacy_aliases() -> None:
     assert subliminal.OSTROM_PERSONAS["skeptic"]["label"] == "Ostrom-Sceptic"
     assert subliminal.OSTROM_PERSONAS["explorer"]["label"] == "Ostrom-Explorer"
     assert subliminal.OSTROM_PERSONAS["steward"]["label"] == "Ostrom-Steward"
+
+
+def test_charter_v353_wave2_security_corpora_wired_and_optional() -> None:
+    """Charter v3.5.3: 6 Wave-2 sec-* corpora wired into PILLAR_SOURCES, commercial-clean, and optional-if-present."""
+    lp = _load_script("pack_hargrave_library_dolma2")
+
+    wave2_code = (
+        "sec-powershell-sysmon-ccby",
+        "sec-linux-os-audit-docs",
+        "sec-bash-lolbins-mit",
+    )
+    wave2_knowledge = (
+        "sec-network-packets-zeek-bsd",
+        "sec-supply-chain-osv-ccby",
+        "sec-cisa-kev-advisories-pd",
+    )
+    wave2_all = (*wave2_code, *wave2_knowledge)
+
+    for sid in wave2_code:
+        assert sid in lp.PILLAR_SOURCES["code_engineering"]
+        assert lp.PILLAR_SOURCES["code_engineering"][sid] == 0.0
+    for sid in wave2_knowledge:
+        assert sid in lp.PILLAR_SOURCES["knowledge_science"]
+        assert lp.PILLAR_SOURCES["knowledge_science"][sid] == 0.0
+
+    for pname, smap in lp.PILLAR_SOURCES.items():
+        assert sum(smap.values()) == pytest.approx(1.0, abs=1e-4), pname
+
+    all_pillar = {sid for smap in lp.PILLAR_SOURCES.values() for sid in smap}
+    for sid in wave2_all:
+        assert sid in lp.OPTIONAL_SECURITY_SOURCES
+        assert sid in lp.VERIFIED_SOURCE_LICENCES
+        ok, why = lp.validate_source_commercial(sid, lp.VERIFIED_SOURCE_LICENCES[sid])
+        assert ok is True, (sid, why)
+
+    total = 2_500_000_000
+    for regime in ("1a", "1b", "2"):
+        plan_present = lp.compute_source_token_plan(regime, total, available_sources=all_pillar)
+        assert plan_present["licence_gate_ok"] is True
+        assert sum(s["target_tokens"] for s in plan_present["sources"]) == total
+        by_present = {s["source"]: s["target_tokens"] for s in plan_present["sources"]}
+        for sid in wave2_all:
+            assert by_present.get(sid, 0) > 0, (regime, sid)
+
+        plan_absent = lp.compute_source_token_plan(regime, total, available_sources=all_pillar - set(wave2_all))
+        assert plan_absent["licence_gate_ok"] is True
+        assert sum(s["target_tokens"] for s in plan_absent["sources"]) == total
+        by_absent = {s["source"] for s in plan_absent["sources"]}
+        for sid in wave2_all:
+            assert sid not in by_absent, (regime, sid)
+
+    doc = (_REPO_ROOT / "docs" / "ostrom-watchdog-charter.md").read_text(encoding="utf-8")
+    assert "v3.5.3" in doc
+    assert "15B_1a_to_1b" in doc
+    assert "stage1b_to_stage2" in doc
+    assert "budgeted ceiling" in doc
+    for sid in wave2_all:
+        assert sid in doc
+
