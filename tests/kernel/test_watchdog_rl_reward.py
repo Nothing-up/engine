@@ -340,6 +340,7 @@ def test_v35_three_tier_max_think_tokens_and_resolution_order() -> None:
         "tools": 0,
         # Tier 1 (96)
         "watchdog_audit": 96,
+        "safety_oversight": 96,
         "multi_turn_tools": 96,
         "policy_stateful_tools": 96,
         "if_constraints": 96,

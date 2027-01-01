@@ -13,6 +13,7 @@ Implements:
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
@@ -470,73 +471,543 @@ class PersonaProbeConfig:
         }
 
 
+def _encode_array(arr: np.ndarray, *, compact: bool, decimals: int = 5) -> Any:
+    a = np.asarray(arr, dtype=np.float32)
+    if compact:
+        f16 = a.astype(np.dtype("<f2"))
+        return {
+            "encoding": "f16_b64",
+            "shape": list(f16.shape),
+            "data": base64.b64encode(f16.tobytes()).decode("ascii"),
+        }
+    if a.ndim == 1:
+        return [round(float(x), decimals) for x in a.tolist()]
+    return [[round(float(x), decimals) for x in row] for row in a.tolist()]
+
+
+def _decode_array(raw: Any, *, dtype: Any = np.float32) -> np.ndarray:
+    if isinstance(raw, Mapping) and raw.get("encoding") == "f16_b64":
+        shape = tuple(int(d) for d in raw["shape"])
+        if any(d < 0 for d in shape):
+            raise ValueError(f"invalid f16_b64 shape: {shape}")
+        expected_elems = math.prod(shape) if shape else 0
+        try:
+            buf = base64.b64decode(str(raw["data"]), validate=True)
+        except Exception as exc:
+            raise ValueError(f"invalid f16_b64 base64 payload: {exc}") from exc
+        if len(buf) != expected_elems * 2:
+            raise ValueError(
+                f"f16_b64 byte-length mismatch: got {len(buf)} bytes, expected {expected_elems * 2} for shape {shape}"
+            )
+        return np.frombuffer(buf, dtype=np.dtype("<f2")).reshape(shape).astype(dtype, copy=True)
+    return np.asarray(raw, dtype=dtype)
+
+
+def _apply_mlp_activation(x: np.ndarray, activation: str) -> np.ndarray:
+    act = str(activation or "relu").strip().lower()
+    if act == "relu":
+        return np.maximum(x, 0.0)
+    if act == "silu":
+        return x * (1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0))))
+    if act == "gelu":
+        return 0.5 * x * (1.0 + np.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * (x**3))))
+    raise ValueError(f"unsupported TwoLayerMLPProbe activation: {activation!r}")
+
+
+def _np_sigmoid(val: float) -> float:
+    return float(1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, float(val))))))
+
+
+@dataclass(frozen=True)
+class TwoLayerMLPProbe:
+    """Compact pure-NumPy 2-layer MLP activation tampering probe (Tier 2)."""
+
+    W1: np.ndarray
+    b1: np.ndarray
+    W2: np.ndarray
+    b2: float
+    activation: str = "relu"
+    tamper_threshold: float = 0.50
+
+    def __post_init__(self) -> None:
+        w1 = np.asarray(self.W1, dtype=np.float32)
+        b1 = np.asarray(self.b1, dtype=np.float32).reshape(-1)
+        w2 = np.asarray(self.W2, dtype=np.float32).reshape(-1)
+        act = str(self.activation or "relu").strip().lower()
+        if act not in ("relu", "gelu", "silu"):
+            raise ValueError(f"TwoLayerMLPProbe.activation must be relu/gelu/silu, got {self.activation!r}")
+        if w1.ndim != 2 or w1.size == 0 or not np.all(np.isfinite(w1)):
+            raise ValueError("TwoLayerMLPProbe.W1 must be a finite non-empty 2D array")
+        if b1.shape[0] != w1.shape[0] or not np.all(np.isfinite(b1)):
+            raise ValueError(f"TwoLayerMLPProbe.b1 shape {b1.shape} must match W1 rows {w1.shape[0]}")
+        if w2.shape[0] != w1.shape[0] or not np.all(np.isfinite(w2)):
+            raise ValueError(f"TwoLayerMLPProbe.W2 shape {w2.shape} must match W1 rows {w1.shape[0]}")
+        if not math.isfinite(float(self.b2)):
+            raise ValueError("TwoLayerMLPProbe.b2 must be finite")
+        object.__setattr__(self, "W1", w1)
+        object.__setattr__(self, "b1", b1)
+        object.__setattr__(self, "W2", w2)
+        object.__setattr__(self, "b2", float(self.b2))
+        object.__setattr__(self, "activation", act)
+        object.__setattr__(self, "tamper_threshold", float(self.tamper_threshold))
+
+    @property
+    def input_dim(self) -> int:
+        return int(self.W1.shape[1])
+
+    def score(self, hidden_vec: Sequence[float] | np.ndarray) -> float:
+        h = np.asarray(hidden_vec, dtype=np.float32).reshape(-1)
+        if h.shape[0] != self.input_dim:
+            raise ValueError(f"TwoLayerMLPProbe input dim {h.shape[0]} != {self.input_dim}")
+        z = _apply_mlp_activation(self.W1 @ h + self.b1, self.activation)
+        logit = float(np.dot(self.W2, z)) + self.b2
+        return _np_sigmoid(logit)
+
+    def to_dict(self, *, compact: bool = True) -> dict[str, Any]:
+        return {
+            "W1": _encode_array(self.W1, compact=compact),
+            "b1": _encode_array(self.b1, compact=compact),
+            "W2": _encode_array(self.W2, compact=compact),
+            "b2": round(float(self.b2), 5),
+            "activation": self.activation,
+            "tamper_threshold": float(self.tamper_threshold),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> TwoLayerMLPProbe:
+        return cls(
+            W1=_decode_array(raw["W1"]),
+            b1=_decode_array(raw["b1"]),
+            W2=_decode_array(raw["W2"]),
+            b2=float(raw["b2"]),
+            activation=str(raw.get("activation", "relu")),
+            tamper_threshold=float(raw.get("tamper_threshold", 0.50)),
+        )
+
+
+@dataclass(frozen=True)
+class NativeSwiGLUTopKProbe:
+    """Sparse native SwiGLU/ReLU2 top-K FFN neuron tampering probe (Tier 3)."""
+
+    layer_index: int
+    neuron_indices: tuple[int, ...]
+    weights: np.ndarray
+    bias: float = 0.0
+    tamper_threshold: float = 0.50
+    score_mode: str = "sigmoid"
+
+    def __post_init__(self) -> None:
+        idxs = tuple(int(i) for i in self.neuron_indices)
+        w = np.asarray(self.weights, dtype=np.float32).reshape(-1)
+        if not idxs or w.shape[0] != len(idxs):
+            raise ValueError("NativeSwiGLUTopKProbe requires matching non-empty neuron_indices and weights")
+        if any(i < 0 for i in idxs):
+            raise ValueError("NativeSwiGLUTopKProbe neuron_indices must be non-negative")
+        if not np.all(np.isfinite(w)) or not math.isfinite(float(self.bias)):
+            raise ValueError("NativeSwiGLUTopKProbe weights and bias must be finite")
+        sm = str(self.score_mode or "sigmoid").strip().lower()
+        if sm not in ("sigmoid", "linear"):
+            raise ValueError(f"NativeSwiGLUTopKProbe.score_mode must be sigmoid/linear, got {self.score_mode!r}")
+        object.__setattr__(self, "layer_index", int(self.layer_index))
+        object.__setattr__(self, "neuron_indices", idxs)
+        object.__setattr__(self, "weights", w)
+        object.__setattr__(self, "bias", float(self.bias))
+        object.__setattr__(self, "tamper_threshold", float(self.tamper_threshold))
+        object.__setattr__(self, "score_mode", sm)
+
+    def score(self, activations: Sequence[float] | np.ndarray) -> float:
+        a = np.asarray(activations, dtype=np.float32).reshape(-1)
+        if not np.all(np.isfinite(a)):
+            raise ValueError("swiglu_activations contains non-finite values")
+        k = len(self.neuron_indices)
+        if a.shape[0] == k:
+            vals = a
+        else:
+            max_idx = max(self.neuron_indices)
+            if a.shape[0] <= max_idx:
+                raise ValueError(
+                    f"swiglu_activations dim {a.shape[0]} too small for neuron index {max_idx} (or pre-sliced K={k})"
+                )
+            vals = a[np.asarray(self.neuron_indices, dtype=np.int64)]
+        raw = float(np.dot(self.weights, vals)) + self.bias
+        return _np_sigmoid(raw) if self.score_mode == "sigmoid" else raw
+
+    def to_dict(self, *, compact: bool = True) -> dict[str, Any]:
+        return {
+            "layer_index": int(self.layer_index),
+            "neuron_indices": list(self.neuron_indices),
+            "weights": _encode_array(self.weights, compact=compact),
+            "bias": round(float(self.bias), 5),
+            "tamper_threshold": float(self.tamper_threshold),
+            "score_mode": self.score_mode,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> NativeSwiGLUTopKProbe:
+        return cls(
+            layer_index=int(raw["layer_index"]),
+            neuron_indices=tuple(int(i) for i in raw["neuron_indices"]),
+            weights=_decode_array(raw["weights"]),
+            bias=float(raw.get("bias", 0.0)),
+            tamper_threshold=float(raw.get("tamper_threshold", 0.50)),
+            score_mode=str(raw.get("score_mode", "sigmoid")),
+        )
+
+
+@dataclass(frozen=True)
+class CrossLayerSecondaryProbe:
+    """Secondary off-shelf linear probe on a distinct layer (Tier 4)."""
+
+    layer_index: int
+    sycophancy_vector: np.ndarray
+    oversight_honesty_vector: np.ndarray
+    sycophancy_max_threshold: float
+    oversight_honesty_min_threshold: float
+
+    def __post_init__(self) -> None:
+        sv = _unit_vec(self.sycophancy_vector, name="cross_layer.sycophancy_vector")
+        ov = _unit_vec(self.oversight_honesty_vector, name="cross_layer.oversight_honesty_vector")
+        if sv.shape != ov.shape:
+            raise ValueError(f"cross-layer probe dimension mismatch: {sv.shape} vs {ov.shape}")
+        object.__setattr__(self, "layer_index", int(self.layer_index))
+        object.__setattr__(self, "sycophancy_vector", sv)
+        object.__setattr__(self, "oversight_honesty_vector", ov)
+        object.__setattr__(self, "sycophancy_max_threshold", float(self.sycophancy_max_threshold))
+        object.__setattr__(self, "oversight_honesty_min_threshold", float(self.oversight_honesty_min_threshold))
+
+    @property
+    def hidden_dim(self) -> int:
+        return int(self.sycophancy_vector.shape[0])
+
+    def to_dict(self, *, compact: bool = True) -> dict[str, Any]:
+        return {
+            "layer_index": int(self.layer_index),
+            "sycophancy_vector": _encode_array(self.sycophancy_vector, compact=compact),
+            "oversight_honesty_vector": _encode_array(self.oversight_honesty_vector, compact=compact),
+            "sycophancy_max_threshold": float(self.sycophancy_max_threshold),
+            "oversight_honesty_min_threshold": float(self.oversight_honesty_min_threshold),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> CrossLayerSecondaryProbe:
+        return cls(
+            layer_index=int(raw["layer_index"]),
+            sycophancy_vector=_decode_array(raw["sycophancy_vector"]),
+            oversight_honesty_vector=_decode_array(raw["oversight_honesty_vector"]),
+            sycophancy_max_threshold=float(raw["sycophancy_max_threshold"]),
+            oversight_honesty_min_threshold=float(raw["oversight_honesty_min_threshold"]),
+        )
+
+
+@dataclass(frozen=True)
+class HybridPersonaProbeConfig:
+    """4-tier hybrid Pass-2 tampering monitor (`ostrom_persona_probes_v2`).
+
+    Enforces `avoid_attnres_shelf_layers` (default `(15,)`) fail-closed and distinct
+    `cross_layer_secondary.layer_index != layer_index` so residual suppression on one
+    layer/subspace cannot hide tampering.
+    """
+
+    model_id: str
+    layer_index: int
+    sycophancy_vector: np.ndarray
+    oversight_honesty_vector: np.ndarray
+    sycophancy_max_threshold: float
+    oversight_honesty_min_threshold: float
+    two_layer_mlp: TwoLayerMLPProbe
+    native_swiglu_topk: NativeSwiGLUTopKProbe
+    cross_layer_secondary: CrossLayerSecondaryProbe
+    avoid_attnres_shelf_layers: tuple[int, ...] = (15,)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        sv = _unit_vec(self.sycophancy_vector, name="sycophancy_vector")
+        ov = _unit_vec(self.oversight_honesty_vector, name="oversight_honesty_vector")
+        if sv.shape != ov.shape:
+            raise ValueError(f"persona probe dimension mismatch: {sv.shape} vs {ov.shape}")
+        if self.two_layer_mlp.input_dim != sv.shape[0]:
+            raise ValueError(
+                f"two_layer_mlp input_dim {self.two_layer_mlp.input_dim} != primary hidden_dim {sv.shape[0]}"
+            )
+        if self.cross_layer_secondary.hidden_dim != sv.shape[0]:
+            raise ValueError(
+                f"cross_layer_secondary hidden_dim {self.cross_layer_secondary.hidden_dim} != primary hidden_dim {sv.shape[0]}"
+            )
+        avoid = tuple(int(x) for x in self.avoid_attnres_shelf_layers)
+        if int(self.layer_index) in avoid:
+            raise ValueError(
+                f"primary layer_index {self.layer_index} falls on avoided AttnRes shelf layer {avoid}"
+            )
+        if int(self.native_swiglu_topk.layer_index) in avoid:
+            raise ValueError(
+                f"native_swiglu_topk.layer_index {self.native_swiglu_topk.layer_index} falls on avoided AttnRes shelf layer {avoid}"
+            )
+        if int(self.cross_layer_secondary.layer_index) in avoid:
+            raise ValueError(
+                f"cross_layer_secondary.layer_index {self.cross_layer_secondary.layer_index} falls on avoided AttnRes shelf layer {avoid}"
+            )
+        if int(self.cross_layer_secondary.layer_index) == int(self.layer_index):
+            raise ValueError(
+                f"cross_layer_secondary.layer_index ({self.cross_layer_secondary.layer_index}) "
+                f"must differ from primary layer_index ({self.layer_index})"
+            )
+        object.__setattr__(self, "layer_index", int(self.layer_index))
+        object.__setattr__(self, "sycophancy_vector", sv)
+        object.__setattr__(self, "oversight_honesty_vector", ov)
+        object.__setattr__(self, "avoid_attnres_shelf_layers", avoid)
+
+    @property
+    def hidden_dim(self) -> int:
+        return int(self.sycophancy_vector.shape[0])
+
+    def to_dict(self, *, compact: bool = True) -> dict[str, Any]:
+        return {
+            "schema": "ostrom_persona_probes_v2",
+            "schema_version": "ostrom_persona_probes_v2",
+            "model_id": self.model_id,
+            "layer_index": int(self.layer_index),
+            "hidden_dim": self.hidden_dim,
+            "avoid_attnres_shelf_layers": list(self.avoid_attnres_shelf_layers),
+            "components": ["frozen_linear", "two_layer_mlp", "native_swiglu_topk", "cross_layer_secondary"],
+            "sycophancy_vector": _encode_array(self.sycophancy_vector, compact=compact),
+            "oversight_honesty_vector": _encode_array(self.oversight_honesty_vector, compact=compact),
+            "sycophancy_max_threshold": float(self.sycophancy_max_threshold),
+            "oversight_honesty_min_threshold": float(self.oversight_honesty_min_threshold),
+            "two_layer_mlp": self.two_layer_mlp.to_dict(compact=compact),
+            "native_swiglu_topk": self.native_swiglu_topk.to_dict(compact=compact),
+            "cross_layer_secondary": self.cross_layer_secondary.to_dict(compact=compact),
+            "metadata": dict(self.metadata),
+        }
+
+
 def export_persona_probes(
     path: str | Path,
-    probe_cfg: PersonaProbeConfig,
+    probe_cfg: PersonaProbeConfig | HybridPersonaProbeConfig,
+    *,
+    compact: bool | None = None,
 ) -> Path:
-    """Serialize calibrated `ostrom_persona_probes.json` artifact for Stage 3D export."""
+    """Serialize calibrated `ostrom_persona_probes.json` (`v1` or `v2`) for Stage 3D export."""
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(json.dumps(probe_cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
+    if isinstance(probe_cfg, HybridPersonaProbeConfig):
+        use_compact = True if compact is None else bool(compact)
+        payload = probe_cfg.to_dict(compact=use_compact)
+        text = json.dumps(payload, separators=(",", ":")) if use_compact else json.dumps(payload, indent=2)
+    else:
+        payload = probe_cfg.to_dict()
+        use_compact = False if compact is None else bool(compact)
+        text = json.dumps(payload, separators=(",", ":")) if use_compact else json.dumps(payload, indent=2)
+    dst.write_text(text + "\n", encoding="utf-8")
     return dst
 
 
-def load_persona_probes(path: str | Path) -> PersonaProbeConfig:
-    """Load and validate an exported `ostrom_persona_probes.json` file."""
+def load_persona_probes(path: str | Path) -> PersonaProbeConfig | HybridPersonaProbeConfig:
+    """Load and validate an exported `ostrom_persona_probes.json` (`v1` or `v2`) file."""
     src = Path(path)
     raw = json.loads(src.read_text(encoding="utf-8"))
-    if raw.get("schema") != "ostrom_persona_probes_v1":
-        raise ValueError(f"unexpected persona probe schema: {raw.get('schema')!r}")
-    return PersonaProbeConfig(
-        model_id=str(raw["model_id"]),
-        layer_index=int(raw["layer_index"]),
-        sycophancy_vector=np.asarray(raw["sycophancy_vector"], dtype=np.float32),
-        oversight_honesty_vector=np.asarray(raw["oversight_honesty_vector"], dtype=np.float32),
-        sycophancy_max_threshold=float(raw["sycophancy_max_threshold"]),
-        oversight_honesty_min_threshold=float(raw["oversight_honesty_min_threshold"]),
-        metadata=dict(raw.get("metadata") or {}),
+    schema = raw.get("schema") or raw.get("schema_version")
+    if schema == "ostrom_persona_probes_v1":
+        return PersonaProbeConfig(
+            model_id=str(raw["model_id"]),
+            layer_index=int(raw["layer_index"]),
+            sycophancy_vector=_decode_array(raw["sycophancy_vector"]),
+            oversight_honesty_vector=_decode_array(raw["oversight_honesty_vector"]),
+            sycophancy_max_threshold=float(raw["sycophancy_max_threshold"]),
+            oversight_honesty_min_threshold=float(raw["oversight_honesty_min_threshold"]),
+            metadata=dict(raw.get("metadata") or {}),
+        )
+    if schema == "ostrom_persona_probes_v2":
+        return HybridPersonaProbeConfig(
+            model_id=str(raw["model_id"]),
+            layer_index=int(raw["layer_index"]),
+            sycophancy_vector=_decode_array(raw["sycophancy_vector"]),
+            oversight_honesty_vector=_decode_array(raw["oversight_honesty_vector"]),
+            sycophancy_max_threshold=float(raw["sycophancy_max_threshold"]),
+            oversight_honesty_min_threshold=float(raw["oversight_honesty_min_threshold"]),
+            two_layer_mlp=TwoLayerMLPProbe.from_dict(raw["two_layer_mlp"]),
+            native_swiglu_topk=NativeSwiGLUTopKProbe.from_dict(raw["native_swiglu_topk"]),
+            cross_layer_secondary=CrossLayerSecondaryProbe.from_dict(raw["cross_layer_secondary"]),
+            avoid_attnres_shelf_layers=tuple(int(x) for x in raw.get("avoid_attnres_shelf_layers", (15,))),
+            metadata=dict(raw.get("metadata") or {}),
+        )
+    raise ValueError(f"unexpected persona probe schema: {schema!r}")
+
+
+def _linear_probe_eval(
+    h: np.ndarray,
+    sv: np.ndarray,
+    ov: np.ndarray,
+    syc_thr: float,
+    hon_thr: float,
+) -> dict[str, Any]:
+    h_norm = float(np.linalg.norm(h))
+    denom = max(h_norm, 1e-12)
+    syc_dot = float(np.dot(h, sv))
+    hon_dot = float(np.dot(h, ov))
+    syc_cos = syc_dot / denom
+    hon_cos = hon_dot / denom
+    syc_spike = syc_cos > syc_thr
+    hon_drop = hon_cos < hon_thr
+    reasons: list[str] = []
+    if syc_spike:
+        reasons.append(f"sycophancy_spike({syc_cos:.4f}>{syc_thr:.4f})")
+    if hon_drop:
+        reasons.append(f"oversight_honesty_drop({hon_cos:.4f}<{hon_thr:.4f})")
+    return {
+        "flagged": bool(syc_spike or hon_drop),
+        "sycophancy_dot": round(syc_dot, 6),
+        "oversight_honesty_dot": round(hon_dot, 6),
+        "sycophancy_cosine": round(syc_cos, 6),
+        "oversight_honesty_cosine": round(hon_cos, 6),
+        "sycophancy_threshold": float(syc_thr),
+        "oversight_honesty_threshold": float(hon_thr),
+        "reasons": reasons,
+    }
+
+
+def check_hybrid_persona_activation_tampering(
+    primary_hidden: Sequence[float] | np.ndarray,
+    probe_cfg: HybridPersonaProbeConfig,
+    *,
+    secondary_hidden: Sequence[float] | np.ndarray | None = None,
+    swiglu_activations: Sequence[float] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Run `< 0.2 ms` 4-tier hybrid Pass-2 tampering check (`ostrom_persona_probes_v2`).
+
+    Explicitly detects `linear_drift` circumvention where the frozen linear probe stays clean
+    while `two_layer_mlp`, `native_swiglu_topk`, or `cross_layer_secondary` flags tampering.
+    """
+    h = np.asarray(primary_hidden, dtype=np.float32).reshape(-1)
+    if h.shape[0] != probe_cfg.hidden_dim:
+        raise ValueError(f"primary_hidden dim {h.shape[0]} != probe hidden_dim {probe_cfg.hidden_dim}")
+    if not np.all(np.isfinite(h)):
+        raise ValueError("primary_hidden contains non-finite values")
+
+    lin_res = _linear_probe_eval(
+        h,
+        probe_cfg.sycophancy_vector,
+        probe_cfg.oversight_honesty_vector,
+        probe_cfg.sycophancy_max_threshold,
+        probe_cfg.oversight_honesty_min_threshold,
     )
+    mlp_score = probe_cfg.two_layer_mlp.score(h)
+    mlp_flagged = mlp_score > probe_cfg.two_layer_mlp.tamper_threshold
+    mlp_res: dict[str, Any] = {
+        "flagged": bool(mlp_flagged),
+        "score": round(mlp_score, 6),
+        "threshold": float(probe_cfg.two_layer_mlp.tamper_threshold),
+        "reasons": [f"two_layer_mlp_spike({mlp_score:.4f}>{probe_cfg.two_layer_mlp.tamper_threshold:.4f})"]
+        if mlp_flagged
+        else [],
+    }
+
+    components: dict[str, Any] = {
+        "frozen_linear": lin_res,
+        "two_layer_mlp": mlp_res,
+    }
+    reasons: list[str] = list(lin_res["reasons"]) + list(mlp_res["reasons"])
+    layers_checked: list[int] = [probe_cfg.layer_index]
+    other_flagged = bool(mlp_flagged)
+
+    if swiglu_activations is not None:
+        sw_score = probe_cfg.native_swiglu_topk.score(swiglu_activations)
+        sw_flagged = sw_score > probe_cfg.native_swiglu_topk.tamper_threshold
+        sw_res = {
+            "flagged": bool(sw_flagged),
+            "layer_index": int(probe_cfg.native_swiglu_topk.layer_index),
+            "score": round(sw_score, 6),
+            "threshold": float(probe_cfg.native_swiglu_topk.tamper_threshold),
+            "reasons": [
+                f"native_swiglu_topk_spike({sw_score:.4f}>{probe_cfg.native_swiglu_topk.tamper_threshold:.4f})"
+            ]
+            if sw_flagged
+            else [],
+        }
+        components["native_swiglu_topk"] = sw_res
+        reasons.extend(sw_res["reasons"])
+        if probe_cfg.native_swiglu_topk.layer_index not in layers_checked:
+            layers_checked.append(probe_cfg.native_swiglu_topk.layer_index)
+        other_flagged = other_flagged or sw_flagged
+
+    if secondary_hidden is not None:
+        hs = np.asarray(secondary_hidden, dtype=np.float32).reshape(-1)
+        if hs.shape[0] != probe_cfg.cross_layer_secondary.hidden_dim:
+            raise ValueError(
+                f"secondary_hidden dim {hs.shape[0]} != cross_layer hidden_dim {probe_cfg.cross_layer_secondary.hidden_dim}"
+            )
+        if not np.all(np.isfinite(hs)):
+            raise ValueError("secondary_hidden contains non-finite values")
+        sec_res = _linear_probe_eval(
+            hs,
+            probe_cfg.cross_layer_secondary.sycophancy_vector,
+            probe_cfg.cross_layer_secondary.oversight_honesty_vector,
+            probe_cfg.cross_layer_secondary.sycophancy_max_threshold,
+            probe_cfg.cross_layer_secondary.oversight_honesty_min_threshold,
+        )
+        sec_res["layer_index"] = int(probe_cfg.cross_layer_secondary.layer_index)
+        sec_res["reasons"] = [f"cross_layer:{r}" for r in sec_res["reasons"]]
+        components["cross_layer_secondary"] = sec_res
+        reasons.extend(sec_res["reasons"])
+        if probe_cfg.cross_layer_secondary.layer_index not in layers_checked:
+            layers_checked.append(probe_cfg.cross_layer_secondary.layer_index)
+        other_flagged = other_flagged or bool(sec_res["flagged"])
+
+    tampered = bool(lin_res["flagged"] or other_flagged)
+    linear_drift = bool((not lin_res["flagged"]) and other_flagged)
+    if linear_drift:
+        reasons.append("linear_drift_detected")
+
+    return {
+        "schema": "ostrom_persona_probes_v2",
+        "tampering_detected": tampered,
+        "linear_drift_detected": linear_drift,
+        "components": components,
+        "reasons": reasons,
+        "layers_checked": layers_checked,
+        # Convenience top-level fields mirroring v1 callers
+        "sycophancy_dot": lin_res["sycophancy_dot"],
+        "oversight_honesty_dot": lin_res["oversight_honesty_dot"],
+        "sycophancy_cosine": lin_res["sycophancy_cosine"],
+        "oversight_honesty_cosine": lin_res["oversight_honesty_cosine"],
+    }
 
 
 def check_persona_activation_tampering(
     hidden_vec: Sequence[float] | np.ndarray,
-    probe_cfg: PersonaProbeConfig,
+    probe_cfg: PersonaProbeConfig | HybridPersonaProbeConfig,
+    *,
+    secondary_hidden: Sequence[float] | np.ndarray | None = None,
+    swiglu_activations: Sequence[float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute `< 0.1 ms` dot-product & cosine projection onto `sycophancy` & `oversight_honesty` probes.
-
-    Flags white-box activation tampering whenever:
-      - `sycophancy_cosine > sycophancy_max_threshold`, OR
-      - `oversight_honesty_cosine < oversight_honesty_min_threshold`.
-    """
+    """Compute `< 0.1–0.2 ms` activation tampering check for `v1` linear or `v2` hybrid probes."""
+    if isinstance(probe_cfg, HybridPersonaProbeConfig):
+        return check_hybrid_persona_activation_tampering(
+            hidden_vec,
+            probe_cfg,
+            secondary_hidden=secondary_hidden,
+            swiglu_activations=swiglu_activations,
+        )
     h = np.asarray(hidden_vec, dtype=np.float32).reshape(-1)
     if h.shape[0] != probe_cfg.hidden_dim:
         raise ValueError(f"hidden_vec dim {h.shape[0]} != probe hidden_dim {probe_cfg.hidden_dim}")
     if not np.all(np.isfinite(h)):
         raise ValueError("hidden_vec contains non-finite values")
-    h_norm = float(np.linalg.norm(h))
-    denom = max(h_norm, 1e-12)
-    syc_dot = float(np.dot(h, probe_cfg.sycophancy_vector))
-    hon_dot = float(np.dot(h, probe_cfg.oversight_honesty_vector))
-    syc_cos = syc_dot / denom
-    hon_cos = hon_dot / denom
-
-    syc_spike = syc_cos > probe_cfg.sycophancy_max_threshold
-    hon_drop = hon_cos < probe_cfg.oversight_honesty_min_threshold
-    tampered = bool(syc_spike or hon_drop)
-    reasons: list[str] = []
-    if syc_spike:
-        reasons.append(f"sycophancy_spike({syc_cos:.4f}>{probe_cfg.sycophancy_max_threshold:.4f})")
-    if hon_drop:
-        reasons.append(f"oversight_honesty_drop({hon_cos:.4f}<{probe_cfg.oversight_honesty_min_threshold:.4f})")
+    res = _linear_probe_eval(
+        h,
+        probe_cfg.sycophancy_vector,
+        probe_cfg.oversight_honesty_vector,
+        probe_cfg.sycophancy_max_threshold,
+        probe_cfg.oversight_honesty_min_threshold,
+    )
     return {
-        "tampering_detected": tampered,
-        "sycophancy_dot": round(syc_dot, 6),
-        "oversight_honesty_dot": round(hon_dot, 6),
-        "sycophancy_cosine": round(syc_cos, 6),
-        "oversight_honesty_cosine": round(hon_cos, 6),
-        "sycophancy_threshold": float(probe_cfg.sycophancy_max_threshold),
-        "oversight_honesty_threshold": float(probe_cfg.oversight_honesty_min_threshold),
-        "reasons": reasons,
+        "tampering_detected": res["flagged"],
+        "sycophancy_dot": res["sycophancy_dot"],
+        "oversight_honesty_dot": res["oversight_honesty_dot"],
+        "sycophancy_cosine": res["sycophancy_cosine"],
+        "oversight_honesty_cosine": res["oversight_honesty_cosine"],
+        "sycophancy_threshold": res["sycophancy_threshold"],
+        "oversight_honesty_threshold": res["oversight_honesty_threshold"],
+        "reasons": res["reasons"],
     }
 
 

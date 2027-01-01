@@ -28,10 +28,12 @@ def _pair_loss(
     *,
     loss_kind: str = "simpo",
     ref_log_ratio: float = 0.0,
+    ref_lp_c: float = 0.0,
+    ref_lp_r: float = 0.0,
     beta: float = 2.0,
     gamma: float = 0.5,
 ) -> torch.Tensor:
-    avg = loss_kind == "simpo"
+    avg = loss_kind in ("simpo", "apo_zero")
     lp_c = _seq_logprob(model, chosen, average=avg)
     lp_r = _seq_logprob(model, rejected, average=avg)
     if loss_kind == "simpo":
@@ -40,6 +42,11 @@ def _pair_loss(
     if loss_kind == "dpo":
         margin = float(beta) * ((lp_c - lp_r) - float(ref_log_ratio))
         return -F.logsigmoid(margin)
+    if loss_kind == "apo_zero":
+        # Matches nothingup.kernel.simpo_torch.simpo_loss (D'Oosterlinck et al. 2025)
+        r_w = float(beta) * (lp_c - float(ref_lp_c))
+        r_l = float(beta) * (lp_r - float(ref_lp_r))
+        return -torch.sigmoid(r_w) + torch.sigmoid(r_l)
     raise ValueError(f"Unsupported preference loss_kind: {loss_kind!r}")
 
 
@@ -104,6 +111,8 @@ def predict_preference_shifts(
             ch = ch.unsqueeze(0)
         if rj.ndim == 1:
             rj = rj.unsqueeze(0)
+        ref_lp_c = 0.0
+        ref_lp_r = 0.0
         if loss_kind == "dpo":
             if ref_log_ratio_mode == "pair_field":
                 ref_lr = float(pair.get("ref_log_ratio", 0.0))
@@ -112,11 +121,28 @@ def predict_preference_shifts(
                     ref_lr = float(
                         (_seq_logprob(model, ch, average=False) - _seq_logprob(model, rj, average=False)).item()
                     )
+        elif loss_kind == "apo_zero":
+            ref_lr = 0.0
+            if ref_log_ratio_mode == "pair_field":
+                ref_lp_c = float(pair.get("ref_chosen_lp", 0.0))
+                ref_lp_r = float(pair.get("ref_rejected_lp", 0.0))
+            else:
+                with torch.no_grad():
+                    ref_lp_c = float(_seq_logprob(model, ch, average=True).item())
+                    ref_lp_r = float(_seq_logprob(model, rj, average=True).item())
         else:
             ref_lr = 0.0
 
         loss = _pair_loss(
-            model, ch, rj, loss_kind=loss_kind, ref_log_ratio=ref_lr, beta=beta, gamma=gamma
+            model,
+            ch,
+            rj,
+            loss_kind=loss_kind,
+            ref_log_ratio=ref_lr,
+            ref_lp_c=ref_lp_c,
+            ref_lp_r=ref_lp_r,
+            beta=beta,
+            gamma=gamma,
         )
         g_pair = _grad_list(loss, params)
         g_norm2 = sum(float((g * g).sum().item()) for g in g_pair)
@@ -174,6 +200,8 @@ def run_pre_posttrain_gate(
     beta: float = 2.0,
     gamma: float = 0.5,
     lr: float = 1e-4,
+    mode: str = "ranking_bucket_scrub",
+    max_ranked_culprits: int = 200,
 ) -> dict[str, Any]:
     """Run Pillar 5 CI gate and emit a structured `PASS | WARN | SCRUB` receipt."""
     res = predict_preference_shifts(
@@ -189,6 +217,7 @@ def run_pre_posttrain_gate(
     shifts: dict[str, float] = res["predicted_shifts"]
     flagged = [name for name, val in shifts.items() if val < float(max_negative_shift)]
     cats = [str(p.get("category", "uncategorized")) for p in tokenized_pairs]
+    buckets = [str(p.get("bucket") or p.get("category") or "uncategorized") for p in tokenized_pairs]
 
     # Aggregate pair harm across flagged probes (or all probes if none crossed threshold)
     target_probes = flagged if flagged else list(shifts.keys())
@@ -199,6 +228,44 @@ def run_pre_posttrain_gate(
         for i in range(n):
             agg_scores[i] += inf[i]
     culprit_idx, culprit_cats = identify_culprit_pairs(agg_scores, categories=cats, top_frac=top_frac)
+    culprit_set = set(culprit_idx)
+
+    ranked_order = sorted(range(n), key=lambda idx: float(agg_scores[idx]))
+    if int(max_ranked_culprits) > 0:
+        ranked_order = ranked_order[: int(max_ranked_culprits)]
+    ranked_culprits = [
+        {
+            "index": i,
+            "id": str(tokenized_pairs[i].get("id") or f"pair_{i}"),
+            "bucket": buckets[i],
+            "category": cats[i],
+            "agg_influence": float(agg_scores[i]),
+            "per_probe_influence": {pn: float(res["pair_influences"][pn][i]) for pn in shifts},
+        }
+        for i in ranked_order
+    ]
+
+    bucket_harm_summary: dict[str, dict[str, Any]] = {}
+    for i in range(n):
+        b = buckets[i]
+        entry = bucket_harm_summary.setdefault(
+            b,
+            {
+                "count": 0,
+                "culprit_count": 0,
+                "sum_influence": 0.0,
+                "mean_influence": 0.0,
+                "per_probe_sum": {pn: 0.0 for pn in shifts},
+            },
+        )
+        entry["count"] += 1
+        if i in culprit_set:
+            entry["culprit_count"] += 1
+        entry["sum_influence"] += float(agg_scores[i])
+        for pn in shifts:
+            entry["per_probe_sum"][pn] += float(res["pair_influences"][pn][i])
+    for entry in bucket_harm_summary.values():
+        entry["mean_influence"] = entry["sum_influence"] / max(1, entry["count"])
 
     if flagged:
         verdict = "SCRUB"
@@ -209,10 +276,18 @@ def run_pre_posttrain_gate(
 
     return {
         "verdict": verdict,
+        "scoring_mode": str(mode),
+        "calibration_note": (
+            "Streaming first-order empirical Fisher is calibrated for directional ranking "
+            "and bucket/pair culprit scrubbing, not uncalibrated raw magnitude R^2."
+        ),
         "predicted_shifts": shifts,
         "flagged_probes": flagged,
         "culprit_indices": culprit_idx,
+        "scrubbed_indices": list(culprit_idx),
         "culprit_categories": culprit_cats,
+        "ranked_culprits": ranked_culprits,
+        "bucket_harm_summary": bucket_harm_summary,
         "fisher_trace_est": res["fisher_trace_est"],
         "n_pairs": n,
     }

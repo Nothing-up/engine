@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 import math
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -309,6 +309,61 @@ def _pairwise_stream_cosine(X: torch.Tensor) -> tuple[float, float]:
     return float(off.mean().item()), float(off.max().item())
 
 
+_RECURRENT_MIXER_KINDS: frozenset[str] = frozenset(
+    {
+        "deltanet",
+        "kda",
+        "gdn",
+        "gdn2",
+        "gla",
+        "ssm",
+        "mamba",
+        "log_linear",
+        "deltaproduct",
+        "titans",
+        "rwkv",
+    }
+)
+_GLOBAL_ATTN_MIXER_KINDS: frozenset[str] = frozenset({"attn", "mla", "branch", "nope", "fox", "attention"})
+
+
+def _top1_to_median_ratio(vec: torch.Tensor) -> float:
+    """Compute outlier ratio using positive active channels to avoid zero-median explosion."""
+    if vec.numel() == 0:
+        return 0.0
+    mx = float(vec.max().item())
+    if mx <= 0.0:
+        return 0.0
+    pos = vec[vec > 1e-6]
+    denom = float(pos.median().item()) if pos.numel() > 0 else float(vec.mean().item())
+    return (mx / denom) if denom > 1e-9 else 0.0
+
+
+def _detect_lookout_layers(model: nn.Module, lookout_layers: Sequence[int] | None = None) -> list[int]:
+    """Detect global NoPE/FoX attention lookout layers (e.g. `[3, 7, 11, 15, 19]` on 4:1 GDN/Attn hulls)."""
+    layers = list(getattr(model, "layers", ()))
+    n = len(layers)
+    if n == 0:
+        return []
+    if lookout_layers is not None:
+        return sorted({int(i) for i in lookout_layers if 0 <= int(i) < n})
+    detected: list[int] = []
+    for i, blk in enumerate(layers):
+        kind = str(getattr(blk, "kind", "") or "").strip().lower()
+        if kind in _GLOBAL_ATTN_MIXER_KINDS:
+            detected.append(i)
+        elif kind not in _RECURRENT_MIXER_KINDS and getattr(blk, "attn", None) is not None:
+            detected.append(i)
+    if detected and len(detected) < n:
+        return detected
+    # Pure transformer or no explicit mixer metadata: sample up to 5 evenly spaced layers incl. last.
+    if n <= 5:
+        return list(range(n))
+    idxs = {round(k * (n - 1) / 4.0) for k in range(5)}
+    idxs.add(n - 1)
+    return sorted(int(i) for i in idxs if 0 <= int(i) < n)
+
+
 def compute_cammarata_brain_state(
     model: nn.Module,
     tok: Any,
@@ -318,6 +373,7 @@ def compute_cammarata_brain_state(
     max_docs_per_domain: int = 6,
     weak_q: float = 0.50,
     active_threshold: float = 0.05,
+    lookout_layers: Sequence[int] | None = None,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
     """Fast 2-pass streaming Cammarata brain-state telemetry for dense, AttnRes, mHC & MoE hulls.
@@ -327,6 +383,7 @@ def compute_cammarata_brain_state(
       - Exact per-neuron central (Pearson) kurtosis from float64 raw moments `s1..s4`
       - Per-domain mean `|a_i|` -> normalized `domain_entropy = H(p_d) / ln(D)`
       - Per-module quantile threshold `tau_m` at `q = weak_q`
+      - Global NoPE/FoX lookout layer `max_abs` FFN & residual-stream outlier tracking
       - Optional AttnRes shelf softmax entropy + query L2 norms
       - Optional mHC pairwise off-diagonal stream cosine + per-stream L2 norms
 
@@ -364,21 +421,26 @@ def compute_cammarata_brain_state(
     n_domains = len(domain_names)
 
     ffns = _iter_ffn_modules(model)
+    lookout_idxs = _detect_lookout_layers(model, lookout_layers=lookout_layers)
+    lookout_set = set(lookout_idxs)
+    lookout_resid_max: dict[int, torch.Tensor | None] = {li: None for li in lookout_idxs}
     col_norms: dict[str, torch.Tensor] = {}
     mod_state: dict[str, dict[str, Any]] = {}
     for name, cat, ffn in ffns:
         d_h = int(ffn.down.in_features)
         cn = ffn.down.weight.detach().float().norm(dim=0).to(device=dev)
         col_norms[name] = cn
+        li = _extract_layer_idx(name)
         mod_state[name] = {
             "category": cat,
-            "layer_idx": _extract_layer_idx(name),
+            "layer_idx": li,
             "count": 0,
             "s1": torch.zeros(d_h, dtype=torch.float64),
             "s2": torch.zeros(d_h, dtype=torch.float64),
             "s3": torch.zeros(d_h, dtype=torch.float64),
             "s4": torch.zeros(d_h, dtype=torch.float64),
             "max_abs": torch.zeros(d_h, dtype=torch.float32),
+            "raw_max_abs": torch.zeros(d_h, dtype=torch.float32) if (li in lookout_set) else None,
             "active_cnt": 0,
             "dom_abs_sum": torch.zeros((n_domains, d_h), dtype=torch.float64),
             "dom_tok_cnt": [0] * n_domains,
@@ -443,6 +505,9 @@ def compute_cammarata_brain_state(
             st["s4"] += (a2 * a2).sum(dim=0)
             a_abs = a.abs()
             st["max_abs"] = torch.maximum(st["max_abs"], a_abs.max(dim=0).values.cpu())
+            if st["raw_max_abs"] is not None:
+                h_flat_abs = h.detach().float().abs().reshape(-1, cn.shape[0])
+                st["raw_max_abs"] = torch.maximum(st["raw_max_abs"], h_flat_abs.max(dim=0).values.cpu())
             st["active_cnt"] += int((a_abs > float(active_threshold)).sum().item())
             st["dom_abs_sum"][cur_dom_idx] += a_abs.cpu().to(torch.float64).sum(dim=0)
             st["dom_tok_cnt"][cur_dom_idx] += n_tok
@@ -452,6 +517,19 @@ def compute_cammarata_brain_state(
             st["samples"].append(flat_abs.cpu())
 
         hooks.append(ffn.down.register_forward_pre_hook(_p1_hook))
+
+    model_layers = list(getattr(model, "layers", ()))
+    for li in lookout_idxs:
+        if 0 <= li < len(model_layers):
+            def _resid_hook(_m: nn.Module, _inp: tuple[Any, ...], out: Any, _li: int = li) -> None:
+                t = out[0] if isinstance(out, tuple) else out
+                if not isinstance(t, torch.Tensor) or t.numel() == 0:
+                    return
+                r_max = t.detach().float().abs().reshape(-1, t.shape[-1]).max(dim=0).values.cpu()
+                prev = lookout_resid_max[_li]
+                lookout_resid_max[_li] = r_max if prev is None else torch.maximum(prev, r_max)
+
+            hooks.append(model_layers[li].register_forward_hook(_resid_hook))
 
     if has_attn_res:
         for blk in getattr(model, "layers", ()):
@@ -677,6 +755,55 @@ def compute_cammarata_brain_state(
         flat_metrics["cammarata_mhc_stream_cosine_mean"] = mhc_info["stream_cosine_mean"]
         flat_metrics["cammarata_mhc_stream_cosine_max"] = mhc_info["stream_cosine_max"]
 
+    # Per-lookout-layer FFN & residual-stream channel outlier summary (L3, L7, L11, L15, L19)
+    lookout_outliers: dict[str, Any] = {}
+    lookout_max_abs_overall = 0.0
+    lookout_max_ratio_overall = 0.0
+    for li in lookout_idxs:
+        ffn_vec_parts: list[torch.Tensor] = []
+        raw_vec_parts: list[torch.Tensor] = []
+        for st in mod_state.values():
+            if st["layer_idx"] == li:
+                ffn_vec_parts.append(st["max_abs"])
+                if st["raw_max_abs"] is not None:
+                    raw_vec_parts.append(st["raw_max_abs"])
+        if ffn_vec_parts:
+            ffn_vec = torch.cat(ffn_vec_parts, dim=0)
+            ffn_max = float(ffn_vec.max().item())
+            ffn_top1_idx = int(ffn_vec.argmax().item())
+            ffn_ratio = _top1_to_median_ratio(ffn_vec)
+            k_top = min(5, int(ffn_vec.numel()))
+            top_vals, top_idxs = torch.topk(ffn_vec, k=k_top)
+            top5 = [{"neuron": int(ti), "max_abs": round(float(tv), 4)} for tv, ti in zip(top_vals.tolist(), top_idxs.tolist(), strict=True)]
+        else:
+            ffn_max, ffn_top1_idx, ffn_ratio, top5 = 0.0, 0, 0.0, []
+        ffn_raw_max = float(torch.cat(raw_vec_parts, dim=0).max().item()) if raw_vec_parts else 0.0
+        rmax_vec = lookout_resid_max.get(li)
+        if rmax_vec is not None and rmax_vec.numel() > 0:
+            resid_max = float(rmax_vec.max().item())
+            resid_top1_idx = int(rmax_vec.argmax().item())
+            resid_ratio = _top1_to_median_ratio(rmax_vec)
+        else:
+            resid_max, resid_top1_idx, resid_ratio = 0.0, 0, 0.0
+        lookout_outliers[str(li)] = {
+            "layer_index": int(li),
+            "ffn_max_abs": round(ffn_max, 4),
+            "ffn_top1_neuron": ffn_top1_idx,
+            "ffn_top1_to_median_ratio": round(ffn_ratio, 4),
+            "ffn_raw_max_abs": round(ffn_raw_max, 4),
+            "resid_max_abs": round(resid_max, 4),
+            "resid_top1_channel": resid_top1_idx,
+            "resid_top1_to_median_ratio": round(resid_ratio, 4),
+            "top5_neurons": top5,
+        }
+        flat_metrics[f"cammarata_lookout_l{li}_ffn_max_abs"] = round(ffn_max, 4)
+        flat_metrics[f"cammarata_lookout_l{li}_resid_max_abs"] = round(resid_max, 4)
+        lookout_max_abs_overall = max(lookout_max_abs_overall, ffn_max, resid_max)
+        lookout_max_ratio_overall = max(lookout_max_ratio_overall, ffn_ratio, resid_ratio)
+    if lookout_idxs:
+        flat_metrics["cammarata_lookout_max_abs"] = round(lookout_max_abs_overall, 4)
+        flat_metrics["cammarata_lookout_max_ratio"] = round(lookout_max_ratio_overall, 4)
+
     return {
         "n_docs": len(encoded_docs),
         "n_domains": n_domains,
@@ -691,6 +818,8 @@ def compute_cammarata_brain_state(
         "firing_rate": round(firing_rate, 6),
         "domain_entropy": round(dom_ent_mean, 6),
         "per_layer_kurtosis": {k: round(sum(vs) / len(vs), 4) for k, vs in sorted(per_layer_kurt.items())},
+        "lookout_layers": lookout_idxs,
+        "lookout_outliers": lookout_outliers,
         "attn_res": attn_res_info,
         "mhc": mhc_info,
         "flat_metrics": flat_metrics,

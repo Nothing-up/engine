@@ -601,6 +601,21 @@ def evaluate_5q_gate(
             for k in cam_keys
         }
         cammarata_brain_state = {"metrics": cam_cur, "deltas_vs_prev": cam_deltas}
+        lookout_keys = [k for k in cam_keys if k.startswith("cammarata_lookout_")]
+        if lookout_keys:
+            max_abs = cam_cur.get("cammarata_lookout_max_abs")
+            max_ratio = cam_cur.get("cammarata_lookout_max_ratio")
+            alert = bool(max_ratio is not None and max_ratio >= 25.0)
+            cammarata_brain_state["lookout_outlier_summary"] = {
+                "max_abs": max_abs,
+                "max_ratio": max_ratio,
+                "alert": alert,
+                "note": (
+                    f"ADVISORY: lookout top1/median ratio {max_ratio:.2f} >= 25.0 (monitor for outlier channel drift)."
+                    if alert
+                    else "OK (lookout outlier ratios within normal range)."
+                ),
+            }
 
     learnability_rec = compute_learnability_mix_recommendation(
         current,
@@ -717,6 +732,9 @@ def format_gate_markdown(rep: dict[str, Any]) -> str:
             )
             for k, v in sorted(cm.items()):
                 lines.append(f"| **{k.removeprefix('cammarata_')}** | `{float(v):.4f}` |")
+        lo_sum = cam_state.get("lookout_outlier_summary")
+        if isinstance(lo_sum, dict):
+            lines.append(f"\n- **Lookout Outlier Summary:** `{lo_sum.get('note')}`")
         lines.append("")
     lrec = rep.get("learnability_mix_recommendation")
     if lrec and lrec.get("status") == "ready":
@@ -768,6 +786,7 @@ def _run_raw_evaluators(
     val_domain_jsonl: Path | None = None,
     arc_per_split: int | None = None,
     include_cammarata_brain: bool = True,
+    out_dir: Path | None = None,
 ) -> dict[str, float]:
     """Run raw-model evaluators (`blimp`, `arc_ai2`, `niah_bpb`, `heads_v2`, `attractors`, `kombine`) in isolated scope."""
     import torch
@@ -885,6 +904,11 @@ def _run_raw_evaluators(
                     if tx:
                         dom_texts.setdefault(d, []).append(tx)
             res = compute_cammarata_brain_state(model, tok, dom_texts, device=dev)
+            if out_dir is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "cammarata_brain_detail.json").write_text(
+                    json.dumps(res, indent=2) + "\n", encoding="utf-8"
+                )
             return dict(res.get("flat_metrics") or {})
 
         metrics.update(safe_call("cammarata_brain", _run_brain))
@@ -1185,6 +1209,7 @@ def _run_live_checkpoint_evals(
         val_domain_jsonl=val_domain_jsonl,
         arc_per_split=arc_per_split,
         include_cammarata_brain=include_cammarata_brain,
+        out_dir=out_dir,
     )
     _flush_partial(metrics)
     _clear_cache()

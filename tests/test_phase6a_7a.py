@@ -140,6 +140,7 @@ def test_task_verifiers_dispatch_table_covers_all_tasks() -> None:
         "js_assisted_math",
         "stateful_multiturn_env",
         "watchdog_audit",
+        "safety_oversight",
     }
     assert set(R.TASK_VERIFIERS.keys()) == expected
 
