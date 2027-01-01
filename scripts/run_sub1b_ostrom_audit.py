@@ -216,7 +216,7 @@ def sync_receipts_to_pg(receipts: list[dict[str, Any]]) -> int:
             for r in conn.execute(text("SELECT variant_key, model_key FROM fleet.model_variants")).all()
         }
         for rec in receipts:
-            if "error" in rec or "value" not in rec:
+            if rec.get("error") or "value" not in rec:
                 continue
             vk = str(rec["variant_key"])
             mk = variant_model_map.get(vk)

@@ -1431,7 +1431,6 @@ def run_suite_ostrom_audit(
                 "metrics": res.get("metrics") or {},
                 "items": res.get("items") or [],
                 "elapsed_seconds": round(time.time() - t0, 2),
-                "error": None,
                 "read_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             _write_json_atomic(out_path, rec)
