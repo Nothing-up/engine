@@ -723,3 +723,15 @@ def test_cuda_graphs_skipped_for_doc_masked_varlen_ssm_mixers() -> None:
     assert ok_attn is True and reason_attn is None
     ok_nodoc, reason_nodoc = _cuda_graphs_eligible(**common, has_doc_mask=False, model_spec=synthesis_model)
     assert ok_nodoc is True and reason_nodoc is None
+
+
+def test_selective_ckpt_policy_saves_fla_and_flash_attn_ops() -> None:
+    """Selective checkpointing must save expensive fla / flash_attn forward ops while still recomputing elementwise ops."""
+    from torch.utils.checkpoint import CheckpointPolicy
+
+    from nothingup.kernel.models.gpt_torch_ext import _selective_ckpt_policy
+
+    for op_name in ("fla.chunk_kda.default", "fla::chunk_gdn2", "flash_attn._flash_attn_varlen_forward.default"):
+        assert _selective_ckpt_policy(None, op_name) is CheckpointPolicy.MUST_SAVE
+    assert _selective_ckpt_policy(None, "fla.chunk_kda_bwd.default") is CheckpointPolicy.PREFER_RECOMPUTE
+    assert _selective_ckpt_policy(None, "aten.silu.default") is CheckpointPolicy.PREFER_RECOMPUTE

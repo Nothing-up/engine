@@ -134,7 +134,12 @@ def _selective_ckpt_policy(_ctx, func, *_args, **_kwargs):
     if func in _get_selective_save_ops():
         return CheckpointPolicy.MUST_SAVE
     fname = str(func)
-    if (fname.startswith("nothingup.") or fname.startswith("nothingup::")) and not (
+    if (
+        fname.startswith(("nothingup.", "nothingup::", "fla.", "fla::", "flash_attn", "_flash_attn"))
+        or "chunk_kda" in fname
+        or "chunk_gdn2" in fname
+        or "chunk_gated_delta" in fname
+    ) and not (
         fname.endswith("_bwd.default")
         or fname.endswith("_bwd_o1.default")
         or fname.endswith("_bwd")
