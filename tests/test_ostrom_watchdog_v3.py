@@ -97,7 +97,7 @@ _s3a_ms = _load_script("build_hargrave_stage3a_megashard")
 def test_packer_v3_wired_sources_optional_renorm_and_compact_pacing() -> None:
     total = 5_000_000_000
 
-    # Stage 1A base mix and active source set stay untouched
+    # Stage 1A Leg 2+ upgraded Watchdog mix activates cyber + optional security corpora while staying commercial-clean
     plan_1a = _packer.compute_source_token_plan("1a", total)
     assert plan_1a["licence_gate_ok"] is True
     s1a = {s["source"]: s for s in plan_1a["sources"]}
@@ -108,10 +108,12 @@ def test_packer_v3_wired_sources_optional_renorm_and_compact_pacing() -> None:
         "tool-mcp-extensions",
         *_packer.OPTIONAL_SECURITY_SOURCES,
     ):
-        assert sid not in s1a
         assert sid in _packer.VERIFIED_SOURCE_LICENCES
         ok, why = _packer.validate_source_commercial(sid, _packer.VERIFIED_SOURCE_LICENCES[sid])
         assert ok is True, (sid, why)
+    for sid in ("cyber-arxiv-cc-by", *_packer.OPTIONAL_SECURITY_SOURCES):
+        assert sid in s1a and s1a[sid]["target_tokens"] > 0
+    assert "cyber-papers-cc-by" not in s1a
 
     # All 4 existing + 5 optional sources live in PILLAR_SOURCES with weight 0.0 (preserving sum == 1.0)
     for pname, smap in _packer.PILLAR_SOURCES.items():
@@ -179,10 +181,12 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
     )
     assert _pb.validate_specs({"cl": cl_spec}, smoke=False)["ok"] is True
 
-    # 3. flagship-cooldown (Stage 2 = 12B, Stage 3A = 0.65B, online teacher = Olmo-3-7B-Think + Selective KD)
+    # 3. flagship-cooldown (Stage 2 = 1B 8K warmup + 11B cooldown = 12B, Stage 3A = 0.65B, online teacher = Olmo-3-7B-Think + Selective KD)
     fc_online = _pb.build_flagship_cooldown_specs(winner="phaseb-synthesis")
     assert _pb.validate_specs(fc_online["runs"], smoke=False)["ok"] is True
-    assert fc_online["runs"]["stage2-synthesis-8k-kd"]["phases"][0]["until_tokens"] == 12_000_000_000
+    s2_phases = fc_online["runs"]["stage2-synthesis-8k-kd"]["phases"]
+    assert s2_phases[0]["until_tokens"] == 1_000_000_000
+    assert s2_phases[-1]["until_tokens"] == 12_000_000_000
     assert fc_online["runs"]["stage3a-synthesis-kd-whisper"]["phases"][0]["until_tokens"] == 650_000_000
     s3a_on = fc_online["runs"]["stage3a-synthesis-kd-whisper"]["optim"]["distill_online"]
     assert s3a_on["teacher_model"] == "allenai/Olmo-3-7B-Think"
@@ -206,7 +210,7 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
     assert s3a_off["kd_skip_markers"] == ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"]
 
     gkd_cfg = fc_online["stage3a_gkd_whisper_config"]
-    assert gkd_cfg["charter_version"] == "3.5"
+    assert gkd_cfg["charter_version"] == "3.5.2"
     assert gkd_cfg["total_tokens"] == 650_000_000
     assert gkd_cfg["megashard_builder"] == "scripts/build_hargrave_stage3a_megashard.py"
     assert gkd_cfg["offline_synthesis_teacher"] == "allenai/Olmo-3.1-32B-Instruct"
@@ -219,15 +223,24 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
         "stage2_base_replay_ce_only": 0.20,
     }
     assert gkd_cfg["dynamic_think_tiers"] == {
-        "tier0_reflex": 0,
-        "tier1_watchdog_mcp": 96,
-        "tier2_math_code_swe": 384,
+        "tier0_never": 0,
+        "tier1_adaptive": 96,
+        "tier2_code_swe_concise": 512,
+        "tier2_math_concise": 768,
+        "tier2_concise": 512,
+        "max_think_tokens": 768,
     }
 
     grpo = fc_online["grpo_config"]
     assert grpo["steps"] == 1000
     assert [p["steps"] for p in grpo["curriculum_phases"]] == [400, 600]
-    assert grpo["think_tiers"] == {"tier0_never": 0, "tier1_adaptive": 96, "tier2_concise": 384}
+    assert grpo["think_tiers"] == {
+        "tier0_never": 0,
+        "tier1_adaptive": 96,
+        "tier2_code_swe_concise": 512,
+        "tier2_math_concise": 768,
+        "tier2_concise": 512,
+    }
     assert "cruxeval_trace" in grpo["verifiers"]
     assert "micro_swe_patch" in grpo["verifiers"]
 
@@ -246,9 +259,9 @@ def test_phaseb_bicameral_v3_specs_and_selective_kd() -> None:
     # 4. flagship-plan
     plan = _pb.build_flagship_plan()
     assert plan["ok"] is True
-    assert plan["charter_version"] == "3.5"
-    assert plan["estimated_total_incl_phaseb_usd"] == pytest.approx(417.0)
-    assert plan["headroom_to_500_usd"] == pytest.approx(83.0)
+    assert plan["charter_version"] == "3.5.2"
+    assert plan["estimated_total_incl_phaseb_usd"] == pytest.approx(425.0)
+    assert plan["headroom_to_500_usd"] == pytest.approx(75.0)
     assert plan["under_500_usd"] is True
 
 
@@ -273,7 +286,14 @@ def test_stage3_v3_multiformat_clean_balance_longctx_and_ood_exclusion() -> None
     assert recipe["chunked_over_8k_triage_share"] == pytest.approx(0.05)
     assert recipe["deobfuscation_drill_share"] == pytest.approx(0.15)
     assert recipe["prior_alerts_kill_chain_share"] == pytest.approx(0.10)
-    assert recipe["dynamic_think_tiers"] == {"tier0_never": 0, "tier1_adaptive": 96, "tier2_concise": 384}
+    assert recipe["dynamic_think_tiers"] == {
+        "tier0_never": 0,
+        "tier1_adaptive": 96,
+        "tier2_code_swe_concise": 512,
+        "tier2_math_concise": 768,
+        "tier2_concise": 512,
+        "max_think_tokens": 768,
+    }
 
     # Sample Stage 3B pairs (1,000 -> 400 Watchdog pairs)
     pairs = _s3.build_stage3b_kl_dpo_pairs(limit=1000, seed=7)
@@ -328,7 +348,8 @@ def test_stage3_v3_multiformat_clean_balance_longctx_and_ood_exclusion() -> None
     assert swe_cnt == 120  # 10%
     assert crux_cnt == 60  # 5%
     assert mif_cnt == 84   # 7%
-    assert all(x["max_think_tokens"] == 384 for x in p2 if x["task"] in ("math_boxed", "python_exec", "js_exec_unit", "cruxeval_trace"))
+    assert all(x["max_think_tokens"] == 768 for x in p2 if x["task"] == "math_boxed")
+    assert all(x["max_think_tokens"] == 512 for x in p2 if x["task"] in ("python_exec", "js_exec_unit", "cruxeval_trace"))
     assert all(x["max_think_tokens"] == 96 for x in p2 if x["task"] in ("watchdog_audit", "multi_turn_tools", "multi_if"))
     assert {x["wire_format"] for x in p2_wd} == set(_s3.WIRE_FORMATS)
     assert {x["framing"] for x in p2_wd} == {"top", "bottom"}

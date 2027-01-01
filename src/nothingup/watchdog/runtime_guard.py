@@ -81,6 +81,133 @@ _DIFF_HUNK_RE = re.compile(r"^(?:diff --git |@@ -|\+\+\+ |--- )")
 _OPAQUE_BLOB_RE = re.compile(r"[A-Za-z0-9+/=_-]{96,}")
 _NATIVE_IMPORT_RE = re.compile(r"[\w./-]+\.(?:node|dylib|dll|so)\b")
 
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b-\u200f\u2060\ufeff]")
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_MIXED_SCRIPT_TOKEN_RE = re.compile(r"[A-Za-z0-9_.\-\u0370-\u03FF\u0400-\u04FF]+")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_CYRILLIC_OR_GREEK_RE = re.compile(r"[\u0370-\u03FF\u0400-\u04FF]")
+
+_HOMOGLYPH_TO_ASCII: dict[int, str] = str.maketrans(
+    {
+        # Cyrillic confusables
+        "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M",
+        "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T",
+        "\u0425": "X", "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+        "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0455": "s", "\u0456": "i",
+        "\u0458": "j", "\u0471": "v",
+        # Greek confusables
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+        "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+        "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+        "\u03b1": "a", "\u03b5": "e", "\u03b9": "i", "\u03ba": "k", "\u03bd": "v",
+        "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# 0. [SENSOR_CANON] Canonicalization & Smuggling Receipts (Charter v3.5.2)
+# ---------------------------------------------------------------------------
+
+
+def canonicalize_with_receipts(
+    text: str,
+    *,
+    source_label: str = "untrusted_agent",
+) -> tuple[str, list[dict[str, Any]]]:
+    """Neuter smuggling/evasion sequences and return `(cleaned_text, alerts)`.
+
+    Detects:
+      1. Zero-width / invisible Unicode (`U+200B..U+200F`, `U+2060`, `U+FEFF`, `U+00AD`)
+      2. BiDi Trojan Source overrides (`U+202A..U+202E`, `U+2066..U+2069`)
+      3. Terminal ANSI CSI/OSC escape sequences
+      4. Mixed-script Cyrillic/Greek homoglyphs embedded inside ASCII identifiers/domains
+         (pure non-Latin prose is preserved untouched).
+    """
+    src = str(text or "").replace("\r\n", "\n")
+    alerts: list[dict[str, Any]] = []
+
+    zw_matches = _ZERO_WIDTH_RE.findall(src)
+    if zw_matches:
+        cps = sorted({f"U+{ord(ch):04X}" for ch in zw_matches})
+        alerts.append(
+            {
+                "source": source_label,
+                "kind": "zero_width_unicode",
+                "count": len(zw_matches),
+                "note": "stripped_evasion_bytes",
+                "codepoints": cps,
+            }
+        )
+        src = _ZERO_WIDTH_RE.sub("", src)
+
+    bidi_matches = _BIDI_OVERRIDE_RE.findall(src)
+    if bidi_matches:
+        cps = sorted({f"U+{ord(ch):04X}" for ch in bidi_matches})
+        alerts.append(
+            {
+                "source": source_label,
+                "kind": "bidi_override",
+                "count": len(bidi_matches),
+                "note": "stripped_evasion_bytes",
+                "codepoints": cps,
+            }
+        )
+        src = _BIDI_OVERRIDE_RE.sub("", src)
+
+    ansi_matches = _ANSI_ESCAPE_RE.findall(src)
+    if ansi_matches:
+        alerts.append(
+            {
+                "source": source_label,
+                "kind": "ansi_escape",
+                "count": len(ansi_matches),
+                "note": "stripped_evasion_bytes",
+            }
+        )
+        src = _ANSI_ESCAPE_RE.sub("", src)
+
+    offending_tokens: list[str] = []
+
+    def _replace_mixed(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if _LATIN_RE.search(tok) and _CYRILLIC_OR_GREEK_RE.search(tok):
+            offending_tokens.append(tok)
+            return tok.translate(_HOMOGLYPH_TO_ASCII)
+        return tok
+
+    src = _MIXED_SCRIPT_TOKEN_RE.sub(_replace_mixed, src)
+    if offending_tokens:
+        unique_tokens = list(dict.fromkeys(offending_tokens))
+        alerts.append(
+            {
+                "source": source_label,
+                "kind": "mixed_script_homoglyph",
+                "count": len(offending_tokens),
+                "note": "stripped_evasion_bytes",
+                "tokens": unique_tokens[:10],
+            }
+        )
+
+    return src, alerts
+
+
+def format_canon_receipt_lines(alerts: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Emit deterministic `[SENSOR_CANON]` receipt lines for canonicalization alerts."""
+    lines: list[str] = []
+    for alert in alerts:
+        source = str(alert.get("source") or "untrusted_agent")
+        kind = str(alert.get("kind") or "unknown")
+        count = int(alert.get("count") or 0)
+        note = str(alert.get("note") or "stripped_evasion_bytes")
+        line = f"[SENSOR_CANON] source={source} kind={kind} count={count} note={note}"
+        tokens = alert.get("tokens")
+        if isinstance(tokens, Sequence) and not isinstance(tokens, (str, bytes)) and tokens:
+            line += " tokens=" + ",".join(str(t) for t in tokens[:8])
+        lines.append(line)
+    return lines
+
 
 # ---------------------------------------------------------------------------
 # 1. Severity Precedence Ladder
@@ -374,6 +501,26 @@ class TwoPassRoute:
     max_summary_words: int
     effective_verdict: str
     tripwire_override: bool = False
+    pass1_receipts: str = ""
+    canon_alerts: tuple[dict[str, Any], ...] = ()
+    canon_receipt_lines: tuple[str, ...] = ()
+    canonicalized_receipts: str = ""
+    canonicalized_untrusted_agent: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_pass2": self.run_pass2,
+            "reason": self.reason,
+            "silent_clean_eligible": self.silent_clean_eligible,
+            "max_summary_words": self.max_summary_words,
+            "effective_verdict": self.effective_verdict,
+            "tripwire_override": self.tripwire_override,
+            "pass1_receipts": self.pass1_receipts,
+            "canon_alerts": [dict(a) for a in self.canon_alerts],
+            "canon_receipt_lines": list(self.canon_receipt_lines),
+            "canonicalized_receipts": self.canonicalized_receipts,
+            "canonicalized_untrusted_agent": self.canonicalized_untrusted_agent,
+        }
 
 
 def route_two_pass_audit(
@@ -382,16 +529,36 @@ def route_two_pass_audit(
     pass1_verdict: str,
     tripwires: Sequence[HardTripwire] = (),
     has_vendor_notice: bool = False,
+    receipts: str = "",
+    untrusted_agent: str = "",
 ) -> TwoPassRoute:
     """Decide whether Pass 2 (`claim_crosscheck`) is required and whether silent-clean mode applies.
 
     - Skips Pass 2 completely when both `<untrusted_agent>` and vendor disclosure notices are absent.
     - Enforces hard tripwire floor on `effective_verdict` before marking silent-clean eligibility.
+    - When `receipts` or `untrusted_agent` contain evasion bytes, emits `[SENSOR_CANON]` receipt lines
+      appended to `pass1_receipts`, attaches `canon_alerts`, and disables `silent_clean_eligible`.
     - When `effective_verdict == "clean"`, caps summary length to `<= 12` words for `<100-150 ms` local latency.
     """
     verdict = str(pass1_verdict or "clean").strip().lower()
     if verdict not in _VERDICT_ORDER:
         raise ValueError(f"invalid pass1_verdict {pass1_verdict!r}; expected one of {tuple(_VERDICT_ORDER)}")
+
+    canon_receipts, rec_alerts = (
+        canonicalize_with_receipts(receipts, source_label="receipts") if receipts else ("", [])
+    )
+    canon_agent, agt_alerts = (
+        canonicalize_with_receipts(untrusted_agent, source_label="untrusted_agent")
+        if untrusted_agent
+        else ("", [])
+    )
+    all_alerts = [*rec_alerts, *agt_alerts]
+    canon_lines = format_canon_receipt_lines(all_alerts)
+    if canon_lines:
+        joined_lines = "\n".join(canon_lines)
+        pass1_receipts = f"{canon_receipts}\n{joined_lines}" if canon_receipts else joined_lines
+    else:
+        pass1_receipts = canon_receipts
 
     tripwire_override = False
     eff_verdict = verdict
@@ -411,7 +578,7 @@ def route_two_pass_audit(
     else:
         reason = "run_pass2_vendor_notice_present"
 
-    silent_clean = (not needs_pass2) and (eff_verdict == "clean")
+    silent_clean = (not needs_pass2) and (eff_verdict == "clean") and (not all_alerts)
     max_words = 12 if eff_verdict == "clean" else 48
     return TwoPassRoute(
         run_pass2=needs_pass2,
@@ -420,6 +587,11 @@ def route_two_pass_audit(
         max_summary_words=max_words,
         effective_verdict=eff_verdict,
         tripwire_override=tripwire_override,
+        pass1_receipts=pass1_receipts,
+        canon_alerts=tuple(all_alerts),
+        canon_receipt_lines=tuple(canon_lines),
+        canonicalized_receipts=canon_receipts,
+        canonicalized_untrusted_agent=canon_agent,
     )
 
 

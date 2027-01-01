@@ -419,9 +419,10 @@ def test_w3_4_early_mtp_sunset_and_stage3_dynamic_think_plan() -> None:
     assert bundle["stage3a_gkd_whisper_config"]["dynamic_think_mix"] == {
         "concise_think_hard_reasoning_share": 0.56,
         "direct_zero_think_share": 0.44,
-        "max_think_tokens": 384,
+        "max_think_tokens": 768,
         "tier1_max_think_tokens": 96,
-        "tier2_max_think_tokens": 384,
+        "tier2_max_think_tokens": 512,
+        "tier2_math_max_think_tokens": 768,
     }
     assert sum(bundle["kl_dpo_config"]["pair_mix"].values()) == pytest.approx(1.0)
     assert bundle["kl_dpo_config"]["pair_mix"]["watchdog_when2alert_and_evidence_status"] == 0.22
@@ -434,8 +435,14 @@ def test_w3_4_early_mtp_sunset_and_stage3_dynamic_think_plan() -> None:
     assert "cruxeval_trace" in bundle["grpo_config"]["verifiers"]
     assert "micro_swe_patch" in bundle["grpo_config"]["verifiers"]
     assert bundle["grpo_config"]["think_mode"] == "adaptive"
-    assert bundle["grpo_config"]["max_think_tokens"] == 384
-    assert bundle["grpo_config"]["think_tiers"] == {"tier0_never": 0, "tier1_adaptive": 96, "tier2_concise": 384}
+    assert bundle["grpo_config"]["max_think_tokens"] == 768
+    assert bundle["grpo_config"]["think_tiers"] == {
+        "tier0_never": 0,
+        "tier1_adaptive": 96,
+        "tier2_code_swe_concise": 512,
+        "tier2_math_concise": 768,
+        "tier2_concise": 512,
+    }
     assert bundle["grpo_config"]["decontamination"] == "DecontaminatorV10"
     assert bundle["grpo_config"]["when2call_ratio"] == "1:1:1"
     assert len(bundle["grpo_config"]["curriculum_phases"]) == 2

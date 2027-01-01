@@ -160,7 +160,7 @@ DEFAULT_TASK_THINK_MODE: dict[str, str] = {
     "safety_oversight": "adaptive",
 }
 
-# Charter v3.5 3-tier task-routed default `<think>` token budgets.
+# Charter v3.5.2 3-tier task-routed default `<think>` token budgets.
 DEFAULT_TASK_MAX_THINK_TOKENS: dict[str, int] = {
     # Tier 0: direct zero-think reflex tasks
     "restraint": 0,
@@ -174,13 +174,14 @@ DEFAULT_TASK_MAX_THINK_TOKENS: dict[str, int] = {
     "policy_stateful_tools": 96,
     "if_constraints": 96,
     "multi_if": 96,
-    # Tier 2: deeper deterministic math / code / trace / logic reasoning
-    "math_boxed": 384,
-    "python_exec": 384,
-    "js_exec_unit": 384,
-    "micro_swe_patch": 384,
-    "cruxeval_trace": 384,
-    "logic": 384,
+    # Tier 2 Code/SWE/Trace/Logic: deterministic execution & patch reasoning
+    "python_exec": 512,
+    "js_exec_unit": 512,
+    "micro_swe_patch": 512,
+    "cruxeval_trace": 512,
+    "logic": 512,
+    # Tier 2 Math: multi-step symbolic / numeric verification
+    "math_boxed": 768,
 }
 
 

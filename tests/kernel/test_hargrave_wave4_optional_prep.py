@@ -186,8 +186,15 @@ def test_w4_2_stage3a_recipe_invariants() -> None:
     assert recipe["audit_schema_id"] == "ostrom_audit_v1"
     assert recipe["dynamic_think_mix"]["concise_think_hard_reasoning_share"] == pytest.approx(0.56)
     assert recipe["dynamic_think_mix"]["direct_zero_think_share"] == pytest.approx(0.44)
-    assert recipe["dynamic_think_mix"]["max_think_tokens"] == 384
-    assert recipe["dynamic_think_tiers"] == {"tier0_never": 0, "tier1_adaptive": 96, "tier2_concise": 384}
+    assert recipe["dynamic_think_mix"]["max_think_tokens"] == 768
+    assert recipe["dynamic_think_tiers"] == {
+        "tier0_never": 0,
+        "tier1_adaptive": 96,
+        "tier2_code_swe_concise": 512,
+        "tier2_math_concise": 768,
+        "tier2_concise": 512,
+        "max_think_tokens": 768,
+    }
     assert recipe["base_replay_share"] == pytest.approx(0.20)
     assert recipe["base_replay_kd_mode"] == "ce_only"
     assert recipe["contrastive_whisper_gamma"] == pytest.approx(0.20)
@@ -258,7 +265,7 @@ def test_w4_2_stage3c_2phase_grpo_rewards_and_decon() -> None:
     for item in p2:
         if item["task"] in ("math_boxed", "python_exec", "js_exec_unit", "cruxeval_trace", "micro_swe_patch"):
             assert item["think_mode"] == "concise"
-            assert item["max_think_tokens"] == 384
+            assert item["max_think_tokens"] == (768 if item["task"] == "math_boxed" else 512)
         elif item["task"] in ("multi_turn_tools", "watchdog_audit", "multi_if"):
             assert item["think_mode"] == "adaptive"
             if item["task"] == "watchdog_audit":

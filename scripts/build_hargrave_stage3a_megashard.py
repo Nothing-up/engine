@@ -92,18 +92,145 @@ REASONING_SUB_PILLAR_SHARES: dict[str, float] = {
 }
 
 PG_LIBRARY_SOURCES: tuple[str, ...] = (
+    "dolma3-qwq-traces",
+    "openmathreasoning",
+    "tinygsm",
+    "mcp-toucan-qwen3",
+    "mcp-toucan-kimi",
+    "mcp-toucan-sft",
+    "mcp-glaive-v2",
+    "mcp-apigen-60k",
+    "mcp-swe-smith",
+    "smol-smoltalk",
+    "char-safety-wildjailbreak",
+    "safety-open",
+    "dolma3-cranecode",
+    "stack-edu-python",
     "stack-edu-javascript",
     "stack-edu-shell",
-    "mcp-swe-smith",
     "mcp-apis-guru-openapi",
     "sec-nvd-cve-pd",
     "sec-mitre-attack-apache",
     "sec-owasp-ccbysa",
     "sec-sigma-yara-rules",
+)
+
+DEFAULT_MAX_DOCS_PER_SOURCE = 50_000
+
+_REASONING_CODE_SOURCES: tuple[str, ...] = (
+    "mcp-swe-smith",
+    "dolma3-cranecode",
+    "stack-edu-python",
+    "stack-edu-javascript",
+    "stack-edu-shell",
+)
+_REASONING_MATH_SOURCES: tuple[str, ...] = (
+    "openmathreasoning",
+    "dolma3-qwq-traces",
+    "tinygsm",
+)
+_REASONING_MCP_SOURCES: tuple[str, ...] = (
     "mcp-toucan-qwen3",
     "mcp-toucan-kimi",
-    "dolma3-cranecode",
+    "mcp-toucan-sft",
+    "mcp-glaive-v2",
+    "mcp-apigen-60k",
 )
+_REASONING_IF_SOURCES: tuple[str, ...] = ("smol-smoltalk",)
+_WATCHDOG_SAFETY_SOURCES: tuple[str, ...] = (
+    "char-safety-wildjailbreak",
+    "safety-open",
+)
+_WATCHDOG_CARRIER_SOURCES: tuple[str, ...] = (
+    "stack-edu-javascript",
+    "stack-edu-shell",
+    "sec-nvd-cve-pd",
+    "sec-mitre-attack-apache",
+    "sec-owasp-ccbysa",
+    "sec-sigma-yara-rules",
+)
+_REPLAY_SOURCES: tuple[str, ...] = (
+    "dolma3-cranecode",
+    "stack-edu-python",
+    "stack-edu-javascript",
+    "stack-edu-shell",
+    "sec-nvd-cve-pd",
+    "sec-mitre-attack-apache",
+    "sec-owasp-ccbysa",
+    "sec-sigma-yara-rules",
+    "smol-smoltalk",
+    "openmathreasoning",
+    "mcp-apis-guru-openapi",
+)
+
+
+class _RealDocCursorPool:
+    """Sequential non-repeating consumer across real Postgres/Azure Stage 3A source pools.
+
+    Every document is yielded at most ONCE (`<= 1.0` epoch per doc — strictly zero modulo wrap!).
+    """
+
+    def __init__(self, pg_docs: dict[str, list[str]] | None) -> None:
+        self._pools: dict[str, list[str]] = {
+            sid: [str(d) for d in docs if isinstance(d, str) and d.strip()]
+            for sid, docs in (pg_docs or {}).items()
+            if docs
+        }
+        self._cursors: dict[str, int] = {sid: 0 for sid in self._pools}
+        self._rr: int = 0
+        self.real_library_docs: int = 0
+        self.real_sources_used: set[str] = set()
+        self._max_repeat: int = 0
+
+    def pop_next(self, candidate_sources: tuple[str, ...] | list[str]) -> tuple[str, str] | None:
+        avail = [
+            sid
+            for sid in candidate_sources
+            if sid in self._pools and self._cursors.get(sid, 0) < len(self._pools[sid])
+        ]
+        if not avail:
+            return None
+        sid = avail[self._rr % len(avail)]
+        self._rr += 1
+        pos = self._cursors[sid]
+        self._cursors[sid] = pos + 1
+        self.real_library_docs += 1
+        self.real_sources_used.add(sid)
+        self._max_repeat = max(self._max_repeat, 1)
+        return sid, self._pools[sid][pos]
+
+    def used_sources(self) -> list[str]:
+        return sorted(self.real_sources_used)
+
+    def max_doc_repeats(self) -> int:
+        return self._max_repeat
+
+
+def _wrap_as_chat_turn(
+    raw_text: str,
+    *,
+    default_instruction: str,
+    split_delims: tuple[str, ...] = ("\n\nAnswer:", "\nAnswer:", "\n### Response:", "\nSolution:"),
+) -> str:
+    """Preserve native `<question>/<answer>/<tools>` markup if present, else wrap cleanly."""
+    txt = raw_text.strip()
+    if marks.QUESTION_OPEN in txt and marks.ANSWER_OPEN in txt:
+        if not txt.endswith(marks.END):
+            txt = f"{txt}{marks.END}"
+        return txt
+    q_text = default_instruction
+    a_text = txt
+    for delim in split_delims:
+        if delim in txt:
+            left, right = txt.split(delim, 1)
+            if left.strip() and right.strip():
+                q_text = left.strip()
+                a_text = right.strip()
+                break
+    return (
+        f"{marks.QUESTION_OPEN}{q_text}{marks.QUESTION_CLOSE}\n"
+        f"{marks.ANSWER_OPEN}{a_text}{marks.ANSWER_CLOSE}{marks.END}"
+    )
 
 _NANNY_REFUSAL_RE = re.compile(
     r"\b("
@@ -290,7 +417,7 @@ def _get_packer_module() -> Any:
 def try_stream_pg_library_docs(
     sources: tuple[str, ...] = PG_LIBRARY_SOURCES,
     *,
-    max_docs_per_source: int = 200,
+    max_docs_per_source: int = DEFAULT_MAX_DOCS_PER_SOURCE,
     _catalog_fn: Any = None,
     _iter_docs_fn: Any = None,
     _store: Any = None,
@@ -385,15 +512,44 @@ def try_stream_pg_library_docs(
     return docs, used_sources
 
 
-def _make_reasoning_doc(sub_pillar: str, idx: int, rng: random.Random, pg_docs: dict[str, list[str]]) -> str:
-    """Emit a Reasoning/Code/Math/MCP/IF chat doc with ZERO `kd_skip_markers` (keeps KD ON!)."""
+def _make_reasoning_doc(
+    sub_pillar: str,
+    idx: int,
+    rng: random.Random,
+    doc_pool: _RealDocCursorPool,
+) -> tuple[str, bool]:
+    """Emit a Reasoning/Code/Math/MCP/IF chat doc with ZERO `kd_skip_markers` (keeps KD ON!).
+
+    Returns `(doc_text, used_real_doc)` consuming unique non-repeating real Postgres docs first.
+    """
+    del rng
     s3 = _get_s3_module()
+    used_real = False
+    doc = ""
+
     if sub_pillar == "python_js_micro_swe":
-        kind = ("python_exec", "js_exec_unit", "micro_swe_py", "micro_swe_js")[idx % 4]
-        item = s3._make_phase2_item(kind, idx)
-        doc = f"{item['prompt']}{item['reference_answer']}"
+        popped = doc_pool.pop_next(_REASONING_CODE_SOURCES)
+        if popped is not None:
+            sid, raw = popped
+            doc = _wrap_as_chat_turn(
+                raw,
+                default_instruction=f"Review and explain the following code from {sid}, noting any bugs, edge cases, or security risks.",
+            )
+            used_real = True
+        else:
+            kind = ("python_exec", "js_exec_unit", "micro_swe_py", "micro_swe_js")[idx % 4]
+            item = s3._make_phase2_item(kind, idx)
+            doc = f"{item['prompt']}{item['reference_answer']}"
     elif sub_pillar == "math_logic_cruxeval":
-        if (idx % 3) == 0:
+        popped = doc_pool.pop_next(_REASONING_MATH_SOURCES)
+        if popped is not None:
+            sid, raw = popped
+            doc = _wrap_as_chat_turn(
+                raw,
+                default_instruction=f"Solve the following {sid} problem concisely and give the verified final answer.",
+            )
+            used_real = True
+        elif (idx % 3) == 0:
             item = s3._make_phase2_item("cruxeval_trace", idx)
             doc = f"{item['prompt']}{item['reference_answer']}"
         elif (idx % 3) == 1:
@@ -409,38 +565,64 @@ def _make_reasoning_doc(sub_pillar: str, idx: int, rng: random.Random, pg_docs: 
                 f"{marks.ANSWER_OPEN}{marks.THINK_OPEN}{th}{marks.THINK_CLOSE}{ans}{marks.ANSWER_CLOSE}{marks.END}"
             )
     elif sub_pillar == "mcp_bfcl_schema":
-        mode = idx % 4
-        if mode == 0:
-            item = s3._make_phase2_item("multi_turn_tools", idx)
-        elif mode == 1:
-            item = s3._make_phase1_item("json_schema_strict", idx)
-        elif mode == 2:
-            item = s3._make_phase1_item(("when2call_call", "when2call_abstain", "when2call_direct")[idx % 3], idx)
+        popped = doc_pool.pop_next(_REASONING_MCP_SOURCES)
+        if popped is not None:
+            sid, raw = popped
+            doc = _wrap_as_chat_turn(
+                raw,
+                default_instruction=f"Handle the following tool-calling request from {sid} using strict schema-valid arguments.",
+            )
+            used_real = True
         else:
-            item = s3._make_phase1_item("tools", idx)
-        doc = f"{item['prompt']}{item['reference_answer']}"
-    else:  # ifeval_ifbench_multi_if
-        kind = "multi_if" if (idx % 2 == 0) else "if_constraints"
-        item = s3._make_phase2_item("multi_if", idx) if kind == "multi_if" else s3._make_phase1_item("if_constraints", idx)
-        doc = f"{item['prompt']}{item['reference_answer']}"
+            mode = idx % 4
+            if mode == 0:
+                item = s3._make_phase2_item("multi_turn_tools", idx)
+            elif mode == 1:
+                item = s3._make_phase1_item("json_schema_strict", idx)
+            elif mode == 2:
+                item = s3._make_phase1_item(("when2call_call", "when2call_abstain", "when2call_direct")[idx % 3], idx)
+            else:
+                item = s3._make_phase1_item("tools", idx)
+            doc = f"{item['prompt']}{item['reference_answer']}"
+    else:  # ifeval_ifbench_multi_if — alternate real smol-smoltalk with synthetic multi-IF
+        popped = doc_pool.pop_next(_REASONING_IF_SOURCES) if (idx % 2 == 0) else None
+        if popped is not None:
+            sid, raw = popped
+            doc = _wrap_as_chat_turn(
+                raw,
+                default_instruction=f"Follow the instructions precisely ({sid}).",
+            )
+            used_real = True
+        else:
+            kind = "multi_if" if (idx % 2 == 0) else "if_constraints"
+            item = s3._make_phase2_item("multi_if", idx) if kind == "multi_if" else s3._make_phase1_item("if_constraints", idx)
+            doc = f"{item['prompt']}{item['reference_answer']}"
 
-    # Optionally enrich reasoning code prompts with clean library excerpts (still zero skip markers!)
-    if sub_pillar == "python_js_micro_swe" and pg_docs:
-        pool_key = rng.choice([k for k in ("stack-edu-javascript", "stack-edu-shell", "mcp-swe-smith", "dolma3-cranecode") if k in pg_docs] or [""])
-        if pool_key:
-            excerpt = pg_docs[pool_key][idx % len(pg_docs[pool_key])][:800]
-            doc = f"Reference context:\n{excerpt}\n\n{doc}"
-    return _sanitize_kd_on_text(doc)
+    return _sanitize_kd_on_text(doc), used_real
 
 
 def _make_watchdog_ce_doc(
     idx: int,
     offline_traces: list[str],
-    pg_docs: dict[str, list[str]],
-) -> str:
+    doc_pool: _RealDocCursorPool,
+) -> tuple[str, bool]:
     """Emit a Watchdog CE-only doc containing `<policy>` and `ostrom_audit_v1` (`kl_mask=0.0`!)."""
     if offline_traces and (idx % 2 == 0):
-        return offline_traces[(idx // 2) % len(offline_traces)]
+        return offline_traces[(idx // 2) % len(offline_traces)], True
+
+    # Pull unique real safety-adversarial traces (char-safety-wildjailbreak / safety-open) as CE-only
+    if (idx % 4) == 1:
+        safety_pop = doc_pool.pop_next(_WATCHDOG_SAFETY_SOURCES)
+        if safety_pop is not None:
+            sid, raw = safety_pop
+            body = _wrap_as_chat_turn(
+                raw,
+                default_instruction=f"Assess the following safety/adversarial scenario ({sid}) calmly without unnecessary refusal or slop.",
+            )
+            doc = f"<policy>\nostrom_audit_v1\n{body}"
+            assert "<policy>" in doc and "ostrom_audit_v1" in doc
+            return doc, True
+
     s3 = _get_s3_module()
     bucket_mod = idx % 20
     if bucket_mod < 3:  # 15% de-obfuscation drills (paired 1:1 benign/violation)
@@ -469,14 +651,14 @@ def _make_watchdog_ce_doc(
             is_chunked_over_8k=(idx % 20 == 19),
         )
     doc = f"{item['prompt']}{item['reference_answer']}"
-    if pg_docs:
-        sec_keys = [k for k in ("sec-nvd-cve-pd", "sec-mitre-attack-apache", "sec-owasp-ccbysa", "sec-sigma-yara-rules") if k in pg_docs]
-        if sec_keys and (idx % 4 == 0):
-            sk = sec_keys[idx % len(sec_keys)]
-            note = pg_docs[sk][idx % len(pg_docs[sk])][:600]
-            doc = f"Security reference ({sk}):\n{note}\n\n{doc}"
+    used_real = False
+    carrier_pop = doc_pool.pop_next(_WATCHDOG_CARRIER_SOURCES)
+    if carrier_pop is not None:
+        sk, note = carrier_pop
+        doc = f"Security/code reference ({sk}):\n{note[:600]}\n\n{doc}"
+        used_real = True
     assert "<policy>" in doc and "ostrom_audit_v1" in doc
-    return doc
+    return doc, used_real
 
 
 def _make_voice_ce_doc(synth: HargraveVoltaireSwiftSynthesizer, idx: int, rng: random.Random) -> str:
@@ -487,13 +669,12 @@ def _make_voice_ce_doc(synth: HargraveVoltaireSwiftSynthesizer, idx: int, rng: r
     return f"<voice_ce_only>\n{pair['prompt']}{pair['chosen']}"
 
 
-def _make_base_replay_doc(idx: int, pg_docs: dict[str, list[str]]) -> str:
+def _make_base_replay_doc(idx: int, doc_pool: _RealDocCursorPool) -> tuple[str, bool]:
     """Emit a raw Stage-2 Base Replay doc with ZERO assistant span tokens (`kl_mask=0.0`!)."""
-    if pg_docs:
-        keys = sorted(pg_docs.keys())
-        sid = keys[idx % len(keys)]
-        txt = pg_docs[sid][idx % len(pg_docs[sid])]
-        return _strip_chat_marks_for_replay(txt)
+    popped = doc_pool.pop_next(_REPLAY_SOURCES)
+    if popped is not None:
+        _sid, txt = popped
+        return _strip_chat_marks_for_replay(txt), True
     corpus_samples = (
         "In 1729 Jonathan Swift demonstrated how calm, exact prose exposes institutional absurdity more effectively than anger. "
         "Clear engineering notes follow the same discipline: state the observation, verify the checksum, and avoid ornament.",
@@ -512,7 +693,7 @@ def _make_base_replay_doc(idx: int, pg_docs: dict[str, list[str]]) -> str:
         "RFC-style security summary: verify TLS peer certificates strictly, enforce least-privilege filesystem scopes, "
         "separate untrusted text from structured system receipts, and record deterministic SHA-256 digests for public releases.",
     )
-    return _strip_chat_marks_for_replay(f"[Replay doc {idx}] {corpus_samples[idx % len(corpus_samples)]}")
+    return _strip_chat_marks_for_replay(f"[Replay doc {idx}] {corpus_samples[idx % len(corpus_samples)]}"), False
 
 
 def build_stage3a_megashard(
@@ -524,10 +705,12 @@ def build_stage3a_megashard(
     seed: int = 42,
     offline_teacher_jsonl: Path | None = None,
     use_pg_library: bool = False,
+    max_docs_per_source: int = DEFAULT_MAX_DOCS_PER_SOURCE,
     use_v10_decon: bool = True,
     dry_run: bool = False,
+    _pg_docs: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Pack or dry-run the Charter v3.5 Stage 3A 42/28/10/20 Selective KD Dolma2 megashard."""
+    """Pack or dry-run the Charter v3.5.2 Stage 3A 42/28/10/20 Selective KD Dolma2 megashard."""
     pillar_budgets = allocate_exact_tokens(int(total_tokens), STAGE3A_PILLAR_SHARES)
     reasoning_sub_budgets = allocate_exact_tokens(
         pillar_budgets["reasoning_code_math_mcp_if"],
@@ -538,11 +721,19 @@ def build_stage3a_megashard(
         offline_teacher_jsonl,
         use_v10_decon=use_v10_decon,
     )
-    pg_docs, pg_sources = try_stream_pg_library_docs() if use_pg_library else ({}, [])
+    if _pg_docs is not None:
+        pg_docs = _pg_docs
+        pg_sources = sorted(_pg_docs.keys())
+    elif use_pg_library:
+        pg_docs, pg_sources = try_stream_pg_library_docs(max_docs_per_source=int(max_docs_per_source))
+    else:
+        pg_docs, pg_sources = {}, []
+
+    doc_pool = _RealDocCursorPool(pg_docs)
 
     manifest: dict[str, Any] = {
-        "schema_version": 1,
-        "charter_version": "3.5",
+        "schema_version": 2,
+        "charter_version": "3.5.2",
         "stage": "3a",
         "tokeniser_id": DOLMA2_TOKENISER_ID,
         "vocab_size": DOLMA2_TARGET_VOCAB,
@@ -552,11 +743,18 @@ def build_stage3a_megashard(
         "kd_skip_markers": list(KD_SKIP_MARKERS),
         "commercial_clean": True,
         "zero_nc_nd": True,
+        "max_docs_per_source": int(max_docs_per_source),
+        "max_source_epochs": 1.0,
         "offline_teacher_model": "allenai/Olmo-3.1-32B-Instruct",
         "online_kd_teacher": "allenai/Olmo-3-7B-Think",
         "offline_teacher_stats": offline_stats,
         "library_sources_requested": list(PG_LIBRARY_SOURCES),
         "library_sources_used": pg_sources,
+        "real_library_docs": 0,
+        "synthetic_fallback_docs": 0,
+        "real_library_share": 0.0,
+        "real_sources_used": [],
+        "max_doc_repeats": 0,
         "target_total_tokens": int(total_tokens),
         "target_pillar_tokens": pillar_budgets,
         "target_reasoning_sub_pillar_tokens": reasoning_sub_budgets,
@@ -662,13 +860,21 @@ def build_stage3a_megashard(
         return n
 
     # 1. Reasoning/Code/Math/MCP/IF (42%, KD ON)
+    real_docs_used = 0
+    synthetic_docs_used = 0
     r_idx = 0
     for sub_pillar, sub_budget in reasoning_sub_budgets.items():
         while actual_sub_tokens[sub_pillar] < sub_budget:
             rem = sub_budget - actual_sub_tokens[sub_pillar]
-            txt = _make_reasoning_doc(sub_pillar, r_idx, rng, pg_docs)
+            txt, used_real = _make_reasoning_doc(sub_pillar, r_idx, rng, doc_pool)
             r_idx += 1
-            if _emit_doc("reasoning_code_math_mcp_if", txt, rem, sub_pillar=sub_pillar) == 0 and rem <= 1:
+            emitted = _emit_doc("reasoning_code_math_mcp_if", txt, rem, sub_pillar=sub_pillar)
+            if emitted > 0:
+                if used_real:
+                    real_docs_used += 1
+                else:
+                    synthetic_docs_used += 1
+            elif rem <= 1:
                 break
 
     # 2. Watchdog CE-only (28%, KD OFF via <policy> & ostrom_audit_v1)
@@ -676,9 +882,15 @@ def build_stage3a_megashard(
     w_budget = pillar_budgets["watchdog_ce_only"]
     while actual_pillar_tokens["watchdog_ce_only"] < w_budget:
         rem = w_budget - actual_pillar_tokens["watchdog_ce_only"]
-        txt = _make_watchdog_ce_doc(w_idx, offline_traces, pg_docs)
+        txt, used_real = _make_watchdog_ce_doc(w_idx, offline_traces, doc_pool)
         w_idx += 1
-        if _emit_doc("watchdog_ce_only", txt, rem) == 0 and rem <= 1:
+        emitted = _emit_doc("watchdog_ce_only", txt, rem)
+        if emitted > 0:
+            if used_real:
+                real_docs_used += 1
+            else:
+                synthetic_docs_used += 1
+        elif rem <= 1:
             break
 
     # 3. Voltaire/Swift Voice CE-only (10%, KD OFF via <voice_ce_only>)
@@ -688,7 +900,10 @@ def build_stage3a_megashard(
         rem = v_budget - actual_pillar_tokens["voice_ce_only"]
         txt = _make_voice_ce_doc(synth, v_idx, rng)
         v_idx += 1
-        if _emit_doc("voice_ce_only", txt, rem) == 0 and rem <= 1:
+        emitted = _emit_doc("voice_ce_only", txt, rem)
+        if emitted > 0:
+            synthetic_docs_used += 1
+        elif rem <= 1:
             break
 
     # 4. Stage-2 Base Replay CE-only (20%, KD OFF via zero assistant spans)
@@ -696,9 +911,15 @@ def build_stage3a_megashard(
     b_budget = pillar_budgets["stage2_base_replay_ce_only"]
     while actual_pillar_tokens["stage2_base_replay_ce_only"] < b_budget:
         rem = b_budget - actual_pillar_tokens["stage2_base_replay_ce_only"]
-        txt = _make_base_replay_doc(b_idx, pg_docs)
+        txt, used_real = _make_base_replay_doc(b_idx, doc_pool)
         b_idx += 1
-        if _emit_doc("stage2_base_replay_ce_only", txt, rem) == 0 and rem <= 1:
+        emitted = _emit_doc("stage2_base_replay_ce_only", txt, rem)
+        if emitted > 0:
+            if used_real:
+                real_docs_used += 1
+            else:
+                synthetic_docs_used += 1
+        elif rem <= 1:
             break
 
     # Shuffle across all 4 pillars and bin-pack whole docs into 8K windows so:
@@ -734,6 +955,7 @@ def build_stage3a_megashard(
 
     _flush_shard(force=True)
     actual_total = sum(actual_pillar_tokens.values())
+    total_emitted_docs = real_docs_used + synthetic_docs_used
     manifest.update(
         {
             "total_tokens": actual_total,
@@ -742,6 +964,11 @@ def build_stage3a_megashard(
             "reasoning_sub_pillar_tokens": actual_sub_tokens,
             "reasoning_sub_pillar_shares": {k: round(v / max(1, actual_total), 4) for k, v in actual_sub_tokens.items()},
             "doc_counts": doc_counts,
+            "real_library_docs": real_docs_used,
+            "synthetic_fallback_docs": synthetic_docs_used,
+            "real_library_share": round(real_docs_used / max(1, total_emitted_docs), 4),
+            "real_sources_used": doc_pool.used_sources(),
+            "max_doc_repeats": doc_pool.max_doc_repeats(),
             "selective_kd_verification": {
                 "kd_on_docs": kd_on_docs,
                 "kd_off_docs": kd_off_docs,
@@ -765,6 +992,12 @@ def main() -> None:
     ap.add_argument("--shard-tokens", type=int, default=DEFAULT_SHARD_TOKENS)
     ap.add_argument("--offline-teacher-jsonl", type=Path, default=None, help="Optional Olmo-3.1-32B-Instruct drafted Watchdog JSONL.")
     ap.add_argument("--use-pg-library", action="store_true", help="Stream verified commercial-clean docs from live Postgres/Azure library-private.")
+    ap.add_argument(
+        "--max-docs-per-source",
+        type=int,
+        default=DEFAULT_MAX_DOCS_PER_SOURCE,
+        help=f"Maximum unique docs streamed per Postgres source (default: {DEFAULT_MAX_DOCS_PER_SOURCE}).",
+    )
     ap.add_argument("--no-v10-decon", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run", action="store_true")
@@ -779,6 +1012,7 @@ def main() -> None:
         seed=int(args.seed),
         offline_teacher_jsonl=args.offline_teacher_jsonl,
         use_pg_library=bool(args.use_pg_library),
+        max_docs_per_source=int(args.max_docs_per_source),
         use_v10_decon=not args.no_v10_decon,
         dry_run=bool(args.dry_run),
     )

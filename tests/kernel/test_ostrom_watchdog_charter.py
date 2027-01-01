@@ -335,14 +335,18 @@ def test_stage3a_watchdog_recipe_invariants() -> None:
     assert r["dynamic_think_tiers"] == {
         "tier0_never": 0,
         "tier1_adaptive": 96,
-        "tier2_concise": 384,
+        "tier2_code_swe_concise": 512,
+        "tier2_math_concise": 768,
+        "tier2_concise": 512,
+        "max_think_tokens": 768,
     }
     assert r["dynamic_think_mix"] == {
         "concise_think_hard_reasoning_share": 0.56,
         "direct_zero_think_share": 0.44,
-        "max_think_tokens": 384,
+        "max_think_tokens": 768,
         "tier1_max_think_tokens": 96,
-        "tier2_max_think_tokens": 384,
+        "tier2_max_think_tokens": 512,
+        "tier2_math_max_think_tokens": 768,
     }
 
 
@@ -544,7 +548,7 @@ def test_stage3c_2phase_watchdog_grpo_suites() -> None:
             assert item["max_think_tokens"] == 96
         else:
             assert item["think_mode"] == "concise"
-            assert item["max_think_tokens"] == 384
+            assert item["max_think_tokens"] == (768 if t == "math_boxed" else 512)
 
     assert p2_wire_formats == {
         "git_diff",
@@ -576,7 +580,7 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
     bundle = _pb.build_flagship_cooldown_specs(winner="phaseb-logos")
 
     s3a = bundle["stage3a_gkd_whisper_config"]
-    assert s3a["charter_version"] == "3.5.1"
+    assert s3a["charter_version"] == "3.5.2"
     assert s3a["total_tokens"] == 650_000_000
     assert s3a["audit_schema_id"] == "ostrom_audit_v1"
     assert s3a["audit_schema_required_fields"] == 7
@@ -584,16 +588,20 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
     assert s3a["deterministic_unicode_canonicalization"] is True
     assert s3a["contrastive_whisper_watchdog_alert_gamma"] == 0.0
     assert s3a["dynamic_think_tiers"] == {
-        "tier0_reflex": 0,
-        "tier1_watchdog_mcp": 96,
-        "tier2_math_code_swe": 384,
+        "tier0_never": 0,
+        "tier1_adaptive": 96,
+        "tier2_code_swe_concise": 512,
+        "tier2_math_concise": 768,
+        "tier2_concise": 512,
+        "max_think_tokens": 768,
     }
     assert s3a["dynamic_think_mix"] == {
         "concise_think_hard_reasoning_share": 0.56,
         "direct_zero_think_share": 0.44,
-        "max_think_tokens": 384,
+        "max_think_tokens": 768,
         "tier1_max_think_tokens": 96,
-        "tier2_max_think_tokens": 384,
+        "tier2_max_think_tokens": 512,
+        "tier2_math_max_think_tokens": 768,
     }
 
     kd = bundle["kl_dpo_config"]
@@ -641,7 +649,7 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
 
     plan = _pb.build_flagship_plan()
     assert plan["ok"] is True
-    assert plan["charter_version"] == "3.5.1"
+    assert plan["charter_version"] == "3.5.2"
     assert plan["under_500_usd"] is True
     assert plan["architectural_defenses"] == [
         "hard_kernel_tripwires_no_downgrade",
@@ -649,9 +657,9 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
         "deterministic_unicode_canonicalization",
     ]
     assert plan["community_update_radar_scope"] == "clean_room_signed_public_receipts_zero_user_telemetry"
-    assert plan["estimated_post_phaseb_usd_range"] == [381.0, 396.0]
-    assert plan["estimated_total_usd_range"] == [412.0, 427.0]
-    assert plan["estimated_total_incl_phaseb_usd"] == 417.0
-    assert plan["headroom_to_500_usd"] == 83.0
+    assert plan["estimated_post_phaseb_usd_range"] == [380.0, 410.0]
+    assert plan["estimated_total_usd_range"] == [411.0, 441.0]
+    assert plan["estimated_total_incl_phaseb_usd"] == 425.0
+    assert plan["headroom_to_500_usd"] == 75.0
     assert plan["estimated_total_incl_phaseb_usd"] < 500.0
     assert "ostrom" in plan["architecture"].lower()

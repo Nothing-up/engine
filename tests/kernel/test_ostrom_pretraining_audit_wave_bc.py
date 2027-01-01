@@ -247,7 +247,7 @@ def test_flagship_stage2_deshock_stage3a_replay_and_persona_probe_profile() -> N
 
     plan = pb.build_flagship_plan()
     assert plan["ok"] is True
-    assert plan["charter_version"] == "3.5.1"
+    assert plan["charter_version"] == "3.5.2"
 
 
 def test_launcher_cli_fp8_ema_mtp_context_and_delta(capsys: pytest.CaptureFixture[str]) -> None:

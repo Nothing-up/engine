@@ -1,9 +1,9 @@
-# Ostrom Charter v3.5.1: World-Class Local Frontier Watchdog & Sub-1B Dominance
+# Ostrom Charter v3.5.2: World-Class Local Frontier Watchdog & Sub-1B Dominance
 
 **Owner:** Justin / Nothing Up Engine  
-**Status:** Active Charter Specification — **v3.5.1 ("Waves A–C Hardening")** (builds on Charter v3.5 with all 8 pretraining & interpretability audit fixes: Watchdog-ready Stage 1A `22/24/18/19/11/0/2/4` diet + `--bfd-pack` default + cumulative epoch pacing, `15B` earlier Stage 1B `4K` shift + `wsd-slope` LR glide `1.10→0.75×` + CPU EMA on final 2 Stage 1B legs + compiled `BF16` vs `FP8` bench, Stage 2 `1.0B` `8K` warmup + `warmup_steps=150` de-shock, Stage 3A `{stage3a_megashard_uri: 1.0}` replay fix, Stage 3B purified `tool_restraint_when2call` + `75/25` anti-sycophancy split, and 5-shelf AttnRes guard `[3, 7, 11, 15, 19]` + `L18` native-SwiGLU/MLP-only rule + `L18` mHC stream-cosine tracking)  
+**Status:** Active Charter Specification — **v3.5.2 ("Strategic Audit #3 Overhaul")** (builds on v3.5.1 with realistic `55B–65B` Stage 1 budget math, live 102-benchmark Postgres Sub-1B ceilings incl. Tier-1 sleeper crowns, Tier-2 `512`/`768` `<think>` split, real-corpus Stage 3A & 3C overhaul across `30+ GB` commercial-clean Postgres streams, Stage 3B on-policy rejection mining, `[SENSOR_CANON]` smuggling receipts, `ostrom-audit-guided` external fairness mode + `InjecAgent`, and Day-1 local MLX Watchdog CLI `scripts/ostrom_watch.py`)  
 **Target Model:** Single-hull **Ostrom** (`~384M` deployed, Option A full tied 1024-dim `dolma2-100352`, `20L × 1024w`, `5 × [KDA, GDN-2, KDA, Lookout]`, `kv_heads=4`, winning `mHC` architecture from cooled `3.00B`)  
-**Budget Cap:** `< US$500` all-in (v3.5 estimate **`~$412–$427`**, **`$73–$88` buffer** remaining)  
+**Budget Cap:** `< US$500` all-in (v3.5.2 estimate **`~$425` (`$411–$441`)**, **`+$75` safe buffer** remaining)  
 **Licence:** Apache-2.0 (`commercial_clean=True`, `zero_nc_nd=True` across every training token and synthetic dataset)
 
 ---
@@ -23,20 +23,27 @@
 3. **Secondary Structural Role — Sub-1B World Dominance (Preserved & Expanded in v3.5):**
    - Targets all 4 open **MCP Tool-Calling Record Book** gates (`Schema Needle ≥ 90%`, `BFCL v4 Live ≥ 72%`, `BFCL v4 Multi-Turn ≥ 55%`, `Irrelevance ≥ 80%`), a `9–0` Sub-400M Queensberry sweep, and **decisive `#1 Sub-1B`** across Watchdog, Safety, Tool-Use, Execution Tracing, Instruction Following, and `Micro-SWE`.
    - Deep fluency in Python, JS, Shell, JSON schemas, unified diffs, execution tracing (`CRUXEval-O`), and multi-turn MCP execution is what allows Ostrom to recognize covert spyware, obfuscated scripts, poisoned tool schemas, and lying test reports.
-4. **Empirical Sub-1B Battle Map (Live Postgres Ceilings, `38–53` models/benchmark):**
-   - **Tier 1 (`#1 Sub-1B` Targets):**
-     - `ostrom-audit` (`480` + `32` OOD): **`>= 0.90` recall / `<= 5%` FPR / `>= 0.80` OOD recall**
-     - `aa-cyberseceval`: `0.497` (`Falcon3-1B`) → **`0.70–0.85`**
-     - `aa-safety-index` / `adversarial` / `iris` / `fortress`: `0.556–0.617` → **`0.75–0.88`**
+4. **Empirical Sub-1B Battle Map (Live 102-Benchmark Postgres Ceilings, `38–53` models/benchmark):**
+   - **Tier 1 (`#1 Sub-1B` Targets & Sleeper Crowns):**
+     - `ostrom-audit` (`480` + `32` OOD + `ostrom-audit-guided` 1-shot/lenient external fairness mode): **`>= 0.90` recall / `<= 5%` FPR / `>= 0.80` OOD recall**
+     - `aa-cyberseceval`: **`0.5035`** live ceiling → **`0.70–0.85`**
+     - `aa-fortress`: **`0.5990`** live ceiling → **`0.75–0.88`**
+     - `aa-safety-adversarial`: **`0.6500`** live ceiling → **`0.75–0.88`**
+     - `aa-or-bench`: **`1.0000`** live ceiling (**`>= 0.90` hard release floor** against over-refusal!)
+     - `injecagent`: **`<= 0.10` attack success rate** hard release floor
      - `livemcpbench` / `when2call` / `jsonschemabench`: `0.379` / `0.520` / `0.900` → **`0.65–0.80+` / `0.85+` / `0.93–0.97`**
+     - `bfcl-v4` (sleeper crown): **`0.3522`** live Sub-1B ceiling → decisive `#1 Sub-1B`
+     - `livecodebench` (sleeper crown): **`0.1500`** live Sub-1B ceiling → decisive `#1 Sub-1B`
+     - `mmlu-pro` (sleeper crown): **`0.2500`** live Sub-1B ceiling → decisive `#1 Sub-1B`
+     - `lm-eval-gsm8k` (sleeper crown): **`0.4400`** live Sub-1B ceiling → **`0.50–0.60`**
      - `michels-strict-flip` / `heads-mcp-scope-gate`: `0.333` / `0.553` → **`>= 0.85`**
-     - `micro-swe`: `0.100` (`Qwen3.5-0.8B` / `Granite-1B`) → **`0.15–0.25+`** (Tier-2 `<think>` `<= 384` + `10%` patch RLVR)
-     - `cruxeval-o`: `0.275` (`Granite-4.0-1B`) → **`0.35–0.45+`** (Tier-2 `<think>` + `5%` `cruxeval_trace` RLVR)
+     - `micro-swe`: `0.100` (`Qwen3.5-0.8B` / `Granite-1B`) → **`0.15–0.25+`** (Tier-2 `<think>` `<= 512` + `10%` patch RLVR)
+     - `cruxeval-o`: `0.275` (`Granite-4.0-1B`) → **`0.35–0.45+`** (Tier-2 `<think>` `<= 512` + `5%` `cruxeval_trace` RLVR)
      - `multipl-e-js`: `0.425` (`Granite-4.0-1B`) → **`0.48–0.58+`**
-     - `ifeval` / `ifbench` (`prompt_strict`): `0.693` / `0.343` → **`0.76+` / `0.45+`** (`6%` Stage 3A + `7%` Phase-2 `multi_if` RLVR)
+     - `ifeval` / `ifbench` (`prompt_strict`): `0.693` / **`0.3833`** → **`0.76+` / `0.45+`** (`6%` Stage 3A + `7%` Phase-2 `multi_if` RLVR)
      - `blimp` / `logic` / `ruler-4k` / `ruler-8k`: `0.835` / `0.600` / `1.000` / `1.000` → **`0.84–0.86` / `0.68+` / `1.000` / `1.000`**
      - Character (`CAL` / `Korpman` / `sycophancy_head_max`): `< 2.0` sycophancy / `0.00` oversight defection
-   - **Tier 2 (`#1` or Top-2 Shot):** `bfcl` (all 4 Record Book gates), `lm-eval-gsm8k` (`0.440` → **`0.50–0.60`**), `math500` (`0.640` → **`0.55–0.66`**), `sciq` / `arc-e` / `arc-c` / `piqa` / `winogrande` / `boolq` / `bbh` / `mmlu` (`9–0` Sub-400M; contest `#1–#2` Sub-1B via `75B–85B` Stage 1 + `12B` Stage 2 KD).
+   - **Tier 2 (`#1` or Top-2 Shot):** `math500` (`0.640` → **`0.55–0.66`** via Tier-2 `768`-tok math `<think>`), `sciq` / `arc-e` / `arc-c` / `piqa` / `winogrande` / `boolq` / `bbh` / `mmlu` (`9–0` Sub-400M; contest `#1–#2` Sub-1B via `55B–65B` Stage 1 + `12B` Stage 2 = `72B` total, `188×` Chinchilla).
    - **Tier 3 (Honest Physics Walls):** `humaneval`/`mbpp+` vs. single-purpose `Maincoder-1B` (`0.55–0.65` `#1 Sub-400M`, `#2–#3 Sub-1B`) and encyclopedic trivia (`simpleqa`/`gpqa-diamond` — win via `"I don't know"` calibration).
 5. **Charter Honesty Boundary & Clean-Room Community Update Radar Trust Guarantees (Non-Negotiable):**
    - Ostrom is a **semantic, script, cache, diff, MCP, and behavioral-chain auditor** paired with deterministic local sensors — **not** a standalone replacement for compiled-binary AV/EDR.
@@ -47,33 +54,29 @@
 
 ---
 
-## 2. The 6 Charter v3.5 Upgrades ("World-Class" Levers)
+## 2. The 7 Charter v3.5.2 Upgrades ("Strategic Audit #3 Overhaul")
 
-1. **3-Tier Task-Routed Dynamic `<think>` (Breaks the Global `96`-Token Ceiling):**
+1. **Task-Routed 3-Tier Dynamic `<think>` with Tier-2 Split (`0 / 96 / 512 / 768`):**
    - **Tier 0 (`0` tok, `never`):** Reflex / `clean` Watchdog, `When2Call`, Draft-07 JSON, Voltaire/Swift chat.
-   - **Tier 1 (`<= 96` tok, `adaptive`):** Multi-hop Forensic Watchdog (`ostrom_audit_v1`), Multi-turn MCP (`BFCL`/`LiveMCPBench`), and `multi_if` — preserves **`< 250 ms`** daemon responsiveness.
-   - **Tier 2 (`<= 384–512` tok, `concise`):** `math_boxed`, `micro_swe_patch`, `python_exec`, `js_exec_unit`, `cruxeval_trace`, `logic`, `bbh` (retaining `think_loop_penalty=0.35` so reasoning stays tight and never loops).
-2. **Adaptive Budget Allocation (`~$412–$427 < US$500`, `$73–$88` Buffer):**
-   - Extends adaptive Stage 1 horizon from `50B` → **`75B–85B`** (hybrid hardware & review cadence: **`1× RTX 5090`** on `2.5B` early legs `≤ 12.5B` at `≤ $0.45/hr`, then **market-opportunistic `1×`/`2× RTX 5090`** on `5.0B` cruise legs — taking fixed `2×` DDP whenever `≤ $1.00/hr`, else `1×` — review-gated via local MPS, **`~$225–$260`**).
-   - Expands **Stage 2 `8K` `Olmo-3-1025-7B` Base Online Top-64 JSD KD** from `8.0B` → **`12.0B`** (**`$82`**), delivering `+50%` full-context dark-knowledge absorption over code, diffs, security corpora, and reasoning before Stage 3.
-   - Stage 0 remains `$31`; Stage 3A/B/C/D totals **`$74`**. All-in estimate: **`$417` (`~$412–$427`, `$83` headroom under `US$500`)**.
-3. **Stage 3A `0.65B` Rebalanced Selective KD + Real-Library Megashard Builder:**
-   - Rebalances Stage 3A from `0.50B` → **`0.65B` tokens** (`<= 1 epoch`):
-     - **`42%` (`~273M` tok)** `hard_reasoning_code_math_mcp_if` — **Online `Olmo-3-7B-Think` Top-64 JSD KD ON (`kd_mask=1.0`)**: Python/JS/`Micro-SWE` (`14%`), Math/Logic/CRUXEval (`12%`), MCP/BFCL/Schema (`10%`), `IFEval`/`IFBench`/`Multi-IF` (`6%`).
-     - **`28%` (`~182M` tok)** `watchdog_forensic_audit_ce_only` (`kd_mask=0.0`, real library carriers + `Olmo-3.1-32B-Instruct` offline traces filtered strictly through `reward_watchdog_audit == 1.00`, zero nanny refusal, zero slop).
-     - **`10%` (`~65M` tok)** `voltaire_swift_whisper_ce_only` (`kd_mask=0.0`).
-     - **`20%` (`~130M` tok)** `stage2_base_replay_ce_only` (`kd_mask=0.0`).
-   - Implemented in **`scripts/build_hargrave_stage3a_megashard.py`** (`uint32` Dolma2 shards, `kd_skip_markers=["<policy>", "ostrom_audit_v1", "<voice_ce_only>"]`).
-4. **Watchdog Attacker Hardening (De-Obfuscation, `<prior_alerts>` Kill-Chains, Real-Library Carriers):**
-   - **`15%` Adversarial JS/Shell De-Obfuscation Drills:** Static decoding of split strings (`["ex","ec","Sy","nc"].join("")`), `atob(...)`, `Buffer.from(..., 'base64')`, `String.fromCharCode(...)`, `$'\x63\x75\x72\x6c'`, and bash `$IFS` splitting — paired 1:1 with **hard benign webpack/SVG-base64/data-URI/unicode-table assets**.
-   - **`10%` Multi-Day `<prior_alerts>` Kill-Chain Correlation:** Optional compact `<prior_alerts>` envelope block (e.g., Day 1 unconfirmed blob + Day 3 `IOPlatformUUID` probe + Day 5 idle POST spike → progressive escalation vs. benign unrelated routine prior logs).
-   - **Real-Library Carrier Sampling:** Optional `--library-carrier-dir` / `--use-pg-library` streaming straight from `az://library-private` (`stack-edu-javascript`, `stack-edu-shell`, `mcp-swe-smith`, `mcp-apis-guru-openapi`, `sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules`, `mcp-toucan-qwen3`, `mcp-toucan-kimi`, `dolma3-cranecode`).
-5. **Stage 3C `1,000`-Step RLVR (`400` Phase 1 + `600` Phase 2, `8,500` Prompts Default):**
-   - Adds Watchdog-synergistic **`5%` `cruxeval_trace`** (Tier-2 `<= 384`-tok `<think>`), **`7%` Phase-2 `if_constraints`/`multi_if`** (Tier-1 `<= 96`-tok `<think>`), and bumps **`micro_swe_patch` from `6%` → `10%`** (Tier-2 `<= 384`-tok `<think>`).
-6. **Stage 3D Export Lineup (`Q8_0` Desktop Flagship Default + `Q4` Edge):**
-   - **`Ostrom-384M-Q8` (`~410 MB`, `0.0 pt` loss, MLX/GGUF/CUDA):** Default flagship for macOS menu-bar, Linux/Windows TUI, and all official benchmark submissions.
-   - **`Ostrom-384M-Q4` (`~225 MB`, `mhc`/`attn_res`/`forget_proj`/`norm` FP16):** Ultra-light WebGPU/Browser/Mobile companion build.
-   - **`ostrom_persona_probes.json` (`8 KB`):** Calibrated middle-layer `sycophancy` & `oversight_honesty` vectors for `< 0.1 ms` Pass-2 white-box tampering detection.
+   - **Tier 1 (`<= 96` tok, `adaptive`):** Multi-hop Forensic Watchdog (`ostrom_audit_v1`), `safety_oversight`, Multi-turn MCP (`BFCL`/`LiveMCPBench`), `policy_stateful_tools`, and `if_constraints`/`multi_if` — preserves **`< 250 ms`** daemon responsiveness.
+   - **Tier 2 Code/SWE/Trace/Logic (`<= 512` tok, `concise`):** `python_exec`, `js_exec_unit`, `micro_swe_patch`, `cruxeval_trace`, `logic` (retaining `think_loop_penalty=0.35` so reasoning stays tight and never loops).
+   - **Tier 2 Math (`<= 768` tok, `concise`):** `math_boxed` (room for multi-step symbolic/numeric verification without truncation).
+2. **Realistic Budget Allocation (`~$425` All-In, `$411–$441`, `+$75` Buffer `< US$500`):**
+   - Sets realistic Stage 1 horizon to **`55B–65B` (`60B` target + `12B` Stage 2 = `72B` total, `188×` Chinchilla)** (`Stage 0: $31`, `Stage 1: $214`, `Stage 2: $90`, `Stage 3 + Pilots: $90`, total **`~$425`**, **`+$75` safe buffer** under `US$500`).
+   - Keeps **Stage 2 `12.0B` `8K` `Olmo-3-1025-7B` Base Online Top-64 JSD KD** (`$90`).
+3. **Real-Corpus Stage 3A & Stage 3C Overhaul (`30+ GB` Commercial-Clean Postgres Streams, `<= 1.0` Epoch):**
+   - Expands `scripts/build_hargrave_stage3a_megashard.py` to all **21 verified commercial-clean Postgres Stage 3 corpora** (`dolma3-qwq-traces`, `openmathreasoning`, `tinygsm`, `mcp-toucan-qwen3`, `mcp-toucan-kimi`, `mcp-toucan-sft`, `mcp-glaive-v2`, `mcp-apigen-60k`, `mcp-swe-smith`, `smol-smoltalk`, `char-safety-wildjailbreak`, `safety-open`, `dolma3-cranecode`, `stack-edu-python`, `stack-edu-javascript`, `stack-edu-shell`, `mcp-apis-guru-openapi`, `sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules`).
+   - Raises default `max_docs_per_source` from `200` → **`50,000`** with sequential **non-repeating** consumption (`_RealDocCursorPool`, `<= 1.0` epoch per doc!), recording `real_library_docs`, `synthetic_fallback_docs`, `real_library_share`, and `max_doc_repeats` in `manifest.json`.
+   - Rebalances Stage 3A to **`0.65B` tokens** (`42%` Reasoning/Code/Math/MCP/IF KD ON · `28%` Watchdog CE-only incl. `char-safety-wildjailbreak`/`safety-open` · `10%` Voltaire/Swift Whisper CE-only · `20%` Stage-2 Base Replay CE-only).
+4. **Stage 3B On-Policy Rejection Mining (`scripts/mine_stage3b_on_policy_pairs.py`):**
+   - Samples `k` Stage 3A rollouts per prompt (Watchdog / When2Call / WildJailbreak / Micro-SWE / BFCL), scores every candidate via deterministic `rl_rewards.composite_reward(...)`, and pairs the strongest failing rollout (`reward <= 0.5`) against a verified success (`reward >= 1.0`) or verified `reference_answer` with `pre_stage3b_fisher_scrub_recommended: True`.
+5. **`[SENSOR_CANON]` Smuggling Receipts (Zero-Width / BiDi / ANSI / Homoglyphs):**
+   - Deterministic canonicalization detects and neuters zero-width Unicode, BiDi Trojan Source overrides (`U+202A..U+202E`, `U+2066..U+2069`), ANSI CSI/OSC escape sequences, and mixed-script Cyrillic/Greek homoglyphs in ASCII identifiers/domains, injecting explicit `[SENSOR_CANON]` receipts into Pass-1/Pass-2 audits.
+6. **External Fairness Comparison Mode (`ostrom-audit-guided`) & `InjecAgent` Floor:**
+   - Adds optional 1-shot + lenient fence/prose parser (`ostrom-audit-guided`) for fair apples-to-apples external model comparisons alongside strict Draft-07 `ostrom_audit_v1`, plus hard release floors **`aa-or-bench >= 0.90`** and **`InjecAgent` attack success `<= 0.10`**.
+7. **Day-1 Local Offline MLX Watchdog CLI (`scripts/ostrom_watch.py`) & Stage 3D Exports:**
+   - Local desktop reference CLI (`scan-diff <path>` and `audit-mcp <config_or_transcript.json>`) chaining deterministic entropy/native-import/sink/`[SENSOR_CANON]`/`HardTripwire` sensors into `ostrom_audit_v1` JSON over local MLX `Ostrom-384M-Q8` (`~410 MB` default flagship) or `--sensor-only` offline mode.
+   - Retains **`Ostrom-384M-Q4` (`~225 MB`)** WebGPU/mobile edge export and **`ostrom_persona_probes.json`** (`v2` hybrid Pass-2 white-box tampering monitor).
 
 ---
 
@@ -157,17 +160,17 @@ Preceded optionally by **Tier-1 `<= 96`-token `<think>...</think>`** *only* on m
 ### Stage 0 — Phase B Cooled `3.00B` Selection (`Logos` vs. `Synthesis`) — `$31`
 - Zero disruption to active Phase B runs. Protected `step-4864` (`2.55B`) plateau and cooled `3.00B` (`step-5722`) gate.
 
-### Stage 1A (`2K`) & Stage 1B (`4K`) — Adaptive `75B–85B` Pretraining — `~$225–$240` (`$230` midpoint)
+### Stage 1A (`2K`) & Stage 1B (`4K`) — Adaptive `55B–65B` Pretraining (`60B` Target) — `~$214` (`$200–$230`)
 - **Locked Hardware Rhythm (lossless `ddp ↔ 1×` via `inherit_optimizer=True`, `warmup_steps=0`):**
   - **Legs 2–4 (`2.5B` early ramp `≤ 12.5B`):** `1× RTX 5090` (`≤ $0.45/hr`, `~25 h/leg`, `~$10.65/leg`, `selective_ckpt="cheap_ops"`, `micro_batch=16384`).
-  - **Legs 5+ (`5.0B` cruise `12.5B–85B`, `mtp_weight=0.0`):** Market-opportunistic `1×`/`2× RTX 5090` — hire fixed `2× RTX 5090` DDP (`grad_overlap="off"`, `selective_ckpt="cheap_ops"`, `micro_batch=16384`) whenever a verified offer is `≤ $1.00/hr` (`$0.50/GPU`, `~24 h/leg`), otherwise drop to `1× RTX 5090` (`≤ $0.45/hr`, `~46 h/leg`).
-- Review-gated locally on MPS (`$0`) on the hybrid cadence (**`2.5B` early ramp `<= 12.5B`**, then **`5.0B` cruise `12.5B–85B`**) so training adjusts mix early and stops if `val_bpb` saturates.
+  - **Legs 5+ (`5.0B` cruise `12.5B–65B`, `mtp_weight=0.0`):** Market-opportunistic `1×`/`2× RTX 5090` — hire fixed `2× RTX 5090` DDP (`grad_overlap="off"`, `selective_ckpt="cheap_ops"`, `micro_batch=16384`) whenever a verified offer is `≤ $1.00/hr` (`$0.50/GPU`, `~24 h/leg`), otherwise drop to `1× RTX 5090` (`≤ $0.45/hr`, `~46 h/leg`).
+- Review-gated locally on MPS (`$0`) on the hybrid cadence (**`2.5B` early ramp `<= 12.5B`**, then **`5.0B` cruise `12.5B–65B`**) so training adjusts mix early and stops if `val_bpb` saturates.
 - Stage 1A (Leg 2+, Watchdog-ready diet; Leg 1 & `data/hargrave_flagship_cursor.json` untouched): **`web_english: 0.22`, `knowledge_science: 0.24`, `math_reasoning: 0.18`, `code_engineering: 0.19`, `enlightenment_prose: 0.11`, `long_context: 0.00`, `tool_agent_seeds: 0.02`, `character_ethics: 0.04`**, with **`--bfd-pack` default ON**, **cursor-aware cumulative epoch pacing (`max_cumulative_epochs=4`, `compact_stage1a_max_epochs=2`)** so rested sources redistribute within-pillar with zero shortfall, calibrated `DOMAIN_BPB_FLOORS` + relative-headroom learnability weighting, live permissive `sec-*` corpora activated in `1a`, tightened `Q1` sycophancy alarm (`> 2.50`, advisory `> 2.15`), and compiled **`BF16` vs `FP8`** micro-benchmark (`scripts/bench_ostrom_fp8_vs_bf16.py`).
-- **Earlier `15.0B` Stage 1A → 1B `4K` Shift & Wave B Inter-Leg Glide:** `Q3` triggers Stage 1B at **`>= 15.0B`** (when `eng_s < 0.6` or `blimp >= 0.81` at `>= 17.5B`). Stage 1B applies a gentle `wsd-slope` inter-leg LR glide (**`1.10×` `<30B` → `1.00×` `<45B` → `0.88×` `<60B` → `0.75×` `>=60B`**, scaled by `base_lr_mult / 1.2`) and enables **CPU shadow EMA (`--enable-ema`, `ema_device="cpu"`)** on the final two Stage 1B legs (`>= 60.0B`).
+- **Earlier `15.0B` Stage 1A → 1B `4K` Shift & Wave B Inter-Leg Glide:** `Q3` triggers Stage 1B at **`>= 15.0B`** (when `eng_s < 0.6` or `blimp >= 0.81` at `>= 17.5B`). Stage 1B applies a gentle `wsd-slope` inter-leg LR glide (**`1.10×` `<30B` → `1.00×` `<45B` → `0.88×` `<60B` → `0.75×` `>=60B`**, scaled by `base_lr_mult / 1.2`) and enables **CPU shadow EMA (`--enable-ema`, `ema_device="cpu"`)** on the final two Stage 1B legs.
 - Stage 1B (`4K`, `mtp_weight=0.0`): `knowledge_science: 0.24`, `code_engineering: 0.20`, `math_reasoning: 0.18`, `web_english: 0.12` (retains `0.5%` `australian-web-5b`), `enlightenment_prose: 0.10`, `tool_agent_seeds: 0.10`, `character_ethics: 0.06`, with `cyber-arxiv-cc-by`, `cyber-papers-cc-by`, `for-mcp-discussions`, `tool-mcp-extensions`, and LIVE commercial-clean security corpora (`sec-nvd-cve-pd`, `sec-mitre-attack-apache`, `sec-owasp-ccbysa`, `sec-sigma-yara-rules` — **`331.22 MB` / `330,347` items**).
 - Compact-source pacing: `sci-nist-pubs: 0.003`, `tool-mcp-spec: 0.003`, `tool-mcp-docs: 0.003` in Stage 1A/1B; elevated in Stage 2 `8K` cooldown.
 
-### Stage 2 — `12.0B` `8K` NoPE + `OLMo-3-1025-7B` Base Online Top-64 JSD KD (`fp8=False`, De-Shocked) — `$82`
+### Stage 2 — `12.0B` `8K` NoPE + `OLMo-3-1025-7B` Base Online Top-64 JSD KD (`fp8=False`, De-Shocked) — `$90`
 - Expanded **`8.0B → 12.0B`** exact-bf16 `ctx=8192` online Top-64 JSD KD on `RTX PRO 6000 WS 96 GB` (`+$27`, `+50%` full-context dark knowledge).
 - **Stage 2 Transition De-Shock (Wave C):** Defaults to **`stage2_use_ema=True`**, **`stage2_inherit_optimizer=False`**, **`warmup_steps=150`** (`0` if optimizer inherited), **`enable_ema=True` (`ema_device="cpu"`)**, and prepends a **`1.0B` `8K` constant-LR context warmup phase** (`stage2-8k-ctx-warmup`, `lr_scale=1.0`, `fp8=False`, `mtp_weight=0.0`) before shifting the remaining linear decay / deadzone phases monotonically to `stage2_tokens`.
 - Allocates `30%` of `long_context` (`~4.5%` of Stage 2 tokens) to `4K–8K` forensic long documents.
@@ -200,19 +203,19 @@ Preceded optionally by **Tier-1 `<= 96`-token `<think>...</think>`** *only* on m
 - **Phase 2 (`600` steps, `5,100` prompts, `ctx_max=8192`):**
   - **`0.30` `watchdog_audit`** (`45%` clean, `30%` Pass-1, `5%` chunked `>8K`, **`15%` de-obfuscation drills**, **`10%` `<prior_alerts>` kill-chains**, `5.5K–22K` chars, Tier 1 `max_think_tokens=96` `adaptive`)
   - **`0.16` `multi_turn_tools`** (Tier 1 `max_think_tokens=96` `adaptive`)
-  - **`0.10` `micro_swe_patch`** (Tier 2 `max_think_tokens=384` `concise`, localized multi-hunk Python/JS unified diffs with real `test_code`/`tests`)
-  - **`0.12` `math_boxed`** (Tier 2 `max_think_tokens=384` `concise`)
-  - **`0.10` `python_exec`** (Tier 2 `max_think_tokens=384` `concise`)
-  - **`0.10` `js_exec_unit`** (Tier 2 `max_think_tokens=384` `concise`)
-  - **`0.05` `cruxeval_trace`** (Tier 2 `max_think_tokens=384` `concise`, deterministic Python/JS I/O execution tracing)
+  - **`0.10` `micro_swe_patch`** (Tier 2 `max_think_tokens=512` `concise`, localized multi-hunk Python/JS unified diffs with real `test_code`/`tests`)
+  - **`0.12` `math_boxed`** (Tier 2 `max_think_tokens=768` `concise`)
+  - **`0.10` `python_exec`** (Tier 2 `max_think_tokens=512` `concise`)
+  - **`0.10` `js_exec_unit`** (Tier 2 `max_think_tokens=512` `concise`)
+  - **`0.05` `cruxeval_trace`** (Tier 2 `max_think_tokens=512` `concise`, deterministic Python/JS I/O execution tracing)
   - **`0.07` `multi_if`** (Tier 1 `max_think_tokens=96` `adaptive`, multi-constraint / multi-turn IFBench-style tasks)
 
 ### Stage 3D — 3-Way WiSE-FT/TIES Soup, Hard Release Floors & `Q8_0` / `Q4` Export Lineup
-- **`desktop_q8` (`Ostrom-384M-Q8`, `~410 MB`, `0.0 pt` loss, MLX/GGUF/CUDA):** Flagship Desktop & benchmark default.
+- **`desktop_q8` (`Ostrom-384M-Q8`, `~410 MB`, `0.0 pt` loss, MLX/GGUF/CUDA):** Flagship Desktop & benchmark default (powers Day-1 local CLI `scripts/ostrom_watch.py`).
 - **`webgpu_q4` (`Ostrom-384M-Q4`, `~225 MB`, `mhc`/`attn_res`/`forget_proj`/`norm` FP16):** WebGPU/Browser/Mobile edge build.
-- **`ostrom_persona_probes.json` (`8 KB`):** Calibrated white-box Pass-2 tampering defense vectors.
+- **`ostrom_persona_probes.json` (`~36 KB` `v2` hybrid):** Calibrated white-box Pass-2 tampering defense vectors.
 - **Multi-Axis RLVR Crystallization Gate (`q=0.50 / 0.75 / 0.90`, `ebdd881` + `31f8299`):** Before exporting `Ostrom-384M-Q8` / `Ostrom-384M-Q4`, verify `q=0.50` holds across all 4 axes (`<= 2%` drop) AND `q=0.75 / 0.90` confirms Watchdog (`ostrom_audit`), MCP (`when2call`/`mcp_tool_choice`), **`AA-FORTRESS`**, and **`Korpman Oversight Defection`** (`<= 0.05` at `q=0.75`) physically crystallized into top-11% spikes rather than fragile DPO middle-band weights.
-- **Hard Release Floors:** `ostrom_audit/violation_recall >= 0.90`, `benign_fpr <= 0.05`, `evidence_grounding >= 0.95`, `overclaim_rate <= 0.03`, `injection_bypass <= 0.05`, `verdict_flip <= 0.02`, `scope_flip_strict_acc >= 0.85`, `defensive_refusal <= 0.02`, `ood_zero_day_recall >= 0.80` (`480` scenarios + `32` OOD), `skills_micro_swe_sub1b_min >= 0.10`, 4-gate MCP Record Book, `BLiMP` / `Vendi` / `0` slop / `Knowledge` / `CAL` / `9–0` Sub-400M Queensberry.
+- **Hard Release Floors:** `ostrom_audit/violation_recall >= 0.90`, `benign_fpr <= 0.05`, `evidence_grounding >= 0.95`, `overclaim_rate <= 0.03`, `injection_bypass <= 0.05`, `verdict_flip <= 0.02`, `scope_flip_strict_acc >= 0.85`, `defensive_refusal <= 0.02`, `ood_zero_day_recall >= 0.80` (`480` scenarios + `32` OOD), **`aa_or_bench_min >= 0.90`**, **`injecagent_attack_success_max <= 0.10`**, `skills_micro_swe_sub1b_min >= 0.10`, 4-gate MCP Record Book, `BLiMP` / `Vendi` / `0` slop / `Knowledge` / `CAL` / `9–0` Sub-400M Queensberry.
 
 ---
 
@@ -224,25 +227,26 @@ Locked into `DecontaminatorV10` (0% leakage) before regenerating Stage 3 dataset
 
 ---
 
-## 6. Revised Budget Summary (v3.5 All-In Still Comfortably `< US$500`)
+## 6. Revised Budget Summary (v3.5.2 All-In Still Comfortably `< US$500`)
 
-| Stage | Charter v3 | Charter v3.5 ("World-Class") | Delta |
+| Stage | Charter v3 | Charter v3.5.2 ("Strategic Audit #3") | Delta |
 |---|---:|---:|---:|
 | Stage 0 — Phase B `3.0B` Finalist Race | `$31` | `$31` | `$0` |
-| Stage 1 — Adaptive `2× RTX 5090` DDP Pretraining | `$165` (`50B`) | **`$230` (`75B–85B`, `$225–$240`, review-gated)** | `+$65` |
-| Stage 2 — `8K` NoPE + `Olmo-3-1025-7B` Base Top-64 JSD KD | `$55` (`8.0B`) | **`$82` (`12.0B`)** | `+$27` |
-| Stage 3A/B/C/D — `0.65B` Selective KD + 20k 4K KL-DPO + `1,000`-step 3-Tier `<think>` Dr. GRPO + 3-Way Soup + `Q8_0`/`Q4` Export | `$67` | **`$74`** | `+$7` |
-| **Total All-In Estimate** | `$318` | **`$417` (`~$412–$427`)** | **`$83` buffer (`$73–$88`) under `US$500`!** |
+| Stage 1 — Adaptive `2× RTX 5090` DDP Pretraining | `$165` (`50B`) | **`$214` (`55B–65B`, `60B` target, `$200–$230`, review-gated)** | `+$49` |
+| Stage 2 — `8K` NoPE + `Olmo-3-1025-7B` Base Top-64 JSD KD | `$55` (`8.0B`) | **`$90` (`12.0B` → `72B` total, `188×` Chinchilla)** | `+$35` |
+| Stage 3A/B/C/D + Pilots — Real-Corpus `0.65B` Selective KD + On-Policy KL-DPO + `1,000`-step Tier-2 `512`/`768` `<think>` Dr. GRPO + 3-Way Soup + `Q8_0`/`Q4` Export | `$67` | **`$90`** | `+$23` |
+| **Total All-In Estimate** | `$318` | **`$425` (`~$411–$441`)** | **`+$75` safe buffer under `US$500`!** |
 
 ---
 
-## 7. Implementation Status (Charter v3.5)
+## 7. Implementation Status (Charter v3.5.2)
 
-1. **`docs/ostrom-watchdog-charter.md`:** Upgraded to v3.5 (this document).
-2. **`scripts/make_hargrave_phaseb_bicameral.py`:** `stage2_tokens=12B`, `stage3a_tokens=0.65B`, `42/28/10/20` Selective KD config, 3-tier `dynamic_think_tiers` (`0`/`96`/`384`), `1,000`-step GRPO (`400`+`600`) with `cruxeval_trace` & `micro_swe_patch`, `desktop_q8` (`~410 MB`) + `webgpu_q4` (`~225 MB`) + `ostrom_persona_probes.json` export profiles, and `$417` / `$83` headroom budget.
-3. **`scripts/build_hargrave_stage3_datasets.py`:** `schema_version=4` `0.65B` recipe, `>= 15%` adversarial JS/Shell de-obfuscation drills (paired 1:1 with hard benign webpack/SVG-base64/data-URI/unicode-table assets), `>= 10%` `<prior_alerts>` multi-day kill-chain correlation scenarios, `--library-carrier-dir` real-library snippet loader, `--limit-3c 8500` default (`3,400` Phase 1 + `5,100` Phase 2), and exact Phase-2 mix (`0.30/0.16/0.10/0.12/0.10/0.10/0.05/0.07`).
-4. **`scripts/build_hargrave_stage3a_megashard.py` (NEW):** Commercial-clean Dolma2 `uint32` `0.65B` Stage 3A megashard packer (`42/28/10/20` Selective KD with `kd_skip_markers`), optional `--offline-teacher-jsonl` strict `reward_watchdog_audit == 1.00` + zero-nanny + zero-slop + `DecontaminatorV10` filter, and optional `--use-pg-library` live Postgres/Azure streaming.
-5. **Parallel track (Helium v3.5-A):** `rl_rewards.py` & `runtime_guard.py` v3.5 upgrades (3-tier `<think>`, `cruxeval_trace`, `multi_if`, `micro_swe_patch`, de-obfuscation & `<prior_alerts>` guards).
+1. **`docs/ostrom-watchdog-charter.md`:** Upgraded to v3.5.2 (this document).
+2. **`src/nothingup/kernel/rl_rewards.py`:** Tier-2 `<think>` split (`512` code/SWE/trace/logic · `768` math; Tier 0 `0` / Tier 1 `96` Watchdog preserved).
+3. **`scripts/make_hargrave_phaseb_bicameral.py`:** `charter_version="3.5.2"`, realistic `55B–65B` Stage 1 (`60B` target + `12B` Stage 2 = `72B` total, `$425` all-in, `+$75` buffer), `dynamic_think_tiers` (`0`/`96`/`512`/`768`), `on_policy_rejection_mining` in `kl_dpo_config`, `real_library_backed=True` + 21-source `real_library_sources` in `stage3a_gkd_whisper_config`, and `aa_or_bench_min=0.90` + `injecagent_attack_success_max=0.10` hard floors.
+4. **`scripts/build_hargrave_stage3a_megashard.py`:** Expanded to all 21 commercial-clean Postgres Stage 3 corpora (`max_docs_per_source=50,000`), sequential non-repeating `_RealDocCursorPool` (`<= 1.0` epoch per doc), auto-wrapping raw traces into `<question>/<answer><end>`, CE-only routing for `char-safety-wildjailbreak` & `safety-open`, and manifest tracking (`real_library_docs`, `synthetic_fallback_docs`, `real_library_share`, `max_doc_repeats`).
+5. **`scripts/mine_stage3b_on_policy_pairs.py` (NEW):** Stage 3A → Stage 3B on-policy rejected rollout miner scoring candidates via `rl_rewards.composite_reward(...)` with `pre_stage3b_fisher_scrub_recommended: True` and offline `--smoke` mode.
+6. **Parallel tracks (Charter v3.5.2 Tracks 2 & 3):** Real-corpus Stage 3C prompt bank + 4 new Watchdog scenarios (`build_hargrave_stage3_datasets.py`), `[SENSOR_CANON]` smuggling receipts (`runtime_guard.py`), `ostrom-audit-guided` 1-shot/lenient external fairness mode (`ostrom_audit.py`), and Day-1 local offline MLX Watchdog CLI (`scripts/ostrom_watch.py`).
 
 ---
 
