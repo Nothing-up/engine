@@ -174,7 +174,8 @@ def test_continue_leg_default_micro_batch_mhc_ddp() -> None:
         context=4096,
         cards=2,
     )
-    assert "micro_batch" not in ctx4k["optim"]
+    assert ctx4k["optim"]["micro_batch"] == 8192
+    assert mod._arm_key("phaseb-synthesis", 2, "1a", "mb8k") == "phaseb-synthesis-leg02-1a-mb8k"
 
 
 def test_grad_overlap_spec_profile_and_env_precedence(monkeypatch: pytest.MonkeyPatch) -> None:

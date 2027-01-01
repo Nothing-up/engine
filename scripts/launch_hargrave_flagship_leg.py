@@ -67,8 +67,10 @@ def _corpus_build_id(leg: int, regime: str) -> str:
     return f"hargrave-flagship-leg{int(leg):02d}-{regime}-dolma2-v1"
 
 
-def _arm_key(finalist: str, leg: int, regime: str) -> str:
-    return f"{_canonical_finalist(finalist)}-leg{int(leg):02d}-{regime}"
+def _arm_key(finalist: str, leg: int, regime: str, arm_suffix: str = "") -> str:
+    base = f"{_canonical_finalist(finalist)}-leg{int(leg):02d}-{regime}"
+    suf = str(arm_suffix or "").strip().lstrip("-")
+    return f"{base}-{suf}" if suf else base
 
 
 def _stage_model_cols(model: dict[str, Any]) -> dict[str, Any]:
@@ -238,6 +240,7 @@ def register_leg_charter(
     gpu: str,
     max_usd_per_hr: float,
     spend_cap_usd: float,
+    arm_suffix: str = "",
 ) -> dict[str, Any]:
     """Idempotently register Charter 333m v5+, its modular leg stage, and arm delta in Postgres."""
     from sqlalchemy import text
@@ -253,7 +256,7 @@ def register_leg_charter(
 
     fk = _canonical_finalist(finalist)
     meta = pb.PHASEB_FINALISTS[fk]
-    arm_key = _arm_key(fk, leg, regime)
+    arm_key = _arm_key(fk, leg, regime, arm_suffix)
     corpus_build_id = _corpus_build_id(leg, regime)
     parent_checkpoint = f"{parent_run_id}@{int(parent_step)}"
     parent_use_ema = bool((spec.get("seeded_from") or {}).get("use_ema", False))
@@ -401,6 +404,7 @@ def launch_and_queue_leg(
     gpu: str,
     said: str,
     dry_run: bool = True,
+    arm_suffix: str = "",
 ) -> dict[str, Any]:
     """Create the immutable launch row, verify invariants + gate, and optionally enqueue onto Vast."""
     import nothingup.corpus  # noqa: F401
@@ -410,7 +414,7 @@ def launch_and_queue_leg(
     from nothingup.viable.s2_coordination import queue_store
 
     cloud_env.ensure_pg_env(required=True)
-    arm_key = _arm_key(finalist, leg, regime)
+    arm_key = _arm_key(finalist, leg, regime, arm_suffix)
     row = charter_stages.launch(
         CHARTER_KEY,
         int(version),
@@ -488,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--launch", action="store_true", help="Create launch row, verify invariants + gate, and enqueue onto Vast.")
     ap.add_argument("--dry-run", action="store_true", help="Validate without writing to Postgres or enqueueing.")
     ap.add_argument("--skip-gate", action="store_true", help="Skip Postgres-backed liberty_machine.gate during offline dry-run.")
+    ap.add_argument("--arm-suffix", default="", help="Optional suffix appended to charter experiment arm key (e.g. 'mb8k' when revising an unsailed draft).")
     ap.add_argument("--said", default="launch Ostrom flagship modular leg")
     args = ap.parse_args(argv)
 
@@ -531,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
             "mode": "dry-run",
             "charter": CHARTER_KEY,
             "version": version,
-            "arm": _arm_key(args.finalist, args.leg, args.regime),
+            "arm": _arm_key(args.finalist, args.leg, args.regime, args.arm_suffix),
             "corpus_build_id": _corpus_build_id(args.leg, args.regime),
             "max_usd_per_hr": round(float(args.max_usd_per_hr) * int(args.cards), 2),
             "spend_cap_usd": float(args.spend_cap_usd),
@@ -555,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
             gpu=args.gpu,
             max_usd_per_hr=args.max_usd_per_hr,
             spend_cap_usd=args.spend_cap_usd,
+            arm_suffix=args.arm_suffix,
         )
 
     if args.launch:
@@ -571,6 +577,7 @@ def main(argv: list[str] | None = None) -> int:
             gpu=args.gpu,
             said=args.said,
             dry_run=args.dry_run,
+            arm_suffix=args.arm_suffix,
         )
     return 0
 
