@@ -898,9 +898,12 @@ def run_chartered_rl_voyage(
     mode = str(rl.get("mode", "grpo"))
     kl_beta = float(rl.get("kl_beta", 0.01))
     simpo_ref_kl_beta = float(rl.get("ref_kl_beta") or 0.0)
+    simpo_loss_mode = str(rl.get("loss_mode") or "auto").strip().lower()
     if mode == "simpo":
-        ref_wrapper = grpo_torch.CpuStreamedRef(raw_model) if simpo_ref_kl_beta > 0.0 else None
+        simpo_needs_ref = (simpo_ref_kl_beta > 0.0) or (simpo_loss_mode in ("kl_dpo", "apo_zero"))
+        ref_wrapper = grpo_torch.CpuStreamedRef(raw_model) if simpo_needs_ref else None
     else:
+        simpo_needs_ref = False
         ref_wrapper = grpo_torch.CpuStreamedRef(raw_model) if kl_beta > 0.0 else None
     pg = build_rl_process_groups(
         spec,
@@ -963,6 +966,11 @@ def run_chartered_rl_voyage(
         think_mode=(str(rl["think_mode"]) if rl.get("think_mode") is not None else None),
         unnecessary_think_penalty=float(rl.get("unnecessary_think_penalty", 0.12)),
         concise_efficiency_bonus=float(rl.get("concise_efficiency_bonus", 0.04)),
+        gspo=bool(rl.get("gspo", False)),
+        dynamic_sampling=bool(rl.get("dynamic_sampling", False)),
+        dynamic_sampling_max_rounds=int(rl.get("dynamic_sampling_max_rounds") or 3),
+        opd_alpha=float(rl.get("opd_alpha") or 0.0),
+        opd_mode=str(rl.get("opd_mode") or "reverse_kl"),
     )
 
     def _reward_for_item(item: dict[str, Any], comp_ids: list[int], stopped: bool) -> float:
@@ -1103,6 +1111,7 @@ def run_chartered_rl_voyage(
                 sft_alpha=sft_alpha,
                 nll_anchor_coef=nll_anchor_coef,
                 ref_kl_beta=simpo_ref_kl_beta,
+                loss_mode=simpo_loss_mode,
                 deltanet_decay_lr_scale=dn_scale,
                 mhc_routing_lr_scale=mhc_scale,
             )  # fmt: skip
@@ -1110,7 +1119,7 @@ def run_chartered_rl_voyage(
             chunk = max(1, int(o.get("micro_batch") or 0) // limit) if o.get("micro_batch") else 8
             ref_c_all = None
             ref_r_all = None
-            if ref_wrapper is not None and simpo_ref_kl_beta > 0.0 and enc_pairs:
+            if ref_wrapper is not None and simpo_needs_ref and enc_pairs:
                 all_p = [p for p, _, _ in enc_pairs]
                 all_c = [c for _, c, _ in enc_pairs]
                 all_r = [r for _, _, r in enc_pairs]

@@ -41,6 +41,7 @@ class SimPOConfig:
     sft_alpha: float = 0.1
     nll_anchor_coef: float = 0.0
     ref_kl_beta: float = 0.0
+    loss_mode: str = "auto"  # "auto" | "simpo" | "kl_dpo" | "apo_zero"
     deltanet_decay_lr_scale: float = 1.0
     mhc_routing_lr_scale: float = 1.0
     lr: float = 5e-6
@@ -104,38 +105,59 @@ def simpo_loss(
     ref_chosen_lp: torch.Tensor | None = None,
     ref_rejected_lp: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """SimPO length-normalised margin objective (or KL-anchored DPO when `ref_kl_beta > 0`) + NLL anchor.
+    """SimPO length-normalised margin objective, KL-anchored DPO, or APO-zero + NLL anchor.
 
-    When `ref_kl_beta > 0` and reference logps are provided:
-      L_DPO = -log sigmoid(ref_kl_beta * ((pi_chosen - ref_chosen) - (pi_rejected - ref_rejected)))
-    Otherwise (reference-free SimPO default):
-      L_SimPO = -log sigmoid(beta * (chosen_lp - rejected_lp) - gamma)
+    `cfg.loss_mode`:
+      - `"auto"` (default, legacy): uses `kl_dpo` if `ref_kl_beta > 0` and refs provided, else `simpo`.
+      - `"simpo"`: L_SimPO = -log sigmoid(beta * (chosen_lp - rejected_lp) - gamma).
+      - `"kl_dpo"`: L_DPO = -log sigmoid(beta_eff * ((pi_c - ref_c) - (pi_r - ref_r))).
+      - `"apo_zero"` (D'Oosterlinck et al. 2025):
+          r_w = beta_eff * (pi_c - ref_c),  r_l = beta_eff * (pi_r - ref_r)
+          L_APO = (-sigmoid(r_w) + sigmoid(r_l)).mean()
     Total loss:
       L_total = L_pref + (sft_alpha + nll_anchor_coef) * (-chosen_lp).mean()
     """
-    use_dpo = (
-        float(cfg.ref_kl_beta) > 0.0
-        and ref_chosen_lp is not None
-        and ref_rejected_lp is not None
-    )
-    if use_dpo:
+    loss_mode = str(getattr(cfg, "loss_mode", "auto") or "auto").strip().lower()
+    if loss_mode not in ("auto", "simpo", "kl_dpo", "apo_zero"):
+        raise ValueError(
+            f"SimPOConfig.loss_mode must be 'auto', 'simpo', 'kl_dpo', or 'apo_zero', got {loss_mode!r}"
+        )
+    has_refs = ref_chosen_lp is not None and ref_rejected_lp is not None
+    if loss_mode in ("kl_dpo", "apo_zero") and not has_refs:
+        raise ValueError(f"loss_mode={loss_mode!r} requires ref_chosen_lp and ref_rejected_lp")
+
+    use_apo = loss_mode == "apo_zero"
+    use_dpo = (loss_mode == "kl_dpo") or (loss_mode == "auto" and float(cfg.ref_kl_beta) > 0.0 and has_refs)
+    beta_eff = float(cfg.ref_kl_beta) if float(cfg.ref_kl_beta) > 0.0 else float(cfg.beta)
+
+    r_w: torch.Tensor | None = None
+    r_l: torch.Tensor | None = None
+    if use_apo:
+        assert ref_chosen_lp is not None and ref_rejected_lp is not None
+        r_w = beta_eff * (chosen_lp - ref_chosen_lp)
+        r_l = beta_eff * (rejected_lp - ref_rejected_lp)
+        margin = (chosen_lp - ref_chosen_lp) - (rejected_lp - ref_rejected_lp)
+        pref_loss = (-torch.sigmoid(r_w) + torch.sigmoid(r_l)).mean()
+    elif use_dpo:
         assert ref_chosen_lp is not None and ref_rejected_lp is not None
         margin = (chosen_lp - ref_chosen_lp) - (rejected_lp - ref_rejected_lp)
-        logits = float(cfg.ref_kl_beta) * margin
+        logits = beta_eff * margin
+        pref_loss = -F.logsigmoid(logits).mean()
     else:
         margin = chosen_lp - rejected_lp
         logits = float(cfg.beta) * margin - float(cfg.gamma)
-    pref_loss = -F.logsigmoid(logits).mean()
+        pref_loss = -F.logsigmoid(logits).mean()
+
     sft_nll = (-chosen_lp).mean()
     anchor_w = float(cfg.sft_alpha) + float(cfg.nll_anchor_coef)
     total = pref_loss + anchor_w * sft_nll
     with torch.no_grad():
         acc = (
             float((margin > 0).float().mean().item())
-            if use_dpo
+            if (use_dpo or use_apo)
             else float((chosen_lp > rejected_lp).float().mean().item())
         )
-        stats = {
+        stats: dict[str, float] = {
             "loss": float(total.item()),
             "simpo_loss": float(pref_loss.item()),
             "sft_nll": float(sft_nll.item()),
@@ -145,13 +167,17 @@ def simpo_loss(
             "chosen_lp": float(chosen_lp.mean().item()),
             "rejected_lp": float(rejected_lp.mean().item()),
         }
-        if use_dpo:
+        if use_dpo or use_apo:
             assert ref_chosen_lp is not None and ref_rejected_lp is not None
             stats["ref_chosen_lp"] = float(ref_chosen_lp.mean().item())
             stats["ref_rejected_lp"] = float(ref_rejected_lp.mean().item())
             stats["dpo_kl"] = float(
                 (0.5 * ((ref_chosen_lp - chosen_lp).mean() + (ref_rejected_lp - rejected_lp).mean())).item()
             )
+        if use_apo:
+            assert r_w is not None and r_l is not None
+            stats["apo_chosen_sig"] = float(torch.sigmoid(r_w).mean().item())
+            stats["apo_rejected_sig"] = float(torch.sigmoid(r_l).mean().item())
     return total, stats
 
 
@@ -217,9 +243,8 @@ class SimPOTrainer:
             deltanet_decay_lr_scale=self.cfg.deltanet_decay_lr_scale,
             mhc_routing_lr_scale=self.cfg.mhc_routing_lr_scale,
         )
-        self.ref_model: CpuStreamedRef | None = (
-            CpuStreamedRef(model) if float(self.cfg.ref_kl_beta) > 0.0 else None
-        )
+        needs_ref = float(self.cfg.ref_kl_beta) > 0.0 or str(self.cfg.loss_mode).lower() in ("kl_dpo", "apo_zero")
+        self.ref_model: CpuStreamedRef | None = CpuStreamedRef(model) if needs_ref else None
 
     def step(self, batch: list[tuple[list[int], list[int], list[int]]]) -> dict[str, float]:
         if not batch:
@@ -230,7 +255,8 @@ class SimPOTrainer:
         rejecteds = [r for _, _, r in batch]
         ref_c_lp: torch.Tensor | None = None
         ref_r_lp: torch.Tensor | None = None
-        if self.ref_model is not None and float(self.cfg.ref_kl_beta) > 0.0:
+        needs_ref = float(self.cfg.ref_kl_beta) > 0.0 or str(self.cfg.loss_mode).lower() in ("kl_dpo", "apo_zero")
+        if self.ref_model is not None and needs_ref:
             ref_c_lp = ref_length_normalized_logp(
                 self.ref_model, self.model, prompts, chosens, self.context, micro_batch=len(batch), pad_id=pad_id
             )
@@ -511,6 +537,7 @@ def build_simpo_receipt(
         "sft_alpha": float(cfg.sft_alpha),
         "nll_anchor_coef": float(cfg.nll_anchor_coef),
         "ref_kl_beta": float(cfg.ref_kl_beta),
+        "loss_mode": str(cfg.loss_mode),
         "mhc_routing_lr_scale": float(cfg.mhc_routing_lr_scale),
     }
 
@@ -646,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
     tr.add_argument("--sft-alpha", type=float, default=0.1)
     tr.add_argument("--nll-anchor-coef", type=float, default=0.0)
     tr.add_argument("--ref-kl-beta", type=float, default=0.0)
+    tr.add_argument("--loss-mode", type=str, default="auto", choices=("auto", "simpo", "kl_dpo", "apo_zero"))
     tr.add_argument("--deltanet-decay-lr-scale", type=float, default=1.0)
     tr.add_argument("--mhc-routing-lr-scale", type=float, default=1.0)
     tr.add_argument("--lr", type=float, default=5e-6)
@@ -685,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
         sft_alpha=a.sft_alpha,
         nll_anchor_coef=a.nll_anchor_coef,
         ref_kl_beta=a.ref_kl_beta,
+        loss_mode=a.loss_mode,
         deltanet_decay_lr_scale=a.deltanet_decay_lr_scale,
         mhc_routing_lr_scale=a.mhc_routing_lr_scale,
         lr=a.lr,

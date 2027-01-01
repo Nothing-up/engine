@@ -26,6 +26,7 @@ from nothingup.kernel.grpo_loss import (
     build_post_train_optimizer,
     dr_grpo_loss,
     group_advantages,
+    on_policy_distill_loss,
 )
 from nothingup.kernel.models import ops  # noqa: F401 - re-exported for backward compatibility
 from nothingup.kernel.rl_rewards import (
@@ -119,6 +120,7 @@ __all__ = [
     "grpo_step_torch",
     "infer_item_task",
     "multi_turn_rollout_torch",
+    "on_policy_distill_loss",
     "resolve_think_mode",
     "reward_dynamic_think",
     "reward_epistemic_restraint",

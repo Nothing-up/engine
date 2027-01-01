@@ -622,6 +622,10 @@ class MuonSpec(SpecModel):
     weight_decay: Number | None = spec_field(None)
     decoupled_wd: StrictBool | None = spec_field(None)
     rms_match: StrictBool | None = spec_field(None)
+    normuon: StrictBool | None = spec_field(None)
+    normuon_beta2: Number | None = spec_field(None, gt=0.0, lt=1.0)
+    cautious_wd: StrictBool | None = spec_field(None)
+    qk_clip_tau: Number | None = spec_field(None, gt=0.0)
 
     @model_validator(mode="after")
     def _warn_muon_wd(self) -> MuonSpec:
@@ -1068,6 +1072,44 @@ class RLSpec(SpecModel):
         backends=("torch",),
         tier=TIER_ADVANCED,
         description="When > 0, anchors SimPO/DPO against frozen initial SFT reference weights with DPO beta = ref_kl_beta.",
+    )
+    loss_mode: Literal["auto", "simpo", "kl_dpo", "apo_zero"] | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Preference loss mode: 'auto' (legacy), 'simpo', 'kl_dpo', or 'apo_zero' (D'Oosterlinck et al. 2025).",
+    )
+    gspo: StrictBool | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Enable Qwen3 Group Sequence Policy Optimization (sequence-level ratio clipping).",
+    )
+    dynamic_sampling: StrictBool | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Enable DAPO Dynamic Sampling to re-sample/replace zero-variance prompt groups.",
+    )
+    dynamic_sampling_max_rounds: StrictInt | None = spec_field(
+        None,
+        ge=1,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="Maximum dynamic sampling rounds per RL step when dynamic_sampling=True.",
+    )
+    opd_alpha: Number | None = spec_field(
+        None,
+        ge=0.0,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="On-Policy Distillation (OPD / Direct-OPD) auxiliary weight (0.0 disables).",
+    )
+    opd_mode: Literal["reverse_kl", "direct_opd"] | None = spec_field(
+        None,
+        backends=("torch",),
+        tier=TIER_ADVANCED,
+        description="On-Policy Distillation objective: 'reverse_kl' (k3) or 'direct_opd'.",
     )
     repeat_call_penalty: Number | None = spec_field(
         None,

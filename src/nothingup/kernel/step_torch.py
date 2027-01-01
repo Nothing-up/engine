@@ -930,7 +930,8 @@ class Muon:
 
     def __init__(self, lr: float, momentum: float = 0.95, weight_decay: float = 0.01,
                  nesterov: bool = True, ns_steps: int | None = None, *, decoupled_wd: bool = False,
-                 rms_match: bool = False, ortho_method: str = "ns5", use_sym_xxt: bool = True):
+                 rms_match: bool = False, ortho_method: str = "ns5", use_sym_xxt: bool = True,
+                 normuon: bool = False, normuon_beta2: float = 0.95, cautious_wd: bool = False):
         self.ortho_method = str(ortho_method or "ns5").strip().lower()
         resolved_ns = (
             int(ns_steps)
@@ -942,7 +943,13 @@ class Muon:
         self.decoupled_wd = bool(decoupled_wd)
         self.rms_match = bool(rms_match)
         self.use_sym_xxt = bool(use_sym_xxt)
+        self.normuon = bool(normuon)
+        self.normuon_beta2 = float(normuon_beta2)
+        if not (0.0 < self.normuon_beta2 < 1.0):
+            raise ValueError(f"normuon_beta2 must be in (0, 1), got {self.normuon_beta2!r}")
+        self.cautious_wd = bool(cautious_wd)
         self.v: dict[str, torch.Tensor] = {}
+        self.v2: dict[str, torch.Tensor] = {}
         self.step = 0
 
     @staticmethod
@@ -1091,9 +1098,25 @@ class Muon:
                 scale = max(1.0, rows / cols) ** 0.5
             for (k, _), u in zip(items, us, strict=True):
                 p = master[k]
+                if self.normuon:
+                    uf = u.float()
+                    s = (uf * uf).mean(dim=-1, keepdim=True)  # (rows, 1)
+                    if k not in self.v2:
+                        self.v2[k] = torch.zeros_like(s)
+                    b2 = self.normuon_beta2
+                    self.v2[k].mul_(b2).add_(s, alpha=1.0 - b2)
+                    v_hat = self.v2[k] / (1.0 - (b2 ** self.step))
+                    u_norm = uf / (v_hat.sqrt() + 1e-7)
+                    orig_fnorm = uf.norm()
+                    new_fnorm = u_norm.norm().clamp(min=1e-12)
+                    u = (u_norm * (orig_fnorm / new_fnorm)).to(u.dtype)
                 k_scale = float(lr_scales.get(k, 1.0)) if lr_scales else 1.0
                 if wd and self.decoupled_wd:
-                    p.mul_(1.0 - lr * k_scale * wd)
+                    if self.cautious_wd:
+                        wd_mask = ((u.float() * p.float()) > 0).to(p.dtype)
+                        p.sub_(p * wd_mask, alpha=lr * k_scale * wd)
+                    else:
+                        p.mul_(1.0 - lr * k_scale * wd)
                 p.sub_(u.to(p.dtype), alpha=lr * k_scale * scale)
         if compute_params is not None:
             _copy_compute_params(master, compute_params, keys)
@@ -1105,6 +1128,8 @@ class Muon:
         }
         for k in self.v:
             out[f"muon:{k}.v"] = self.v[k].detach().cpu().numpy()
+        for k in self.v2:
+            out[f"muon:{k}.v2"] = self.v2[k].detach().cpu().numpy()
         return out
 
     def load_flat(self, flat: dict[str, np.ndarray], dev: torch.device) -> None:
@@ -1113,6 +1138,80 @@ class Muon:
                 self.step = int(np.asarray(a).reshape(-1)[0])
             elif key.endswith(".v") and key.startswith("muon:"):
                 self.v[key[5:-2]] = torch.from_numpy(a.astype(np.float32)).to(dev)
+            elif key.endswith(".v2") and key.startswith("muon:"):
+                self.v2[key[5:-3]] = torch.from_numpy(a.astype(np.float32)).to(dev)
+
+
+@torch.no_grad()
+def apply_qk_clip(
+    model: torch.nn.Module,
+    max_attn_logits: dict[int, float] | float,
+    tau: float = 100.0,
+) -> dict[int, float]:
+    """Kimi K2 MuonClip / QK-Clip: rescale Q and K weights by sqrt(tau / max_logit) for layers > tau.
+
+    Handles both fused `qkv` (`[:H*hd]` Q and `[H*hd:2*H*hd]` K, leaving V untouched) and separate
+    `q_proj`/`k_proj` projections across `block.attn` (and optional `block.branch_attns`).
+    Returns `{layer_idx: gamma}` for every layer actually clipped.
+    """
+    tau_f = float(tau)
+    if tau_f <= 0.0:
+        raise ValueError(f"qk_clip tau must be > 0, got {tau!r}")
+    layers = getattr(model, "layers", None)
+    if layers is None:
+        return {}
+    clipped: dict[int, float] = {}
+    for layer_idx, block in enumerate(layers):
+        if isinstance(max_attn_logits, dict):
+            if layer_idx not in max_attn_logits:
+                continue
+            max_logit = float(max_attn_logits[layer_idx])
+        else:
+            max_logit = float(max_attn_logits)
+        if not math.isfinite(max_logit) or max_logit <= tau_f:
+            continue
+        gamma = (tau_f / max_logit) ** 0.5
+        targets = []
+        attn = getattr(block, "attn", None)
+        if attn is not None:
+            targets.append(attn)
+        branch_attns = getattr(block, "branch_attns", None)
+        if branch_attns is not None:
+            targets.extend(list(branch_attns))
+        if not targets and (hasattr(block, "qkv") or (hasattr(block, "q_proj") and hasattr(block, "k_proj"))):
+            targets.append(block)
+        did_clip = False
+        for mod in targets:
+            if hasattr(mod, "qkv") and hasattr(mod.qkv, "weight"):
+                w = mod.qkv.weight
+                h = int(getattr(mod, "heads", 0))
+                hd = int(getattr(mod, "head_dim", 0))
+                if h > 0 and hd > 0 and w.shape[0] >= 3 * h * hd:
+                    q_end = h * hd
+                    k_end = 2 * h * hd
+                    w[:q_end].mul_(gamma)
+                    w[q_end:k_end].mul_(gamma)
+                    did_clip = True
+                elif w.shape[0] % 3 == 0:
+                    third = w.shape[0] // 3
+                    w[: 2 * third].mul_(gamma)
+                    did_clip = True
+            elif (
+                hasattr(mod, "q_proj")
+                and hasattr(mod, "k_proj")
+                and hasattr(mod.q_proj, "weight")
+                and hasattr(mod.k_proj, "weight")
+            ):
+                mod.q_proj.weight.mul_(gamma)
+                mod.k_proj.weight.mul_(gamma)
+                did_clip = True
+        if did_clip:
+            clipped[layer_idx] = gamma
+    if clipped:
+        from nothingup.kernel.models.gpt_torch_ext_primitives import invalidate_fused_cache
+
+        invalidate_fused_cache(model)
+    return clipped
 
 
 @torch.no_grad()
@@ -1764,6 +1863,9 @@ def make_muon(
         decoupled_wd=bool(mo["decoupled_wd"]),
         rms_match=bool(mo["rms_match"]),
         ortho_method=resolved_ortho,
+        normuon=bool(mo.get("normuon", False)),
+        normuon_beta2=float(mo["normuon_beta2"]) if mo.get("normuon_beta2") is not None else 0.95,
+        cautious_wd=bool(mo.get("cautious_wd", False)),
     )
     if muon.rms_match and muon.decoupled_wd and muon.learning_rate * muon.weight_decay > 5e-4:
         decay_per_step = muon.learning_rate * muon.weight_decay

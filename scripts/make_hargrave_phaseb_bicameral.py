@@ -1335,6 +1335,33 @@ def build_flagship_cooldown_specs(
         },
     }
 
+    stage3_frontier_experiments = {
+        "stage3a_opd": {
+            "method": "on_policy_distillation",
+            "teacher_model": str(stage3a_teacher),
+            "opd_alpha": 0.25,
+            "opd_modes": ["reverse_kl", "direct_opd"],
+            "note": "On-policy student-generated rollouts scored by Olmo-3-7B-Think (k3 reverse_kl or dense direct_opd).",
+        },
+        "stage3b_apo_zero": {
+            "method": "apo_zero",
+            "loss_mode": "apo_zero",
+            "ab_baseline": "kl_dpo",
+            "ref_kl_beta": 1.5,
+            "nll_anchor_coef": 0.12,
+            "online_rejected_mining": True,
+            "note": "D'Oosterlinck et al. (2025) APO-zero A/B vs reference-anchored kl_dpo with iterative rejected mining.",
+        },
+        "stage3c_gspo_dapo": {
+            "method": "gspo_plus_dapo_dynamic_sampling",
+            "gspo": True,
+            "dynamic_sampling": True,
+            "dynamic_sampling_max_rounds": 3,
+            "ab_baseline": "dr_grpo",
+            "note": "Qwen3 sequence-level ratio clipping (GSPO) + DAPO dynamic sampling A/B vs token-level dr_grpo.",
+        },
+    }
+
     return {
         "winner": fk,
         "runs": {
@@ -1344,6 +1371,7 @@ def build_flagship_cooldown_specs(
         "stage3a_gkd_whisper_config": stage3a_gkd_whisper_config,
         "kl_dpo_config": kl_dpo_config,
         "grpo_config": grpo_config,
+        "stage3_frontier_experiments": stage3_frontier_experiments,
         "wise_ft_gate_config": wise_ft_gate_config,
         "desktop_q8_config": desktop_q8_config,
         "webgpu_q4_config": webgpu_q4_config,
