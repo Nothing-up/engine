@@ -145,6 +145,55 @@ def _sq(t: torch.Tensor) -> float:
     return float((t * t).sum())
 
 
+def _has_varlen_ssm_mixers(model_spec: dict[str, Any]) -> bool:
+    """Whether `model_spec` uses SSM/linear-attention mixers (`mamba`, `deltanet`, `kda`, `gdn2`, `log_linear`).
+
+    Under `doc_mask=True`, `fla` varlen chunk kernels compute data-dependent chunk indices and Triton
+    launch grids from `cu_seqlens` and reject zero-length padded segments, so static CUDA Graph capture
+    must be disabled on these hulls.
+    """
+    from nothingup.kernel.models import components as _comp
+
+    return bool(
+        _comp.uses_mamba(model_spec)
+        or _comp.uses_deltanet(model_spec)
+        or _comp.uses_gdn2(model_spec)
+        or _comp.uses_log_linear(model_spec)
+    )
+
+
+def _cuda_graphs_eligible(
+    *,
+    cuda_graphs_mode: str,
+    dev_type: str,
+    use_fused_head: bool,
+    zero1_active: bool,
+    overlap_active: bool,
+    has_aux_teacher_or_picks: bool,
+    split_adapt: bool,
+    has_grad_buffer: bool,
+    has_doc_mask: bool,
+    model_spec: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """Return `(eligible, skip_reason)` for `CudaGraphMicroStepRunner`."""
+    if cuda_graphs_mode not in ("step", "auto") or dev_type != "cuda":
+        return False, None
+    if has_doc_mask and _has_varlen_ssm_mixers(model_spec):
+        return (
+            False,
+            "fla varlen cu_seqlens kernels have data-dependent chunk grids incompatible with static CUDA graph capture",
+        )
+    ok = (
+        use_fused_head
+        and not zero1_active
+        and not overlap_active
+        and not has_aux_teacher_or_picks
+        and not split_adapt
+        and has_grad_buffer
+    )
+    return ok, (None if ok else "incompatible run configuration")
+
+
 def _resolve_grad_overlap_on(
     *,
     is_distributed: bool,
@@ -2482,15 +2531,19 @@ def _train_body(
     if grad_buffer is not None:
         log(f"FlatGradBuffer enabled: {grad_buffer.flat.numel():,} contiguous FP32 elements")
 
-    cg_eligible = (
-        exec_profile.cuda_graphs in ("step", "auto")
-        and dev.type == "cuda"
-        and use_fused_head
-        and zero1_opt is None
-        and overlap is None
-        and not (picks or teacher is not None or dtk_reader is not None or online_teacher is not None or riddle_cfg or aligner is not None)
-        and not (adapt is not None and adapt.method in align_adapt.SPLIT)
-        and grad_buffer is not None
+    cg_eligible, cg_skip_reason = _cuda_graphs_eligible(
+        cuda_graphs_mode=exec_profile.cuda_graphs,
+        dev_type=dev.type,
+        use_fused_head=use_fused_head,
+        zero1_active=zero1_opt is not None,
+        overlap_active=overlap is not None,
+        has_aux_teacher_or_picks=bool(
+            picks or teacher is not None or dtk_reader is not None or online_teacher is not None or riddle_cfg or aligner is not None
+        ),
+        split_adapt=bool(adapt is not None and adapt.method in align_adapt.SPLIT),
+        has_grad_buffer=grad_buffer is not None,
+        has_doc_mask=_bg_doc_eos is not None,
+        model_spec=m,
     )
     static_cu_seqlens_len: int | None = None
     cuda_graph_runner: CudaGraphMicroStepRunner | None = None
@@ -2512,8 +2565,8 @@ def _train_body(
             f"CUDA graph micro-step runner enabled (mode={exec_profile.cuda_graphs}, "
             f"static_cu_seqlens_len={static_cu_seqlens_len})"
         )
-    elif exec_profile.cuda_graphs in ("step", "auto") and dev.type == "cuda":
-        log(f"CUDA graphs requested ({exec_profile.cuda_graphs}) but skipped for incompatible run configuration")
+    elif cg_skip_reason is not None:
+        log(f"CUDA graphs requested ({exec_profile.cuda_graphs}) but skipped: {cg_skip_reason}")
 
     vctx = VoyageContext(
         spec=VoyageSpec(

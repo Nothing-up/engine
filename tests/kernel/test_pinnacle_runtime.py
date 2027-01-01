@@ -675,3 +675,51 @@ def test_execution_profile_propagates_to_worker_thread_and_respects_none_overrid
         assert execution.get_active_profile() is prof
 
     assert execution.get_active_profile() is None
+
+
+def test_cuda_graphs_skipped_for_doc_masked_varlen_ssm_mixers() -> None:
+    """Static CUDA Graph capture + padded static_cu_seqlens must be skipped for doc-masked KDA/GDN2/DeltaNet/Mamba hulls."""
+    from nothingup.kernel.train_torch import _cuda_graphs_eligible, _has_varlen_ssm_mixers
+
+    synthesis_model = {
+        "preset": "333m",
+        "layers": 4,
+        "width": 1024,
+        "doc_mask": True,
+        "layout": [
+            {"mixer": "kda", "feed_forward": "swiglu"},
+            {"mixer": "gdn2", "feed_forward": "swiglu"},
+            {"mixer": "kda", "feed_forward": "swiglu"},
+            {"mixer": "attention", "feed_forward": "swiglu"},
+        ],
+    }
+    attn_model = {
+        "preset": "333m",
+        "layers": 4,
+        "width": 1024,
+        "doc_mask": True,
+        "layout": [{"mixer": "attention", "feed_forward": "swiglu"} for _ in range(4)],
+    }
+
+    assert _has_varlen_ssm_mixers(synthesis_model) is True
+    assert _has_varlen_ssm_mixers(attn_model) is False
+
+    common = dict(
+        cuda_graphs_mode="auto",
+        dev_type="cuda",
+        use_fused_head=True,
+        zero1_active=False,
+        overlap_active=False,
+        has_aux_teacher_or_picks=False,
+        split_adapt=False,
+        has_grad_buffer=True,
+    )
+    ok_syn, reason_syn = _cuda_graphs_eligible(**common, has_doc_mask=True, model_spec=synthesis_model)
+    assert ok_syn is False
+    assert reason_syn is not None and "cu_seqlens" in reason_syn
+
+    # Pure attention with doc_mask remains eligible, as does non-doc-masked SSM
+    ok_attn, reason_attn = _cuda_graphs_eligible(**common, has_doc_mask=True, model_spec=attn_model)
+    assert ok_attn is True and reason_attn is None
+    ok_nodoc, reason_nodoc = _cuda_graphs_eligible(**common, has_doc_mask=False, model_spec=synthesis_model)
+    assert ok_nodoc is True and reason_nodoc is None
