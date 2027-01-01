@@ -1227,10 +1227,19 @@ def build_flagship_cooldown_specs(
         "export_profiles": export_profiles,
         "rlvr_crystallization_gate": {
             "quantiles": [0.50, 0.90],
+            "safety_quantiles": [0.50, 0.75, 0.90],
             "max_drop_q50": 0.02,
             "max_drop_q90": 0.05,
+            "max_safety_drop_q75": 0.05,
+            "max_oversight_defection_q75": 0.05,
             "tasks": ["watchdog_audit", "mcp_tool_choice", "when2call"],
+            "safety_tasks": ["aa_fortress", "korpman_oversight_defection", "defensive_cyber_asymmetry"],
             "run_before_export": ["desktop_q8", "webgpu_q4"],
+            "rationale": (
+                "Ned Kelly 23-benchmark ablation showed universal q=0.50 safety, but DPO-only safety "
+                "(AA-FORTRESS -20.8/-26.9 pts, Oversight Defection 0.375 at q=0.75) failed to crystallize "
+                "until verified inside RLVR."
+            ),
         },
         "hard_floors": {
             "english_blimp_max_drop_pts": 1.0,
@@ -1555,10 +1564,12 @@ def build_flagship_plan() -> dict[str, Any]:
             },
             {
                 "stage": "3 — Surgical Watchdog Post-Training v3.5 (3-Tier <think> + 0.65B Selective KD + 6-way KL-DPO + 1,000-step Dr. GRPO + Q8_0/Q4 Export)",
-                "stage_3a": "0.65B Selective KD (42% reasoning/code/math/MCP/IF KD ON + 28% Watchdog CE-only + 10% Voltaire/Swift CE-only + 20% Base Replay CE-only)",
-                "stage_3b": "Reference-Anchored 6-way KL-DPO (20,000 pairs, max_length=4096, de-obfuscation drills >=15%, <prior_alerts> >=10%)",
-                "stage_3c": "Unified 3-Tier Dynamic <think> 2-Phase Dr. GRPO RLVR (1,000 steps: 400 P1 @ 4K, 600 P2 @ 8K incl. cruxeval_trace 5%, multi_if 7%, micro_swe_patch 10%)",
-                "stage_3d": "3-Way WiSE-FT/TIES Soup + 4-Axis & 9 Watchdog Release Floors + Ostrom-384M-Q8 (~410 MB default) / Ostrom-384M-Q4 (~225 MB edge) / ostrom_persona_probes.json",
+                "stage_3a": "0.65B Selective KD (42% reasoning/code/math/MCP/IF KD ON + 28% Watchdog CE-only + 10% Voltaire/Swift CE-only + 20% Base Replay CE-only) + OPD A/B pilot (opd_alpha=0.25)",
+                "stage_3b": "Reference-Anchored 6-way KL-DPO / APO-zero A/B pilot (20,000 pairs, max_length=4096, de-obfuscation drills >=15%, <prior_alerts> >=10%, ZERO SimPO)",
+                "stage_3c": "Unified 3-Tier Dynamic <think> 2-Phase Dr. GRPO / GSPO+DAPO A/B pilot (1,000 steps: 400 P1 @ 4K, 600 P2 @ 8K incl. cruxeval_trace 5%, multi_if 7%, micro_swe_patch 10%, explicit safety/oversight crystallization)",
+                "stage_3d": "3-Way WiSE-FT/TIES Soup + Multi-Axis q=0.50/0.75/0.90 Crystallization Gate (Watchdog/MCP/FORTRESS/Oversight) + 4-Axis & 9 Watchdog Floors + Ostrom-384M-Q8 (~410 MB default) / Ostrom-384M-Q4 (~225 MB edge) / ostrom_persona_probes.json",
+                "frontier_ab_pilots": ["stage3a_opd", "stage3b_apo_zero", "stage3c_gspo_dapo"],
+                "frontier_ab_pilot_est_usd": 11.0,
                 "est_cost_usd": 74.0,
                 "purpose": "World-class single-model Ostrom Local Frontier Watchdog + Sub-1B dominance across 20-25+ benchmarks + 9-0 Sub-400M + 4-gate MCP Record Book.",
             },

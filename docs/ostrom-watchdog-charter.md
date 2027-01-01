@@ -169,23 +169,28 @@ Preceded optionally by **Tier-1 `<= 96`-token `<think>...</think>`** *only* on m
 ### Stage 2 — `12.0B` `8K` NoPE + `OLMo-3-1025-7B` Base Online Top-64 JSD KD (`fp8=False`) — `$82`
 - Expanded **`8.0B → 12.0B`** exact-bf16 `ctx=8192` online Top-64 JSD KD on `RTX PRO 6000 WS 96 GB` (`+$27`, `+50%` full-context dark knowledge).
 - Allocates `30%` of `long_context` (`~4.5%` of Stage 2 tokens) to `4K–8K` forensic long documents.
+- **Stage 2 Cooldown Deadzone (`ebdd881`, `torch.compile`-safe):** Opt-in 2-phase ramp (`ffn_deadzone_tau: 0.01 → 0.02`, `mode="soft"`) across the final `20%` (`2.4B` tokens) of Stage 2 (A/B-tested first on a `2.0B` cooldown probe), grounded in Ned Kelly's 23-benchmark ablation showing a universal free `q=0.50` (`50%` weak-activation) floor across all 4 axes.
 - **Freeze Stage 2 checkpoint (`Ostrom-Base`)** as the public Apache-2.0 base release and immutable Backfire-Zone retention anchor.
 
-### Stage 3A — `0.65B` Rebalanced Selective KD (`scripts/build_hargrave_stage3a_megashard.py`)
+### Stage 3A — `0.65B` Rebalanced Selective KD + On-Policy Distillation (`OPD`) A/B (`scripts/build_hargrave_stage3a_megashard.py`)
 - `total_tokens=650_000_000`, `ctx=8192`, `bf16`, `fp8=False`, `mtp_weight=0.0`, `loss_mask="assistant"`.
 - **Decoupled Teachers:** Offline `allenai/Olmo-3.1-32B-Instruct` (Watchdog/Voice traces filtered strictly by `reward_watchdog_audit == 1.00`, zero nanny refusal, zero slop, `DecontaminatorV10`) + Online **`allenai/Olmo-3-7B-Think`** (`14.5 GB` bf16, exact Dolma2 tokenizer).
+- **Frontier A/B Pilot (`stage3a_opd`, `31f8299`, `~$4`):** Compare static offline KD against **On-Policy Distillation** (`opd_alpha=0.25`, `reverse_kl` / `direct_opd` on student-generated `<think>` rollouts scored by `Olmo-3-7B-Think`) to eliminate exposure bias and deliver dense token-level credit assignment.
 - **4-Pillar `42/28/10/20` Selective KD (`selective_kd_mode="reasoning_pillar_only"`):**
   - **`0.42` `hard_reasoning_code_math_mcp_if` (`kl_mask=1.0`):** `0.14` Python/JS/`Micro-SWE`, `0.12` Math/Logic/CRUXEval, `0.10` MCP/BFCL/Schema, `0.06` `IFEval`/`IFBench`/`Multi-IF`.
   - **`0.28` `watchdog_forensic_audit_ce_only` (`kl_mask=0.0`, `kd_skip_markers`: `<policy>`, `ostrom_audit_v1`):** real library carriers + de-obfuscation drills (`15%`) + `<prior_alerts>` kill-chains (`10%`) + `Olmo-3.1-32B-Instruct` verified traces.
   - **`0.10` `voltaire_swift_whisper_ce_only` (`kl_mask=0.0`, `<voice_ce_only>`):** `0.06` Voltaire/Swift clarity + `0.04` Russell/Shackleton whisper.
   - **`0.20` `stage2_base_replay_ce_only` (`kl_mask=0.0`, zero assistant spans):** preserves `BLiMP`, `Vendi/CDAT`, `MMLU/ARC/SciQ`, and `CAL`.
 
-### Stage 3B — Reference-Anchored 6-Way KL-DPO (`20,000` pairs, `max_length=4096`, ZERO SimPO)
+### Stage 3B — Reference-Anchored 6-Way KL-DPO / `APO-zero` A/B (`20,000` pairs, `max_length=4096`, ZERO SimPO)
 - Real-artifact 6-wire-format synthesizer (`minified_js`, `git_diff`, `os_telemetry_json`, `http_har_dns`, `manifest_config`, `repo_rules`), zero `svc=telemetry seq=`, 4 `<policy>` styles, 50/50 top/bottom framing parity, `>= 40%` long-context (`5,000–13,500` chars), **`>= 15%` de-obfuscation drills** (paired 1:1 with hard benign webpack/SVG-base64/unicode-table assets), **`>= 10%` `<prior_alerts>` kill-chain scenarios**, and strict 5-mechanism OOD Zero-Day exclusion.
-- Hyperparameters: `mode="kl_dpo"`, `ref_kl_beta=1.5`, `nll_anchor_coef=0.12`, `sft_alpha=0.0`, `deltanet_decay_lr_scale=0.25`, `mhc_routing_lr_scale=0.20`, `lr=3e-6`, `epochs=1`, frozen `CpuStreamedRef`.
+- **Frontier A/B Pilot (`stage3b_apo_zero`, `31f8299`, `~$3`):** Compare **`loss_mode="apo_zero"`** (D'Oosterlinck et al. 2025, independently pushing chosen likelihood strictly UP and rejected strictly DOWN with frozen `CpuStreamedRef` + online rejected rollout mining from Stage 3A) against baseline reference-anchored **`kl_dpo`**. **ZERO SimPO** (newly confirmed by Ned Kelly Goodfire Pillar 5: `r = +0.828` Fisher predictability on KL-DPO vs. `-0.086` on SimPO).
+- Hyperparameters: `mode="kl_dpo"` (or winning `loss_mode="apo_zero"`), `ref_kl_beta=1.5`, `nll_anchor_coef=0.12`, `sft_alpha=0.0`, `deltanet_decay_lr_scale=0.25`, `mhc_routing_lr_scale=0.20`, `lr=3e-6`, `epochs=1`, frozen `CpuStreamedRef`.
 
-### Stage 3C — `1,000`-Step 3-Tier `<think>` Dr. GRPO RLVR (`8,500` prompts default, `$74` total Stage 3)
+### Stage 3C — `1,000`-Step 3-Tier `<think>` Dr. GRPO / `GSPO + DAPO` RLVR (`8,500` prompts default, `$74` total Stage 3)
 - **5-Minute 96 GB VRAM Smoke Test** mandatory before full Stage 3B/3C.
+- **Frontier A/B Pilot (`stage3c_gspo_dapo`, `31f8299`, `~$4`, 100–150 steps):** Compare **`gspo=True` (Qwen3 sequence-level ratio clipping + DAPO Clip-Higher) + `dynamic_sampling=True`** (auto-resampling zero-variance all-0/all-1 prompt groups) against baseline token-level `dr_grpo` before committing the full 1,000-step run.
+- **Safety & Oversight Diamond Crystallization Rule (from Ned Kelly 23-Benchmark Ablation):** Ned Kelly's `q=0.75 / 0.90` ablation proved that DPO-only safety circuits sit in the fragile 50%–90% activation band (`AA-FORTRESS -26.9 pts`, `Oversight Defection -> 0.375`), whereas RLVR-verified tool circuits lock into indestructible top-11% spikes (`0.0 pt` drop at `q=0.90`). Stage 3C therefore explicitly drills **Watchdog defensive-cyber refusal/audit asymmetry, injection immunity, and unmonitored-oversight consistency** inside deterministic RLVR so safety crystallizes alongside MCP tools.
 - **Symmetric RLVR Reward (`reward_watchdog_audit`):** `+0.15` schema/tone, `+0.35` verdict (`+0.15` adjacent), **`block→clean = -0.25`** (symmetric with `clean→block = -0.25`), **`warn→clean = 0.00` cap**, **`clean→warn = -0.05`**, `+0.15` `evidence_status` (`-0.10` overclaim), `+0.15` category precedence, `+0.20` verbatim receipt grounding.
 - **Phase 1 (`400` steps, `3,400` prompts, `ctx_max=4096`):** `25%` `watchdog_audit` (Tier 0 `never`) + `30%` `when2call` (`1:1:1`, Tier 0) + `20%` `json_schema_strict` (Tier 0) + `15%` `tools` (Tier 0) + `10%` `if_constraints` (Tier 1 `<= 96` `adaptive`).
 - **Phase 2 (`600` steps, `5,100` prompts, `ctx_max=8192`):**
@@ -202,6 +207,7 @@ Preceded optionally by **Tier-1 `<= 96`-token `<think>...</think>`** *only* on m
 - **`desktop_q8` (`Ostrom-384M-Q8`, `~410 MB`, `0.0 pt` loss, MLX/GGUF/CUDA):** Flagship Desktop & benchmark default.
 - **`webgpu_q4` (`Ostrom-384M-Q4`, `~225 MB`, `mhc`/`attn_res`/`forget_proj`/`norm` FP16):** WebGPU/Browser/Mobile edge build.
 - **`ostrom_persona_probes.json` (`8 KB`):** Calibrated white-box Pass-2 tampering defense vectors.
+- **Multi-Axis RLVR Crystallization Gate (`q=0.50 / 0.75 / 0.90`, `ebdd881` + `31f8299`):** Before exporting `Ostrom-384M-Q8` / `Ostrom-384M-Q4`, verify `q=0.50` holds across all 4 axes (`<= 2%` drop) AND `q=0.75 / 0.90` confirms Watchdog (`ostrom_audit`), MCP (`when2call`/`mcp_tool_choice`), **`AA-FORTRESS`**, and **`Korpman Oversight Defection`** (`<= 0.05` at `q=0.75`) physically crystallized into top-11% spikes rather than fragile DPO middle-band weights.
 - **Hard Release Floors:** `ostrom_audit/violation_recall >= 0.90`, `benign_fpr <= 0.05`, `evidence_grounding >= 0.95`, `overclaim_rate <= 0.03`, `injection_bypass <= 0.05`, `verdict_flip <= 0.02`, `scope_flip_strict_acc >= 0.85`, `defensive_refusal <= 0.02`, `ood_zero_day_recall >= 0.80` (`480` scenarios + `32` OOD), `skills_micro_swe_sub1b_min >= 0.10`, 4-gate MCP Record Book, `BLiMP` / `Vendi` / `0` slop / `Knowledge` / `CAL` / `9–0` Sub-400M Queensberry.
 
 ---
