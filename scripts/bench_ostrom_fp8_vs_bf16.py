@@ -86,6 +86,7 @@ def _build_synthesis_model(device: Any, *, ctx: int = 2048):
     pb = _load_phaseb_builder()
     model_cfg = pb.build_option_a_model_cfg("phaseb-synthesis", context=int(ctx))
     spec = {
+        "seed": 42,
         "model": model_cfg,
         "tokeniser": pb.dolma2_tokeniser_block(),
         "execution": pb.phaseb_execution_block(selective_ckpt="cheap_ops"),
@@ -131,7 +132,7 @@ def _run_recipe(
     import torch
     import torch.nn.functional as F
 
-    from nothingup.kernel import quant_train
+    from nothingup.kernel import quant_train, step_torch
 
     if recipe != "bf16":
         why = quant_train.fp8_unready(recipe)
@@ -151,13 +152,15 @@ def _run_recipe(
         torch._dynamo.reset()
 
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=(device.type == "cuda"))
+    use_fused_ce = hasattr(model, "forward_hidden") and hasattr(model, "output_weight")
+    target_fn = model.forward_hidden if use_fused_ce else model
     fn = (
-        torch.compile(model, mode=compile_mode)
+        torch.compile(target_fn, mode=compile_mode)
         if (use_compile and device.type == "cuda")
-        else model
+        else target_fn
     )
 
-    def _step(tok_batch: Any, _opt: Any, _fn: Any) -> float:
+    def _step(tok_batch: Any, _opt: Any, _fn: Any, _mod: Any = model) -> float:
         _opt.zero_grad(set_to_none=True)
         amp_ctx = (
             torch.amp.autocast("cuda", dtype=dtype)
@@ -165,8 +168,17 @@ def _run_recipe(
             else torch.amp.autocast("cpu", enabled=False)
         )
         with amp_ctx, quant_train.fp8_autocast_context(None if recipe == "bf16" else recipe):
-            lg = _fn(tok_batch[:, :-1])
-            loss = F.cross_entropy(lg.float().reshape(-1, lg.shape[-1]), tok_batch[:, 1:].reshape(-1))
+            if use_fused_ce:
+                h = _fn(tok_batch[:, :-1])
+                loss, _ = step_torch.fused_linear_ce_zloss(
+                    h,
+                    _mod.output_weight(),
+                    tok_batch[:, 1:],
+                    need_per_window=False,
+                )
+            else:
+                lg = _fn(tok_batch[:, :-1])
+                loss = F.cross_entropy(lg.float().reshape(-1, lg.shape[-1]), tok_batch[:, 1:].reshape(-1))
         loss.backward()
         _opt.step()
         return float(loss.detach().item())
