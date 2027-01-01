@@ -710,6 +710,10 @@ def load_hf_model(
             p_ids = prefix_cache.get(pref)
             if p_ids is None:
                 p_ids = _encode_respecting_bos(tok, pref)
+                if not p_ids and pref == "":
+                    start_id = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
+                    if start_id is not None:
+                        p_ids = [int(start_id)]
                 prefix_cache[pref] = p_ids
             c_ids = tok.encode(cont, add_special_tokens=False)
             if not c_ids:

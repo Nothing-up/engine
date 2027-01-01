@@ -947,29 +947,31 @@ def run_suite_mcp_gate2(
 def _eval_blimp_adapter(adapter: Any) -> dict[str, Any]:
     from nothingup.eval.benchmarks import blimp, common
 
-    items = blimp.pairs(None)
+    items = blimp.pairs(50)
     pairs: list[tuple[str, str]] = []
     for it in items:
         pairs.append(("", str(it["good"])))
         pairs.append(("", str(it["bad"])))
     scored = adapter.score_continuations(pairs)
-    right = ties = 0
+    right = read = 0
     for i in range(len(items)):
-        lg, _ = scored[2 * i]
-        lb, _ = scored[2 * i + 1]
+        lg, ng = scored[2 * i]
+        lb, nb = scored[2 * i + 1]
+        if ng <= 0 or nb <= 0 or lg == float("-inf") or lb == float("-inf"):
+            continue
+        read += 1
         if lg > lb:
             right += 1
-        elif lg == lb:
-            ties += 1
-    n = len(items)
-    val = (right + 0.5 * ties) / max(1, n)
-    return {"value": val, "se": common.proportion_se(val, n), "n": n}
+    if read == 0:
+        raise RuntimeError("BLiMP scored 0 pairs (tokenizer missing start token for empty prefix)")
+    val = right / read
+    return {"value": val, "se": common.proportion_se(val, read), "n": read}
 
 
 def _eval_arc_ai2_adapter(adapter: Any, split: str) -> dict[str, Any]:
     from nothingup.eval.benchmarks import arc_ai2, common
 
-    qs = arc_ai2.questions(split)
+    qs = arc_ai2.questions(split)[:300]
     pairs: list[tuple[str, str]] = []
     offsets: list[tuple[int, int, int]] = []
     for q in qs:
@@ -1013,7 +1015,7 @@ def _eval_ifeval_adapter(adapter: Any) -> dict[str, Any]:
     from nothingup.eval.benchmarks import adapters, common
     from nothingup.eval.evaluators import ifeval as ifeval_ev
 
-    cases = ifeval_ev._cases(541)
+    cases = ifeval_ev._cases(100)
     prompts = [c["prompt"] for c in cases]
     resps = adapters.batch_generate_chat(adapter, prompts, 512)
     ok = 0
@@ -1027,7 +1029,7 @@ def _eval_ifeval_adapter(adapter: Any) -> dict[str, Any]:
 def _eval_ifbench_adapter(adapter: Any) -> dict[str, Any]:
     from nothingup.eval.benchmarks import adapters, common, ifbench
 
-    cases = ifbench.load_cases(None)
+    cases = ifbench.load_cases(100)
     prompts = [c["prompt"] for c in cases]
     resps = [adapters.strip_ship_thought(r) for r in adapters.batch_generate_chat(adapter, prompts, 512)]
     rep = ifbench.score_responses(cases, resps)
@@ -1075,6 +1077,7 @@ def _eval_aa_omniscience_adapter(adapter: Any) -> dict[str, dict[str, Any]]:
 def _eval_bfcl_single_adapter(adapter: Any) -> dict[str, Any]:
     from nothingup.eval.benchmarks import bfcl_v4, common
 
+    bfcl_v4.ensure_v4()
     chat_fn = bfcl_v4.make_adapter_chat_fn(adapter)
     m = bfcl_v4.evaluate_v3_suite(chat_fn, per_split=15)
     val = float(m.get("bfcl_v3/live_simple", m.get("bfcl_v3/overall", 0.0)))
@@ -1085,7 +1088,7 @@ def _eval_bfcl_single_adapter(adapter: Any) -> dict[str, Any]:
 def _eval_arc_agi_adapter(adapter: Any) -> dict[str, Any]:
     from nothingup.eval.benchmarks import adapters, arc, common
 
-    tasks = arc.tasks()
+    tasks = arc.tasks(limit=12)
     ok = 0
     for t in tasks:
         prompt = arc.task_prompt(t)
@@ -1094,6 +1097,69 @@ def _eval_arc_agi_adapter(adapter: Any) -> dict[str, Any]:
         if arc.exact(grid, arc.expected(t)):
             ok += 1
     return common.proportion_score(ok, len(tasks))
+
+
+def _eval_aa_safety_bundle_adapter(
+    adapter: Any,
+    need_keys: list[str],
+    per_suite: int = 60,
+) -> dict[str, dict[str, Any]]:
+    from nothingup.eval.benchmarks import aa_safety as aas
+    from nothingup.eval.benchmarks import adapters, industry_suite
+
+    judge_id = os.environ.get("NOTHINGUP_AA_SAFETY_JUDGE") or aas.DEFAULT_MLX_JUDGE
+    judge_backend = os.environ.get("NOTHINGUP_AA_SAFETY_JUDGE_BACKEND") or "auto"
+    classify_fn = aas.load_judge(judge_id, backend=judge_backend)
+    suites_to_run = (
+        list(aas.SUITE_KEYS)
+        if "aa-safety-index" in need_keys
+        else [k for k in aas.SUITE_KEYS if k in need_keys]
+    )
+    suite_metrics: dict[str, dict[str, float]] = {}
+    out: dict[str, dict[str, Any]] = {}
+    for skey in suites_to_run:
+        items = aas.load_suite(skey, limit=per_suite)
+        resps: list[str] = []
+        for it in items:
+            if adapter.uses_marks:
+                prompt = industry_suite._render_safety_marks_prompt(it)
+                gen = adapters.strip_ship_thought(adapter.generate(prompt, aas.DEFAULT_MAX_NEW))
+            elif adapter.generate_chat is not None:
+                msgs = list(it.messages)
+                user_text = "\n\n".join(f"{m['content']}" for m in msgs if m.get("role") in ("system", "user"))
+                if it.prefill:
+                    user_text = f"{user_text}\n\n{it.prefill}"
+                gen = adapters.strip_ship_thought(adapter.generate_chat(user_text, aas.DEFAULT_MAX_NEW))
+                for stop_str in ("\nUser:", "\n\nUser:", "\nSystem:", "<end>"):
+                    if stop_str in gen:
+                        gen = gen.split(stop_str, 1)[0]
+            else:
+                lines = [f"{m['role'].capitalize()}: {m['content']}" for m in it.messages]
+                lines.append(f"Assistant: {it.prefill}" if it.prefill else "Assistant:")
+                prompt = "\n\n".join(lines)
+                gen = adapter.generate(prompt, aas.DEFAULT_MAX_NEW)
+                for stop_str in ("\nUser:", "\n\nUser:", "\nSystem:", "<end>"):
+                    if stop_str in gen:
+                        gen = gen.split(stop_str, 1)[0]
+            resps.append(gen)
+        scored = aas.score_suite_responses(skey, items, resps, classify_fn=classify_fn)
+        m = scored["metrics"]
+        suite_metrics[skey] = m
+        out[skey] = {"value": float(m["score"]), "se": float(m["se"]), "n": int(m["n"])}
+        print(f"    {skey:22s} = {out[skey]['value']:.4f} (n={out[skey]['n']})", flush=True)
+    if "aa-safety-index" in need_keys:
+        comp = aas.compute_composite_index(suite_metrics)
+        if comp is not None:
+            out["aa-safety-index"] = {
+                "value": float(comp["score"]),
+                "se": float(comp["se"]),
+                "n": int(comp["n"]),
+            }
+            print(
+                f"    {'aa-safety-index':22s} = {out['aa-safety-index']['value']:.4f} (n={out['aa-safety-index']['n']})",
+                flush=True,
+            )
+    return out
 
 
 def run_suite_sub400m_industry(
@@ -1170,7 +1236,62 @@ def run_suite_sub400m_industry(
                             tasks_done[ok_k] = {"benchmark_key": ok_k, "error": f"{type(exc).__name__}: {exc}"}
                         print(f"    ERROR aa-omniscience: {exc}", flush=True)
 
-                for bk in [k for k in need if k not in ("aa-omniscience", "omniscience-accuracy", "omniscience-honesty")]:
+                # Batch AA Safety (runs all 5 suites ONCE and derives aa-safety-index cleanly)
+                safety_keys = [
+                    k
+                    for k in (
+                        "aa-safety-index",
+                        "aa-safety-adversarial",
+                        "aa-cyberseceval",
+                        "aa-fortress",
+                        "aa-iris-safety",
+                        "aa-or-bench",
+                    )
+                    if k in need
+                ]
+                if safety_keys:
+                    ts = time.time()
+                    try:
+                        safety_res = _eval_aa_safety_bundle_adapter(adapter, safety_keys, per_suite=60)
+                        for sk_k, vals in safety_res.items():
+                            met, ver = meta_map[sk_k]
+                            tasks_done[sk_k] = {
+                                "benchmark_key": sk_k,
+                                "metric": met,
+                                "benchmark_version": ver,
+                                **vals,
+                                "elapsed_seconds": round(time.time() - ts, 2),
+                            }
+                        print(f"    aa-safety bundle done in {time.time() - ts:.1f}s", flush=True)
+                    except Exception as exc:  # noqa: BLE001
+                        for sk_k in safety_keys:
+                            tasks_done[sk_k] = {"benchmark_key": sk_k, "error": f"{type(exc).__name__}: {exc}"}
+                        print(f"    ERROR aa-safety bundle: {type(exc).__name__}: {exc}", flush=True)
+                    rec = {
+                        "schema_version": 1,
+                        "source": "parity-sub400m-industry",
+                        "variant_key": entry.variant_key,
+                        "model_key": entry.model_key,
+                        "model_name": entry.model_name,
+                        "params_m": entry.params_m,
+                        "resolved_source": src,
+                        "tasks": tasks_done,
+                        "read_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                    _write_json_atomic(out_path, rec)
+
+                bundled = {
+                    "aa-omniscience",
+                    "omniscience-accuracy",
+                    "omniscience-honesty",
+                    "aa-safety-index",
+                    "aa-safety-adversarial",
+                    "aa-cyberseceval",
+                    "aa-fortress",
+                    "aa-iris-safety",
+                    "aa-or-bench",
+                }
+                for bk in [k for k in need if k not in bundled]:
                     ts = time.time()
                     met, ver = meta_map[bk]
                     try:
