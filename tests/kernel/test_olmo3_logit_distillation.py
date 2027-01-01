@@ -227,7 +227,9 @@ def test_kd2_packed_position_ids_oov_clamping_and_kl_mask() -> None:
     assert torch.equal(mock.seen_pos[0], expected_x_pos)
 
     # Verify temperature=1.5 scaling matches manual log_softmax(logits / 1.5)
-    safe_x = torch.where(x < t_vocab, x, torch.full_like(x, eos_id))
+    # OOV tokens now map to a non-EOS fallback ID (0 when eos_id != 0), never injecting EOS mid-sequence.
+    assert teacher._oov_fallback_id == 0 and teacher._oov_fallback_id != eos_id
+    safe_x = torch.where(x < t_vocab, x, torch.full_like(x, teacher._oov_fallback_id))
     with torch.no_grad():
         ref_logits = mock(safe_x, position_ids=expected_x_pos).logits[..., :s_vocab].float()
         ref_vals, ref_idx = torch.topk(F.log_softmax(ref_logits / 1.5, dim=-1), k=K, dim=-1)
@@ -531,11 +533,12 @@ def test_kd5_flagship_cooldown_specs_validation() -> None:
         assert do2["confidence_gate"] == "teacher_beats_student"
         assert do2["teacher_vocab"] == 100278
         assert do2["dtype"] == "bf16"
+        assert do2["chunk_tokens"] == 8192
         assert do2["attn_implementation"] == "flash_attention_2"
         assert do2["use_compile"] is True
 
         do3 = s3a["optim"]["distill_online"]
-        assert do3["teacher_model"] == "allenai/Olmo-3.1-32B-Instruct"
+        assert do3["teacher_model"] == "allenai/Olmo-3-7B-Think"
         assert do3["k"] == 64
         assert do3["alpha"] == 0.5
         assert do3["temperature"] == 1.2
@@ -543,6 +546,7 @@ def test_kd5_flagship_cooldown_specs_validation() -> None:
         assert do3["jsd_beta"] == 0.20
         assert do3["confidence_gate"] == "teacher_beats_student"
         assert do3["teacher_vocab"] == 100278
+        assert do3["chunk_tokens"] == 8192
 
         gkd_cfg = bundle["stage3a_gkd_whisper_config"]
         assert gkd_cfg["on_policy_gkd_share"] == 0.20

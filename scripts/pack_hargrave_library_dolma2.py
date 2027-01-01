@@ -1093,7 +1093,11 @@ def pack_from_readers(
     on_source_tokens: Any = None,
     on_progress: Any = None,
 ) -> tuple[dict[str, int], list[dict[str, Any]], int]:
-    """Proportional-remaining multi-source interleaver producing richly mixed shards without dropping docs."""
+    """Proportional-remaining multi-source interleaver producing richly mixed shards without dropping docs.
+
+    When `bfd_pack=True`, packs spans into bins of width `context_target + 1` so every bin aligns
+    1-to-1 with `MegashardStream.width = context + 1`.
+    """
     from nothingup.kernel.megashards import bfd_pack_spans
 
     source_collected = {sid: 0 for sid in source_targets}
@@ -1109,7 +1113,7 @@ def pack_from_readers(
         if not shard_buf:
             return
         if bfd_pack:
-            packed_bins = bfd_pack_spans(shard_buf, context=context_target, eos_id=eos_id)
+            packed_bins = bfd_pack_spans(shard_buf, context=context_target + 1, eos_id=eos_id)
             arr = (
                 np.concatenate(packed_bins).astype(np.uint32, copy=False)
                 if packed_bins
@@ -1429,6 +1433,7 @@ def pack_leg(
         "ocr_filter": bool(ocr_filter),
         "ocr_rejected_docs": int(ocr_rejected_docs),
         "bfd_pack": bool(bfd_pack),
+        "bfd_bin_width": (int(context_target + 1) if bfd_pack else None),
         "max_cumulative_epochs": plan.get("max_cumulative_epochs"),
         "cumulative_epoch_rested": list(plan.get("cumulative_epoch_rested") or []),
         "total_tokens": int(total_packed),
@@ -1565,6 +1570,7 @@ def main() -> None:
             "eos_id": DOLMA2_EOS_ID_EXPECTED,
             "leg": int(args.leg),
             "bfd_pack": bool(bfd_pack),
+            "bfd_bin_width": (int(plan["context"]) + 1 if bfd_pack else None),
             "est_shards": math.ceil(int(args.tokens) / int(args.shard_tokens)),
             "plan": plan,
         }

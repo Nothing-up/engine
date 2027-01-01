@@ -107,7 +107,17 @@ def _resolved_cfg(spec: dict, weights: dict[str, np.ndarray]):
     }
 
 
-__all__ = ["build_mmproj_manifest", "export_mmproj_gguf"]
+__all__ = [
+    "DEFAULT_OSTROM_F16_PATTERNS",
+    "build_mmproj_manifest",
+    "export_hf_ostrom",
+    "export_mmproj_gguf",
+    "export_ostrom_q8",
+    "export_webgpu_ostrom_q4",
+    "is_ostrom_option_a_spec",
+    "pack_q8_0",
+    "unpack_q8_0",
+]
 
 
 def map_weights_to_hf(weights: dict[str, np.ndarray], info: dict) -> dict[str, np.ndarray]:
@@ -1653,3 +1663,1254 @@ _hargrave_tensor_storage = _ostrom_tensor_storage
 _refuse_hargrave_unsupported = _refuse_ostrom_unsupported
 _infer_hargrave_architecture = _infer_ostrom_architecture
 export_webgpu_hargrave_q4 = export_webgpu_ostrom_q4
+
+
+# ------------------------------------------------------------------ Ostrom-384M-Q8 Desktop Export (Fix #6A)
+
+
+def pack_q8_0(
+    arr: np.ndarray,
+    *,
+    group_size: int = 32,
+    scale_dtype: str = "f16",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack a 2D float weight `(N, K)` into symmetric group-wise Q8_0 (`int8` in `[-127, 127]` + `f16`/`f32` scales)."""
+    if scale_dtype not in ("f16", "f32"):
+        raise ValueError(f"scale_dtype must be 'f16' or 'f32', got {scale_dtype!r}")
+    w = np.asarray(arr, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"pack_q8_0 expects 2D weight, got shape {w.shape}")
+    N, K = w.shape
+    if group_size <= 0 or K % group_size != 0:
+        raise ValueError(f"K={K} must be divisible by group_size={group_size} (positive integer)")
+    G = K // group_size
+    blocks = w.reshape(N, G, group_size)
+    max_abs = np.max(np.abs(blocks), axis=-1)
+    scales_f32 = (max_abs / 127.0).astype(np.float32)
+    inv_scales = np.zeros_like(scales_f32)
+    np.divide(1.0, scales_f32, out=inv_scales, where=scales_f32 > 0.0)
+    q = np.clip(np.rint(blocks * inv_scales[..., None]), -127, 127).astype(np.int8)
+    packed = np.ascontiguousarray(q.reshape(N, K), dtype=np.int8)
+    scales = scales_f32.astype(np.float16) if scale_dtype == "f16" else scales_f32
+    return packed, np.ascontiguousarray(scales)
+
+
+def unpack_q8_0(
+    packed: np.ndarray,
+    scales: np.ndarray,
+    *,
+    group_size: int = 32,
+) -> np.ndarray:
+    """Dequantise symmetric group-wise Q8_0 `(int8, f16/f32 scales)` back to float32."""
+    p = np.asarray(packed, dtype=np.int8)
+    s = np.asarray(scales, dtype=np.float32)
+    if p.ndim != 2:
+        raise ValueError(f"unpack_q8_0 expects 2D packed array, got shape {p.shape}")
+    N, K = p.shape
+    if group_size <= 0 or K % group_size != 0:
+        raise ValueError(f"K={K} must be divisible by group_size={group_size} (positive integer)")
+    blocks = p.reshape(N, K // group_size, group_size).astype(np.float32)
+    return (blocks * s[..., None]).reshape(N, K)
+
+
+def export_ostrom_q8(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    group_size: int = 32,
+    scale_dtype: str = "f16",
+    keep_embeddings_fp16: bool = False,
+    f16_patterns: tuple[str, ...] = DEFAULT_OSTROM_F16_PATTERNS,
+) -> Path:
+    """Export an Ostrom Option A checkpoint (`mHC`, `Block AttnRes`, `KDA`, `GDN-2`, `NoPE-FoX`) as desktop Q8_0.
+
+    Mirrors `export_webgpu_ostrom_q4`:
+    - Refuses unsupported architectures (`_refuse_ostrom_unsupported`).
+    - Drops training-only `mtp.*` and `mtp_heads.*` tensors.
+    - Stores `.A_log`, `.dt_bias`, `.vmix` in exact `f32`.
+    - Stores `DEFAULT_OSTROM_F16_PATTERNS` (and non-2D / non-divisible tensors) in exact `f16`.
+    - Packs all remaining 2D linear weights (including `tok.weight` unless `keep_embeddings_fp16=True`)
+      in 16-byte-aligned `q8_0` (`int8` + `f16`/`f32` scales).
+    - Writes `weights.bin` + `manifest.json` with `"format": "nothingup-ostrom-q8-v1"`.
+    """
+    if scale_dtype not in ("f32", "f16"):
+        raise ValueError(f"scale_dtype must be 'f32' or 'f16', got {scale_dtype!r}")
+    if group_size <= 0:
+        raise ValueError(f"Invalid group_size={group_size} (must be positive)")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
+    _refuse_ostrom_unsupported(spec, infer_weights, "export_ostrom_q8")
+    info = _infer_ostrom_architecture(spec, infer_weights)
+
+    buf = bytearray()
+    entries: dict[str, dict] = {}
+    keep_f16_tensors: list[str] = []
+    keep_f32_tensors: list[str] = []
+    scale_np_dtype = "<f2" if scale_dtype == "f16" else "<f4"
+
+    def _align16() -> int:
+        rem = len(buf) % 16
+        if rem:
+            buf.extend(b"\x00" * (16 - rem))
+        return len(buf)
+
+    for name in sorted(infer_weights.keys()):
+        arr = np.asarray(infer_weights[name], dtype=np.float32)
+        storage = _ostrom_tensor_storage(
+            name,
+            arr,
+            group_size,
+            f16_patterns=f16_patterns,
+            keep_embeddings_fp16=keep_embeddings_fp16,
+        )
+        if storage == "f32":
+            data_off = _align16()
+            f_bytes = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+            buf.extend(f_bytes)
+            keep_f32_tensors.append(name)
+            entries[name] = {
+                "dtype": "f32",
+                "shape": list(arr.shape),
+                "offset": data_off,
+                "bytes": len(f_bytes),
+            }
+        elif storage == "f16":
+            data_off = _align16()
+            f16_bytes = np.ascontiguousarray(arr, dtype="<f2").tobytes()
+            buf.extend(f16_bytes)
+            keep_f16_tensors.append(name)
+            entries[name] = {
+                "dtype": "f16",
+                "shape": list(arr.shape),
+                "offset": data_off,
+                "bytes": len(f16_bytes),
+            }
+        else:
+            packed, scales = pack_q8_0(arr, group_size=group_size, scale_dtype=scale_dtype)
+            data_off = _align16()
+            p_bytes = np.ascontiguousarray(packed, dtype="i1").tobytes()
+            buf.extend(p_bytes)
+            scales_off = _align16()
+            s_bytes = np.ascontiguousarray(scales, dtype=scale_np_dtype).tobytes()
+            buf.extend(s_bytes)
+            entries[name] = {
+                "dtype": "q8_0",
+                "shape": list(arr.shape),
+                "group_size": int(group_size),
+                "scales_dtype": scale_dtype,
+                "offset": data_off,
+                "bytes": len(p_bytes),
+                "scales_offset": scales_off,
+                "scales_bytes": len(s_bytes),
+            }
+
+    (out_dir / "weights.bin").write_bytes(bytes(buf))
+    manifest = {
+        "format": "nothingup-ostrom-q8-v1",
+        "group_size": int(group_size),
+        "scales_dtype": scale_dtype,
+        "total_bytes": len(buf),
+        "keep_f16_tensors": keep_f16_tensors,
+        "keep_f32_tensors": keep_f32_tensors,
+        "model": {
+            "vocab_size": info["vocab"],
+            "hidden_size": info["width"],
+            "intermediate_size": info["intermediate"],
+            "num_hidden_layers": info["layers"],
+            "layer_types": info["layer_types"],
+            "fox_layers": info["fox_layers"],
+            "mhc": info["mhc"],
+            "attn_res": info["attn_res"],
+            "num_attention_heads": info["heads"],
+            "num_key_value_heads": info["kv_heads"],
+            "kv_heads": info["kv_heads"],
+            "head_dim": info["head_dim"],
+            "max_position_embeddings": info["context"],
+            "rms_norm_eps": 1e-5,
+            "positions": info["positions"],
+            "rope_theta": info["rope_base"],
+            "qk_norm": info["qk_norm"],
+            "value_residual": info["value_residual"],
+            "attn_gate": info["attn_gate"],
+            "feed_forward": info["ffn"],
+            "tie_word_embeddings": not info["untied"],
+            "deltanet_heads": info["deltanet_heads"],
+            "deltanet_head_dim": info["deltanet_head_dim"],
+            "deltanet_conv": info["deltanet_conv"],
+            "allow_neg_eigval": info["allow_neg_eigval"],
+        },
+        "tensors": entries,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return out_dir
+
+
+# ------------------------------------------------------------------ Ostrom HuggingFace trust_remote_code Export (Fix #6B)
+
+_CONFIGURATION_OSTROM_PY = '''"""Configuration for Nothing Up Ostrom hybrid mHC + Block AttnRes + KDA + GDN-2 + NoPE-FoX models."""
+
+from __future__ import annotations
+
+from transformers import PretrainedConfig
+
+
+class OstromConfig(PretrainedConfig):
+    """Configuration for Nothing Up Ostrom-Synthesis (`trust_remote_code=True`)."""
+
+    model_type = "ostrom"
+
+    def __init__(
+        self,
+        vocab_size: int = 100278,
+        hidden_size: int = 1024,
+        intermediate_size: int = 2731,
+        num_hidden_layers: int = 24,
+        layer_types: list[str] | None = None,
+        ostrom_layer_types: list[str] | None = None,
+        fox_layers: list[int] | None = None,
+        num_attention_heads: int = 8,
+        num_key_value_heads: int | None = 2,
+        head_dim: int | None = 128,
+        max_position_embeddings: int = 8192,
+        rms_norm_eps: float = 1e-5,
+        positions: str = "nope",
+        rope_theta: float = 10000.0,
+        qk_norm: bool = True,
+        value_residual: bool = True,
+        attn_gate: str | None = "softplus",
+        attn_forget_gate: bool = True,
+        attn_forget_bias: bool = False,
+        feed_forward: str = "swiglu",
+        tie_word_embeddings: bool = True,
+        deltanet_heads: int = 8,
+        deltanet_head_dim: int = 128,
+        deltanet_conv: int = 4,
+        allow_neg_eigval: bool = False,
+        gdn2_heads: int | None = None,
+        gdn2_head_dim: int | None = None,
+        gdn2_conv: int | None = None,
+        gdn2_allow_neg_eigval: bool = True,
+        mhc: dict | None = None,
+        attn_res: dict | None = None,
+        bos_token_id: int = 1,
+        eos_token_id: int | list[int] = 2,
+        pad_token_id: int = 0,
+        use_cache: bool = True,
+        **kwargs,
+    ) -> None:
+        self.vocab_size = int(vocab_size)
+        self.hidden_size = int(hidden_size)
+        self.intermediate_size = int(intermediate_size)
+        self.num_hidden_layers = int(num_hidden_layers)
+        if ostrom_layer_types is None:
+            if layer_types is not None:
+                ostrom_layer_types = [str(t) for t in layer_types]
+            else:
+                pattern = ("kda", "gdn2", "kda", "nope_fox")
+                ostrom_layer_types = [pattern[i % 4] for i in range(self.num_hidden_layers)]
+        self.ostrom_layer_types = [str(t) for t in ostrom_layer_types]
+        # Normalize `layer_types` to transformers-5 standard names so strict dataclass validation passes
+        hf_map = {"kda": "linear_attention", "gdn2": "linear_attention", "deltanet": "linear_attention", "nope_fox": "full_attention", "attention": "full_attention"}
+        src_types = layer_types if layer_types is not None else self.ostrom_layer_types
+        self.layer_types = [hf_map.get(str(t), str(t)) for t in src_types]
+        if fox_layers is None:
+            fox_layers = [i for i, t in enumerate(self.ostrom_layer_types) if t == "nope_fox"]
+        self.fox_layers = [int(i) for i in fox_layers]
+        self.num_attention_heads = int(num_attention_heads)
+        self.num_key_value_heads = int(num_key_value_heads or num_attention_heads)
+        self.head_dim = int(head_dim or (self.hidden_size // self.num_attention_heads))
+        self.max_position_embeddings = int(max_position_embeddings)
+        self.rms_norm_eps = float(rms_norm_eps)
+        self.positions = str(positions)
+        self.rope_theta = float(rope_theta)
+        self.qk_norm = bool(qk_norm)
+        self.value_residual = bool(value_residual)
+        self.attn_gate = str(attn_gate) if attn_gate else None
+        self.attn_forget_gate = bool(attn_forget_gate)
+        self.attn_forget_bias = bool(attn_forget_bias)
+        self.feed_forward = str(feed_forward)
+        self.deltanet_heads = int(deltanet_heads)
+        self.deltanet_head_dim = int(deltanet_head_dim)
+        self.deltanet_conv = int(deltanet_conv)
+        self.allow_neg_eigval = bool(allow_neg_eigval)
+        self.gdn2_heads = int(gdn2_heads) if gdn2_heads is not None else int(deltanet_heads)
+        self.gdn2_head_dim = int(gdn2_head_dim) if gdn2_head_dim is not None else int(deltanet_head_dim)
+        self.gdn2_conv = int(gdn2_conv) if gdn2_conv is not None else int(deltanet_conv)
+        self.gdn2_allow_neg_eigval = bool(gdn2_allow_neg_eigval)
+        self.mhc = dict(mhc) if isinstance(mhc, dict) else None
+        self.attn_res = dict(attn_res) if isinstance(attn_res, dict) else None
+        self.use_cache = bool(use_cache)
+        kwargs.setdefault("bos_token_id", bos_token_id)
+        kwargs.setdefault("eos_token_id", eos_token_id)
+        kwargs.setdefault("pad_token_id", pad_token_id)
+        kwargs.setdefault("tie_word_embeddings", tie_word_embeddings)
+        kwargs.setdefault("use_cache", self.use_cache)
+        super().__init__(**kwargs)
+'''
+
+_MODELING_OSTROM_PY = '''"""Self-contained PyTorch / Hugging Face implementation of Nothing Up Ostrom-Synthesis.
+
+Implements exact mathematical parity with `nothingup.kernel.models.gpt_torch_ext.GPTExt`:
+- DeepSeek Manifold-Constrained Hyper-Connections (`mHC`, Sinkhorn-Knopp in FP32 log-domain)
+- Block Attention Residuals (`AttnRes`, collapsed-shelf and per-stream with optional express lane)
+- Kimi Delta Attention (`KDA`, channel-wise decay delta rule)
+- Gated DeltaNet-2 (`GDN-2`, decoupled channel-wise erase and write gates)
+- NoPE / RoPE GQA Attention with FoX Forgetting Gate (`forget_proj`), QK-Norm, Value Residual, Softplus/Sigmoid Gate
+- SwiGLU / GeGLU / ReLU2 / GELU FFN and tied/untied embeddings with native `use_cache` decoding.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import GenerationMixin, PreTrainedModel
+from transformers.modeling_outputs import CausalLMOutputWithPast
+
+try:
+    from .configuration_ostrom import OstromConfig
+except ImportError:
+    from configuration_ostrom import OstromConfig
+
+
+def _softplus_gate(x: torch.Tensor) -> torch.Tensor:
+    return torch.log1p(torch.exp(x.float() * math.log(2.0))) / math.log(2.0)
+
+
+def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
+
+
+def _sinkhorn_knopp(logits: torch.Tensor, iters: int = 20) -> torch.Tensor:
+    log_m = logits.float()
+    log_m = log_m - log_m.amax(dim=(-2, -1), keepdim=True)
+    for _ in range(iters):
+        log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+        log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
+    return torch.exp(log_m)
+
+
+def _res_mix(
+    query: torch.Tensor,
+    norm: nn.Module,
+    sources: list[torch.Tensor],
+    *,
+    output_norm: nn.Module | None = None,
+) -> torch.Tensor:
+    v = torch.stack(sources)
+    logits = torch.einsum("d,sbtd->sbt", query.float(), norm(v).float())
+    probs = torch.softmax(logits, dim=0)
+    out = torch.einsum("sbt,sbtd->btd", probs, v.float()).to(v.dtype)
+    if output_norm is not None:
+        out = output_norm(out)
+    return out
+
+
+def _per_stream_res_mix(
+    queries: torch.Tensor,
+    norm: nn.Module,
+    shelves: list[torch.Tensor],
+    *,
+    express_lane: int | None = None,
+) -> torch.Tensor:
+    N = queries.shape[0]
+    V = torch.stack(shelves, dim=0)
+    K = norm(V).float()
+    logits = (K * queries.float().view(1, 1, 1, N, -1)).sum(dim=-1)
+    w = torch.softmax(logits, dim=0)
+    out = (w.unsqueeze(-1) * V.float()).sum(dim=0).to(V.dtype)
+    if express_lane is not None:
+        if N == 1:
+            return shelves[-1]
+        parts = [
+            shelves[-1][:, :, express_lane : express_lane + 1, :]
+            if i == express_lane
+            else out[:, :, i : i + 1, :]
+            for i in range(N)
+        ]
+        out = torch.cat(parts, dim=-2)
+    return out
+
+
+@dataclass
+class _LayerState:
+    k: torch.Tensor | None = None
+    v: torch.Tensor | None = None
+    attn_g: torch.Tensor | None = None
+    delta_conv_state: torch.Tensor | None = None
+    delta_state: torch.Tensor | None = None
+
+
+class OstromCache:
+    """Hybrid KV + FoX + KDA + GDN-2 recurrent cache for autoregressive `.generate()`."""
+
+    def __init__(self, num_layers: int) -> None:
+        self.layers: list[_LayerState] = [_LayerState() for _ in range(num_layers)]
+        self._seen_tokens: int = 0
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        for st in self.layers:
+            if st.k is not None:
+                return int(st.k.shape[2])
+        return self._seen_tokens
+
+    def get_max_cache_shape(self) -> int | None:
+        return None
+
+    def get_usable_length(self, new_seq_length: int, layer_idx: int = 0) -> int:
+        return self.get_seq_length(layer_idx)
+
+    def __len__(self) -> int:
+        return len(self.layers)
+
+
+class _RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x.float(), (x.shape[-1],), self.weight.float(), self.eps).to(x.dtype)
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
+
+
+class _RoPE(nn.Module):
+    def __init__(self, dims: int, base: float = 10000.0) -> None:
+        super().__init__()
+        self.dims = dims
+        self.base = float(base)
+
+    def forward(self, x: torch.Tensor, offset: int = 0, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        T, half = x.shape[-2], self.dims // 2
+        inv = self.base ** (-torch.arange(half, dtype=torch.float32, device=x.device) * 2.0 / self.dims)
+        if position_ids is not None:
+            ang = position_ids.float().unsqueeze(-1) * inv[None, None, :]
+            cos = ang.cos().to(x.dtype).unsqueeze(1)
+            sin = ang.sin().to(x.dtype).unsqueeze(1)
+        else:
+            pos = torch.arange(offset, offset + T, dtype=torch.float32, device=x.device)
+            ang = pos[:, None] * inv[None, :]
+            cos = ang.cos().to(x.dtype)
+            sin = ang.sin().to(x.dtype)
+        a, b = x[..., :half], x[..., half : self.dims]
+        rot = torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1)
+        return rot if self.dims == x.shape[-1] else torch.cat([rot, x[..., self.dims :]], dim=-1)
+
+
+class _MHCSublayer(nn.Module):
+    def __init__(self, width: int, streams: int = 4, sinkhorn_iters: int = 20, dynamic: bool = True, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.width = int(width)
+        self.streams = int(streams)
+        self.sinkhorn_iters = int(sinkhorn_iters)
+        self.dynamic = bool(dynamic)
+        pre_init = math.log(1.0 / max(self.streams - 1, 1)) if self.streams > 1 else 4.0
+        self.b_pre = nn.Parameter(torch.full((self.streams,), pre_init))
+        self.b_post = nn.Parameter(torch.zeros(self.streams))
+        self.b_res = nn.Parameter(torch.full((self.streams, self.streams), -4.0) + 8.0 * torch.eye(self.streams))
+        if self.dynamic:
+            self.alpha_pre = nn.Parameter(torch.tensor(0.01))
+            self.alpha_post = nn.Parameter(torch.tensor(0.01))
+            self.alpha_res = nn.Parameter(torch.tensor(0.01))
+            self.norm = _RMSNorm(self.streams * self.width, eps=eps)
+            self.proj = nn.Linear(self.streams * self.width, 2 * self.streams + self.streams * self.streams, bias=False)
+
+    def coeffs(self, X: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        lead = X.shape[:-2]
+        n = self.streams
+        if self.dynamic:
+            flat = self.norm(X.reshape(*lead, n * self.width))
+            if flat.dtype != self.proj.weight.dtype and not torch.is_autocast_enabled():
+                flat = flat.to(self.proj.weight.dtype)
+            dyn = self.proj(flat).float()
+            d_pre, d_post, d_res = dyn.split([n, n, n * n], dim=-1)
+            h_pre = self.alpha_pre.float() * d_pre + self.b_pre.float()
+            h_post = self.alpha_post.float() * d_post + self.b_post.float()
+            h_res = self.alpha_res.float() * d_res.reshape(*lead, n, n) + self.b_res.float()
+        else:
+            h_pre = self.b_pre.float().expand(*lead, n)
+            h_post = self.b_post.float().expand(*lead, n)
+            h_res = self.b_res.float().expand(*lead, n, n)
+        return torch.sigmoid(h_pre), 2.0 * torch.sigmoid(h_post), _sinkhorn_knopp(h_res, iters=self.sinkhorn_iters)
+
+    def read(self, X: torch.Tensor, pre: torch.Tensor, *, output_norm: nn.Module | None = None) -> torch.Tensor:
+        h = (X.float() * pre.float().unsqueeze(-1)).sum(dim=-2).to(X.dtype)
+        return output_norm(h) if output_norm is not None else h
+
+    def write(self, X: torch.Tensor, branch: torch.Tensor, post: torch.Tensor, mixing: torch.Tensor) -> torch.Tensor:
+        mixed = torch.einsum("...nm,...md->...nd", mixing.float(), X.float())
+        update = post.float().unsqueeze(-1) * branch.float().unsqueeze(-2)
+        return (mixed + update).to(X.dtype)
+
+
+class _Attention(nn.Module):
+    def __init__(self, cfg: OstromConfig, *, use_forget_gate: bool = False) -> None:
+        super().__init__()
+        self.heads = cfg.num_attention_heads
+        self.kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        self.use_forget_gate = bool(use_forget_gate)
+        hd = self.head_dim
+        if self.kv_heads == self.heads:
+            self.qkv = nn.Linear(cfg.hidden_size, 3 * self.heads * hd, bias=False)
+        else:
+            self.q_proj = nn.Linear(cfg.hidden_size, self.heads * hd, bias=False)
+            self.k_proj = nn.Linear(cfg.hidden_size, self.kv_heads * hd, bias=False)
+            self.v_proj = nn.Linear(cfg.hidden_size, self.kv_heads * hd, bias=False)
+        if self.use_forget_gate:
+            self.forget_proj = nn.Linear(cfg.hidden_size, self.heads, bias=bool(cfg.attn_forget_bias))
+        self.proj = nn.Linear(self.heads * hd, cfg.hidden_size, bias=False)
+        self.rope = _RoPE(hd, base=cfg.rope_theta) if cfg.positions == "rope" else None
+        if cfg.qk_norm:
+            self.q_norm = _RMSNorm(hd, eps=cfg.rms_norm_eps)
+            self.k_norm = _RMSNorm(hd, eps=cfg.rms_norm_eps)
+        self.value_residual = bool(cfg.value_residual)
+        if self.value_residual:
+            self.vmix = nn.Parameter(torch.tensor([0.5], dtype=torch.float32))
+        self.attn_gate = cfg.attn_gate
+        if self.attn_gate in ("softplus", "sigmoid"):
+            self.gate_proj = nn.Linear(cfg.hidden_size, self.heads * hd, bias=False)
+        self.scale = hd**-0.5
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v1: torch.Tensor | None = None,
+        *,
+        state: _LayerState | None = None,
+        offset: int = 0,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T, _ = x.shape
+        H, KV, hd = self.heads, self.kv_heads, self.head_dim
+        if KV == H:
+            q, k, v = torch.split(self.qkv(x), H * hd, dim=-1)
+        else:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        q = q.reshape(B, T, H, hd).transpose(1, 2)
+        k = k.reshape(B, T, KV, hd).transpose(1, 2)
+        v = v.reshape(B, T, KV, hd).transpose(1, 2)
+        if hasattr(self, "q_norm"):
+            q, k = self.q_norm(q), self.k_norm(k)
+        if self.rope is not None:
+            q = self.rope(q, offset=offset, position_ids=position_ids)
+            k = self.rope(k, offset=offset, position_ids=position_ids)
+        own = v
+        if self.value_residual and v1 is not None:
+            vm = self.vmix.to(v.dtype)
+            v = vm * v + (1.0 - vm) * v1
+        cached = False
+        if state is not None:
+            if state.k is not None and state.v is not None:
+                k = torch.cat([state.k, k], dim=2)
+                v = torch.cat([state.v, v], dim=2)
+                cached = True
+            state.k = k
+            state.v = v
+
+        if self.use_forget_gate:
+            forget_g = F.logsigmoid(self.forget_proj(x).float()).transpose(1, 2)
+            if state is not None:
+                if state.attn_g is not None:
+                    forget_g = torch.cat([state.attn_g, forget_g], dim=2)
+                state.attn_g = forget_g
+            Tk = k.shape[2]
+            k_rep = k.repeat_interleave(H // KV, dim=1) if KV != H else k
+            v_rep = v.repeat_interleave(H // KV, dim=1) if KV != H else v
+            gc = forget_g.cumsum(dim=-1)
+            gc_q = gc[:, :, Tk - T : Tk]
+            scores = torch.matmul(q.float() * self.scale, k_rep.float().transpose(-1, -2))
+            scores = scores + (gc_q.unsqueeze(-1) - gc.unsqueeze(-2))
+            q_pos = torch.arange(Tk - T, Tk, device=q.device)[:, None]
+            k_pos = torch.arange(Tk, device=q.device)[None, :]
+            allowed = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+            if attn_mask is not None:
+                if attn_mask.dtype == torch.bool:
+                    scores = scores.masked_fill(~(allowed & attn_mask), float("-inf"))
+                else:
+                    scores = scores.masked_fill(~allowed, float("-inf")) + attn_mask.float()
+            else:
+                scores = scores.masked_fill(~allowed, float("-inf"))
+            y = torch.matmul(F.softmax(scores, dim=-1), v_rep.float()).to(v.dtype)
+        else:
+            is_causal = attn_mask is None and (T > 1) and not cached
+            y = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=self.scale, enable_gqa=(KV != H)
+            )
+        y = y.transpose(1, 2).reshape(B, T, H * hd)
+        if self.attn_gate == "softplus":
+            y = y * _softplus_gate(self.gate_proj(x)).to(y.dtype)
+        elif self.attn_gate == "sigmoid":
+            y = y * torch.sigmoid(self.gate_proj(x).float()).to(y.dtype)
+        return self.proj(y), own
+
+
+class _KDA(nn.Module):
+    """Kimi Delta Attention (channel-wise decay delta rule) matching `gpt_torch_ext_ssm.DeltaNet(channel=True)`."""
+
+    def __init__(self, cfg: OstromConfig) -> None:
+        super().__init__()
+        W = cfg.hidden_size
+        self.H = cfg.deltanet_heads
+        self.D = cfg.deltanet_head_dim
+        self.K = cfg.deltanet_conv
+        self.allow_neg_eigval = bool(cfg.allow_neg_eigval)
+        inner = self.H * self.D
+        self.qkv = nn.Linear(W, 3 * inner, bias=False)
+        self.b_proj = nn.Linear(W, self.H, bias=False)
+        self.a_proj = nn.Linear(W, inner, bias=False)
+        self.z_proj = nn.Linear(W, inner, bias=False)
+        self.conv_w = nn.Parameter(torch.zeros(3 * inner, self.K, 1))
+        self.conv_b = nn.Parameter(torch.zeros(3 * inner))
+        self.A_log = nn.Parameter(torch.zeros(inner))
+        self.dt_bias = nn.Parameter(torch.zeros(inner))
+        self.norm = _RMSNorm(self.D, eps=cfg.rms_norm_eps)
+        self.out_proj = nn.Linear(inner, W, bias=False)
+
+    def forward(self, x: torch.Tensor, *, state: _LayerState | None = None) -> torch.Tensor:
+        B, T, _ = x.shape
+        H, D, K = self.H, self.D, self.K
+        conv_dim = 3 * H * D
+        raw_qkv = self.qkv(x)
+        if state is not None and state.delta_conv_state is not None:
+            conv_in = torch.cat([state.delta_conv_state, raw_qkv.transpose(1, 2)], dim=-1)
+        else:
+            conv_in = F.pad(raw_qkv.transpose(1, 2), (K - 1, 0))
+        if state is not None:
+            state.delta_conv_state = conv_in[:, :, -(K - 1) :] if K > 1 else conv_in[:, :, :0]
+        qkv = F.silu(
+            F.conv1d(conv_in, self.conv_w.reshape(conv_dim, 1, K), self.conv_b, groups=conv_dim).transpose(1, 2)
+        )
+        q, k, v = (a.reshape(B, T, H, D) for a in torch.chunk(qkv, 3, dim=-1))
+        q, k, v = _l2norm(q.float()) * (D**-0.5), _l2norm(k.float()), v.float()
+        beta_scale = 2.0 if self.allow_neg_eigval else 1.0
+        beta = beta_scale * torch.sigmoid(self.b_proj(x).float())
+        g = torch.clamp(-torch.exp(self.A_log.float()) * F.softplus(self.a_proj(x).float() + self.dt_bias.float()), min=-0.5)
+        g = g.reshape(B, T, H, D)
+
+        S = (
+            state.delta_state
+            if (state is not None and state.delta_state is not None)
+            else torch.zeros((B, H, D, D), dtype=torch.float32, device=x.device)
+        )
+        outs = []
+        for t in range(T):
+            S = torch.exp(g[:, t])[..., None] * S
+            kv = (S * k[:, t][..., None]).sum(2)
+            delta = (v[:, t] - kv) * beta[:, t][..., None]
+            S = S + k[:, t][..., None] * delta[:, :, None, :]
+            outs.append((S * q[:, t][..., None]).sum(2))
+        if state is not None:
+            state.delta_state = S
+        o = torch.stack(outs, dim=1).to(x.dtype)
+        z = self.z_proj(x).reshape(B, T, H, D)
+        return self.out_proj((self.norm(o) * F.silu(z)).reshape(B, T, H * D))
+
+
+class _GDN2(nn.Module):
+    """Gated DeltaNet-2 matching `gpt_torch_ext_ssm_v2.GDN2`."""
+
+    def __init__(self, cfg: OstromConfig) -> None:
+        super().__init__()
+        W = cfg.hidden_size
+        self.H = cfg.gdn2_heads
+        self.D = cfg.gdn2_head_dim
+        self.K = cfg.gdn2_conv
+        self.allow_neg_eigval = bool(cfg.gdn2_allow_neg_eigval)
+        inner = self.H * self.D
+        self.qkv = nn.Linear(W, 3 * inner, bias=False)
+        self.b_proj = nn.Linear(W, inner, bias=False)
+        self.w_proj = nn.Linear(W, inner, bias=False)
+        self.a_proj = nn.Linear(W, inner, bias=False)
+        self.z_proj = nn.Linear(W, inner, bias=False)
+        self.conv_w = nn.Parameter(torch.zeros(3 * inner, self.K, 1))
+        self.conv_b = nn.Parameter(torch.zeros(3 * inner))
+        self.A_log = nn.Parameter(torch.zeros(inner))
+        self.dt_bias = nn.Parameter(torch.zeros(inner))
+        self.norm = _RMSNorm(self.D, eps=cfg.rms_norm_eps)
+        self.out_proj = nn.Linear(inner, W, bias=False)
+
+    def forward(self, x: torch.Tensor, *, state: _LayerState | None = None) -> torch.Tensor:
+        B, T, _ = x.shape
+        H, D, K = self.H, self.D, self.K
+        conv_dim = 3 * H * D
+        raw_qkv = self.qkv(x)
+        if state is not None and state.delta_conv_state is not None:
+            conv_in = torch.cat([state.delta_conv_state, raw_qkv.transpose(1, 2)], dim=-1)
+        else:
+            conv_in = F.pad(raw_qkv.transpose(1, 2), (K - 1, 0))
+        if state is not None:
+            state.delta_conv_state = conv_in[:, :, -(K - 1) :] if K > 1 else conv_in[:, :, :0]
+        qkv = F.silu(
+            F.conv1d(conv_in, self.conv_w.reshape(conv_dim, 1, K), self.conv_b, groups=conv_dim).transpose(1, 2)
+        )
+        q, k, v = (a.reshape(B, T, H, D) for a in torch.chunk(qkv, 3, dim=-1))
+        q, k, v = _l2norm(q.float()), _l2norm(k.float()), v.float()
+        b_scale = 2.0 if self.allow_neg_eigval else 1.0
+        b = (b_scale * torch.sigmoid(self.b_proj(x).float())).reshape(B, T, H, D)
+        w = torch.sigmoid(self.w_proj(x).float()).reshape(B, T, H, D)
+        g = torch.clamp(-torch.exp(self.A_log.float()) * F.softplus(self.a_proj(x).float() + self.dt_bias.float()), min=-5.0)
+        g = g.reshape(B, T, H, D)
+        scale = D**-0.5
+
+        S = (
+            state.delta_state
+            if (state is not None and state.delta_state is not None)
+            else torch.zeros((B, H, D, D), dtype=torch.float32, device=x.device)
+        )
+        outs = []
+        for t in range(T):
+            S = S * torch.exp(g[:, t])[..., None]
+            erase = ((b[:, t] * k[:, t])[..., None] * S).sum(dim=2)
+            v_new = w[:, t] * v[:, t] - erase
+            S = S + k[:, t][..., None] * v_new[:, :, None, :]
+            outs.append(((q[:, t] * scale)[..., None] * S).sum(dim=2))
+        if state is not None:
+            state.delta_state = S
+        o = torch.stack(outs, dim=1).to(x.dtype)
+        z = self.z_proj(x).reshape(B, T, H, D)
+        return self.out_proj((self.norm(o) * F.silu(z)).reshape(B, T, H * D))
+
+
+class _FFN(nn.Module):
+    def __init__(self, width: int, hidden: int, kind: str = "swiglu") -> None:
+        super().__init__()
+        self.kind = kind
+        if kind in ("swiglu", "geglu"):
+            self.gate = nn.Linear(width, hidden, bias=False)
+        self.up = nn.Linear(width, hidden, bias=False)
+        self.down = nn.Linear(hidden, width, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.kind == "swiglu":
+            return self.down(F.silu(self.gate(x)) * self.up(x))
+        if self.kind == "geglu":
+            return self.down(F.gelu(self.gate(x), approximate="tanh") * self.up(x))
+        if self.kind == "relu2":
+            return self.down(F.relu(self.up(x)).square())
+        return self.down(F.gelu(self.up(x), approximate="tanh"))
+
+
+class _Block(nn.Module):
+    def __init__(self, cfg: OstromConfig, kind: str, *, is_fox: bool = False) -> None:
+        super().__init__()
+        self.kind = kind
+        self.ln1 = _RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.attn = _Attention(cfg, use_forget_gate=is_fox) if kind in ("nope_fox", "full_attention", "attention") else None
+        self.delta = _KDA(cfg) if kind in ("kda", "linear_attention", "deltanet") else None
+        self.gdn2 = _GDN2(cfg) if kind == "gdn2" else None
+        self.ln2 = _RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.mlp = _FFN(cfg.hidden_size, cfg.intermediate_size, cfg.feed_forward)
+        self.mhc_cfg = cfg.mhc
+        self.mhc = bool(self.mhc_cfg)
+        streams = int(self.mhc_cfg.get("streams") or 4) if self.mhc else 0
+        self.attn_res_cfg = cfg.attn_res
+        self.attn_res = bool(self.attn_res_cfg)
+        self.res_per_stream = bool(self.attn_res_cfg.get("per_stream", False)) if (self.attn_res and self.mhc) else False
+        self.express_lane = (
+            int(self.attn_res_cfg["express_lane"])
+            if (self.res_per_stream and self.attn_res_cfg.get("express_lane") is not None)
+            else None
+        )
+        if self.attn_res:
+            q_shape = (streams, cfg.hidden_size) if self.res_per_stream else (cfg.hidden_size,)
+            self.res1 = nn.Parameter(torch.zeros(*q_shape))
+            self.res1_norm = _RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+            self.res2 = nn.Parameter(torch.zeros(*q_shape))
+            self.res2_norm = _RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        if self.mhc:
+            siters = int(self.mhc_cfg.get("sinkhorn_iters") or 20)
+            dyn = bool(self.mhc_cfg.get("dynamic", True))
+            self.mhc1 = _MHCSublayer(cfg.hidden_size, streams=streams, sinkhorn_iters=siters, dynamic=dyn, eps=cfg.rms_norm_eps)
+            self.mhc2 = _MHCSublayer(cfg.hidden_size, streams=streams, sinkhorn_iters=siters, dynamic=dyn, eps=cfg.rms_norm_eps)
+
+    def _mix(
+        self,
+        h: torch.Tensor,
+        v1: torch.Tensor | None = None,
+        *,
+        state: _LayerState | None = None,
+        offset: int = 0,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.attn is not None:
+            return self.attn(h, v1, state=state, offset=offset, position_ids=position_ids, attn_mask=attn_mask)
+        if self.delta is not None:
+            return self.delta(h, state=state), None
+        assert self.gdn2 is not None
+        return self.gdn2(h, state=state), None
+
+    def forward_plain(self, x: torch.Tensor, v1: torch.Tensor | None = None, **kw) -> tuple[torch.Tensor, torch.Tensor | None]:
+        y, own = self._mix(self.ln1(x), v1, **kw)
+        x = x + y
+        x = x + self.mlp(self.ln2(x))
+        return x, own
+
+    def forward_res(self, blocks: list[torch.Tensor], partial: torch.Tensor | None, v1: torch.Tensor | None = None, **kw) -> tuple[torch.Tensor, torch.Tensor | None]:
+        h1 = _res_mix(self.res1, self.res1_norm, blocks + ([partial] if partial is not None else []), output_norm=self.ln1)
+        y1, own = self._mix(h1, v1, **kw)
+        partial = y1 if partial is None else partial + y1
+        h2 = _res_mix(self.res2, self.res2_norm, blocks + [partial], output_norm=self.ln2)
+        y2 = self.mlp(h2)
+        return partial + y2, own
+
+    def forward_mhc(self, X: torch.Tensor, v1: torch.Tensor | None = None, **kw) -> tuple[torch.Tensor, torch.Tensor | None]:
+        pre1, post1, mix1 = self.mhc1.coeffs(X)
+        h1 = self.mhc1.read(X, pre1, output_norm=self.ln1)
+        y1, own = self._mix(h1, v1, **kw)
+        X = self.mhc1.write(X, y1, post1, mix1)
+        pre2, post2, mix2 = self.mhc2.coeffs(X)
+        h2 = self.mhc2.read(X, pre2, output_norm=self.ln2)
+        y2 = self.mlp(h2)
+        return self.mhc2.write(X, y2, post2, mix2), own
+
+    def forward_mhc_res(self, X: torch.Tensor, shelves: list[torch.Tensor], v1: torch.Tensor | None = None, **kw) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.res_per_stream:
+            X_m1 = _per_stream_res_mix(self.res1, self.res1_norm, [*shelves, X], express_lane=self.express_lane)
+            pre1, post1, mix1 = self.mhc1.coeffs(X_m1)
+            h1 = self.mhc1.read(X_m1, pre1, output_norm=self.ln1)
+            y1, own = self._mix(h1, v1, **kw)
+            X = self.mhc1.write(X, y1, post1, mix1)
+            X_m2 = _per_stream_res_mix(self.res2, self.res2_norm, [*shelves, X], express_lane=self.express_lane)
+            pre2, post2, mix2 = self.mhc2.coeffs(X_m2)
+            h2 = self.mhc2.read(X_m2, pre2, output_norm=self.ln2)
+            y2 = self.mlp(h2)
+            return self.mhc2.write(X, y2, post2, mix2), own
+        pre1, post1, mix1 = self.mhc1.coeffs(X)
+        h1_live = self.mhc1.read(X, pre1)
+        h1 = _res_mix(self.res1, self.res1_norm, [*shelves, h1_live], output_norm=self.ln1)
+        y1, own = self._mix(h1, v1, **kw)
+        X = self.mhc1.write(X, y1, post1, mix1)
+        pre2, post2, mix2 = self.mhc2.coeffs(X)
+        h2_live = self.mhc2.read(X, pre2)
+        h2 = _res_mix(self.res2, self.res2_norm, [*shelves, h2_live], output_norm=self.ln2)
+        y2 = self.mlp(h2)
+        return self.mhc2.write(X, y2, post2, mix2), own
+
+
+class OstromForCausalLM(PreTrainedModel, GenerationMixin):
+    """Hugging Face CausalLM wrapper for Nothing Up Ostrom-Synthesis (`trust_remote_code=True`)."""
+
+    config_class = OstromConfig
+    base_model_prefix = ""
+    _tied_weights_keys: dict[str, str] = {}
+
+    def __init__(self, config: OstromConfig) -> None:
+        super().__init__(config)
+        fox_set = set(config.fox_layers or [])
+        self.tok = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [
+                _Block(config, kind, is_fox=(i in fox_set or kind == "nope_fox"))
+                for i, kind in enumerate(config.ostrom_layer_types)
+            ]
+        )
+        self.ln_f = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mhc_cfg = config.mhc
+        self.mhc = bool(self.mhc_cfg)
+        self.mhc_streams = int(self.mhc_cfg.get("streams") or 4) if self.mhc else 0
+        self.attn_res_cfg = config.attn_res
+        self.attn_res = bool(self.attn_res_cfg)
+        self.res_block = int(self.attn_res_cfg.get("block") or 0) if self.attn_res else 0
+        self.res_per_stream = bool(self.attn_res_cfg.get("per_stream", False)) if (self.attn_res and self.mhc) else False
+        self.res_express_lane = (
+            int(self.attn_res_cfg["express_lane"])
+            if (self.res_per_stream and self.attn_res_cfg.get("express_lane") is not None)
+            else None
+        )
+        if self.attn_res:
+            rf_shape = (self.mhc_streams, config.hidden_size) if self.res_per_stream else (config.hidden_size,)
+            self.res_f = nn.Parameter(torch.zeros(*rf_shape))
+            self.res_f_norm = _RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.tie_emb = bool(getattr(config, "tie_word_embeddings", True))
+        self.head = None if self.tie_emb else nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.post_init()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.tok
+
+    def set_input_embeddings(self, value: nn.Module) -> None:
+        self.tok = value  # type: ignore[assignment]
+
+    def get_output_embeddings(self) -> nn.Module | None:
+        return self.head
+
+    def _walk(
+        self,
+        x: torch.Tensor,
+        *,
+        past_key_values: OstromCache | None = None,
+        offset: int = 0,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        v1: torch.Tensor | None = None
+        if self.mhc and self.attn_res:
+            X = x.unsqueeze(-2).expand(*x.shape[:-1], self.mhc_streams, x.shape[-1]).contiguous()
+            shelves: list[torch.Tensor] = [X] if self.res_per_stream else [x]
+            n = self.res_block
+            for i, layer in enumerate(self.layers):
+                st = past_key_values.layers[i] if past_key_values is not None else None
+                X, own = layer.forward_mhc_res(X, shelves, v1, state=st, offset=offset, position_ids=position_ids, attn_mask=attn_mask)
+                if v1 is None and own is not None and layer.attn is not None and layer.attn.value_residual:
+                    v1 = own
+                if (i + 1) % n == 0:
+                    shelves.append(X if self.res_per_stream else X.mean(dim=-2))
+            if self.res_per_stream:
+                final_srcs = shelves if (len(self.layers) % n == 0) else [*shelves, X]
+                return _per_stream_res_mix(self.res_f, self.res_f_norm, final_srcs, express_lane=self.res_express_lane).mean(dim=-2)
+            final_srcs = shelves if (len(self.layers) % n == 0) else [*shelves, X.mean(dim=-2)]
+            return _res_mix(self.res_f, self.res_f_norm, final_srcs)
+        if self.attn_res:
+            blocks: list[torch.Tensor] = [x]
+            partial: torch.Tensor | None = None
+            n = self.res_block
+            for i, layer in enumerate(self.layers):
+                st = past_key_values.layers[i] if past_key_values is not None else None
+                partial, own = layer.forward_res(blocks, partial, v1, state=st, offset=offset, position_ids=position_ids, attn_mask=attn_mask)
+                if v1 is None and own is not None and layer.attn is not None and layer.attn.value_residual:
+                    v1 = own
+                if (i + 1) % n == 0:
+                    blocks.append(partial)
+                    partial = None
+            return _res_mix(self.res_f, self.res_f_norm, blocks + ([partial] if partial is not None else []))
+        if self.mhc:
+            X = x.unsqueeze(-2).expand(*x.shape[:-1], self.mhc_streams, x.shape[-1]).contiguous()
+            for i, layer in enumerate(self.layers):
+                st = past_key_values.layers[i] if past_key_values is not None else None
+                X, own = layer.forward_mhc(X, v1, state=st, offset=offset, position_ids=position_ids, attn_mask=attn_mask)
+                if v1 is None and own is not None and layer.attn is not None and layer.attn.value_residual:
+                    v1 = own
+            return X.mean(dim=-2)
+        for i, layer in enumerate(self.layers):
+            st = past_key_values.layers[i] if past_key_values is not None else None
+            x, own = layer.forward_plain(x, v1, state=st, offset=offset, position_ids=position_ids, attn_mask=attn_mask)
+            if v1 is None and own is not None and layer.attn is not None and layer.attn.value_residual:
+                v1 = own
+        return x
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: OstromCache | None = None,
+        use_cache: bool | None = None,
+        labels: torch.LongTensor | None = None,
+        **kwargs,
+    ) -> CausalLMOutputWithPast:
+        B, T = input_ids.shape
+        use_cache = self.config.use_cache if use_cache is None else bool(use_cache)
+        if use_cache and past_key_values is None:
+            past_key_values = OstromCache(len(self.layers))
+        offset = past_key_values.get_seq_length() if past_key_values is not None else 0
+
+        x = self.tok(input_ids)
+        sdpa_mask: torch.Tensor | None = None
+        if attention_mask is not None and attention_mask.ndim == 2:
+            valid_k = attention_mask.to(dtype=torch.bool, device=x.device)
+            tk = int(valid_k.shape[1])
+            q_pos = torch.arange(offset, offset + T, device=x.device)[:, None]
+            k_pos = torch.arange(tk, device=x.device)[None, :]
+            combined = (k_pos <= q_pos)[None, :, :] & valid_k[:, None, :]
+            has_any = combined.any(dim=-1, keepdim=True)
+            safe_diag = torch.zeros_like(combined)
+            safe_diag[:, :, 0] = True
+            sdpa_mask = torch.where(has_any, combined, safe_diag).unsqueeze(1)
+        elif attention_mask is not None:
+            sdpa_mask = attention_mask
+
+        x = self._walk(x, past_key_values=past_key_values, offset=offset, position_ids=position_ids, attn_mask=sdpa_mask)
+        if past_key_values is not None:
+            past_key_values._seen_tokens = offset + T
+
+        h = self.ln_f(x)
+        logits = self.head(h) if self.head is not None else F.linear(h, self.tok.weight)
+
+        loss = None
+        if labels is not None:
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+            loss = F.cross_entropy(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
+
+        return CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            past_key_values=past_key_values if use_cache else None,
+        )
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.LongTensor,
+        past_key_values: OstromCache | None = None,
+        attention_mask: torch.Tensor | None = None,
+        **kwargs,
+    ) -> dict:
+        if past_key_values is not None and past_key_values.get_seq_length() > 0:
+            input_ids = input_ids[:, -1:]
+        return {
+            "input_ids": input_ids,
+            "past_key_values": past_key_values,
+            "attention_mask": attention_mask,
+            "use_cache": True,
+        }
+'''
+
+
+def _export_bpe_tokenizer_hf(tok, out_dir: Path) -> dict[str, int]:
+    """Export a Dolma2 `BPETokeniser` exposing `tok.tk.save(...)` into standard HF tokenizer files."""
+    tj_path = out_dir / "tokenizer.json"
+    tok.tk.save(str(tj_path))
+    tj = json.loads(tj_path.read_text(encoding="utf-8"))
+    special_ids: dict[str, int] = {}
+    for item in tj.get("added_tokens") or []:
+        if isinstance(item, dict) and isinstance(item.get("content"), str) and "id" in item:
+            if item.get("special") or (item["content"].startswith("<") and item["content"].endswith(">")):
+                special_ids[item["content"]] = int(item["id"])
+    bos_tok = "<bos>" if "<bos>" in special_ids else "<s>"
+    eos_tok = "<end>" if "<end>" in special_ids else ("<eos>" if "<eos>" in special_ids else "</s>")
+    unk_tok = "<unk>" if "<unk>" in special_ids else eos_tok
+    pad_tok = "<pad>" if "<pad>" in special_ids else unk_tok
+    (out_dir / "special_tokens_map.json").write_text(
+        json.dumps(
+            {
+                "bos_token": bos_tok,
+                "eos_token": eos_tok,
+                "unk_token": unk_tok,
+                "pad_token": pad_tok,
+                "additional_special_tokens": [
+                    t for t in special_ids if t not in (bos_tok, eos_tok, unk_tok, pad_tok)
+                ],
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "PreTrainedTokenizerFast",
+                "bos_token": bos_tok,
+                "eos_token": eos_tok,
+                "unk_token": unk_tok,
+                "pad_token": pad_tok,
+                "model_max_length": 8192,
+                "clean_up_tokenization_spaces": False,
+                "chat_template": NOTHINGUP_AGENT_CHAT_TEMPLATE,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return special_ids
+
+
+def export_hf_ostrom(
+    spec: dict,
+    weights: dict[str, np.ndarray],
+    out_dir: Path,
+    *,
+    tok=None,
+    dtype: str = "bfloat16",
+    model_name: str = "Ostrom 384M",
+    repo_id: str = "NothingUp/Ostrom-384M",
+    licence: str = "apache-2.0",
+) -> Path:
+    """Export an Ostrom-Synthesis checkpoint (`mHC + Block AttnRes + KDA + GDN-2 + NoPE-FoX`) for Hugging Face.
+
+    Writes `model.safetensors`, `config.json` (with `auto_map`), standalone `configuration_ostrom.py`,
+    standalone PyTorch `modeling_ostrom.py`, `generation_config.json`, `chat_template.jinja`, tokenizer files,
+    and `README.md`. Drops training-only `mtp.*` / `mtp_heads.*` tensors and keeps `.A_log/.dt_bias/.vmix` in float32.
+    """
+    from safetensors.torch import save_file
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    infer_weights = {k: v for k, v in weights.items() if not k.startswith(("mtp.", "mtp_heads."))}
+    _refuse_ostrom_unsupported(spec, infer_weights, "export_hf_ostrom")
+    info = _infer_ostrom_architecture(spec, infer_weights)
+
+    m = spec.get("model") or {}
+    layout = m.get("layout") if isinstance(m.get("layout"), list) else []
+    dn_cfg = components.ext_switches(m).get("deltanet") or {}
+    gdn2_cfg = components.ext_switches(m).get("gdn2") or {}
+
+    # Preserve exact mHC dynamic flag and AttnRes per_stream / express_lane
+    mhc_cfg: dict | None = None
+    if info["mhc"] is not None:
+        raw_mhc = m.get("mhc") if isinstance(m.get("mhc"), dict) else {}
+        has_dyn = any(k.endswith(".mhc1.proj.weight") or k.endswith(".mhc2.proj.weight") for k in infer_weights)
+        mhc_cfg = {
+            **info["mhc"],
+            "dynamic": bool(raw_mhc.get("dynamic", has_dyn)),
+        }
+
+    attn_res_cfg: dict | None = None
+    if info["attn_res"] is not None:
+        raw_ar = m.get("attn_res") if isinstance(m.get("attn_res"), dict) else {}
+        per_stream = bool(raw_ar.get("per_stream", ("res_f" in infer_weights and infer_weights["res_f"].ndim == 2)))
+        attn_res_cfg = {
+            **info["attn_res"],
+            "per_stream": per_stream,
+        }
+        if raw_ar.get("express_lane") is not None:
+            attn_res_cfg["express_lane"] = int(raw_ar["express_lane"])
+
+    # Infer KDA & GDN-2 allow_neg_eigval and GDN-2 geometry independently
+    kda_allow_neg = bool(dn_cfg.get("allow_neg_eigval", False))
+    for entry in layout:
+        if isinstance(entry, dict) and entry.get("mixer") in ("kda", "deltanet"):
+            if isinstance(entry.get("deltanet"), dict) and "allow_neg_eigval" in entry["deltanet"]:
+                kda_allow_neg = bool(entry["deltanet"]["allow_neg_eigval"])
+                break
+
+    gdn2_allow_neg = bool(gdn2_cfg.get("allow_neg_eigval", dn_cfg.get("allow_neg_eigval", True)))
+    for entry in layout:
+        if isinstance(entry, dict) and entry.get("mixer") == "gdn2":
+            entry_g = entry.get("gdn2") if isinstance(entry.get("gdn2"), dict) else None
+            entry_d = entry.get("deltanet") if isinstance(entry.get("deltanet"), dict) else None
+            if entry_g is not None and "allow_neg_eigval" in entry_g:
+                gdn2_allow_neg = bool(entry_g["allow_neg_eigval"])
+                break
+            if entry_d is not None and "allow_neg_eigval" in entry_d:
+                gdn2_allow_neg = bool(entry_d["allow_neg_eigval"])
+                break
+
+    first_gdn2 = next((i for i, t in enumerate(info["layer_types"]) if t == "gdn2"), None)
+    if first_gdn2 is not None:
+        gp = f"layers.{first_gdn2}.gdn2"
+        gdn2_head_dim = int(infer_weights[f"{gp}.norm.weight"].shape[0])
+        gdn2_heads = max(1, int(infer_weights[f"{gp}.A_log"].shape[0]) // max(1, gdn2_head_dim))
+        gdn2_conv = int(infer_weights[f"{gp}.conv_w"].shape[1])
+    else:
+        gdn2_heads = int(gdn2_cfg.get("heads") or info["deltanet_heads"])
+        gdn2_head_dim = int(gdn2_cfg.get("head_dim") or info["deltanet_head_dim"])
+        gdn2_conv = int(gdn2_cfg.get("d_conv") or info["deltanet_conv"])
+
+    attn_forget_bias = any(k.endswith(".attn.forget_proj.bias") for k in infer_weights)
+
+    t_dtype = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
+    tensors = {}
+    for k, v in infer_weights.items():
+        arr = np.asarray(v)
+        keep_f32 = k.endswith(OSTROM_F32_DYNAMICS_SUFFIXES)
+        tensors[k] = torch.from_numpy(arr).to(torch.float32 if keep_f32 else t_dtype)
+    save_file(tensors, str(out_dir / "model.safetensors"))
+
+    special_ids: dict[str, int] = {}
+    if tok is not None:
+        if hasattr(tok, "tk"):
+            special_ids = _export_bpe_tokenizer_hf(tok, out_dir)
+        else:
+            special_ids = _export_spm_tokenizer_hf(tok, out_dir)
+
+    bos_id = int(special_ids.get("<bos>", getattr(tok, "bos_id", 1) if tok is not None else 1))
+    eos_ids = sorted(
+        {
+            i
+            for i in (
+                special_ids.get("<end>"),
+                special_ids.get("<eos>"),
+                int(getattr(tok, "eos_id", 2)) if tok is not None else 2,
+            )
+            if isinstance(i, int) and i >= 0
+        }
+    )
+    primary_eos = special_ids.get("<end>", eos_ids[0] if eos_ids else 2)
+
+    cfg = {
+        "architectures": ["OstromForCausalLM"],
+        "auto_map": {
+            "AutoConfig": "configuration_ostrom.OstromConfig",
+            "AutoModelForCausalLM": "modeling_ostrom.OstromForCausalLM",
+        },
+        "model_type": "ostrom",
+        "vocab_size": info["vocab"],
+        "hidden_size": info["width"],
+        "intermediate_size": info["intermediate"],
+        "num_hidden_layers": info["layers"],
+        "layer_types": [
+            "full_attention" if t in ("nope_fox", "full_attention", "attention") else "linear_attention"
+            for t in info["layer_types"]
+        ],
+        "ostrom_layer_types": info["layer_types"],
+        "fox_layers": info["fox_layers"],
+        "num_attention_heads": info["heads"],
+        "num_key_value_heads": info["kv_heads"],
+        "head_dim": info["head_dim"],
+        "max_position_embeddings": info["context"],
+        "rms_norm_eps": 1e-5,
+        "positions": info["positions"],
+        "rope_theta": info["rope_base"],
+        "qk_norm": info["qk_norm"],
+        "value_residual": info["value_residual"],
+        "attn_gate": info["attn_gate"],
+        "attn_forget_gate": bool(info["fox_layers"]),
+        "attn_forget_bias": attn_forget_bias,
+        "feed_forward": info["ffn"],
+        "tie_word_embeddings": not info["untied"],
+        "deltanet_heads": info["deltanet_heads"],
+        "deltanet_head_dim": info["deltanet_head_dim"],
+        "deltanet_conv": info["deltanet_conv"],
+        "allow_neg_eigval": kda_allow_neg,
+        "gdn2_heads": gdn2_heads,
+        "gdn2_head_dim": gdn2_head_dim,
+        "gdn2_conv": gdn2_conv,
+        "gdn2_allow_neg_eigval": gdn2_allow_neg,
+        "mhc": mhc_cfg,
+        "attn_res": attn_res_cfg,
+        "use_cache": True,
+        "bos_token_id": bos_id,
+        "eos_token_id": eos_ids if len(eos_ids) > 1 else primary_eos,
+        "pad_token_id": 0,
+        "torch_dtype": dtype,
+    }
+    (out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "generation_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token_id": bos_id,
+                "eos_token_id": eos_ids if len(eos_ids) > 1 else primary_eos,
+                "pad_token_id": 0,
+                "do_sample": False,
+                "max_new_tokens": 256,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (out_dir / "chat_template.jinja").write_text(NOTHINGUP_AGENT_CHAT_TEMPLATE, encoding="utf-8")
+    (out_dir / "configuration_ostrom.py").write_text(_CONFIGURATION_OSTROM_PY, encoding="utf-8")
+    (out_dir / "modeling_ostrom.py").write_text(_MODELING_OSTROM_PY, encoding="utf-8")
+
+    total_params = sum(int(np.asarray(v).size) for v in infer_weights.values())
+    n_kda = sum(1 for t in info["layer_types"] if t in ("kda", "linear_attention"))
+    n_gdn2 = sum(1 for t in info["layer_types"] if t == "gdn2")
+    n_fox = len(info["fox_layers"])
+    readme = (
+        f"---\nlicense: {licence}\nlanguage:\n- en\npipeline_tag: text-generation\ntags:\n"
+        f"- nothingup\n- ostrom\n- mhc\n- attn-res\n- kda\n- gdn2\n- fox\n---\n\n"
+        f"# {model_name}\n\n"
+        f"- **Parameters:** {total_params:,}\n"
+        f"- **Backbone:** {n_kda}× KDA + {n_gdn2}× GDN-2 + {n_fox}× NoPE-FoX "
+        f"(`{info['heads']}Q/{info['kv_heads']}KV`, `hd={info['head_dim']}`)\n"
+        f"- **Residual Routing:** `mhc={mhc_cfg}`, `attn_res={attn_res_cfg}`\n"
+        f"- **Features:** SwiGLU (`{info['intermediate']}`), QK-Norm={info['qk_norm']}, "
+        f"Value Residual={info['value_residual']}, Attention Gate={info['attn_gate']}\n"
+        f"- **Quickstart:** `AutoModelForCausalLM.from_pretrained({repo_id!r}, trust_remote_code=True)`\n"
+    )
+    (out_dir / "README.md").write_text(readme, encoding="utf-8")
+    return out_dir

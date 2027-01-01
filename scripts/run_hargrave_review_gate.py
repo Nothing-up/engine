@@ -44,6 +44,24 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+DEFAULT_VAL_DOMAIN_JSONL = _REPO_ROOT / "data" / "eval" / "hargrave-val-domain-v1.jsonl"
+
+
+def resolve_val_domain_jsonl(
+    cli_path: Path | None,
+    *,
+    no_val_domain: bool = False,
+    default_path: Path = DEFAULT_VAL_DOMAIN_JSONL,
+) -> Path | None:
+    """Resolve the held-out domain `val_bpb` JSONL, auto-discovering the default pack when present."""
+    if no_val_domain:
+        return None
+    if cli_path is not None:
+        return cli_path
+    if default_path.is_file():
+        return default_path
+    return None
+
 DEFAULT_1A_MIX: dict[str, float] = {
     "web_english": 0.22,
     "knowledge_science": 0.24,
@@ -1340,12 +1358,17 @@ def main() -> None:
     ap.add_argument("--arc-per-split", type=int, default=None, help="Optional cap per ARC split (None = full 3,548).")
     ap.add_argument("--include-dyad", action="store_true", help="Run Exp2 CAL, Exp3 R.A.Y., and Exp4 SAAP dyad evals.")
     ap.add_argument("--val-domain-jsonl", type=Path, default=None, help="JSONL of {domain, text} for held-out val_bpb.")
+    ap.add_argument("--no-val-domain", action="store_true", help="Disable auto-discovery of default val-domain JSONL.")
+    ap.add_argument("--mtp-loss", type=float, default=None, help="Optional MTP auxiliary loss fed into evaluate_5q_gate.")
     ap.add_argument("--skip-cammarata-brain", action="store_true", help="Skip 2-pass Cammarata brain-state probe during live eval.")
     ap.add_argument("--crystallization-jsonl", type=Path, default=None, help="Optional Watchdog/MCP prompt-choice JSONL for Stage 3D q50/q90 gate.")
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--json-only", action="store_true")
     args = ap.parse_args()
 
+    val_domain_path = resolve_val_domain_jsonl(
+        args.val_domain_jsonl, no_val_domain=bool(args.no_val_domain)
+    )
     if args.from_receipts is not None:
         cur = json.loads(args.from_receipts.read_text(encoding="utf-8"))
     elif args.ckpt_dir is not None:
@@ -1354,13 +1377,16 @@ def main() -> None:
             limit_mc=int(args.limit_mc),
             arc_per_split=args.arc_per_split,
             include_dyad=bool(args.include_dyad),
-            val_domain_jsonl=args.val_domain_jsonl,
+            val_domain_jsonl=val_domain_path,
             include_cammarata_brain=not bool(args.skip_cammarata_brain),
             crystallization_jsonl=args.crystallization_jsonl,
             out_dir=args.out_dir,
         )
     else:
         ap.error("Provide either --ckpt-dir or --from-receipts")
+
+    if args.mtp_loss is not None:
+        cur["mtp_loss"] = float(args.mtp_loss)
 
     prev = json.loads(args.prev_receipts.read_text(encoding="utf-8")) if args.prev_receipts else None
     rep = evaluate_5q_gate(

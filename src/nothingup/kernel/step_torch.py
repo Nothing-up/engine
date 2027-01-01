@@ -732,13 +732,50 @@ class FlatGradBuffer:
         return dict(self.views)
 
 
-def adamw_weight_decay(key: str, default_wd: float) -> float:
+_NO_DECAY_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        "forget_proj.bias",
+        "res_f",
+        "ln_f.weight",
+        "res_f_norm.weight",
+    }
+)
+_NO_DECAY_SUFFIXES: tuple[str, ...] = (
+    ".forget_proj.bias",
+    ".bias",
+    ".conv_b",
+    ".A_log",
+    ".dt_bias",
+    ".vmix",
+    ".alpha_pre",
+    ".alpha_post",
+    ".alpha_res",
+    ".b_pre",
+    ".b_post",
+    ".b_res",
+    ".res1",
+    ".res2",
+    ".ln1.weight",
+    ".ln2.weight",
+    ".norm.weight",
+    ".q_norm.weight",
+    ".k_norm.weight",
+    "_norm.weight",
+)
+
+
+def adamw_weight_decay(key: str, default_wd: float, *, ndim: int | None = None) -> float:
     """Per-parameter AdamW weight decay override.
 
-    1-D `forget_proj.bias` stores multi-scale FoX half-life logits (e.g. +8.68 for 4096-token
-    half-life); decoupled weight decay must be 0.0 so they never shrink toward 0 (1-token half-life).
+    Returns 0.0 for all 0-D / 1-D parameters (`ndim < 2`) and for named non-decay
+    parameters even when `ndim` is omitted (including 2-D `(4, 4)` `mhc*.b_res`).
+    1-D `forget_proj.bias` stores multi-scale FoX half-life logits (e.g. +8.68 for
+    4096-token half-life); decoupled weight decay must be 0.0 so they never shrink
+    toward 0 (1-token half-life).
     """
-    if key == "forget_proj.bias" or key.endswith(".forget_proj.bias"):
+    if ndim is not None and int(ndim) < 2:
+        return 0.0
+    if key in _NO_DECAY_EXACT_KEYS or key.endswith(_NO_DECAY_SUFFIXES):
         return 0.0
     return float(default_wd)
 
@@ -789,7 +826,7 @@ class AdamW:
             from nothingup.kernel import triton_kernels
 
             lr, (b1, b2), eps, wd = self.learning_rate, self.betas, self.eps, self.weight_decay
-            wds = [adamw_weight_decay(k, wd) for k in keys]
+            wds = [adamw_weight_decay(k, wd, ndim=master[k].ndim) for k in keys]
             cp_all = compute_params is not None and all(k in compute_params for k in keys)
             triton_kernels.fused_adamw_step(
                 [master[k] for k in keys],
@@ -815,7 +852,7 @@ class AdamW:
         for k in keys:
             p, g, m, v = master[k], grads[k], self.m[k], self.v[k]
             klr = lr * float(lr_scales.get(k, 1.0)) if lr_scales else lr
-            kwd = adamw_weight_decay(k, wd)
+            kwd = adamw_weight_decay(k, wd, ndim=p.ndim)
             if kwd:
                 p.mul_(1 - klr * kwd)
             m.mul_(b1).add_(g, alpha=1 - b1)
@@ -836,7 +873,14 @@ class AdamW:
         gs = [grads[k] for k in keys]
         ms = [self.m[k] for k in keys]
         vs = [self.v[k] for k in keys]
-        torch._foreach_mul_(ps, 1 - lr * wd)
+        decay_groups: dict[float, list[torch.Tensor]] = {}
+        for p, k in zip(ps, keys, strict=True):
+            kwd = adamw_weight_decay(k, wd, ndim=p.ndim)
+            if kwd:
+                df = 1.0 - lr * kwd
+                decay_groups.setdefault(df, []).append(p)
+        for df, group_ps in decay_groups.items():
+            torch._foreach_mul_(group_ps, df)
         torch._foreach_mul_(ms, b1)
         torch._foreach_add_(ms, gs, alpha=1 - b1)
         torch._foreach_mul_(vs, b2)

@@ -171,21 +171,46 @@ class AttnX(nn.Module):
         self.window = int(e["window"]) if e.get("window") else None
         self.alibi = positions == "alibi"
         self._slopes = mx.array(alibi_slopes(cfg.heads)) if self.alibi else None
+        self.use_forget_gate = bool(e.get("attn_forget_gate", False))
+        fb = e.get("attn_forget_bias", getattr(cfg, "attn_forget_bias", False))
+        self.use_forget_bias = bool(self.use_forget_gate and fb)
+        if isinstance(fb, dict):
+            self.forget_bias_min_hl = float(fb.get("min_half_life", 16.0))
+            self.forget_bias_max_hl = float(fb.get("max_half_life", 4096.0))
+        else:
+            self.forget_bias_min_hl = 16.0
+            self.forget_bias_max_hl = 4096.0
+        if self.use_forget_gate:
+            self.forget_proj = nn.Linear(cfg.width, self.heads, bias=self.use_forget_bias)
+            if self.use_forget_bias:
+                vals = []
+                for h in range(self.heads):
+                    frac = h / max(1, self.heads - 1)
+                    hl_h = self.forget_bias_min_hl * ((self.forget_bias_max_hl / self.forget_bias_min_hl) ** frac)
+                    p_h = 2.0 ** (-1.0 / hl_h)
+                    vals.append(math.log(p_h / (1.0 - p_h)))
+                self.forget_proj.bias = mx.array(vals, dtype=mx.float32)
 
-    def bias(self, T: int, dtype):
-        """The additive mask (causal, windowed, ALiBi) as (1, heads or 1, T, T), or None where plain causal attention will do."""
-        if not self.window and not self.alibi:
+    def bias(self, T: int, dtype, forget_g=None):
+        """The additive mask (causal, windowed, ALiBi, FoX) as (B or 1, heads or 1, T, T), or None where plain causal attention will do."""
+        if not self.window and not self.alibi and forget_g is None:
             return None
         i = mx.arange(T)[:, None]
         j = mx.arange(T)[None, :]
         allowed = j <= i
         if self.window:
             allowed = allowed & ((i - j) < self.window)
-        b = mx.where(allowed, 0.0, -mx.inf)[None]
         if self.alibi:
             assert self._slopes is not None
-            b = mx.where(allowed[None], -self._slopes[:, None, None] * (i - j)[None].astype(mx.float32), -mx.inf)
-        return b[None].astype(dtype)
+            b = mx.where(allowed[None], -self._slopes[:, None, None] * (i - j)[None].astype(mx.float32), -mx.inf)[None]
+        else:
+            b = mx.where(allowed, 0.0, -mx.inf)[None, None]
+        if forget_g is not None:
+            # forget_g: (B, H, T) negative log-decay (logsigmoid); matches gpt_torch_ext_path.forgetting_attn_torch
+            gc = mx.cumsum(forget_g.astype(mx.float32), axis=-1)
+            fox_bias = gc[:, :, :, None] - gc[:, :, None, :]
+            b = mx.where(allowed[None, None], b.astype(mx.float32) + fox_bias, -mx.inf)
+        return b.astype(dtype)
 
     def qk(self, x, repeat=True):
         B, T, C = x.shape
@@ -212,8 +237,23 @@ class AttnX(nn.Module):
         own = v
         if self.value_residual and v1 is not None:
             v = self.vmix * v + (1 - self.vmix) * v1
-        mask = self.bias(T, q.dtype)
-        y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5, mask="causal" if mask is None else mask)
+        forget_g = None
+        if self.use_forget_gate:
+            forget_g = nn.log_sigmoid(self.forget_proj(x).astype(mx.float32)).transpose(0, 2, 1)
+        mask = self.bias(T, q.dtype, forget_g=forget_g)
+        if forget_g is not None:
+            # Compute FoX attention in float32 to match gpt_torch_ext_path.forgetting_attn_torch
+            k_rep, v_rep = k, v
+            if self.kv_heads != self.heads:
+                g = self.heads // self.kv_heads
+                k_rep = mx.repeat(k, g, axis=1)
+                v_rep = mx.repeat(v, g, axis=1)
+            scores = (q.astype(mx.float32) * (self.head_dim**-0.5)) @ k_rep.astype(mx.float32).transpose(0, 1, 3, 2)
+            scores = scores + mask.astype(mx.float32)
+            probs = mx.softmax(scores, axis=-1)
+            y = (probs @ v_rep.astype(mx.float32)).astype(v.dtype)
+        else:
+            y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5, mask="causal" if mask is None else mask)
         y = y.transpose(0, 2, 1, 3).reshape(B, T, self.heads * self.head_dim)
         if self.attn_gate == "softplus":
             y = y * softplus_gate(self.gate_proj(x)).astype(y.dtype)
@@ -550,17 +590,229 @@ class DeltaNet(nn.Module):
         return self.out_proj((self.norm(o) * nn.silu(z)).reshape(B, T, H * D))
 
 
+# ---------------------------------------------------------------- Gated DeltaNet-2 (channel-wise erase & write)
+
+
+def gdn2_rule(q, k, v, g, b, w, *, scale: float | None = None, doc_ids=None):
+    """Exact MLX port of `gpt_torch_ext_ssm_v2.gdn2_torch` in float32.
+
+    Recurrence on `S` of shape `(B, H, K, V)`:
+        S_t = (I - k_t (b_t * k_t)^T) Diag(exp(g_t)) S_{t-1} + k_t (w_t * v_t)^T
+    """
+    B, T, H, K = k.shape
+    V = v.shape[-1]
+    if scale is None:
+        scale = K**-0.5
+    qf = q.astype(mx.float32) * scale
+    kf = k.astype(mx.float32)
+    vf = v.astype(mx.float32)
+    gf = g.astype(mx.float32)
+    bf = b.astype(mx.float32)
+    wf = w.astype(mx.float32)
+    starts = _doc_starts(doc_ids)
+    h = mx.zeros((B, H, K, V), dtype=mx.float32)
+    outs = []
+    for t in range(T):
+        if starts is not None and t > 0:
+            h = mx.where(starts[:, t].reshape(B, 1, 1, 1), mx.zeros_like(h), h)
+        b_q = qf[:, t]
+        b_k = kf[:, t]
+        b_v = vf[:, t]
+        b_g = gf[:, t]
+        b_b = bf[:, t]
+        b_w = wf[:, t]
+        h = h * mx.exp(b_g)[..., None]
+        erase = ((b_b * b_k)[..., None] * h).sum(axis=-2)
+        v_new = b_w * b_v - erase
+        h = h + b_k[..., None] * v_new[:, :, None, :]
+        outs.append((b_q[..., None] * h).sum(axis=-2))
+    return mx.stack(outs, axis=1)
+
+
+class GDN2(nn.Module):
+    """Gated DeltaNet-2 mixer matching `gpt_torch_ext_ssm_v2.GDN2` parameter names and math exactly."""
+
+    def __init__(self, cfg: GPTConfig, e: dict):
+        super().__init__()
+        m = e.get("gdn2") or e.get("deltanet") or {}
+        W = cfg.width
+        self.H = int(m.get("heads") or cfg.heads)
+        self.D = int(m.get("head_dim") or e.get("head_dim") or max(4, W // self.H))
+        self.K = int(m.get("d_conv", 4))
+        self.allow_neg_eigval = bool(m.get("allow_neg_eigval", True))
+        inner = self.H * self.D
+        self.qkv = nn.Linear(W, 3 * inner, bias=False)
+        self.b_proj = nn.Linear(W, inner, bias=False)
+        self.w_proj = nn.Linear(W, inner, bias=False)
+        self.a_proj = nn.Linear(W, inner, bias=False)
+        self.z_proj = nn.Linear(W, inner, bias=False)
+        self.conv_w = mx.random.normal((3 * inner, self.K, 1)) * (1.0 / math.sqrt(self.K))
+        self.conv_b = mx.zeros((3 * inner,))
+        self.A_log = mx.log(mx.random.uniform(1.0, 16.0, (inner,)))
+        dt0 = mx.exp(mx.random.uniform(math.log(1e-3), math.log(1e-1), (inner,)))
+        self.dt_bias = dt0 + mx.log(-mx.expm1(-dt0))
+        self.norm = nn.RMSNorm(self.D)
+        self.out_proj = nn.Linear(inner, W, bias=False)
+
+    def __call__(self, x, *, doc_ids=None):
+        B, T, _ = x.shape
+        H, D = self.H, self.D
+        qkv = nn.silu(causal_conv(self.qkv(x), self.conv_w, self.conv_b, self.K, doc_ids=doc_ids))
+        q, k, v = (a.reshape(B, T, H, D) for a in mx.split(qkv, 3, axis=-1))
+        q, k = l2norm(q.astype(mx.float32)), l2norm(k.astype(mx.float32))
+        b_scale = 2.0 if self.allow_neg_eigval else 1.0
+        b = (b_scale * mx.sigmoid(self.b_proj(x).astype(mx.float32))).reshape(B, T, H, D)
+        w = mx.sigmoid(self.w_proj(x).astype(mx.float32)).reshape(B, T, H, D)
+        g = mx.maximum(
+            -mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(self.a_proj(x).astype(mx.float32) + self.dt_bias.astype(mx.float32)),
+            -5.0,
+        ).reshape(B, T, H, D)
+        o = gdn2_rule(q, k, v, g, b, w, scale=D**-0.5, doc_ids=doc_ids).astype(x.dtype)
+        z = self.z_proj(x).reshape(B, T, H, D)
+        return self.out_proj((self.norm(o) * nn.silu(z)).reshape(B, T, H * D))
+
+
+# ---------------------------------------------------------------- DeepSeek mHC & Block AttnRes
+
+
+def sinkhorn_knopp(logits, iters: int = 20):
+    """Log-domain Sinkhorn-Knopp projection onto doubly-stochastic matrices in float32 (exact match to PyTorch)."""
+    if iters < 1:
+        raise ValueError(f"sinkhorn_knopp requires iters >= 1, got {iters}")
+    log_m = logits.astype(mx.float32)
+    log_m = log_m - mx.max(log_m, axis=(-2, -1), keepdims=True)
+    for _ in range(iters):
+        log_m = log_m - mx.logsumexp(log_m, axis=-1, keepdims=True)
+        log_m = log_m - mx.logsumexp(log_m, axis=-2, keepdims=True)
+    return mx.exp(log_m)
+
+
+def res_mix(query, norm, sources: list, *, output_norm=None):
+    """Block AttnRes read matching `gpt_torch_ext_mhc.fused_or_torch_res_mix` exactly."""
+    if not sources:
+        raise ValueError("sources must contain at least one residual tensor")
+    v = mx.stack(sources, axis=0)  # (S, B, T, C)
+    logits = mx.einsum("d,sbtd->sbt", query.astype(mx.float32), norm(v).astype(mx.float32))
+    probs = mx.softmax(logits, axis=0)
+    out = mx.einsum("sbt,sbtd->btd", probs, v.astype(mx.float32)).astype(v.dtype)
+    if output_norm is not None:
+        out = output_norm(out)
+    return out
+
+
+def per_stream_res_mix(queries, norm, shelves: list, *, express_lane: int | None = None):
+    """Stream-preserving Block AttnRes read matching `gpt_torch_ext_mhc.per_stream_res_mix` exactly."""
+    if not shelves:
+        raise ValueError("shelves must contain at least one residual tensor")
+    N = queries.shape[0]
+    if express_lane is not None and not (0 <= express_lane < N):
+        raise ValueError(f"express_lane ({express_lane}) must be in [0, {N - 1}]")
+    V = mx.stack(shelves, axis=0)  # (S, B, T, N, C)
+    K = norm(V).astype(mx.float32)
+    logits = (K * queries.astype(mx.float32).reshape(1, 1, 1, N, -1)).sum(axis=-1)
+    w = mx.softmax(logits, axis=0)
+    out = (w[..., None] * V.astype(mx.float32)).sum(axis=0).astype(V.dtype)
+    if express_lane is not None:
+        if N == 1:
+            return shelves[-1]
+        parts = [
+            shelves[-1][:, :, express_lane : express_lane + 1, :]
+            if i == express_lane
+            else out[:, :, i : i + 1, :]
+            for i in range(N)
+        ]
+        out = mx.concatenate(parts, axis=-2)
+    return out
+
+
+class MHCSublayer(nn.Module):
+    """DeepSeek Manifold-Constrained Hyper-Connections (mHC) matching `gpt_torch_ext_mhc.MHCSublayer`."""
+
+    def __init__(self, width: int, streams: int = 4, sinkhorn_iters: int = 20, dynamic: bool = True):
+        super().__init__()
+        if not 1 <= streams <= 8:
+            raise ValueError(f"mHC requires 1 <= streams <= 8, got {streams}")
+        if sinkhorn_iters < 1:
+            raise ValueError(f"mHC requires sinkhorn_iters >= 1, got {sinkhorn_iters}")
+        self.width = int(width)
+        self.streams = int(streams)
+        self.sinkhorn_iters = int(sinkhorn_iters)
+        self.dynamic = bool(dynamic)
+
+        pre_init = math.log(1.0 / max(self.streams - 1, 1)) if self.streams > 1 else 4.0
+        self.b_pre = mx.full((self.streams,), pre_init, dtype=mx.float32)
+        self.b_post = mx.zeros((self.streams,), dtype=mx.float32)
+        self.b_res = mx.full((self.streams, self.streams), -4.0, dtype=mx.float32) + 8.0 * mx.eye(
+            self.streams, dtype=mx.float32
+        )
+
+        if self.dynamic:
+            self.alpha_pre = mx.array(0.01, dtype=mx.float32)
+            self.alpha_post = mx.array(0.01, dtype=mx.float32)
+            self.alpha_res = mx.array(0.01, dtype=mx.float32)
+            self.norm = nn.RMSNorm(self.streams * self.width)
+            self.proj = nn.Linear(
+                self.streams * self.width,
+                2 * self.streams + self.streams * self.streams,
+                bias=False,
+            )
+            self.proj.weight = mx.random.normal(self.proj.weight.shape) * 1e-3
+
+    def coeffs(self, X):
+        lead = X.shape[:-2]
+        n = self.streams
+        if self.dynamic:
+            flat = self.norm(X.reshape(*lead, n * self.width))
+            dyn = self.proj(flat).astype(mx.float32)
+            d_pre, d_post, d_res = mx.split(dyn, [n, 2 * n], axis=-1)
+            h_pre = self.alpha_pre.astype(mx.float32) * d_pre + self.b_pre.astype(mx.float32)
+            h_post = self.alpha_post.astype(mx.float32) * d_post + self.b_post.astype(mx.float32)
+            h_res = (
+                self.alpha_res.astype(mx.float32) * d_res.reshape(*lead, n, n) + self.b_res.astype(mx.float32)
+            )
+        else:
+            h_pre = mx.broadcast_to(self.b_pre.astype(mx.float32), (*lead, n))
+            h_post = mx.broadcast_to(self.b_post.astype(mx.float32), (*lead, n))
+            h_res = mx.broadcast_to(self.b_res.astype(mx.float32), (*lead, n, n))
+        pre = mx.sigmoid(h_pre)
+        post = 2.0 * mx.sigmoid(h_post)
+        mixing = sinkhorn_knopp(h_res, iters=self.sinkhorn_iters)
+        return pre, post, mixing
+
+    def read(self, X, pre, *, output_norm=None):
+        h = (X.astype(mx.float32) * pre.astype(mx.float32)[..., None]).sum(axis=-2).astype(X.dtype)
+        return output_norm(h) if output_norm is not None else h
+
+    def write(self, X, branch, post, mixing):
+        mixed = mx.einsum("...nm,...md->...nd", mixing.astype(mx.float32), X.astype(mx.float32))
+        update = post.astype(mx.float32)[..., None] * branch.astype(mx.float32)[..., None, :]
+        return (mixed + update).astype(X.dtype)
+
+
 # ---------------------------------------------------------------- the block and the model
 
 
 class BlockX(nn.Module):
-    """One layer: a mixer (attention, Mamba-2, DeltaNet, or attention and Mamba-2 side by side summed) and a feed-forward, with
-    the norm before (pre), after (post) or both around (sandwich) each. `attn` is None in a layer that has no attention."""
+    """One layer: a mixer (attention, Mamba-2, DeltaNet, KDA, GDN-2, or attention and Mamba-2 side by side summed) and a
+    feed-forward, with the norm before (pre), after (post) or both around (sandwich) each. `attn` is None in a layer
+    that has no attention."""
 
     def __init__(self, cfg: GPTConfig, e: dict, entry: dict):
         super().__init__()
         kind, ffn = entry["kind"], entry["ffn"]
-        own = ("window", "positions", "head_dim", "moe", "mamba", "deltanet", "attn_sink")
+        own = (
+            "window",
+            "positions",
+            "head_dim",
+            "moe",
+            "mamba",
+            "deltanet",
+            "gdn2",
+            "attn_sink",
+            "attn_forget_gate",
+            "attn_forget_bias",
+            "mhc",
+        )
         e = {**e, **{k: v for k, v in entry.items() if k in own}}  # the layer's own settings
         if e.get("attn_sink") not in (None, False):  # 3 December: a layer's own sink reaches here too, refused by name
             raise NotImplementedError("model.attn_sink (learned attention sinks) is built for CUDA only (gpt_torch_ext.AttnX)")
@@ -576,6 +828,7 @@ class BlockX(nn.Module):
             self.branch_attns = None
         self.ssm = Mamba2(cfg, e) if kind in ("ssm", "parallel") else None
         self.delta = DeltaNet(cfg, e, channel=kind == "kda") if kind in ("deltanet", "kda") else None
+        self.gdn2 = GDN2(cfg, e) if kind == "gdn2" else None
         if kind != "ffn_only":
             self.ln1 = _norm(cfg)
             if self.place == "sandwich":
@@ -590,6 +843,91 @@ class BlockX(nn.Module):
             self.ln2 = _norm(cfg)
             if self.place == "sandwich":
                 self.ln2b = _norm(cfg)
+        mhc_cfg = e.get("mhc")
+        self.mhc = bool(mhc_cfg)
+        streams = int(mhc_cfg.get("streams") or 4) if self.mhc else 0
+        ar_cfg = e.get("attn_res") or {}
+        self.attn_res = bool(ar_cfg)
+        self.res_per_stream = bool(ar_cfg.get("per_stream", False)) if (self.attn_res and self.mhc) else False
+        self.express_lane = (
+            int(ar_cfg["express_lane"])
+            if (self.res_per_stream and ar_cfg.get("express_lane") is not None)
+            else None
+        )
+        if self.attn_res:
+            q_shape = (streams, cfg.width) if self.res_per_stream else (cfg.width,)
+            if kind != "ffn_only":
+                self.res1 = mx.zeros(q_shape, dtype=mx.float32)
+                self.res1_norm = nn.RMSNorm(cfg.width)
+            if self.mlp is not None:
+                self.res2 = mx.zeros(q_shape, dtype=mx.float32)
+                self.res2_norm = nn.RMSNorm(cfg.width)
+        if self.mhc:
+            siters = int(mhc_cfg.get("sinkhorn_iters") or 20)
+            dyn = bool(mhc_cfg.get("dynamic", True))
+            if kind != "ffn_only":
+                self.mhc1 = MHCSublayer(cfg.width, streams=streams, sinkhorn_iters=siters, dynamic=dyn)
+            if self.mlp is not None:
+                self.mhc2 = MHCSublayer(cfg.width, streams=streams, sinkhorn_iters=siters, dynamic=dyn)
+
+    def res_input(self, which: int, sources: list, *, output_norm=None):
+        return res_mix(getattr(self, f"res{which}"), getattr(self, f"res{which}_norm"), sources, output_norm=output_norm)
+
+    def res_step(self, blocks: list, partial, v1=None, *, doc_ids=None):
+        own = None
+        if self.kind != "ffn_only":
+            h_norm = self.res_input(1, blocks + ([partial] if partial is not None else []), output_norm=self.ln1)
+            y, own = self._mix(h_norm, v1, doc_ids=doc_ids)
+            partial = y if partial is None else partial + y
+        if self.mlp is not None:
+            h_norm = self.res_input(2, blocks + ([partial] if partial is not None else []), output_norm=self.ln2)
+            y = self.mlp(h_norm)
+            partial = y if partial is None else partial + y
+        return partial, own
+
+    def mhc_step(self, X, v1=None, *, doc_ids=None):
+        own = None
+        if self.kind != "ffn_only":
+            pre1, post1, mix1 = self.mhc1.coeffs(X)
+            h1 = self.mhc1.read(X, pre1, output_norm=self.ln1)
+            y1, own = self._mix(h1, v1, doc_ids=doc_ids)
+            X = self.mhc1.write(X, y1, post1, mix1)
+        if self.mlp is not None:
+            pre2, post2, mix2 = self.mhc2.coeffs(X)
+            h2 = self.mhc2.read(X, pre2, output_norm=self.ln2)
+            y2 = self.mlp(h2)
+            X = self.mhc2.write(X, y2, post2, mix2)
+        return X, own
+
+    def mhc_res_step(self, X, shelves: list, v1=None, *, doc_ids=None):
+        own = None
+        if self.res_per_stream:
+            if self.kind != "ffn_only":
+                X_m1 = per_stream_res_mix(self.res1, self.res1_norm, [*shelves, X], express_lane=self.express_lane)
+                pre1, post1, mix1 = self.mhc1.coeffs(X_m1)
+                h1 = self.mhc1.read(X_m1, pre1, output_norm=self.ln1)
+                y1, own = self._mix(h1, v1, doc_ids=doc_ids)
+                X = self.mhc1.write(X, y1, post1, mix1)
+            if self.mlp is not None:
+                X_m2 = per_stream_res_mix(self.res2, self.res2_norm, [*shelves, X], express_lane=self.express_lane)
+                pre2, post2, mix2 = self.mhc2.coeffs(X_m2)
+                h2 = self.mhc2.read(X_m2, pre2, output_norm=self.ln2)
+                y2 = self.mlp(h2)
+                X = self.mhc2.write(X, y2, post2, mix2)
+            return X, own
+        if self.kind != "ffn_only":
+            pre1, post1, mix1 = self.mhc1.coeffs(X)
+            h1_live = self.mhc1.read(X, pre1)
+            h1 = self.res_input(1, [*shelves, h1_live], output_norm=self.ln1)
+            y1, own = self._mix(h1, v1, doc_ids=doc_ids)
+            X = self.mhc1.write(X, y1, post1, mix1)
+        if self.mlp is not None:
+            pre2, post2, mix2 = self.mhc2.coeffs(X)
+            h2_live = self.mhc2.read(X, pre2)
+            h2 = self.res_input(2, [*shelves, h2_live], output_norm=self.ln2)
+            y2 = self.mlp(h2)
+            X = self.mhc2.write(X, y2, post2, mix2)
+        return X, own
 
     def mix_input(self, x):
         return x if self.place == "post" else self.ln1(x)
@@ -606,12 +944,24 @@ class BlockX(nn.Module):
             outs.append(self.ssm(h, doc_ids=doc_ids))
         if self.delta is not None:
             outs.append(self.delta(h, doc_ids=doc_ids))
+        if self.gdn2 is not None:
+            outs.append(self.gdn2(h, doc_ids=doc_ids))
         y = outs[0]
         for o in outs[1:]:
             y = y + o
         return y, own
 
     def step(self, x, v1=None, *, doc_ids=None):
+        if self.attn_res:
+            raise NotImplementedError(
+                "model.attn_res (block attention residuals): a block is walked by GPTExt._walk_res (BlockX.res_step), "
+                "not BlockX.step"
+            )
+        if self.mhc:
+            raise NotImplementedError(
+                "model.mhc (DeepSeek mHC): a block is walked by GPTExt._walk_mhc (BlockX.mhc_step), "
+                "not BlockX.step"
+            )
         own = None
         if self.kind != "ffn_only":
             y, own = self._mix(self.mix_input(x), v1, doc_ids=doc_ids)
@@ -664,11 +1014,59 @@ class GPTExt(nn.Module):
         self.every = every
         self.loop = int(getattr(cfg, "loop", 1) or 1)
         self.ln_f = _norm(cfg)
-        if e.get("attn_res"):  # 3 December: block attention residuals, built for CUDA only
-            raise NotImplementedError("model.attn_res (block attention residuals) is built for CUDA only (gpt_torch_ext)")
         self.unet = bool(e.get("unet_skips"))
         if self.unet:
             self.skip_w = mx.ones((max(1, cfg.layers * self.loop // 2),))
+        ar = e.get("attn_res") or {}
+        self.attn_res = bool(ar)
+        self.res_block = int(ar.get("block") or 0) if ar else 0
+        self.res_per_stream = bool(ar.get("per_stream", False)) if ar else False
+        self.res_express_lane = int(ar["express_lane"]) if (ar and ar.get("express_lane") is not None) else None
+        mhc_cfg = e.get("mhc") or {}
+        self.mhc = bool(mhc_cfg)
+        self.mhc_streams = int(mhc_cfg.get("streams") or 4) if self.mhc else 0
+        if self.attn_res:
+            clash = [
+                name
+                for name, on in (
+                    ("unet_skips", self.unet),
+                    ("share", every > 1),
+                    ("loop above 1", self.loop > 1),
+                    ("norm_place other than pre", any(m.place != "pre" for m in self.layers)),
+                )
+                if on
+            ]
+            if clash:
+                raise ValueError(f"model.attn_res cannot be combined with {', '.join(clash)}")
+            if not 1 <= self.res_block <= cfg.layers:
+                raise ValueError(f"model.attn_res.block ({self.res_block}) must be between 1 and the layers ({cfg.layers})")
+            if self.res_per_stream and not self.mhc:
+                raise ValueError("model.attn_res.per_stream requires model.mhc")
+            if self.res_express_lane is not None:
+                if not self.res_per_stream:
+                    raise ValueError("model.attn_res.express_lane requires model.attn_res.per_stream: true")
+                if not (0 <= self.res_express_lane < self.mhc_streams):
+                    raise ValueError(
+                        f"model.attn_res.express_lane ({self.res_express_lane}) must be in [0, {self.mhc_streams - 1}]"
+                    )
+            rf_shape = (self.mhc_streams, cfg.width) if self.res_per_stream else (cfg.width,)
+            self.res_f = mx.zeros(rf_shape, dtype=mx.float32)
+            self.res_f_norm = nn.RMSNorm(cfg.width)
+        if self.mhc:
+            clash = [
+                name
+                for name, on in (
+                    ("unet_skips", self.unet),
+                    ("share", every > 1),
+                    ("loop above 1", self.loop > 1),
+                    ("norm_place other than pre", any(m.place != "pre" for m in self.layers)),
+                )
+                if on
+            ]
+            if clash:
+                raise ValueError(f"model.mhc cannot be combined with {', '.join(clash)}")
+            if not 1 <= self.mhc_streams <= 8:
+                raise ValueError(f"model.mhc.streams ({self.mhc_streams}) must be between 1 and 8")
         self._init()
 
     # -- shape of the walk
@@ -696,6 +1094,12 @@ class GPTExt(nn.Module):
         return x if self.rotary else x + self.pos(mx.arange(tokens.shape[1]))
 
     def _walk(self, x, visit=None, keep=None, *, doc_ids=None):
+        if self.mhc and self.attn_res:
+            return self._walk_mhc_res(x, visit=visit, keep=keep, doc_ids=doc_ids)
+        if self.attn_res:
+            return self._walk_res(x, visit=visit, keep=keep, doc_ids=doc_ids)
+        if self.mhc:
+            return self._walk_mhc(x, visit=visit, keep=keep, doc_ids=doc_ids)
         v1, skips = None, []
         stack = self.stack()
         D = len(stack)
@@ -713,6 +1117,91 @@ class GPTExt(nn.Module):
             if keep is not None:
                 keep.append(x)
         return x
+
+    def _walk_res(self, x, visit=None, keep=None, *, doc_ids=None):
+        blocks = [x]
+        partial = None
+        v1 = None
+        n = self.res_block
+        for i, b in enumerate(self.stack()):
+            if visit is not None:
+                visit(
+                    i,
+                    b,
+                    b.res_input(1, blocks + ([partial] if partial is not None else []))
+                    if b.kind != "ffn_only"
+                    else (partial if partial is not None else x),
+                )
+            partial, own = b.res_step(blocks, partial, v1, doc_ids=doc_ids)
+            if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
+                v1 = own
+            if (i + 1) % n == 0:
+                blocks.append(partial)
+                partial = None
+            if keep is not None:
+                keep.append(res_mix(self.res_f, self.res_f_norm, blocks + ([partial] if partial is not None else [])))
+        return res_mix(self.res_f, self.res_f_norm, blocks + ([partial] if partial is not None else []))
+
+    def _walk_mhc(self, x, visit=None, keep=None, *, doc_ids=None):
+        X = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], self.mhc_streams, x.shape[-1]))
+        v1 = None
+        for i, b in enumerate(self.stack()):
+            if visit is not None:
+                if b.kind != "ffn_only":
+                    pre1, _, _ = b.mhc1.coeffs(X)
+                    visit(i, b, b.mhc1.read(X, pre1))
+                else:
+                    visit(i, b, X.mean(axis=-2))
+            X, own = b.mhc_step(X, v1, doc_ids=doc_ids)
+            if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
+                v1 = own
+            if keep is not None:
+                keep.append(X.mean(axis=-2))
+        return X.mean(axis=-2)
+
+    def _walk_mhc_res(self, x, visit=None, keep=None, *, doc_ids=None):
+        X = mx.broadcast_to(x[..., None, :], (*x.shape[:-1], self.mhc_streams, x.shape[-1]))
+        shelves = [X] if self.res_per_stream else [x]
+        v1 = None
+        n = self.res_block
+        stack = self.stack()
+        for i, b in enumerate(stack):
+            if visit is not None:
+                if b.kind != "ffn_only":
+                    if self.res_per_stream:
+                        X_m1 = per_stream_res_mix(b.res1, b.res1_norm, [*shelves, X], express_lane=self.res_express_lane)
+                        pre1, _, _ = b.mhc1.coeffs(X_m1)
+                        visit(i, b, b.mhc1.read(X_m1, pre1))
+                    else:
+                        pre1, _, _ = b.mhc1.coeffs(X)
+                        h1_live = b.mhc1.read(X, pre1)
+                        visit(i, b, b.res_input(1, [*shelves, h1_live]))
+                else:
+                    visit(i, b, X.mean(axis=-2))
+            X, own = b.mhc_res_step(X, shelves, v1, doc_ids=doc_ids)
+            if v1 is None and own is not None and b.attn is not None and b.attn.value_residual:
+                v1 = own
+            closed_shelf = (i + 1) % n == 0
+            if closed_shelf:
+                shelves.append(X if self.res_per_stream else X.mean(axis=-2))
+            if keep is not None:
+                if self.res_per_stream:
+                    final_srcs = shelves if closed_shelf else [*shelves, X]
+                    keep.append(
+                        per_stream_res_mix(
+                            self.res_f, self.res_f_norm, final_srcs, express_lane=self.res_express_lane
+                        ).mean(axis=-2)
+                    )
+                else:
+                    final_srcs = shelves if closed_shelf else [*shelves, X.mean(axis=-2)]
+                    keep.append(res_mix(self.res_f, self.res_f_norm, final_srcs))
+        if self.res_per_stream:
+            final_srcs = shelves if (len(stack) % n == 0) else [*shelves, X]
+            return per_stream_res_mix(
+                self.res_f, self.res_f_norm, final_srcs, express_lane=self.res_express_lane
+            ).mean(axis=-2)
+        final_srcs = shelves if (len(stack) % n == 0) else [*shelves, X.mean(axis=-2)]
+        return res_mix(self.res_f, self.res_f_norm, final_srcs)
 
     def __call__(self, tokens, *, eos_id: int | None = None, doc_ids=None):
         if doc_ids is None and eos_id is not None:
@@ -800,6 +1289,15 @@ class GPTExt(nn.Module):
                 items += [(b.ssm.in_proj, std), (b.ssm.out_proj, resid)]
             if b.delta is not None:
                 items += [(b.delta.qkv, std), (b.delta.b_proj, std), (b.delta.a_proj, std), (b.delta.z_proj, std), (b.delta.out_proj, resid)]
+            if b.gdn2 is not None:
+                items += [
+                    (b.gdn2.qkv, std),
+                    (b.gdn2.b_proj, std),
+                    (b.gdn2.w_proj, std),
+                    (b.gdn2.a_proj, std),
+                    (b.gdn2.z_proj, std),
+                    (b.gdn2.out_proj, resid),
+                ]
             m = b.mlp
             if isinstance(m, MoE):
                 items += [(m.router, std)] + [(lin, s) for ex in [*m.experts, *m.shared] for lin, s in [(ex.up, std), (ex.down, resid)]]

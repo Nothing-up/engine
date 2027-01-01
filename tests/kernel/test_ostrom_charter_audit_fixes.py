@@ -387,8 +387,8 @@ def test_ws_c_ocr_filter_and_bfd_pack() -> None:
     )
     assert len(packed_arrays) == 1
     arr = packed_arrays[0]
-    # All 3 spans (21, 36, 41) fit in 2 bins of size 64 = 128 tokens (no truncation)
-    assert arr.size == 128
+    # All 3 spans (21, 36, 41) fit in 2 bins of width (context + 1) = 65 -> 130 tokens (1-to-1 MegashardStream alignment)
+    assert arr.size == 130
     assert int(np.sum(arr == lp.DOLMA2_EOS_ID_EXPECTED)) >= 3
 
 

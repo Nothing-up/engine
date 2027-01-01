@@ -1061,6 +1061,7 @@ def build_flagship_cooldown_specs(
                         "confidence_gate": "teacher_beats_student",
                         "teacher_vocab": 100278,
                         "dtype": "bf16",
+                        "chunk_tokens": 8192,
                         "attn_implementation": "flash_attention_2",
                         "use_compile": True,
                     }
@@ -1148,6 +1149,7 @@ def build_flagship_cooldown_specs(
                         "kd_skip_markers": ["<policy>", "ostrom_audit_v1", "<voice_ce_only>"],
                         "teacher_vocab": 100278,
                         "dtype": "bf16",
+                        "chunk_tokens": 8192,
                         "attn_implementation": "flash_attention_2",
                         "use_compile": True,
                     }

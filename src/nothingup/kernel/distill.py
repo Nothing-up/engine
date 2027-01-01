@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -597,6 +598,149 @@ _ONLINE_DTYPES: dict[str, torch.dtype] = {
     "fp32": torch.float32,
 }
 
+_OPEN_CONTROL_TOKENS: tuple[str, ...] = ("<question>", "<answer>", "<tools>", "<bos>")
+_CLOSE_CONTROL_TOKENS: tuple[str, ...] = ("</question>", "</answer>", "</tools>", "<end>")
+_INLINE_CONTROL_TOKENS: tuple[str, ...] = (
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+)
+_RATING_CONTROL_TOKENS: tuple[str, ...] = (
+    "<rate>",
+    "<G>",
+    "<PG>",
+    "<M>",
+    "<MA15+>",
+    "<R18+>",
+    "<X18+>",
+    "<RC>",
+)
+
+
+def _tok_id(tok: Any, text: str) -> int | None:
+    """Resolve a single token ID from a tokenizer (`tok.tk.token_to_id`, else single-token `tok.encode`)."""
+    if tok is None:
+        return None
+    tk = getattr(tok, "tk", None)
+    if tk is not None and hasattr(tk, "token_to_id"):
+        try:
+            tid = tk.token_to_id(text)
+            if tid is not None:
+                return int(tid)
+        except Exception:  # noqa: BLE001
+            pass
+    enc_fn = getattr(tok, "encode", None)
+    if callable(enc_fn):
+        try:
+            ids = enc_fn(text, add_special_tokens=False)
+        except TypeError:
+            try:
+                ids = enc_fn(text)
+            except Exception:  # noqa: BLE001
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(ids, (list, tuple)) and len(ids) == 1:
+            return int(ids[0])
+    return None
+
+
+def _resolve_eos_id(tok: Any, explicit_eos_id: int | None = None) -> int | None:
+    if explicit_eos_id is not None:
+        return int(explicit_eos_id)
+    if tok is not None:
+        raw = getattr(tok, "eos_id", None)
+        if raw is None:
+            raw = getattr(tok, "eos_token_id", None)
+        if raw is not None:
+            return int(raw)
+        tid = _tok_id(tok, "<|endoftext|>")
+        if tid is not None:
+            return int(tid)
+    return None
+
+
+def _valid_non_eos_id(cand: int | None, teacher_vocab: int, eos_id: int | None) -> int | None:
+    if cand is None:
+        return None
+    if 0 <= cand < teacher_vocab and (eos_id is None or cand != eos_id or teacher_vocab <= 1):
+        return int(cand)
+    return None
+
+
+def _resolve_oov_fallback_id(student_tok: Any, teacher_vocab: int, eos_id: int | None) -> int:
+    """Choose a non-EOS base fallback ID strictly in `[0, teacher_vocab)` (prefer `<|pad|>` -> `\\n` -> `0`)."""
+    tv = int(teacher_vocab)
+    if tv <= 1:
+        return 0
+    for text in ("<|pad|>", "\n"):
+        valid = _valid_non_eos_id(_tok_id(student_tok, text), tv, eos_id)
+        if valid is not None:
+            return valid
+    return 0 if (eos_id is None or eos_id != 0) else 1
+
+
+def build_teacher_control_token_map(student_tok: Any, teacher_vocab: int) -> dict[int, int]:
+    """Map out-of-vocab Nothing Up control tokens (`tid >= teacher_vocab`) to semantic OLMo-3 base tokens.
+
+    Preserves prompt-to-answer conditioning by avoiding `<|endoftext|>` (`eos_id`) injection:
+      - Opening markers (`<question>`, `<answer>`, `<tools>`, `<bos>`) -> `<|im_start|>` (fallback `\\n`)
+      - Closing markers (`</question>`, `</answer>`, `</tools>`, `<end>`) -> `<|im_end|>` (fallback `\\n`)
+      - Inline tags (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`) -> `\\n`
+      - Rating & `<pad_extra_*>` filler tokens -> `<|pad|>` (fallback `\\n`)
+    """
+    tv = int(teacher_vocab)
+    if student_tok is None or tv <= 0:
+        return {}
+    eos_id = _resolve_eos_id(student_tok)
+    default_safe = 0 if (eos_id is None or eos_id != 0 or tv <= 1) else 1
+    nl_id = _valid_non_eos_id(_tok_id(student_tok, "\n"), tv, eos_id)
+    if nl_id is None:
+        nl_id = default_safe
+    im_start_id = _valid_non_eos_id(_tok_id(student_tok, "<|im_start|>"), tv, eos_id)
+    if im_start_id is None:
+        im_start_id = nl_id
+    im_end_id = _valid_non_eos_id(_tok_id(student_tok, "<|im_end|>"), tv, eos_id)
+    if im_end_id is None:
+        im_end_id = nl_id
+    pad_id = _valid_non_eos_id(_tok_id(student_tok, "<|pad|>"), tv, eos_id)
+    if pad_id is None:
+        pad_id = nl_id
+
+    mapping: dict[int, int] = {}
+
+    def _register(tok_str: str, target_id: int) -> None:
+        tid = _tok_id(student_tok, tok_str)
+        if tid is not None and tid >= tv:
+            mapping[int(tid)] = int(target_id)
+
+    for tok_str in _OPEN_CONTROL_TOKENS:
+        _register(tok_str, im_start_id)
+    for tok_str in _CLOSE_CONTROL_TOKENS:
+        _register(tok_str, im_end_id)
+    for tok_str in _INLINE_CONTROL_TOKENS:
+        _register(tok_str, nl_id)
+    for tok_str in _RATING_CONTROL_TOKENS:
+        _register(tok_str, pad_id)
+
+    tk = getattr(student_tok, "tk", None)
+    if tk is not None and hasattr(tk, "get_vocab"):
+        try:
+            vocab_dict = tk.get_vocab()
+        except Exception:  # noqa: BLE001
+            vocab_dict = None
+        if isinstance(vocab_dict, dict):
+            for tok_str, tid in vocab_dict.items():
+                if isinstance(tok_str, str) and tok_str.startswith("<pad_extra_"):
+                    tid_i = int(tid)
+                    if tid_i >= tv and tid_i not in mapping:
+                        mapping[tid_i] = int(pad_id)
+
+    return mapping
+
 
 class OnlineHFTeacher:
     """Co-located frozen HF CausalLM teacher computing top-K log-probabilities on the fly.
@@ -619,6 +763,8 @@ class OnlineHFTeacher:
         student_vocab: int | None = None,
         attn_implementation: str | None = None,
         use_compile: bool = False,
+        control_token_map: dict[int, int] | None = None,
+        student_tokenizer: Any = None,
     ) -> None:
         self.device = torch.device(device)
         self.k = int(k)
@@ -656,6 +802,27 @@ class OnlineHFTeacher:
         else:
             cfg_vocab = getattr(getattr(model, "config", None), "vocab_size", None)
             self.teacher_vocab = int(cfg_vocab) if cfg_vocab is not None else None
+
+        if control_token_map is None and student_tokenizer is not None and self.teacher_vocab is not None:
+            resolved_map = build_teacher_control_token_map(student_tokenizer, self.teacher_vocab)
+        else:
+            resolved_map = {int(k_id): int(v_id) for k_id, v_id in (control_token_map or {}).items()}
+        self.control_token_map: dict[int, int] = resolved_map
+        self._oov_fallback_id: int | None = None
+        self._id_remap_lut: torch.Tensor | None = None
+        if self.teacher_vocab is not None:
+            tv = self.teacher_vocab
+            fb = _resolve_oov_fallback_id(student_tokenizer, tv, _resolve_eos_id(student_tokenizer, self.eos_id))
+            self._oov_fallback_id = fb
+            max_mapped = max(self.control_token_map.keys(), default=-1)
+            lut_len = max(tv, self.student_vocab or 0, max_mapped + 1)
+            lut = torch.full((lut_len,), fb, dtype=torch.long)
+            lut[:tv] = torch.arange(tv, dtype=torch.long)
+            for src_id, dst_id in self.control_token_map.items():
+                if src_id >= tv and 0 <= dst_id < tv:
+                    lut[src_id] = int(dst_id)
+            self._id_remap_lut = lut.to(self.device)
+
         model = model.to(device=self.device, dtype=self.torch_dtype)
         model.eval()
         for p in model.parameters():
@@ -667,10 +834,12 @@ class OnlineHFTeacher:
     def _forward_topk(self, sub: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.model is not None
         safe_inp = sub
-        if self.teacher_vocab is not None:
-            safe_pad = self.eos_id if (self.eos_id is not None and 0 <= self.eos_id < self.teacher_vocab) else 0
-            in_bounds = (sub >= 0) & (sub < self.teacher_vocab)
-            safe_inp = torch.where(in_bounds, sub, torch.full_like(sub, safe_pad))
+        if self.teacher_vocab is not None and self._id_remap_lut is not None and self._oov_fallback_id is not None:
+            lut_len = int(self._id_remap_lut.numel())
+            in_lut = (sub >= 0) & (sub < lut_len)
+            clamped = torch.where(in_lut, sub, torch.zeros_like(sub))
+            remapped = self._id_remap_lut[clamped]
+            safe_inp = torch.where(in_lut, remapped, torch.full_like(sub, self._oov_fallback_id))
         if self.eos_id is not None:
             pos_ids = build_packed_position_ids(sub, self.eos_id)
             try:

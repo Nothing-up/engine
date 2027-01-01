@@ -162,6 +162,20 @@ def _resolve_grad_overlap_on(
     return bool(env_overlap_wanted)
 
 
+def mask_consecutive_eos_targets(
+    x: torch.Tensor, y: torch.Tensor, eos_id: int | None
+) -> torch.Tensor:
+    """Mask strictly consecutive pad-EOS transitions `(x == eos_id) & (y == eos_id)` to `-100`.
+
+    Real end-of-document predictions (`x != eos_id` and `y == eos_id`) remain fully supervised.
+    """
+    if eos_id is None:
+        return y
+    eid = int(eos_id)
+    pad_eos = (x == eid) & (y == eid)
+    return torch.where(pad_eos, torch.full_like(y, -100), y)
+
+
 def unpack_batch(vctx: VoyageContext, loader_item: Any) -> UnpackedBatch:
     """Unpack a loader item into `(batch, x, y, doc_meta, valid_count)` with optional dynamic masking and sharding."""
     sp = vctx.spec
@@ -204,12 +218,19 @@ def unpack_batch(vctx: VoyageContext, loader_item: Any) -> UnpackedBatch:
             m_np_dyn = res.packing_mod.assistant_loss_mask_vec(x_np_m, y_np_m, res.phase_span_ids)
             m_t_dyn = torch.as_tensor(m_np_dyn > 0, dtype=torch.bool, device=dev)
             y = torch.where(m_t_dyn, y, torch.full_like(y, -100))
-    if dist_ctx is not None and dist_ctx.is_distributed and not sp.pre_sharded:
+    if sp.doc_eos_id is not None:
+        y = mask_consecutive_eos_targets(x, y, sp.doc_eos_id)
+    needs_shard = bool(dist_ctx is not None and dist_ctx.is_distributed and not sp.pre_sharded)
+    if needs_shard:
         x, y = res.distributed_mod.shard_batch(x, y, dist_ctx)
-        if res.bg_loss_mask_fn is not None or (
-            cur.active_phase_loss_mask == "assistant" and res.phase_span_ids is not None
+        if (
+            res.bg_loss_mask_fn is not None
+            or (cur.active_phase_loss_mask == "assistant" and res.phase_span_ids is not None)
+            or sp.doc_eos_id is not None
         ):
             valid_count = float((y != -100).sum().item())
+    elif sp.doc_eos_id is not None and valid_count is not None:
+        valid_count = float((y != -100).sum().item())
     return UnpackedBatch(batch=batch, x=x, y=y, doc_meta=doc_meta, valid_count=valid_count, tk_batch=tk_batch)
 
 
@@ -1686,6 +1707,7 @@ def _train_body(
             student_vocab=int(tok.vocab_size),
             attn_implementation=dtk_online_cfg.get("attn_implementation"),
             use_compile=bool(dtk_online_cfg.get("use_compile", False)),
+            student_tokenizer=tok,
         )
         log(
             f"online HF top-K logit distillation: {dtk_online_cfg['teacher_model']} "

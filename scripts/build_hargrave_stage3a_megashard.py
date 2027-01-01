@@ -272,34 +272,109 @@ def load_and_filter_offline_teacher_traces(
     return accepted, stats
 
 
+_PACKER_MOD: Any = None
+
+
+def _get_packer_module() -> Any:
+    global _PACKER_MOD
+    if _PACKER_MOD is None:
+        packer_path = Path(__file__).resolve().parent / "pack_hargrave_library_dolma2.py"
+        spec = importlib.util.spec_from_file_location("_stage3a_dolma2_packer", packer_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PACKER_MOD = mod
+    return _PACKER_MOD
+
+
 def try_stream_pg_library_docs(
     sources: tuple[str, ...] = PG_LIBRARY_SOURCES,
     *,
     max_docs_per_source: int = 200,
+    _catalog_fn: Any = None,
+    _iter_docs_fn: Any = None,
+    _store: Any = None,
 ) -> tuple[dict[str, list[str]], list[str]]:
     """Optional live Postgres/Azure `library-private` streaming for real code/MCP/security docs.
 
-    Falls back gracefully with empty docs when DB/Azure credentials are unavailable offline.
+    Uses `pack_hargrave_library_dolma2._fetch_pg_source_catalog` and `_iter_source_documents`
+    over `az://library-private`. Falls back gracefully with empty docs when DB/Azure env or
+    credentials are unavailable offline.
     """
     docs: dict[str, list[str]] = {}
     used_sources: list[str] = []
+    source_ids = list(sources)
+    if not source_ids or max_docs_per_source <= 0:
+        return docs, used_sources
+
+    packer: Any = None
+    if _catalog_fn is None or _iter_docs_fn is None:
+        try:
+            packer = _get_packer_module()
+        except Exception:  # noqa: BLE001
+            return docs, used_sources
+
+    priv_store = _store
+    if _catalog_fn is None or (_iter_docs_fn is None and priv_store is None):
+        try:
+            from nothingup.kernel import object_store
+            from nothingup.viable import cloud_env
+
+            cloud_env.ensure_pg_env(required=False)
+            cloud_env.ensure_library_private_env(required=False)
+            if _iter_docs_fn is None and priv_store is None and packer is not None:
+                priv_store = object_store.open_store(packer.LIBRARY_PRIVATE_URI)
+        except Exception:  # noqa: BLE001
+            if _catalog_fn is None:
+                return docs, used_sources
+
+    if _iter_docs_fn is None and priv_store is None:
+        return docs, used_sources
+
+    catalog_fn = _catalog_fn if _catalog_fn is not None else packer._fetch_pg_source_catalog
+    iter_docs_fn = _iter_docs_fn if _iter_docs_fn is not None else packer._iter_source_documents
+
     try:
-        from nothingup.corpus.library_stream import stream_source_texts  # type: ignore[import-not-found]
+        lic_map, parts_by_src = catalog_fn(source_ids)
     except Exception:  # noqa: BLE001
         return docs, used_sources
 
     s3 = _get_s3_module()
-    for sid in sources:
+    for sid in source_ids:
+        parts = parts_by_src.get(sid) or []
+        if not parts:
+            continue
+        if packer is not None and lic_map.get(sid):
+            ok_lic, _ = packer.validate_source_commercial(sid, lic_map.get(sid))
+            if not ok_lic:
+                continue
         collected: list[str] = []
+        cursor: dict[str, int] = {}
         try:
-            for txt in stream_source_texts(sid, limit=max_docs_per_source):
-                if isinstance(txt, str) and len(txt.strip()) >= 80:
-                    low = txt.lower()
+            for item in iter_docs_fn(
+                priv_store,
+                sid,
+                parts,
+                cursor,
+                min_chars=80,
+                max_epochs=1,
+                batch_texts=min(256, max(1, int(max_docs_per_source))),
+            ):
+                batch = (item,) if isinstance(item, str) else item
+                for txt in batch:
+                    if not isinstance(txt, str):
+                        continue
+                    stripped = txt.strip()
+                    if len(stripped) < 80:
+                        continue
+                    low = stripped.lower()
                     if any(c in low for c in s3.HELD_OUT_EVAL_CODENAMES):
                         continue
                     if any(b in low for b in s3.OOD_FORBIDDEN_SUBSTRINGS):
                         continue
-                    collected.append(txt.strip()[:4_096])
+                    collected.append(stripped[:4_096])
+                    if len(collected) >= max_docs_per_source:
+                        break
                 if len(collected) >= max_docs_per_source:
                     break
         except Exception:  # noqa: BLE001

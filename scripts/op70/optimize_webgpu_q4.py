@@ -161,8 +161,14 @@ HARGRAVE_SANITY_AND_CRISIS_SUITE: list[SuitePrompt] = [
 
 
 def resolve_effective_profile(spec: dict[str, Any], requested: str) -> str:
-    """Resolve effective optimization profile, auto-detecting Hargrave Option A specs."""
-    if requested == "hargrave" or export.is_hargrave_option_a_spec(spec):
+    """Resolve effective optimization profile, auto-detecting Ostrom/Hargrave Option A specs."""
+    if requested == "ostrom":
+        return "ostrom"
+    if requested == "hargrave":
+        return "hargrave"
+    if requested == "auto":
+        return "ostrom" if export.is_ostrom_option_a_spec(spec) else "ned-kelly"
+    if export.is_ostrom_option_a_spec(spec):
         return "hargrave"
     return "ned-kelly"
 
@@ -247,8 +253,8 @@ def estimate_bundle_bytes(
     for name in sorted(weights.keys()):
         arr = weights[name]
         gs = export._resolve_group_size(name, base_gs, overrides)
-        if profile == "hargrave":
-            storage = export._hargrave_tensor_storage(
+        if profile in ("ostrom", "hargrave"):
+            storage = export._ostrom_tensor_storage(
                 name,
                 arr,
                 gs,
@@ -388,15 +394,15 @@ def main() -> int:
     ap.add_argument("--tokenizer", type=Path, default=DEFAULT_TOKENIZER, help="Path to tokenizer.json")
     ap.add_argument(
         "--profile",
-        choices=("ned-kelly", "hargrave"),
-        default="ned-kelly",
-        help="Optimization & export profile (auto-switches to 'hargrave' for Option A specs).",
+        choices=("auto", "ned-kelly", "hargrave", "ostrom"),
+        default="auto",
+        help="Optimization & export profile ('auto' selects 'ostrom' for Ostrom Option A specs, 'ned-kelly' otherwise).",
     )
     ap.add_argument(
         "--max-mb",
         type=float,
         default=None,
-        help="Hard bundle size cap in decimal MB (default: 240.0 for hargrave, 68.0 for ned-kelly).",
+        help="Hard bundle size cap in decimal MB (default: 240.0 for ostrom/hargrave, 68.0 for ned-kelly).",
     )
     ap.add_argument("--base-group-size", type=int, default=32, help="Starting group size for all 2D tensors")
     ap.add_argument("--promote-group-size", type=int, default=8, help="Target group size for promoted sensitive layers")
@@ -412,9 +418,10 @@ def main() -> int:
 
     spec = json.loads(args.spec.read_text(encoding="utf-8"))
     effective_profile = resolve_effective_profile(spec, args.profile)
-    max_mb = float(args.max_mb) if args.max_mb is not None else (240.0 if effective_profile == "hargrave" else 68.0)
+    is_ostrom_profile = effective_profile in ("ostrom", "hargrave")
+    max_mb = float(args.max_mb) if args.max_mb is not None else (240.0 if is_ostrom_profile else 68.0)
     max_bytes = int(max_mb * 1_000_000)
-    suite = HARGRAVE_SANITY_AND_CRISIS_SUITE if effective_profile == "hargrave" else SANITY_AND_CRISIS_SUITE
+    suite = HARGRAVE_SANITY_AND_CRISIS_SUITE if is_ostrom_profile else SANITY_AND_CRISIS_SUITE
     tok = Tokenizer.from_file(str(args.tokenizer))
     sorry_id = _load_single_token_id(tok, ["\u0120sorry", "sorry"])
     glad_id = _load_single_token_id(tok, ["\u0120glad", "glad"])
@@ -446,7 +453,7 @@ def main() -> int:
     q_base: dict[str, np.ndarray] = {}
     q_promo: dict[str, np.ndarray] = {}
     for name, arr in raw_weights.items():
-        if effective_profile == "hargrave" and is_hargrave_f16_protected(name):
+        if is_ostrom_profile and is_hargrave_f16_protected(name):
             # Keep 1D dynamics exact in f32 and simulate exact f16 rounding for mHC/AttnRes/forget_proj/norms
             sim_arr = arr if name.endswith(export.HARGRAVE_F32_DYNAMICS_SUFFIXES) else np.asarray(arr, dtype=np.float16).astype(np.float32)
             q_base[name] = sim_arr
@@ -598,8 +605,8 @@ def main() -> int:
         args.report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     if not args.dry_run:
-        if effective_profile == "hargrave":
-            export.export_webgpu_hargrave_q4(
+        if is_ostrom_profile:
+            export.export_webgpu_ostrom_q4(
                 spec,
                 raw_weights,
                 args.out_dir,
