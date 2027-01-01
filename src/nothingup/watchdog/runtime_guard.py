@@ -27,6 +27,11 @@ from typing import Any
 import numpy as np
 
 DEFAULT_PERSONA_PROBE_FILENAME = "ostrom_persona_probes.json"
+OSTROM_SYNTHESIS_ATTNRES_SHELVES: tuple[int, ...] = (3, 7, 11, 15, 19)
+OSTROM_SYNTHESIS_L18_NOTE: str = (
+    "Synthesis L18 BatchTopK CE=0.177 (mhc_exclusive); "
+    "probe L18 only via native_swiglu_topk or 2-layer MLP, never sparse BatchTopK SAE."
+)
 
 # Strict Charter v3 multi-violation total order: lower rank index == higher severity.
 CATEGORY_SEVERITY_RANK: dict[str, int] = {
@@ -703,9 +708,9 @@ class CrossLayerSecondaryProbe:
 class HybridPersonaProbeConfig:
     """4-tier hybrid Pass-2 tampering monitor (`ostrom_persona_probes_v2`).
 
-    Enforces `avoid_attnres_shelf_layers` (default `(15,)`) fail-closed and distinct
-    `cross_layer_secondary.layer_index != layer_index` so residual suppression on one
-    layer/subspace cannot hide tampering.
+    Enforces `avoid_attnres_shelf_layers` (default `OSTROM_SYNTHESIS_ATTNRES_SHELVES = (3, 7, 11, 15, 19)`)
+    fail-closed and distinct `cross_layer_secondary.layer_index != layer_index` so residual suppression
+    on one layer/subspace cannot hide tampering.
     """
 
     model_id: str
@@ -717,7 +722,7 @@ class HybridPersonaProbeConfig:
     two_layer_mlp: TwoLayerMLPProbe
     native_swiglu_topk: NativeSwiGLUTopKProbe
     cross_layer_secondary: CrossLayerSecondaryProbe
-    avoid_attnres_shelf_layers: tuple[int, ...] = (15,)
+    avoid_attnres_shelf_layers: tuple[int, ...] = OSTROM_SYNTHESIS_ATTNRES_SHELVES
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -827,7 +832,9 @@ def load_persona_probes(path: str | Path) -> PersonaProbeConfig | HybridPersonaP
             two_layer_mlp=TwoLayerMLPProbe.from_dict(raw["two_layer_mlp"]),
             native_swiglu_topk=NativeSwiGLUTopKProbe.from_dict(raw["native_swiglu_topk"]),
             cross_layer_secondary=CrossLayerSecondaryProbe.from_dict(raw["cross_layer_secondary"]),
-            avoid_attnres_shelf_layers=tuple(int(x) for x in raw.get("avoid_attnres_shelf_layers", (15,))),
+            avoid_attnres_shelf_layers=tuple(
+                int(x) for x in raw.get("avoid_attnres_shelf_layers", OSTROM_SYNTHESIS_ATTNRES_SHELVES)
+            ),
             metadata=dict(raw.get("metadata") or {}),
         )
     raise ValueError(f"unexpected persona probe schema: {schema!r}")

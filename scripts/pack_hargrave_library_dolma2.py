@@ -371,14 +371,14 @@ PILLAR_SOURCES: dict[str, dict[str, float]] = {
 # Every 5.0B review gate can pass `--mix-override` to adapt any pillar cleanly for the next leg.
 REGIME_MIXES: dict[str, dict[str, float]] = {
     "1a": {
-        "web_english": 0.30,          # 29.5% global + 0.5% australian-web-5b
-        "knowledge_science": 0.22,
+        "web_english": 0.22,          # 21.5% global + 0.5% australian-web-5b
+        "knowledge_science": 0.24,
         "math_reasoning": 0.18,
-        "code_engineering": 0.15,
-        "enlightenment_prose": 0.12,
+        "code_engineering": 0.19,
+        "enlightenment_prose": 0.11,
         "long_context": 0.00,
-        "tool_agent_seeds": 0.00,     # Keep Stage 1A pure (no narrow tool trajectories)
-        "character_ethics": 0.03,
+        "tool_agent_seeds": 0.02,
+        "character_ethics": 0.04,
     },
     "1b": {
         "web_english": 0.12,          # 11.5% global + 0.5% australian-web-5b (CommonsenseQA/WinoGrande guard)
@@ -402,12 +402,32 @@ REGIME_MIXES: dict[str, dict[str, float]] = {
     },
 }
 
-# Regime-specific intra-pillar Watchdog upgrades applied ONLY for Stage 1B & Stage 2.
-# Stage 1A (`regime == "1a"`) strictly retains base PILLAR_SOURCES untouched so Leg 1 & cursor stay valid.
-# Compact sources (`sci-nist-pubs`, `tool-mcp-spec`, `tool-mcp-docs`) are right-sized to 0.003 in Stage 1B
-# so they stay active across all legs instead of starving at 12% of Leg 1B-1, and elevated in Stage 2 8K cooldown.
+# Regime-specific intra-pillar Watchdog upgrades applied across Stage 1A (Leg 2+), Stage 1B & Stage 2.
+# Compact sources (`sci-nist-pubs`, `tool-mcp-spec`, `tool-mcp-docs`) are right-sized to 0.003 in Stage 1A/1B
+# so they stay active across all legs instead of starving, and elevated in Stage 2 8K cooldown.
 # `cyber-arxiv-cc-by` / `cyber-papers-cc-by` are arXiv multi-agent (cs.MA), control (cs.SY), and cybernetics/VSM papers.
 REGIME_PILLAR_SOURCE_OVERRIDES: dict[str, dict[str, dict[str, float]]] = {
+    "1a": {
+        "code_engineering": {
+            "dolma3-cranecode": 0.24,
+            "stack-edu-python": 0.07,
+            "stack-edu-javascript": 0.08,
+            "stack-edu-c": 0.035,
+            "stack-edu-shell": 0.035,
+            "tool-mcp-spec": 0.003,
+            "tool-mcp-docs": 0.003,
+            "sec-sigma-yara-rules": 0.008,
+        },
+        "knowledge_science": {
+            "dolma3-nemotron-qa": 0.12,
+            "sci-nist-pubs": 0.003,
+            "cyber-arxiv-cc-by": 0.010,
+            "sec-nvd-cve-pd": 0.015,
+            "sec-mitre-attack-apache": 0.005,
+            "sec-owasp-ccbysa": 0.006,
+            "sec-ietf-security-rfcs": 0.008,
+        },
+    },
     "1b": {
         "code_engineering": {
             "dolma3-cranecode": 0.22,
@@ -688,6 +708,9 @@ def compute_source_token_plan(
     source_bytes: dict[str, int] | None = None,
     available_sources: set[str] | frozenset[str] | None = None,
     max_source_epochs_per_leg: float | None = 1.0,
+    prior_epochs: dict[str, int] | None = None,
+    max_cumulative_epochs: int | None = 4,
+    compact_stage1a_max_epochs: int = 2,
 ) -> dict[str, Any]:
     """Compute exact per-source token budgets, pinning `australian-web-5b` and enforcing caps, epoch limits & licences."""
     if total_tokens <= 0:
@@ -710,10 +733,9 @@ def compute_source_token_plan(
             pillar_breakdown[pname] = {"weight": 0.0, "tokens": 0, "sources": {}}
             continue
         src_map = dict(PILLAR_SOURCES[pname])
-        if regime in ("1b", "2"):
-            override_map = (REGIME_PILLAR_SOURCE_OVERRIDES.get(regime) or {}).get(pname)
-            if override_map:
-                src_map.update(override_map)
+        override_map = (REGIME_PILLAR_SOURCE_OVERRIDES.get(regime) or {}).get(pname)
+        if override_map:
+            src_map.update(override_map)
         # Stage 1B & 2 drop github-threads to 0% per locked plan.
         if pname == "code_engineering" and regime in ("1b", "2") and "common-pile-github-threads" in src_map:
             src_map.pop("common-pile-github-threads")
@@ -758,7 +780,7 @@ def compute_source_token_plan(
             "sources": p_sources,
         }
 
-    # Combine hard share caps and optional per-leg unique-token epoch caps (`text_bytes // 4`).
+    # Combine hard share caps, per-leg unique-token epoch caps (`text_bytes // 4`), and cumulative epoch resting.
     cap_map: dict[str, float] = {}
     est_unique_map: dict[str, int] = {}
     cap_toks_map: dict[str, int] = {}
@@ -767,23 +789,43 @@ def compute_source_token_plan(
         and max_source_epochs_per_leg is not None
         and float(max_source_epochs_per_leg) > 0.0
     )
+    cumulative_epoch_active = (
+        max_cumulative_epochs is not None and int(max_cumulative_epochs) > 0
+    )
+    cumulative_epoch_rested: set[str] = set()
     for sid, cap in HARD_SOURCE_CAPS.items():
         if sid in raw_shares:
             cap_map[sid] = float(cap)
-    if epoch_limit_active:
-        assert source_bytes is not None and max_source_epochs_per_leg is not None
-        max_ep = float(max_source_epochs_per_leg)
+    if source_bytes is not None:
         for sid in raw_shares:
             if sid in source_bytes:
-                est_u = max(1, int(source_bytes[sid]) // 4)
-                c_toks = max(1, int(math.floor(est_u * max_ep)))
-                c_share = c_toks / float(total_tokens)
-                est_unique_map[sid] = est_u
-                cap_toks_map[sid] = c_toks
-                if sid in cap_map:
-                    cap_map[sid] = min(cap_map[sid], c_share)
-                else:
-                    cap_map[sid] = c_share
+                est_unique_map[sid] = max(1, int(source_bytes[sid]) // 4)
+    if epoch_limit_active:
+        assert max_source_epochs_per_leg is not None
+        max_ep = float(max_source_epochs_per_leg)
+        for sid, est_u in est_unique_map.items():
+            c_toks = max(1, int(math.floor(est_u * max_ep)))
+            c_share = c_toks / float(total_tokens)
+            cap_toks_map[sid] = c_toks
+            if sid in cap_map:
+                cap_map[sid] = min(cap_map[sid], c_share)
+            else:
+                cap_map[sid] = c_share
+    if cumulative_epoch_active and prior_epochs:
+        assert max_cumulative_epochs is not None
+        for sid in raw_shares:
+            seen_ep = int(prior_epochs.get(sid, 0))
+            if seen_ep <= 0:
+                continue
+            est_u = est_unique_map.get(sid)
+            if regime == "1a" and est_u is not None and est_u < 5_000_000:
+                eff_cum_cap = min(int(max_cumulative_epochs), int(compact_stage1a_max_epochs))
+            else:
+                eff_cum_cap = int(max_cumulative_epochs)
+            if seen_ep >= eff_cum_cap:
+                cap_map[sid] = 0.0
+                cap_toks_map[sid] = 0
+                cumulative_epoch_rested.add(sid)
 
     # Iterative clamping with per-pillar-first overflow redistribution (never violates either cap!).
     capped_keys: set[str] = set()
@@ -872,6 +914,8 @@ def compute_source_token_plan(
             entry["est_unique_tokens"] = est_u
             entry["est_epochs"] = round(toks / float(est_u), 4)
             entry["epoch_capped"] = sid in epoch_capped_keys
+        if sid in cumulative_epoch_rested:
+            entry["cumulative_epoch_rested"] = True
         source_plan.append(entry)
 
     if licence_errors:
@@ -886,6 +930,10 @@ def compute_source_token_plan(
         "max_source_epochs_per_leg": (
             float(max_source_epochs_per_leg) if epoch_limit_active else None
         ),
+        "max_cumulative_epochs": (
+            int(max_cumulative_epochs) if cumulative_epoch_active else None
+        ),
+        "cumulative_epoch_rested": sorted(cumulative_epoch_rested),
         "pillars": pillar_breakdown,
         "sources": source_plan,
         "licence_gate_ok": True,
@@ -1041,7 +1089,7 @@ def pack_from_readers(
     on_shard: Any,
     context_target: int = 2048,
     eos_id: int = DOLMA2_EOS_ID_EXPECTED,
-    bfd_pack: bool = False,
+    bfd_pack: bool = True,
     on_source_tokens: Any = None,
     on_progress: Any = None,
 ) -> tuple[dict[str, int], list[dict[str, Any]], int]:
@@ -1180,8 +1228,10 @@ def pack_leg(
     overwrite: bool = False,
     delete_local_after_upload: bool = True,
     ocr_filter: bool = True,
-    bfd_pack: bool = False,
+    bfd_pack: bool = True,
     max_source_epochs_per_leg: float | None = 1.0,
+    max_cumulative_epochs: int | None = 4,
+    compact_stage1a_max_epochs: int = 2,
 ) -> dict[str, Any]:
     """Pack one modular 2.5B/5.0B commercial-clean Flagship leg in `dolma2-100352` uint32 shards."""
     from nothingup.corpus import tokeniser as tokmod
@@ -1191,6 +1241,10 @@ def pack_leg(
     cloud_env.default_data_dir()
     cloud_env.ensure_pg_env(required=True)
     cloud_env.ensure_library_private_env(required=True)
+
+    cursor_before = _load_cursor_state(cursor_path)
+    cursor_state = {k: dict(v) for k, v in cursor_before.items()}
+    prior_epochs = {sid: int(v.get("epochs", 0)) for sid, v in cursor_before.items()}
 
     all_sids = sorted({sid for src_map in PILLAR_SOURCES.values() for sid in src_map})
     pg_lics, parts_by_src = _fetch_pg_source_catalog(all_sids)
@@ -1209,9 +1263,16 @@ def pack_leg(
         source_bytes=source_bytes,
         available_sources=available_sids,
         max_source_epochs_per_leg=max_source_epochs_per_leg,
+        prior_epochs=prior_epochs,
+        max_cumulative_epochs=max_cumulative_epochs,
+        compact_stage1a_max_epochs=compact_stage1a_max_epochs,
     )
 
-    missing_parts = [s["source"] for s in plan["sources"] if not parts_by_src.get(s["source"])]
+    missing_parts = [
+        s["source"]
+        for s in plan["sources"]
+        if int(s["target_tokens"]) > 0 and not parts_by_src.get(s["source"])
+    ]
     if missing_parts:
         raise RuntimeError(f"Sources missing parquet parts in library.text_files: {missing_parts}")
 
@@ -1226,21 +1287,26 @@ def pack_leg(
     out_store = object_store.open_store(SHARDS_CONTAINER_URI) if upload else None
     remote_prefix = f"megashards/{build_id}"
 
-    cursor_before = _load_cursor_state(cursor_path)
-    cursor_state = {k: dict(v) for k, v in cursor_before.items()}
-
     local_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed + int(leg) * 1009)
     min_chars = 2048 if regime == "2" else (512 if regime == "1b" else 128)
     context_target = REGIME_DEFAULT_CONTEXT[regime]
+    reader_max_epochs = int(max_cumulative_epochs) if (max_cumulative_epochs and max_cumulative_epochs > 0) else 999
 
-    source_targets = {s["source"]: int(s["target_tokens"]) for s in plan["sources"]}
+    source_targets = {s["source"]: int(s["target_tokens"]) for s in plan["sources"] if int(s["target_tokens"]) > 0}
     licence_tokens: dict[str, int] = {}
     readers: dict[str, _SourceReader] = {}
-    for s in plan["sources"]:
-        sid = s["source"]
+    for sid in source_targets:
         c = cursor_state.setdefault(sid, {"part_idx": 0, "row_group_idx": 0, "epochs": 0, "tokens_consumed": 0})
-        gen = _iter_source_documents(priv_store, sid, parts_by_src[sid], c, min_chars=min_chars)
+        est_u_sid = max(1, int(source_bytes.get(sid, 0)) // 4) if sid in source_bytes else None
+        sid_max_epochs = (
+            min(reader_max_epochs, int(compact_stage1a_max_epochs))
+            if (regime == "1a" and est_u_sid is not None and est_u_sid < 5_000_000 and max_cumulative_epochs and max_cumulative_epochs > 0)
+            else reader_max_epochs
+        )
+        gen = _iter_source_documents(
+            priv_store, sid, parts_by_src[sid], c, min_chars=min_chars, max_epochs=sid_max_epochs
+        )
         readers[sid] = _SourceReader(gen, ocr_filter=(ocr_filter and sid in HISTORICAL_OCR_SOURCES))
 
     # Pre-initialize shared Azure ContainerClient before fan-out to avoid concurrent lazy init race.
@@ -1363,6 +1429,8 @@ def pack_leg(
         "ocr_filter": bool(ocr_filter),
         "ocr_rejected_docs": int(ocr_rejected_docs),
         "bfd_pack": bool(bfd_pack),
+        "max_cumulative_epochs": plan.get("max_cumulative_epochs"),
+        "cumulative_epoch_rested": list(plan.get("cumulative_epoch_rested") or []),
         "total_tokens": int(total_packed),
         "source_tokens": source_collected,
         "licence_tokens": licence_tokens,
@@ -1429,14 +1497,20 @@ def main() -> None:
     ap.add_argument("--no-upload", action="store_true", help="Write shards locally without uploading to Azure.")
     ap.add_argument("--overwrite", action="store_true", help="Overwrite existing remote shards in Azure instead of skipping.")
     ap.add_argument("--no-ocr-filter", action="store_true", help="Disable OCR quality filtering on historical OCR sources.")
-    ap.add_argument("--bfd-pack", action="store_true", help="Pack document spans per shard via Best-Fit Decreasing (BFD).")
+    ap.add_argument("--bfd-pack", action="store_true", default=True, help="Pack document spans per shard via Best-Fit Decreasing (BFD) [default: ON].")
+    ap.add_argument("--no-bfd-pack", action="store_true", help="Disable Best-Fit Decreasing (BFD) span packing.")
     ap.add_argument("--max-source-epochs", type=float, default=1.0, help="Per-leg unique-token epoch cap (default 1.0; 0 disables).")
+    ap.add_argument("--max-cumulative-epochs", type=int, default=4, help="Cumulative cursor epoch ceiling across legs (default 4; 0 disables).")
     ap.add_argument("--dry-run", action="store_true", help="Validate plan, caps, and commercial licences without packing.")
     args = ap.parse_args()
 
     mix_ov = _parse_mix_override(args.mix_override)
     build_id = args.build_id or default_build_id(args.leg, args.regime, args.tag)
     max_ep = None if float(args.max_source_epochs) <= 0.0 else float(args.max_source_epochs)
+    max_cum_ep = None if int(args.max_cumulative_epochs) <= 0 else int(args.max_cumulative_epochs)
+    bfd_pack = not bool(args.no_bfd_pack)
+    cursor_before = _load_cursor_state(args.cursor_path) if args.cursor_path and args.cursor_path.exists() else {}
+    prior_epochs = {sid: int(v.get("epochs", 0)) for sid, v in cursor_before.items()}
 
     source_lics = VERIFIED_SOURCE_LICENCES
     source_bytes: dict[str, int] | None = None
@@ -1476,6 +1550,8 @@ def main() -> None:
         source_bytes=source_bytes,
         available_sources=available_sids,
         max_source_epochs_per_leg=max_ep,
+        prior_epochs=prior_epochs,
+        max_cumulative_epochs=max_cum_ep,
     )
 
     if args.dry_run:
@@ -1488,6 +1564,7 @@ def main() -> None:
             "vocab": DOLMA2_TARGET_VOCAB,
             "eos_id": DOLMA2_EOS_ID_EXPECTED,
             "leg": int(args.leg),
+            "bfd_pack": bool(bfd_pack),
             "est_shards": math.ceil(int(args.tokens) / int(args.shard_tokens)),
             "plan": plan,
         }
@@ -1512,8 +1589,9 @@ def main() -> None:
         upload=not args.no_upload,
         overwrite=bool(args.overwrite),
         ocr_filter=not args.no_ocr_filter,
-        bfd_pack=bool(args.bfd_pack),
+        bfd_pack=bfd_pack,
         max_source_epochs_per_leg=max_ep,
+        max_cumulative_epochs=max_cum_ep,
     )
     print(json.dumps({k: v for k, v in manifest.items() if k != "books"}, indent=2))
 

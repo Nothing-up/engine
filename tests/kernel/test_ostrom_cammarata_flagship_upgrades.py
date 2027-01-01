@@ -202,9 +202,13 @@ def test_cooldown_probe_and_flagship_stage2_deadzone_specs() -> None:
     ctrl = CurriculumController.from_spec(p_ramp, total_steps=22888, tokens_per_step=524_288)
     assert [p.ffn_deadzone_tau for p in ctrl.phases] == [0.0, 0.01, 0.02]
 
-    # Flagship Stage 2 opt-in deadzone ramp & rlvr_crystallization_gate config
+    # Flagship Stage 2 opt-in deadzone ramp & rlvr_crystallization_gate config (Charter v3.5.1 adds 1B 8K warmup phase)
     bundle_def = pb.build_flagship_cooldown_specs(winner="phaseb-synthesis")
-    assert bundle_def["runs"]["stage2-synthesis-8k-kd"]["phases"][0]["until_tokens"] == 12_000_000_000
+    def_ph = bundle_def["runs"]["stage2-synthesis-8k-kd"]["phases"]
+    assert len(def_ph) == 2
+    assert def_ph[0]["name"] == "stage2-8k-ctx-warmup"
+    assert def_ph[0]["until_tokens"] == 1_000_000_000
+    assert def_ph[1]["until_tokens"] == 12_000_000_000
     assert "rlvr_crystallization_gate" in bundle_def["wise_ft_gate_config"]
     assert bundle_def["wise_ft_gate_config"]["rlvr_crystallization_gate"]["quantiles"] == [0.50, 0.90]
 
@@ -216,11 +220,12 @@ def test_cooldown_probe_and_flagship_stage2_deadzone_specs() -> None:
     )
     assert pb.validate_specs(bundle_dz["runs"], smoke=False)["ok"] is True
     s2_ph = bundle_dz["runs"]["stage2-synthesis-8k-kd"]["phases"]
-    assert len(s2_ph) == 3
-    assert [p["ffn_deadzone_tau"] for p in s2_ph] == [0.0, 0.01, 0.02]
-    assert s2_ph[0]["lr_scale"][1] == pytest.approx(0.24, abs=1e-3)
-    assert s2_ph[1]["lr_scale"][1] == pytest.approx(0.145, abs=1e-3)
-    assert s2_ph[2]["lr_scale"][1] == 0.05
+    assert len(s2_ph) == 4
+    assert s2_ph[0]["name"] == "stage2-8k-ctx-warmup"
+    assert [p["ffn_deadzone_tau"] for p in s2_ph[1:]] == [0.0, 0.01, 0.02]
+    assert s2_ph[1]["lr_scale"][1] == pytest.approx(0.24, abs=1e-3)
+    assert s2_ph[2]["lr_scale"][1] == pytest.approx(0.145, abs=1e-3)
+    assert s2_ph[3]["lr_scale"][1] == 0.05
 
     # Stage 1A / 1B continue-leg MUST NOT enable deadzone
     leg1a = pb.build_continue_leg_spec(
@@ -329,7 +334,7 @@ def test_learnability_mix_recommendation_bounds_and_packer_compat() -> None:
     mo = rec["mix_override"]
     assert "watchdog" not in mo
     assert abs(sum(mo.values()) - 1.0) < 1e-6
-    assert mo["long_context"] == 0.0 and mo["tool_agent_seeds"] == 0.0
+    assert mo["long_context"] == 0.0 and mo["tool_agent_seeds"] > 0.0
     assert mo["web_english"] >= 0.08
     assert mo["character_ethics"] >= rg.DEFAULT_1A_MIX["character_ethics"]
     assert "code_engineering" in rec["forgetting_alerts"]

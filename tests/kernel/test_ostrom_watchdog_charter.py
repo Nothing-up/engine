@@ -165,26 +165,26 @@ def _assert_valid_audit_json(raw_completion: str, sections: dict[str, str]) -> d
 def test_packer_stage1a_untouched_and_stage1b_stage2_watchdog_overrides() -> None:
     total = 1_000_000_000
 
-    # Stage 1A base mix untouched (Leg 1 & cursor stay valid)
+    # Stage 1A Watchdog-ready mix (Charter v3.5.1 Leg 2+: early security + code + 2% tool drip)
     assert _packer.REGIME_MIXES["1a"] == {
-        "web_english": 0.30,
-        "knowledge_science": 0.22,
+        "web_english": 0.22,
+        "knowledge_science": 0.24,
         "math_reasoning": 0.18,
-        "code_engineering": 0.15,
-        "enlightenment_prose": 0.12,
+        "code_engineering": 0.19,
+        "enlightenment_prose": 0.11,
         "long_context": 0.00,
-        "tool_agent_seeds": 0.00,
-        "character_ethics": 0.03,
+        "tool_agent_seeds": 0.02,
+        "character_ethics": 0.04,
     }
     plan_1a = _packer.compute_source_token_plan("1a", total)
     assert plan_1a["licence_gate_ok"] is True
+    assert sum(s["target_tokens"] for s in plan_1a["sources"]) == total
     by_1a = {s["source"]: s for s in plan_1a["sources"]}
-    assert by_1a["stack-edu-javascript"]["target_tokens"] == pytest.approx(
-        0.15 * 0.05 * total, rel=1e-4
-    )
-    assert by_1a["sci-nist-pubs"]["target_tokens"] == pytest.approx(
-        0.22 * 0.002 * total, rel=1e-4
-    )
+    code_1a = plan_1a["pillars"]["code_engineering"]["sources"]
+    assert code_1a["stack-edu-javascript"] > 0.19 * 0.07 * total
+    assert by_1a["sec-nvd-cve-pd"]["target_tokens"] > 0
+    assert by_1a["sec-sigma-yara-rules"]["target_tokens"] > 0
+    assert by_1a["sci-nist-pubs"]["target_tokens"] <= 0.24 * 0.004 * total
 
     # Stage 1B updated pillar mix
     assert _packer.REGIME_MIXES["1b"]["code_engineering"] == 0.20
@@ -576,7 +576,7 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
     bundle = _pb.build_flagship_cooldown_specs(winner="phaseb-logos")
 
     s3a = bundle["stage3a_gkd_whisper_config"]
-    assert s3a["charter_version"] == "3.5"
+    assert s3a["charter_version"] == "3.5.1"
     assert s3a["total_tokens"] == 650_000_000
     assert s3a["audit_schema_id"] == "ostrom_audit_v1"
     assert s3a["audit_schema_required_fields"] == 7
@@ -641,7 +641,7 @@ def test_flagship_plan_and_cooldown_watchdog_configs() -> None:
 
     plan = _pb.build_flagship_plan()
     assert plan["ok"] is True
-    assert plan["charter_version"] == "3.5"
+    assert plan["charter_version"] == "3.5.1"
     assert plan["under_500_usd"] is True
     assert plan["architectural_defenses"] == [
         "hard_kernel_tripwires_no_downgrade",

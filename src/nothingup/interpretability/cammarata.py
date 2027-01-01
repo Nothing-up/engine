@@ -454,6 +454,8 @@ def compute_cammarata_brain_state(
     ar_entropies_norm: list[float] = []
     mhc_cos_means: list[float] = []
     mhc_cos_maxes: list[float] = []
+    mhc_cos_by_layer: dict[int, list[float]] = {}
+    mhc_cos_max_by_layer: dict[int, list[float]] = {}
     mhc_stream_norm_acc: list[torch.Tensor] = []
 
     def _record_shelf_entropy(queries: torch.Tensor, norm: nn.Module, shelves: Sequence[torch.Tensor], *, per_stream: bool) -> None:
@@ -473,12 +475,15 @@ def compute_cammarata_brain_state(
             ar_entropies.append(h_mean)
             ar_entropies_norm.append(h_mean / math.log(float(len(shelves))))
 
-    def _record_mhc_state(X: torch.Tensor) -> None:
+    def _record_mhc_state(X: torch.Tensor, layer_idx: int | None = None) -> None:
         if X.ndim != 4 or X.shape[-2] < 2:
             return
         c_mean, c_max = _pairwise_stream_cosine(X)
         mhc_cos_means.append(c_mean)
         mhc_cos_maxes.append(c_max)
+        if layer_idx is not None:
+            mhc_cos_by_layer.setdefault(int(layer_idx), []).append(c_mean)
+            mhc_cos_max_by_layer.setdefault(int(layer_idx), []).append(c_max)
         mhc_stream_norm_acc.append(X.detach().float().norm(dim=-1).mean(dim=(0, 1)).cpu())
 
     # Temporary Pass-1 hooks & method wrappers (unconditionally restored in finally)
@@ -553,17 +558,17 @@ def compute_cammarata_brain_state(
             _gpt_ext_mod.per_stream_res_mix = _wrap_ps  # type: ignore[assignment]
 
     if has_mhc:
-        for blk in getattr(model, "layers", ()):
+        for li, blk in enumerate(getattr(model, "layers", ())):
             for mname in ("mhc_res_step", "mhc_step"):
                 if hasattr(blk, mname):
                     orig_m = getattr(blk, mname)
                     patched_mhc_steps.append((blk, mname, orig_m))
 
-                    def _make_wrap(_orig):
+                    def _make_wrap(_orig, _li: int = li):
                         def _wm(*args, **kwargs):
                             out = _orig(*args, **kwargs)
                             if isinstance(out, tuple) and isinstance(out[0], torch.Tensor):
-                                _record_mhc_state(out[0])
+                                _record_mhc_state(out[0], layer_idx=_li)
                             return out
 
                         return _wm
@@ -719,6 +724,9 @@ def compute_cammarata_brain_state(
         "cammarata_q50_zeroed_frac": round(zeroed_frac, 6),
     }
 
+    if "18" in per_layer_kurt and per_layer_kurt["18"]:
+        flat_metrics["cammarata_l18_kurtosis_mean"] = round(sum(per_layer_kurt["18"]) / len(per_layer_kurt["18"]), 4)
+
     attn_res_info: dict[str, float] | None = None
     if has_attn_res:
         q_norms: list[float] = []
@@ -747,13 +755,35 @@ def compute_cammarata_brain_state(
             if mhc_stream_norm_acc
             else []
         )
+        per_layer_mhc: dict[str, dict[str, float]] = {}
+        for li in sorted(mhc_cos_by_layer):
+            vals = mhc_cos_by_layer[li]
+            mvals = mhc_cos_max_by_layer[li]
+            if vals:
+                per_layer_mhc[str(li)] = {
+                    "stream_cosine_mean": round(sum(vals) / len(vals), 6),
+                    "stream_cosine_max": round(max(mvals), 6),
+                }
         mhc_info = {
             "stream_cosine_mean": round(cos_mean, 6),
             "stream_cosine_max": round(cos_max, 6),
             "stream_norms": s_norms,
+            "per_layer": per_layer_mhc,
         }
         flat_metrics["cammarata_mhc_stream_cosine_mean"] = mhc_info["stream_cosine_mean"]
         flat_metrics["cammarata_mhc_stream_cosine_max"] = mhc_info["stream_cosine_max"]
+        n_model_layers = len(model_layers)
+        penult_idx = (
+            (n_model_layers - 2)
+            if n_model_layers >= 2
+            else (max(mhc_cos_by_layer) if mhc_cos_by_layer else None)
+        )
+        if penult_idx is not None and str(penult_idx) in per_layer_mhc:
+            flat_metrics["cammarata_mhc_penultimate_stream_cosine_mean"] = per_layer_mhc[str(penult_idx)][
+                "stream_cosine_mean"
+            ]
+        if "18" in per_layer_mhc:
+            flat_metrics["cammarata_mhc_l18_stream_cosine_mean"] = per_layer_mhc["18"]["stream_cosine_mean"]
 
     # Per-lookout-layer FFN & residual-stream channel outlier summary (L3, L7, L11, L15, L19)
     lookout_outliers: dict[str, Any] = {}

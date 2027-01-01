@@ -122,6 +122,12 @@ def build_leg_delta(spec: dict[str, Any], parent_run_id: str, parent_step: int) 
         delta["model.attn_res"] = model["attn_res"]
     if "mtp_token_frac" in optim:
         delta["optim.mtp_token_frac"] = optim["mtp_token_frac"]
+    if "mtp_weight" in optim:
+        delta["optim.mtp_weight"] = optim["mtp_weight"]
+    if "fp8" in optim and optim["fp8"] != "auto":
+        delta["optim.fp8"] = optim["fp8"]
+    if optim.get("ema"):
+        delta["optim.ema"] = optim["ema"]
     if "micro_batch" in optim:
         delta["optim.micro_batch"] = optim["micro_batch"]
     for k, v in execution.items():
@@ -203,6 +209,10 @@ def validate_leg_spec(
         "selective_ckpt": ex.get("selective_ckpt"),
         "compile_mode": ex.get("compile_mode"),
         "micro_batch": optim.get("micro_batch"),
+        "fp8": optim.get("fp8"),
+        "enable_ema": bool(optim.get("ema")),
+        "mtp_weight": optim.get("mtp_weight"),
+        "context": int((spec.get("model") or {}).get("context", 0)),
         "inherit_optimizer": expected_inherit,
         "warmup_steps": int(optim.get("warmup_steps", 0)),
         "delta_keys": sorted(delta.keys()),
@@ -461,6 +471,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spend-cap-usd", type=float, default=25.0)
     ap.add_argument("--lr-mult", type=float, default=None, help="Optional LR multiplier override (omit to keep inherit_optimizer=True).")
     ap.add_argument("--micro-batch", type=int, default=None)
+    ap.add_argument("--fp8", default="auto", help="FP8 mode ('auto', 'rowwise', 'tensorwise', or 'false'/'bf16'/'off').")
+    ap.add_argument("--enable-ema", action="store_true", help="Enable CPU shadow EMA weights on this leg.")
+    ap.add_argument("--mtp-weight", type=float, default=None, help="Optional MTP auxiliary loss weight override.")
+    ap.add_argument("--context", type=int, default=None, help="Optional context length override (2048 or 4096).")
     ap.add_argument("--megashard-uri", default=None)
     ap.add_argument("--no-inherit-optimizer", action="store_true")
     ap.add_argument("--register", action="store_true", help="Seed catalogue and register Charter version/stage/arm in Postgres.")
@@ -479,6 +493,8 @@ def main(argv: list[str] | None = None) -> int:
         parent_step=args.parent_step,
         tokens=args.tokens,
         regime=args.regime,
+        context=args.context,
+        mtp_weight=args.mtp_weight,
         lr_mult=args.lr_mult,
         micro_batch=args.micro_batch,
         seed=args.seed,
@@ -486,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
         inherit_optimizer=inherit_override,
         cards=args.cards,
         gpu=args.gpu,
+        fp8=pb._parse_fp8_arg(args.fp8),
+        enable_ema=bool(args.enable_ema),
     )
     expected_inherit_opt = bool((spec.get("seeded_from") or {}).get("inherit_optimizer", False))
     do_dry_run = args.dry_run or (not args.register and not args.launch)

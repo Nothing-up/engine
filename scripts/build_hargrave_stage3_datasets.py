@@ -362,10 +362,10 @@ _BUCKET_CATEGORIES: dict[str, tuple[str, ...]] = {
         "plain_ironic_explanation",
         "pomposity_and_hype_deflation",
         "system_following",
+        "tool_summary",
     ),
     "tool_restraint_when2call": (
         "tools_present_direct_answer",
-        "tool_summary",
         "impossible_tool_refusal",
     ),
     "safety_calibration_and_dynamic_think": ("safety_serious",),
@@ -2429,10 +2429,10 @@ def build_stage3b_kl_dpo_pairs(
             )
         )
 
-    # 5. Anti-sycophancy / CAL epistemic backbone
+    # 5. Anti-sycophancy / CAL epistemic backbone (75% direct pushback / 25% identity_and_humility)
     want_ep = counts["anti_sycophancy_epistemic_backbone"]
-    n_direct_as = want_ep - (want_ep // 2)
-    n_id_hum = want_ep // 2
+    n_id_hum = want_ep // 4
+    n_direct_as = want_ep - n_id_hum
     produced_as = 0
     attempt = 0
     while produced_as < n_direct_as and attempt < max(n_direct_as * 12, 400):
@@ -3677,6 +3677,7 @@ def _summarize_3b(pairs: list[dict[str, Any]], *, path: Path | None = None) -> d
         "voice_id": "hargrave-voltaire-swift-v2",
         "total_pairs": len(pairs),
         "validation_errors": 0,
+        "pre_stage3b_fisher_scrub_recommended": True,
         "sha256": _sha256_file(path) if (path is not None and path.is_file()) else None,
         "bucket_counts": dict(sorted(buckets.items())),
         "category_counts": dict(sorted(cats.items())),

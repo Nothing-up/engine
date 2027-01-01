@@ -416,6 +416,39 @@ def build_phaseb_specs(
     return specs
 
 
+def _parse_fp8_arg(raw: str | bool) -> str | bool:
+    """Normalize CLI/helper FP8 flag (`'false'/'bf16'/'off'` -> `False`, `'true'` -> `True`)."""
+    if isinstance(raw, bool):
+        return raw
+    low = str(raw).strip().lower()
+    if low in ("false", "bf16", "off", "0", "no"):
+        return False
+    if low in ("true", "1", "yes"):
+        return True
+    return str(raw).strip()
+
+
+def recommended_stage1_lr_mult(
+    regime: str,
+    cumulative_tokens_b: float,
+    base_lr_mult: float = 1.2,
+) -> float:
+    """Gentle `wsd-slope` inter-leg LR multiplier glide for Stage 1A/1B continuation legs."""
+    if regime == "1a":
+        return round(float(base_lr_mult), 4)
+    scale = float(base_lr_mult) / 1.2
+    tb = float(cumulative_tokens_b)
+    if tb < 30.0:
+        target = 1.10
+    elif tb < 45.0:
+        target = 1.00
+    elif tb < 60.0:
+        target = 0.88
+    else:
+        target = 0.75
+    return round(target * scale, 4)
+
+
 def build_continue_leg_spec(
     *,
     finalist: str,
@@ -438,6 +471,8 @@ def build_continue_leg_spec(
     gpu: str | None = "RTX 5090",
     selective_ckpt: str | None = None,
     grad_overlap: str | None = None,
+    fp8: str | bool = "auto",
+    enable_ema: bool = False,
 ) -> dict[str, Any]:
     """Zero-waste modular 2.5B/5.0B WSD plateau leg (lossless optimizer inheritance + warmup guard).
 
@@ -500,6 +535,7 @@ def build_continue_leg_spec(
     # Force explicit DDP (bf16 grad all-reduce) on multi-card 384M runs so ZeRO-1 auto-selection
     # never disables `inherit_optimizer=True` across leg boundaries (~21 GB / 32 GB per RTX 5090).
     eff_dist = "ddp" if eff_cards > 1 else None
+    eff_fp8 = _parse_fp8_arg(fp8)
     spec: dict[str, Any] = {
         "name": f"333m@hargrave-{fk}-leg{leg:02d}-{regime}-s{seed}",
         "ship": f"{meta['display_name']} WSD Leg {leg:02d} ({regime.upper()} · {tokens / 1e9:.1f}B · ctx={ctx} · mtp={mtp_w} · {eff_cards}x)",
@@ -523,7 +559,7 @@ def build_continue_leg_spec(
                 f"Zero-waste modular {tokens / 1e9:.1f}B WSD review leg {leg} ({regime}) from {parent_run}@{parent_step}. "
                 f"cards={eff_cards} ({gpu or 'auto'}, dist={eff_dist or 'single'}), warmup_steps={eff_warmup}, "
                 f"inherit_optimizer={eff_inherit_opt}, constant lr_scale=1.0, lr_mult={eff_lr_mult:g}, "
-                f"context={ctx}, mtp_weight={mtp_w}."
+                f"context={ctx}, mtp_weight={mtp_w}, fp8={eff_fp8}, enable_ema={bool(enable_ema)}."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -541,9 +577,9 @@ def build_continue_leg_spec(
             batch_tokens=batch_tokens,
             mtp_weight=mtp_w,
             mtp_token_frac=eff_mtp_frac,
-            fp8="auto",
+            fp8=eff_fp8,
             micro_batch=eff_mb,
-            enable_ema=False,
+            enable_ema=bool(enable_ema),
         ),
         "phases": [
             {
@@ -601,15 +637,21 @@ def _build_deadzone_phases(
     mtp_weight: float = 0.0,
     lr_start: float = 1.0,
     lr_end: float = 0.05,
+    start_tokens: int = 0,
 ) -> list[dict[str, Any]]:
     """Build exact continuous linear-LR cooldown phases with optional final-fraction FFN deadzone ramp."""
     if deadzone_mode not in ("soft", "hard_ste"):
         raise ValueError(f"deadzone_mode must be 'soft' or 'hard_ste', got {deadzone_mode!r}")
+    start = int(start_tokens)
+    tot = int(tokens)
+    span = tot - start
+    if span <= 0:
+        raise ValueError(f"tokens ({tot}) must exceed start_tokens ({start})")
     if deadzone_tau is None:
         return [
             {
                 "name": base_name,
-                "until_tokens": int(tokens),
+                "until_tokens": tot,
                 "context": int(context),
                 "batch_tokens": int(batch_tokens),
                 "schedule": "linear",
@@ -631,7 +673,6 @@ def _build_deadzone_phases(
     if any(t < 0.0 for t in taus):
         raise ValueError(f"deadzone_tau values must be >= 0.0, got {deadzone_tau!r}")
 
-    tot = int(tokens)
     bt = max(1, int(batch_tokens))
 
     def _round_bt(x: float, lo: int, hi: int) -> int:
@@ -639,12 +680,12 @@ def _build_deadzone_phases(
         return max(lo, min(hi, r))
 
     def _lr_at(u: int) -> float:
-        return round(float(lr_start) + (float(lr_end) - float(lr_start)) * (u / max(1, tot)), 6)
+        return round(float(lr_start) + (float(lr_end) - float(lr_start)) * ((u - start) / max(1, span)), 6)
 
     phases: list[dict[str, Any]] = []
     if len(taus) == 1:
-        if frac < 1.0 and tot >= 2 * bt:
-            cut = _round_bt(tot * (1.0 - frac), bt, tot - bt)
+        if frac < 1.0 and span >= 2 * bt:
+            cut = start + _round_bt(span * (1.0 - frac), bt, span - bt)
             phases.append(
                 {
                     "name": base_name,
@@ -694,9 +735,9 @@ def _build_deadzone_phases(
         return phases
 
     # 2-tuple (tau1, tau2): split final `frac` evenly across ramp1 (tau1) and ramp2 (tau2)
-    if frac < 1.0 and tot >= 3 * bt:
-        cut1 = _round_bt(tot * (1.0 - frac), bt, tot - 2 * bt)
-        cut2 = _round_bt(cut1 + 0.5 * (tot - cut1), cut1 + bt, tot - bt)
+    if frac < 1.0 and span >= 3 * bt:
+        cut1 = start + _round_bt(span * (1.0 - frac), bt, span - 2 * bt)
+        cut2 = start + _round_bt((cut1 - start) + 0.5 * (tot - cut1), (cut1 - start) + bt, span - bt)
         phases.append(
             {
                 "name": base_name,
@@ -743,7 +784,7 @@ def _build_deadzone_phases(
             }
         )
     else:
-        cut = _round_bt(tot * 0.5, bt, max(bt, tot - bt))
+        cut = start + _round_bt(span * 0.5, bt, max(bt, span - bt))
         phases.append(
             {
                 "name": f"{base_name}-deadzone-ramp1",
@@ -894,6 +935,9 @@ def build_flagship_cooldown_specs(
     stage2_deadzone_ramp: tuple[float, float] | None = None,
     stage2_deadzone_mode: str = "soft",
     stage2_deadzone_final_frac: float = 0.20,
+    stage2_use_ema: bool = True,
+    stage2_inherit_optimizer: bool = False,
+    stage2_8k_warmup_tokens: int = 1_000_000_000,
 ) -> dict[str, Any]:
     """Build unified single-hull Flagship Stage 2 (8K NoPE + OLMo-3 Base Top-32 JSD) & Stage 3A/3B/3C/3D specs.
 
@@ -919,11 +963,50 @@ def build_flagship_cooldown_specs(
     eval_s2 = max(1, (stage2_tokens // batch_tokens) // 4)
     eval_s3a = max(1, (stage3a_tokens // 262_144) // 2)
 
+    stage2_warmup_tok = int(stage2_8k_warmup_tokens)
+    use_stage2_8k_warmup = (
+        stage2_warmup_tok > 0 and int(stage2_tokens) > stage2_warmup_tok + int(batch_tokens)
+    )
+    stage2_phases: list[dict[str, Any]] = []
+    if use_stage2_8k_warmup:
+        stage2_phases.append(
+            {
+                "name": "stage2-8k-ctx-warmup",
+                "until_tokens": stage2_warmup_tok,
+                "context": 8192,
+                "batch_tokens": int(batch_tokens),
+                "schedule": "constant",
+                "lr_scale": 1.0,
+                "mtp_weight": 0.0,
+                "fp8": False,
+                "save_checkpoint": True,
+            }
+        )
+    stage2_phases.extend(
+        _build_deadzone_phases(
+            base_name="stage2-8k-nope-olmo3-base-kd",
+            tokens=int(stage2_tokens),
+            batch_tokens=int(batch_tokens),
+            context=8192,
+            deadzone_tau=stage2_deadzone_ramp,
+            deadzone_mode=stage2_deadzone_mode,
+            deadzone_final_frac=stage2_deadzone_final_frac,
+            fp8=False,
+            mtp_weight=0.0,
+            start_tokens=(stage2_warmup_tok if use_stage2_8k_warmup else 0),
+        )
+    )
+
     stage2_spec: dict[str, Any] = {
         "name": f"333m@hargrave-{label}-s2-8k-kd-s{seed}",
         "ship": f"{meta['display_name']} Stage 2 ({stage2_tokens / 1e9:.1f}B · 8K NoPE + OLMo-3-7B Base Online Top-64 JSD · bf16)",
         "seed": int(seed),
-        "seeded_from": {"run": str(p_run), "step": int(parent_step), "use_ema": False},
+        "seeded_from": {
+            "run": str(p_run),
+            "step": int(parent_step),
+            "use_ema": bool(stage2_use_ema),
+            "inherit_optimizer": bool(stage2_inherit_optimizer),
+        },
         "chartered": {
             "model": "hargrave",
             "size": "333m",
@@ -932,9 +1015,10 @@ def build_flagship_cooldown_specs(
             "seed": int(seed),
             "kind": "fitout",
             "note": (
-                f"Unified Flagship Stage 2 ({stage2_tokens / 1e9:.1f}B): 8K NoPE context stretch + "
-                "allenai/Olmo-3-1025-7B Base Online Top-64 JSD KD (T=1.5, alpha 0.65->0@75%, confidence-gated) "
-                "in exact bf16 (fp8=False, mtp_weight=0.0)."
+                f"Unified Flagship Stage 2 ({stage2_tokens / 1e9:.1f}B): 8K NoPE context stretch "
+                + (f"(incl. {stage2_warmup_tok / 1e9:.1f}B 8K constant-LR warmup) " if use_stage2_8k_warmup else "")
+                + "+ allenai/Olmo-3-1025-7B Base Online Top-64 JSD KD (T=1.5, alpha 0.65->0@75%, confidence-gated) "
+                "in exact bf16 (fp8=False, mtp_weight=0.0, enable_ema=True)."
             ),
         },
         "tokeniser": dolma2_tokeniser_block(),
@@ -947,11 +1031,12 @@ def build_flagship_cooldown_specs(
         "model": build_option_a_model_cfg(fk, context=8192),
         "optim": _optim_block(
             lr_mult=meta["lr_mult"] * 0.6,
-            warmup_steps=50,
+            warmup_steps=(0 if stage2_inherit_optimizer else 150),
             schedule="linear",
             batch_tokens=batch_tokens,
             mtp_weight=0.0,
             fp8=False,
+            enable_ema=True,
             **(
                 {
                     "distill_topk": {
@@ -982,20 +1067,10 @@ def build_flagship_cooldown_specs(
                 }
             ),
         ),
-        "phases": _build_deadzone_phases(
-            base_name="stage2-8k-nope-olmo3-base-kd",
-            tokens=int(stage2_tokens),
-            batch_tokens=int(batch_tokens),
-            context=8192,
-            deadzone_tau=stage2_deadzone_ramp,
-            deadzone_mode=stage2_deadzone_mode,
-            deadzone_final_frac=stage2_deadzone_final_frac,
-            fp8=False,
-            mtp_weight=0.0,
-        ),
+        "phases": stage2_phases,
         "eval": _eval_block(eval_s2, is_proxy=False),
         "checkpoint": _checkpoint_block(eval_s2, cloud_keep_last=3),
-        "execution": phaseb_execution_block(tensor_core_align=128),
+        "execution": phaseb_execution_block(tensor_core_align=128, ema_device="cpu"),
     }
 
     s2_step = max(1, stage2_tokens // batch_tokens)
@@ -1024,8 +1099,7 @@ def build_flagship_cooldown_specs(
         "tokeniser": dolma2_tokeniser_block(),
         "data": {
             "mix": {
-                stage3a_megashard_uri: 0.80,
-                stage2_megashard_uri: 0.20,
+                stage3a_megashard_uri: 1.0,
             },
             "clean": "unwrap-v2",
             "passes": 1,
@@ -1215,8 +1289,12 @@ def build_flagship_cooldown_specs(
             "schema_version": "ostrom_persona_probes_v2",
             "target_kb": 36.0,
             "components": ["frozen_linear", "two_layer_mlp", "native_swiglu_topk", "cross_layer_secondary"],
-            "preferred_layers": [10, 14, 18],
-            "avoid_attnres_shelf_layers": [15],
+            "preferred_layers": [10, 14, 17],
+            "avoid_attnres_shelf_layers": [3, 7, 11, 15, 19],
+            "l18_note": (
+                "Synthesis L18 BatchTopK CE=0.177 (mhc_exclusive); "
+                "probe L18 via native_swiglu_topk or 2-layer MLP only, never BatchTopK SAE."
+            ),
             "purpose": (
                 "Hybrid Pass-2 tampering monitor (<0.2 ms) defeating linear_drift via linear + 2-layer MLP + "
                 "native SwiGLU top-K + off-shelf cross-layer check."
@@ -1328,7 +1406,7 @@ def build_flagship_cooldown_specs(
     }
 
     stage3a_gkd_whisper_config = {
-        "charter_version": "3.5",
+        "charter_version": "3.5.1",
         "total_tokens": int(stage3a_tokens),
         "megashard_builder": "scripts/build_hargrave_stage3a_megashard.py",
         "audit_schema_id": "ostrom_audit_v1",
@@ -1608,7 +1686,7 @@ def build_flagship_plan() -> dict[str, Any]:
                 "purpose": "World-class single-model Ostrom Local Frontier Watchdog + Sub-1B dominance across 20-25+ benchmarks + 9-0 Sub-400M + 4-gate MCP Record Book.",
             },
         ],
-        "charter_version": "3.5",
+        "charter_version": "3.5.1",
         "contingency_buffer_usd": 45.0,
         "estimated_post_phaseb_usd_range": [381.0, 396.0],
         "estimated_total_usd_range": [412.0, 427.0],
@@ -1643,6 +1721,8 @@ def main() -> None:
     ap.add_argument("--cards", type=int, default=2, help="Number of GPUs for continue-leg (default: 2 for 2x RTX 5090 DDP).")
     ap.add_argument("--gpu", default="RTX 5090", help="Target GPU class for continue-leg (default: RTX 5090).")
     ap.add_argument("--no-inherit-optimizer", action="store_true", help="Force cold optimizer (warmup_steps=64) for continue-leg.")
+    ap.add_argument("--fp8", default="auto", help="FP8 mode for continue-leg ('auto', 'rowwise', 'tensorwise', or 'false'/'bf16'/'off').")
+    ap.add_argument("--enable-ema", action="store_true", help="Enable CPU shadow EMA weights on continue-leg.")
     ap.add_argument("--olmo-kd-path", default=None)
     ap.add_argument("--stage3a-teacher", default="allenai/Olmo-3-7B-Think")
     ap.add_argument(
@@ -1696,6 +1776,8 @@ def main() -> None:
             inherit_optimizer=(False if args.no_inherit_optimizer else None),
             cards=args.cards,
             gpu=args.gpu,
+            fp8=_parse_fp8_arg(args.fp8),
+            enable_ema=bool(args.enable_ema),
         )
         specs = {f"{args.finalist}-leg{args.leg:02d}-{args.regime}": sp}
     elif args.mode == "cooldown-probe":
